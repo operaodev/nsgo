@@ -8,12 +8,25 @@ permissions:
   contents: read
 
 jobs:
-  smoke:
-    runs-on: cirun-linux--${{ github.run_id }}
-    timeout-minutes: 10
+  windows:
+    runs-on: cirun-windows--${{ github.run_id }}
+    timeout-minutes: 30
+    steps:
+      - shell: pwsh
+        run: |
+          [System.Environment]::OSVersion.VersionString
+          $env:NUMBER_OF_PROCESSORS
+          (Invoke-RestMethod -Headers @{'Metadata-Flavor'='Google'} http://metadata.google.internal/computeMetadata/v1/project/project-id)
+
+  android:
+    runs-on: cirun-android--${{ github.run_id }}
+    timeout-minutes: 30
+    env:
+      ANDROID_HOME: /usr/local/lib/android/sdk
+      ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
     steps:
       - run: |
           uname -a
-          nproc
-          node --version
-          curl -s -H 'Metadata-Flavor: Google' http://metadata.google.internal/computeMetadata/v1/instance/machine-type
+          ls -l /dev/kvm
+          "$ANDROID_HOME/emulator/emulator" -accel-check
+          curl -s -H 'Metadata-Flavor: Google' http://metadata.google.internal/computeMetadata/v1/project/project-id
