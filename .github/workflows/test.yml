@@ -37,7 +37,16 @@ jobs:
           "USERPROFILE $env:USERPROFILE"
           $w = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'
           "AutoAdminLogon=$($w.AutoAdminLogon) DefaultUserName=$($w.DefaultUserName) AutoLogonCount=$($w.AutoLogonCount) DefaultPassword in registry=$($null -ne $w.DefaultPassword)"
-          Get-Content C:\ProgramData\nsgo\autologon.log, "$env:LOCALAPPDATA\nsgo-display.log"
+          $ErrorActionPreference = 'Continue'
+          Get-Content C:\ProgramData\nsgo\autologon.log
+          "display log before: $(Get-Content "$env:LOCALAPPDATA\nsgo-display.log" -ErrorAction SilentlyContinue)"
+          Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run' | Format-List NsgoDisplayMode
+          Get-CimInstance Win32_LogonSession | Where-Object LogonType -eq 2 | ForEach-Object { "interactive logon session started $($_.StartTime)" }
+          "now $(Get-Date -Format o)"
+          Add-Type -AssemblyName System.Windows.Forms; "bounds before: $([System.Windows.Forms.Screen]::PrimaryScreen.Bounds)"
+          powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File C:\ProgramData\nsgo\display.ps1
+          "display log after: $(Get-Content "$env:LOCALAPPDATA\nsgo-display.log" -ErrorAction SilentlyContinue)"
+          "bounds after: $([System.Windows.Forms.Screen]::PrimaryScreen.Bounds)"
           "SetupComplete.cmd left: $(Test-Path C:\Windows\Setup\Scripts\SetupComplete.cmd)"
           Get-ScheduledTask -TaskPath '\Cirun\' -ErrorAction SilentlyContinue | Format-List TaskName,State,@{n='User';e={$_.Principal.UserId}},@{n='LogonType';e={$_.Principal.LogonType}}
           Get-Command git,bash -ErrorAction SilentlyContinue | Format-Table Name,Source -AutoSize
