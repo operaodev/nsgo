@@ -37,7 +37,7 @@ jobs:
           "USERPROFILE $env:USERPROFILE"
           $w = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'
           "AutoAdminLogon=$($w.AutoAdminLogon) DefaultUserName=$($w.DefaultUserName) AutoLogonCount=$($w.AutoLogonCount) DefaultPassword in registry=$($null -ne $w.DefaultPassword)"
-          Get-Content C:\ProgramData\nsgo\autologon.log
+          Get-Content C:\ProgramData\nsgo\autologon.log, "$env:LOCALAPPDATA\nsgo-display.log"
           "SetupComplete.cmd left: $(Test-Path C:\Windows\Setup\Scripts\SetupComplete.cmd)"
           Get-ScheduledTask -TaskPath '\Cirun\' -ErrorAction SilentlyContinue | Format-List TaskName,State,@{n='User';e={$_.Principal.UserId}},@{n='LogonType';e={$_.Principal.LogonType}}
           Get-Command git,bash -ErrorAction SilentlyContinue | Format-Table Name,Source -AutoSize
