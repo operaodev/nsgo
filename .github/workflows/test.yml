@@ -25,6 +25,26 @@ jobs:
     runs-on: cirun-windows--${{ github.run_id }}
     timeout-minutes: 45
     steps:
+      - name: Diagnose runner session (temporary)
+        shell: powershell
+        run: |
+          whoami /all | Select-Object -First 20
+          query session
+          "PID $PID session $((Get-Process -Id $PID).SessionId)"
+          $p = Get-CimInstance Win32_Process -Filter "ProcessId=$PID"
+          while ($p) { "{0} {1} s{2} {3}" -f $p.ProcessId, $p.Name, $p.SessionId, $p.CommandLine; $p = Get-CimInstance Win32_Process -Filter "ProcessId=$($p.ParentProcessId)" }
+          Get-CimInstance Win32_Service | Where-Object { $_.Name -like '*actions*' -or $_.Name -like '*runner*' -or $_.Name -like '*cirun*' -or $_.Name -like 'google*' } | Format-List Name,State,StartName,PathName
+          Get-ScheduledTask | Where-Object { $_.TaskPath -notlike '\Microsoft\*' } | Format-List TaskName,TaskPath,State,Principal
+          Get-CimInstance Win32_Process | Where-Object { $_.Name -match 'Runner|cirun|powershell|pwsh|cmd|explorer|winlogon|LogonUI|GCEWindowsAgent' } | Format-Table ProcessId,ParentProcessId,SessionId,Name,CommandLine -AutoSize -Wrap
+          Get-ChildItem env: | Format-Table -AutoSize -Wrap
+          Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon' | Select-Object AutoAdminLogon,DefaultUserName
+          Get-ItemProperty 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}' -ErrorAction SilentlyContinue | Select-Object pv
+          Get-Command git,bash,pwsh,go -ErrorAction SilentlyContinue | Format-Table Name,Source -AutoSize
+          Get-ChildItem C:\ | Format-Table Name,LastWriteTime
+          Get-ChildItem 'C:\Program Files','C:\Program Files (x86)' | Format-Table FullName
+          Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.Screen]::AllScreens | Format-List
+          Get-CimInstance Win32_VideoController | Format-List Name,CurrentHorizontalResolution,CurrentVerticalResolution
+        continue-on-error: true
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
