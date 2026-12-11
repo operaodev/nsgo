@@ -37,8 +37,9 @@ jobs:
           "USERPROFILE $env:USERPROFILE"
           $w = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'
           "AutoAdminLogon=$($w.AutoAdminLogon) DefaultUserName=$($w.DefaultUserName) AutoLogonCount=$($w.AutoLogonCount) DefaultPassword in registry=$($null -ne $w.DefaultPassword)"
-          "answer file left: $(Test-Path C:\nsgo-unattend.xml)"
-          "Panther unattend password scrubbed: $((Select-String -Path C:\Windows\Panther\unattend.xml -Pattern 'SENSITIVE\*DATA\*DELETED' -Quiet))"
+          Get-Content C:\ProgramData\nsgo\autologon.log
+          "SetupComplete.cmd left: $(Test-Path C:\Windows\Setup\Scripts\SetupComplete.cmd)"
+          Get-ScheduledTask -TaskPath '\Cirun\' -ErrorAction SilentlyContinue | Format-List TaskName,State,@{n='User';e={$_.Principal.UserId}},@{n='LogonType';e={$_.Principal.LogonType}}
           Get-Command git,bash -ErrorAction SilentlyContinue | Format-Table Name,Source -AutoSize
           "WebView2 $((Get-ItemProperty 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}').pv)"
           Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.Screen]::AllScreens | Format-List DeviceName,Bounds
