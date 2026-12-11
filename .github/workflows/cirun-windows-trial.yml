@@ -1,7 +1,8 @@
 name: Cirun Windows trial
 # Temporary: runs test.yml's windows job on a GCP Windows VM through Cirun, to see which steps a plain Windows Server VM passes. Never merged.
 on:
-  workflow_dispatch:
+  push:
+    branches: [ci/cirun-windows-trial]
 permissions:
   contents: read
 jobs:
