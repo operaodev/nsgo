@@ -25,35 +25,6 @@ jobs:
     runs-on: cirun-windows--${{ github.run_id }}
     timeout-minutes: 45
     steps:
-      - name: Diagnose runner session (temporary)
-        shell: powershell
-        run: |
-          whoami
-          query session
-          "PID $PID session $((Get-Process -Id $PID).SessionId)"
-          $p = Get-CimInstance Win32_Process -Filter "ProcessId=$PID"
-          while ($p) { "{0} {1} s{2} {3}" -f $p.ProcessId, $p.Name, $p.SessionId, $p.CommandLine; $p = Get-CimInstance Win32_Process -Filter "ProcessId=$($p.ParentProcessId)" }
-          Get-CimInstance Win32_Process | Where-Object { $_.Name -match 'explorer|LogonUI|ServerManager|dwm' } | Format-Table ProcessId,SessionId,Name -AutoSize
-          "USERPROFILE $env:USERPROFILE"
-          $w = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'
-          "AutoAdminLogon=$($w.AutoAdminLogon) DefaultUserName=$($w.DefaultUserName) AutoLogonCount=$($w.AutoLogonCount) DefaultPassword in registry=$($null -ne $w.DefaultPassword)"
-          $ErrorActionPreference = 'Continue'
-          Get-Content C:\ProgramData\nsgo\autologon.log
-          "display log before: $(Get-Content "$env:LOCALAPPDATA\nsgo-display.log" -ErrorAction SilentlyContinue)"
-          Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run' | Format-List NsgoDisplayMode
-          Get-CimInstance Win32_LogonSession | Where-Object LogonType -eq 2 | ForEach-Object { "interactive logon session started $($_.StartTime)" }
-          "now $(Get-Date -Format o)"
-          Add-Type -AssemblyName System.Windows.Forms; "bounds before: $([System.Windows.Forms.Screen]::PrimaryScreen.Bounds)"
-          powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File C:\ProgramData\nsgo\display.ps1
-          "display log after: $(Get-Content "$env:LOCALAPPDATA\nsgo-display.log" -ErrorAction SilentlyContinue)"
-          "bounds after: $([System.Windows.Forms.Screen]::PrimaryScreen.Bounds)"
-          "SetupComplete.cmd left: $(Test-Path C:\Windows\Setup\Scripts\SetupComplete.cmd)"
-          Get-ScheduledTask -TaskPath '\Cirun\' -ErrorAction SilentlyContinue | Format-List TaskName,State,@{n='User';e={$_.Principal.UserId}},@{n='LogonType';e={$_.Principal.LogonType}}
-          Get-Command git,bash -ErrorAction SilentlyContinue | Format-Table Name,Source -AutoSize
-          "WebView2 $((Get-ItemProperty 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}').pv)"
-          Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.Screen]::AllScreens | Format-List DeviceName,Bounds
-          Get-CimInstance Win32_VideoController | Format-List Name,CurrentHorizontalResolution,CurrentVerticalResolution
-        continue-on-error: true
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
