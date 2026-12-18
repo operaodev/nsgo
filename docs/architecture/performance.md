@@ -124,6 +124,17 @@ Every frame runs the commit on the engine goroutine and, on the main thread, the
 
   An 8-second `sample` of NSGo's Animations page found AppKit's window layout pass in 1 of 3,718 main-thread samples; most of its frames go to reading each animated layer's bounds and anchor point through purego functions that return structs (`apple.layerTransform`).
 
+  Against NSH 0.10.0's release build (2026-12-18), on Ubuntu 26.04 with 4 cores of a Ryzen 9 6900HX and no GPU, so GTK 4.22 draws with Mesa's llvmpipe: a hidden 1200×800 window of a headless sway at 60 Hz, NSH's steps run by `nsh test --target linux --release`, and the app process' CPU read every second between the marks, the median of 3 alternating runs. NSH waits up to 2 s for its app to settle after each scroll, so the scroll compares core-seconds, and the two Animations pages show different demos:
+
+  | Where | NSGo | NSH 0.10.0 |
+  | --- | --- | --- |
+  | Ticking: process CPU; items a commit | 51%; 28 | 49%; 34 |
+  | Scrolling: length; process CPU; core-seconds | 31 s; 120%; 37 | 53 s; 97%; 51 |
+  | The stack: length; process CPU; core-seconds; items a commit | 8.5 s; 73%; 6.2; 127 | 12.2 s; 100%; 12.2; 91 |
+  | The Animations page: process CPU; items a commit | 49%; no commits | 42%; 16 |
+
+  While ticking, NSGo's Go threads took 28% and llvmpipe's 19%, against NSH's GTK thread 22%, its engine 8% and llvmpipe's 19%. A Go profile of the Animations page found 11% of a core on Go's threads, mostly in GTK's calls, the rest of the process drawing in llvmpipe.
+
   Windows waits for a signed-in session, as SSH has no desktop to draw in, and the iOS simulator and headless Chrome for a quiet machine and NSH's web build.
 
   Measure what a user does: a touchpad's scroll (`Input.synthesizeScrollGesture` over CDP on the web, `App.Scroll` on a target, whose gesture moves 20 points a frame), ticking, at the size users run, and read whether the cells keep up as well as what a frame costs. A wheel's notches scroll by the page's own steps (`wheel.go`), as NSH's do, and a touchpad's scroll is the browser's. Run one measurement at a time, interleaved with NSH's, and check that nothing else runs: a single run moves by a fifth, and a headless browser left behind took 70% of a core and moved every reading.
@@ -302,7 +313,7 @@ Every budget entry specifies ceilings across:
 - **Subsystem breakdown** (CPU % of one core in `cpu_pct`, per-frame wall time in `stage_time_ms`): `engine` (Go app + core commit), `ipc` (batch hop latency + Android pipe/text round trips), `native_render` (GTK snapshot/paint, Win32/D2D, or Android Java UI thread), `gpu`, and `go_gc`.
 - **Memory, GC, and commit size**: `rss_mb`, `gc` (`pause_p95_ms`, `pause_p99_ms`, `cycles_per_sec`), and `commit` (`items_mean`, `items_p95`, `bytes_mean`).
 
-Entries carry `baseline_status: pending_hardware_capture` until a paired physical-hardware run on HEAD populates them; historical readings cited from `docs/roadmap.md` stay informational and are not treated as current HEAD baselines.
+Entries carry `baseline_status: pending_hardware_capture` until a paired physical-hardware run on HEAD populates them; historical readings cited from `docs/roadmap.md` and the rows above stay informational and are not treated as current HEAD baselines.
 
 ### Capturing traces and verifying budgets
 
