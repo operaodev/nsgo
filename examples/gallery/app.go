@@ -148,12 +148,14 @@ func init() {
 			{"Primitives", m.GroupPrimitives, []demo{
 				{"Text", m.DemoText, m.DemoTextDetail, lucide.Type, textDemo},
 				{"Images", m.DemoImages, m.DemoImagesDetail, lucide.Image, imagesDemo},
+				{"Icon", m.DemoIcon, m.DemoIconDetail, lucide.Star, cardsDemo(iconPlayground, symbolPlayground, symbolPairsCard)},
 				{"Scroll", m.DemoScroll, m.DemoScrollDetail, lucide.ScrollText, scrollingDemo},
 				{"Lists", m.DemoLists, m.DemoListsDetail, lucide.List, listsDemo},
 				{"Canvas", m.DemoCanvas, m.DemoCanvasDetail, lucide.PenTool, canvasDemo},
 				{"Shader", m.DemoShader, m.DemoShaderDetail, lucide.Sparkles, shaderDemo},
 				{"WebView", m.DemoWebView, m.DemoWebViewDetail, lucide.Globe, webViewDemo},
 				{"Video", m.DemoVideo, m.DemoVideoDetail, lucide.Film, videoDemo},
+				{"Audio", m.DemoAudio, m.DemoAudioDetail, lucide.Volume2, audioDemo},
 				{"Overlay", m.DemoOverlay, m.DemoOverlayDetail, lucide.Layers, cardsDemo(overlayCard)},
 			}},
 			{"Styling", m.GroupStyling, []demo{

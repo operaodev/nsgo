@@ -172,6 +172,8 @@ const (
 	msgVoiceReport = 53
 	// msgVideoFrameReply answers extVideoFrame: its request ID, an error ("" for none), the video's display size and length in milliseconds, then the frame as PNG (videoframe.go).
 	msgVideoFrameReply = 54
+	// msgAssetPacks lists the asset packs Play's Asset Delivery SDK has placed in the app's storage, each a name and its assets directory, after extAssetPacks asks to watch them and whenever one completes (assetpacks_play.go, AssetPacks.java).
+	msgAssetPacks = 55
 )
 
 // Extended Go-to-Java message kinds, the sub-kind byte of a msgExtended message, kept in sync with Protocol.java's EXT_* constants (TestJavaExtendedKindsMatchGo). Each is extName = n, with n from 1 up: 0 is never a kind, so a msgExtended message whose sub-kind was left out is refused rather than read as one.
@@ -226,6 +228,8 @@ const (
 	extVoice = 28
 	// extVideoFrame asks the runtime's MediaMetadataRetriever (VideoFrame.java) for a frame for core.ExtractVideoFrame: request ID, position in milliseconds, maximum edge and path, answered by msgVideoFrameReply (videoframe.go).
 	extVideoFrame = 29
+	// extAssetPacks asks the runtime's Play Asset Delivery hook (AssetPacks.java) to watch the downloaded packs, answered by msgAssetPacks, or to fetch one, where the runtime negotiated featAssetPacks (assetpacks_play.go).
+	extAssetPacks = 30
 	// extDownload carries a process-wide background download command as JSON, which NsgoEngine hands to BackgroundDownloadService.
 	extDownload = 5
 	// extGPUFrame submits an off-commit 3D GPU frame to GpuView.java, gpu.go's encoding.
@@ -852,6 +856,7 @@ func (s *surface) serve(app engine.App, opts Options, test *testOpen) {
 			// The bulk hello waits for the first environment, which says whether the runtime reads extended messages: one that does not keeps both sides on complete messages (errNoExtendedMessages).
 			if s.extendedMessages.Load() && s.bulkHello.CompareAndSwap(false, true) {
 				_ = s.sendExtended(extBulk, func(*writer) {})
+				s.watchAssetPacks()
 			}
 			env.Battery = readBattery()
 			fillDeviceHints(&env)
@@ -943,6 +948,8 @@ func (s *surface) serve(app engine.App, opts Options, test *testOpen) {
 			driver.ReportAttest(slices.Clone(payload))
 		case msgVideoFrameReply:
 			videoFrames.deliver(slices.Clone(payload))
+		case msgAssetPacks:
+			playPacks.report(payload)
 		case msgGPUEvent:
 			s.gpuEvent(&r)
 		case msgAudioOutputReport:
@@ -2091,6 +2098,7 @@ func (s *surface) mount(v *treeView, b *driver.MountBatch) error {
 	notifyImgFn, notifyImgEnabled := andNotificationImage.Get()
 	notifyImgExt := notifyImgEnabled && s.notificationImageCap.Load()
 	insertTextCap := s.protocolFeatures.Load()&featInsertText != 0
+	editCommandCap := s.protocolFeatures.Load()&featEditCommand != 0
 	outsideBatch := func(it driver.MountItem) bool {
 		return it.Kind == driver.ItemRevealFile || it.Kind == driver.ItemTrashFile ||
 			it.Kind == driver.ItemOpenDirectory || it.Kind == driver.ItemReleaseDirectory ||
@@ -2100,6 +2108,7 @@ func (s *surface) mount(v *treeView, b *driver.MountBatch) error {
 			it.Kind == driver.ItemPurchase || it.Kind == driver.ItemTrimMemory ||
 			it.Kind == driver.ItemClearTextSelection ||
 			it.Kind == driver.ItemInsertText && !insertTextCap ||
+			it.Kind == driver.ItemEditCommand && !editCommandCap ||
 			it.Kind == driver.ItemImageInfo || it.Kind == driver.ItemImageCacheLimit ||
 			it.Kind == driver.ItemClearClipboard || it.Kind == driver.ItemSetClipboard && clipboardExt ||
 			it.Kind == driver.ItemShowNotification && notifyImgExt && hasNotificationImages(it.Notification()) ||
@@ -2874,6 +2883,8 @@ func encodeBatchFull(w *writer, b *driver.MountBatch, first, sendScrollTarget, s
 			w.u32(uint32(max(it.Selection.End, 0)))
 		case driver.ItemInsertText:
 			w.str(it.Value)
+		case driver.ItemEditCommand:
+			w.u32(it.Count)
 		case driver.ItemEditMenu:
 			w.bounds(it.Frame)
 			w.u32(it.Count)

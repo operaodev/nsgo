@@ -1750,6 +1750,8 @@ func (s *surface) buildEnvironment(lazy bool) driver.Environment {
 		// Any window of the surface's own turns transparent and leaves the Window menu (look.go); a panel's look is its own.
 		CanMakeWindowsTransparent: s.ownWindow(),
 		CanSkipTaskbar:            s.ownWindow(),
+		// The Dock's icon is the app's; a host's view leaves it to the host.
+		CanSetAppIcon: !s.embedded,
 		// A window or a panel of the surface's own keeps its contents from other processes (look.go).
 		CanExcludeFromCapture: !s.embedded && s.window != 0,
 
@@ -3166,6 +3168,10 @@ func (s *surface) apply(b *driver.MountBatch) {
 		case driver.ItemDock:
 			setDock(it.On)
 			continue
+		case driver.ItemAppIcon:
+			data, _ := it.Data().([]byte)
+			setAppIcon(data)
+			continue
 		case driver.ItemSetLaunchAtLogin:
 			setLaunchAtLogin(it.On)
 			continue
@@ -3498,6 +3504,15 @@ func (s *surface) apply(b *driver.MountBatch) {
 					v.input.insertText(it.Value)
 				}
 			}
+		case driver.ItemEditCommand:
+			if v.input != nil {
+				if len(focus) > 0 {
+					focus = append(focus, *it)
+					hasDeferredInsert = true
+				} else {
+					v.input.editCommand(driver.EditAction(it.Count))
+				}
+			}
 		case driver.ItemScrollConfig:
 			v.configureScroll(it.Scroll())
 		case driver.ItemScrollContent:
@@ -3531,6 +3546,10 @@ func (s *surface) apply(b *driver.MountBatch) {
 			case driver.ItemInsertText:
 				if v.input != nil {
 					v.input.insertText(it.Value)
+				}
+			case driver.ItemEditCommand:
+				if v.input != nil {
+					v.input.editCommand(driver.EditAction(it.Count))
 				}
 			}
 		}

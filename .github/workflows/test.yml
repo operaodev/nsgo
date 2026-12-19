@@ -206,7 +206,7 @@ jobs:
         env:
           GDK_BACKEND: x11
           GSK_RENDERER: cairo
-        run: xvfb-run -a go tool nsgo test -target linux -run '^(TestCanvasAtlas(MatchesDrawImageFrom|Sampling)|TestCanvasImageTint|TestNativeUnderlineClearsDescenders)$' ./internal/testhost/testdata/capture
+        run: xvfb-run -a go tool nsgo test -target linux -run '^(TestCanvasAtlas(MatchesDrawImageFrom|Sampling)|TestCanvasImageTint|TestCanvasGeometricTextMovesSmoothly|TestNativeUnderlineClearsDescenders)$' ./internal/testhost/testdata/capture
       - name: Test Linux shader pixel frames
         env:
           GDK_BACKEND: x11
@@ -318,6 +318,12 @@ jobs:
           GSK_RENDERER: cairo
           GTK_A11Y: none
         run: xvfb-run -a dbus-run-session -- go tool nsgo test -run '^TestLinuxAutomationEndToEnd$' ./cmd/nsgo -- -count=1
+      - name: Test upgrading from v0.6.0's updater
+        # The merge queue, a manual run and a release run it: it builds v0.6.0's updater from that release's module, which a pull request need not download.
+        if: github.event_name != 'pull_request'
+        env:
+          NSGO_TEST_UPGRADE: '1'
+        run: go tool nsgo test -run '^TestUpgradeFromV060$' ./cmd/nsgo -- -count=1
       - name: Test terminal cells and input under a PTY
         env:
           TERM: xterm-256color
@@ -381,7 +387,7 @@ jobs:
       - name: Run root-view cleanup in the browser
         run: go tool nsgo test -target web -run '^TestRootViewScopeCleanup$' ./internal/testhost/testdata/windowstate
       - name: Compare canvas atlas pixels and image tint in Chromium
-        run: go tool nsgo test -target web -run '^(TestCanvasAtlas(MatchesDrawImageFrom|Sampling)|TestCanvasImageTint)$' ./internal/testhost/testdata/capture
+        run: go tool nsgo test -target web -run '^(TestCanvasAtlas(MatchesDrawImageFrom|Sampling)|TestCanvasImageTint|TestCanvasGeometricTextMovesSmoothly)$' ./internal/testhost/testdata/capture
       - name: Test browser backend
         run: go tool nsgo test -target web ./internal/platform/web
       - name: Test browser raised sound limits
@@ -635,7 +641,7 @@ jobs:
           # the rest of its tests.
           script: |
             go tool nsgo test -target android -device emulator-5554 -timeout 10m -run '(^TestStandaloneRuntimeHasNoProprietaryPlaySDK$)|(^TestCanvasAtlasWire$)|(^TestHardwareKeys|^TestTabBarBadgesNative$)|(^TestNotificationPressIntentsKeepCollidingIDs$)|(^TestTextRPC)|(^TestMountFlushesDeferredShaderPixels$|^TestSendExtended)|(^Test(DetachedViewReleasesWidgetsAndResyncsItsLiveGraph|EmbeddedVideoBackground(Playback|Surface))$)|(^TestNativeAndroid(Sound|PlaybackControls|Player|OutputLatency|BackgroundAudioPlayback|NowPlayingBackgroundPlayback)$)|(ListTouchStopsMomentum$)|(^TestIME|^TestHardwareEnter|^TestImmersiveAndroidSystemBars$)|(^TestDirectionMirrorsNativeControls$)|(^Test(ImageFileDecodesInJava|LocalImageSource|LoadSendsAFile|CanvasImageFlags))' ./internal/platform/android -- -failfast || { adb logcat -d -v brief -s nsgo:V AndroidRuntime:E libc:F DEBUG:F; exit 1; }
-            go tool nsgo test -target android -device emulator-5554 -timeout 5m -run '(^TestCanvasAtlas(MatchesDrawImageFrom|Sampling)$)|(^TestClipKeepsOuterDecoration$)|(^TestCanvasImageTint$)|(^TestCanvasResolutionScale$)|(^TestNativeUnderlineClearsDescenders$)' ./internal/testhost/testdata/capture -- -failfast || { adb logcat -d -v brief -s nsgo:V AndroidRuntime:E libc:F DEBUG:F; exit 1; }
+            go tool nsgo test -target android -device emulator-5554 -timeout 5m -run '(^TestCanvasAtlas(MatchesDrawImageFrom|Sampling)$)|(^TestClipKeepsOuterDecoration$)|(^TestCanvasImageTint$)|(^TestCanvasResolutionScale$)|(^TestCanvasGeometricTextMovesSmoothly$)|(^TestNativeUnderlineClearsDescenders$)' ./internal/testhost/testdata/capture -- -failfast || { adb logcat -d -v brief -s nsgo:V AndroidRuntime:E libc:F DEBUG:F; exit 1; }
             go tool nsgo test -target android -device emulator-5554 -timeout 2m ./internal/testhost/testdata/soundlimits -- -failfast || { adb logcat -d -v brief -s nsgo:V AndroidRuntime:E libc:F DEBUG:F; exit 1; }
             go tool nsgo test -target android -device emulator-5554 -timeout 2m ./internal/testhost/testdata/websource -- -failfast || { adb logcat -d -v brief -s nsgo:V AndroidRuntime:E libc:F DEBUG:F; exit 1; }
 
@@ -793,6 +799,12 @@ jobs:
             gpu-screenshots
             terminal-actions-screenshots
           if-no-files-found: warn
+      - name: Test upgrading from v0.6.0's updater
+        # The merge queue, a manual run and a release run it: it builds v0.6.0's updater from that release's module, which a pull request need not download.
+        if: github.event_name != 'pull_request'
+        env:
+          NSGO_TEST_UPGRADE: '1'
+        run: go tool nsgo test -run '^TestUpgradeFromV060$' ./cmd/nsgo -- -count=1
       - name: Test terminal cells and input under a PTY
         env:
           TERM: xterm-256color
@@ -928,7 +940,7 @@ jobs:
           go tool nsgo test -target ios_simulator -timeout 1m ./internal/testhost/testdata/deviceidentity
           go tool nsgo test -target ios_simulator -timeout 1m -run '^TestKeyCodesFollowPositionsOnIOS$' ./internal/testhost/testdata/keys
           go tool nsgo test -target ios_simulator -timeout 1m ./internal/testhost/testdata/richeditor
-          go tool nsgo test -target ios_simulator -timeout 3m -run '^Test(IOSCaptureIsSRGB|Apple(Content|Native|Image|Scroll)ClipKeepsOuterDecoration|CanvasAtlas(MatchesDrawImageFrom|Sampling)|CanvasImageTint|NativeUnderlineClearsDescenders)$' ./internal/testhost/testdata/capture
+          go tool nsgo test -target ios_simulator -timeout 3m -run '^Test(IOSCaptureIsSRGB|Apple(Content|Native|Image|Scroll)ClipKeepsOuterDecoration|CanvasAtlas(MatchesDrawImageFrom|Sampling)|CanvasImageTint|CanvasGeometricTextMovesSmoothly|NativeUnderlineClearsDescenders)$' ./internal/testhost/testdata/capture
           go tool nsgo test -target ios_simulator -timeout 1m -run '^Test((Scroll|List)PastItsEndComesBackToIt|NestedScrollDragOwnership)$' ./nsgotest
           go tool nsgo test -target ios_simulator -timeout 1m ./internal/testhost/testdata/frameclock
           go tool nsgo test -target ios_simulator -timeout 2m -run '^(TestPressAtFindsZoomedScrollContent|TestPanEndsAtTheLastOffset|TestPinchReportsScaleAndPhase|TestPressesCountConsecutiveClicks)$' ./internal/testhost/testdata/press
@@ -1076,8 +1088,8 @@ jobs:
         run: go tool nsgo test -run '^TestRichEditResumesTypingAfterReadonly$' ./internal/platform/windows
       - name: Test rich editor input across paragraphs
         run: go tool nsgo test -target windows ./internal/testhost/testdata/richeditor
-      - name: Check DirectWrite underline pixels
-        run: go tool nsgo test -target windows -run '^TestNativeUnderlineClearsDescenders$' ./internal/testhost/testdata/capture
+      - name: Check DirectWrite underline and nearest sampling pixels
+        run: go tool nsgo test -target windows -run '^(TestNativeUnderlineClearsDescenders|TestImageSampling|TestCanvasAtlasSampling|TestCanvasGeometricTextMovesSmoothly)$' ./internal/testhost/testdata/capture
       - name: Test native clipboard representations and files
         run: go tool nsgo test -run '^(TestNativeClipboardItems|TestNativeClipboardFiles)$' ./internal/platform/windows
       - name: Test native dev window frame and full screen
@@ -1116,6 +1128,12 @@ jobs:
         run: go tool nsgo test -run '^(TestLayoutCodeNamesFollowTheLayout|TestTestHostKeyPositionsHoldTheirOwnSide)$' ./internal/platform/windows -- -count=1 -tags=nsgotest
       - name: Test reading WinSparkle's saved preferences
         run: go tool nsgo test -run '^TestReadLegacyPreferences$' ./internal/platform/windows -- -count=1
+      - name: Test upgrading from v0.6.0's updater
+        # The merge queue, a manual run and a release run it: it builds v0.6.0's updater from that release's module, which a pull request need not download.
+        if: github.event_name != 'pull_request'
+        env:
+          NSGO_TEST_UPGRADE: '1'
+        run: go tool nsgo test -run '^TestUpgradeFromV060$' ./cmd/nsgo -- -count=1
       - name: Test native file preview rendering and keyboard forwarding
         run: go tool nsgo test -run '^(TestRegisteredTextPreviewHandler|TestPreviewFrameCOM|TestNativePreviewSelectionAndClose)$' ./internal/platform/windows -- -count=1 -timeout=90s
       - name: Test Windows DevTools presentation bounds

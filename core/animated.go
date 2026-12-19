@@ -80,6 +80,10 @@ func (v *AnimatedValue) Read(cx *Scope, fn func(float64)) {
 func (v *AnimatedValue) op(o driver.AnimationOp) {
 	o.Node = v.id
 	v.t.anim.add(o)
+	switch o.Kind {
+	case driver.AnimSet, driver.AnimStopValue, driver.AnimFlattenOffset, driver.AnimExtractOffset:
+		v.t.anim.interruptLoop(v.id)
+	}
 }
 
 // Interpolate returns a node that maps in through r. Its output is a
@@ -264,6 +268,7 @@ func AtFrameRate(a *Animation, rate float64) *Animation {
 type AnimationRun struct {
 	t         *Tree
 	id        uint32 // 0 for a tween reduced motion ended at once, which the platform never ran
+	resetID   uint32 // the first request keeps the original values across restarts
 	ended     bool
 	noDone    bool
 	cleanup   *cleanup
@@ -273,10 +278,17 @@ type AnimationRun struct {
 	halt, rewind func()
 	// release frees a hidden node (such as Tween's) once the run ends.
 	release func()
+	// An endless run keeps what restarts it: its animation and owner, and,
+	// while a list cell it runs in is spare, the answer it waits for.
+	anim      *Animation
+	owner     *Scope
+	suspended *animWait
 }
 
 // Stop ends the run where its values are, unfinished.
 func (r *AnimationRun) Stop() {
+	w := r.unsuspend()
+	defer r.answer(w)
 	if !r.ended {
 		r.ended = true
 		if r.cleanup != nil {
@@ -301,6 +313,8 @@ func (r *AnimationRun) Stop() {
 
 // Reset ends the run, unfinished if it still runs, and puts the values it moves back where they were as it started.
 func (r *AnimationRun) Reset() {
+	w := r.unsuspend()
+	defer r.answer(w)
 	r.ended = true
 	if r.cleanup != nil {
 		r.cleanup.remove()
@@ -316,11 +330,33 @@ func (r *AnimationRun) Reset() {
 		if r.noDone {
 			delete(r.t.anim.waits, r.id)
 		}
-		r.t.anim.add(driver.AnimationOp{Kind: driver.AnimReset, ID: r.id})
+		if r.id != r.resetID {
+			r.t.anim.add(driver.AnimationOp{Kind: driver.AnimStop, ID: r.id})
+		}
+		r.t.anim.add(driver.AnimationOp{Kind: driver.AnimReset, ID: r.resetID})
 	}
 	if r.release != nil {
 		r.release()
 		r.release = nil
+	}
+}
+
+// unsuspend ends r's suspension, returning the answer it waited for when
+// it was suspended and has not ended: the platform no longer runs it and
+// will not answer the stop.
+func (r *AnimationRun) unsuspend() *animWait {
+	r.untrackLoop()
+	w := r.takeSuspension()
+	if r.ended || r.noDone {
+		return nil
+	}
+	return w
+}
+
+// answer gives w, if not nil, the end of a run the platform stopped early.
+func (r *AnimationRun) answer(w *animWait) {
+	if w != nil && !w.owner.Disposed() {
+		r.t.within(w.owner, func() { w.fn(driver.Event{Kind: driver.EventAnimation, Count: r.id}) })
 	}
 }
 
@@ -330,7 +366,7 @@ func (r *AnimationRun) forget() {
 	}
 	r.gcCleanup.Stop()
 	if r.forgotten.CompareAndSwap(false, true) && !r.t.root.Disposed() {
-		r.t.anim.add(driver.AnimationOp{Kind: driver.AnimForgetRun, ID: r.id})
+		r.t.anim.add(driver.AnimationOp{Kind: driver.AnimForgetRun, ID: r.resetID})
 	}
 }
 
@@ -360,7 +396,9 @@ func forgetAnimRun(f animForget) {
 // StartAnimation runs a on the platform and calls done, if not nil,
 // under the current owner with whether it ran to its end, once. Stopping
 // or resetting it, a value's Set or Stop, or another animation of one of
-// its values ends it early. The owner going stops it.
+// its values ends it early. The owner going stops it. An animation that
+// repeats forever, started in a List row, stops while the row's cell is
+// spare and starts over when the cell shows a row again, without done.
 func (cx *Scope) StartAnimation(a *Animation, done func(finished bool)) *AnimationRun {
 	return cx.startAnimation(a, done, false)
 }
@@ -418,10 +456,14 @@ func (cx *Scope) Tween(from, to float64, c TimingConfig, update func(float64), d
 // again, which tests need not wait for.
 func (cx *Scope) startAnimation(a *Animation, done func(finished bool), endless bool) *AnimationRun {
 	t := cx.tree()
+	if len(t.anim.loopByValue) != 0 {
+		animationValues(a, t.anim.interruptLoop)
+	}
 	forgotten := &atomic.Bool{}
 	r := &AnimationRun{t: t, noDone: done == nil, forgotten: forgotten}
 	reported := false
 	r.id = t.anim.wait(cx, func(e driver.Event) {
+		r.untrackLoop()
 		r.ended = true
 		if r.cleanup != nil {
 			r.cleanup.remove()
@@ -436,11 +478,23 @@ func (cx *Scope) startAnimation(a *Animation, done func(finished bool), endless 
 			done(e.Finished)
 		}
 	})
+	r.resetID = r.id
 	t.anim.add(driver.AnimationOp{Kind: driver.AnimStart, ID: r.id, Animation: a, Endless: endless})
+	if endless || driver.Endless(a) {
+		for owner := cx.current(); owner != nil; owner = owner.parent {
+			if owner.park != nil {
+				r.anim, r.owner = a, cx.current()
+				t.anim.trackLoop(r)
+				break
+			}
+		}
+	}
 	r.gcCleanup = goruntime.AddCleanup(r, forgetAnimRun, animForget{t: t, id: r.id, done: forgotten})
 	r.cleanup = cx.current().addCleanup(func() {
 		r.cleanup = nil
 		delete(t.anim.waits, r.id)
+		// The owner going ends a suspended run silently.
+		r.takeSuspension()
 		r.Stop()
 		r.forget()
 	})
@@ -513,8 +567,12 @@ type animations struct {
 	nodes, requests uint32
 	ops             []driver.AnimationOp
 	waits           map[uint32]animWait
-	forgetMu        sync.Mutex
-	forgotten       []uint32
+	// endless are the runs that repeat forever, which a spare list cell
+	// they run in stops until it shows a row again (suspend).
+	endless     map[*AnimationRun]struct{}
+	loopByValue map[uint32]*AnimationRun
+	forgetMu    sync.Mutex
+	forgotten   []uint32
 }
 
 type animWait struct {
@@ -562,6 +620,97 @@ func (a *animations) wait(cx *Scope, fn func(driver.Event)) uint32 {
 	}
 	a.waits[a.requests] = animWait{owner: cx.current(), fn: fn}
 	return a.requests
+}
+
+func animationValues(a *Animation, visit func(uint32)) {
+	if a.Value != 0 {
+		visit(a.Value)
+	}
+	for _, step := range a.Steps {
+		animationValues(step, visit)
+	}
+}
+
+func (a *animations) trackLoop(r *AnimationRun) {
+	if a.endless == nil {
+		a.endless = map[*AnimationRun]struct{}{}
+		a.loopByValue = map[uint32]*AnimationRun{}
+	}
+	a.endless[r] = struct{}{}
+	animationValues(r.anim, func(id uint32) { a.loopByValue[id] = r })
+}
+
+// A cell can go spare before the platform reports the interruption.
+// Stop tracking the loop now so suspend cannot save it for reuse.
+func (a *animations) interruptLoop(value uint32) {
+	if r := a.loopByValue[value]; r != nil {
+		r.Stop()
+	}
+}
+
+func (r *AnimationRun) untrackLoop() {
+	if r.anim == nil {
+		return
+	}
+	a := &r.t.anim
+	delete(a.endless, r)
+	animationValues(r.anim, func(id uint32) {
+		if a.loopByValue[id] == r {
+			delete(a.loopByValue, id)
+		}
+	})
+}
+
+func (r *AnimationRun) takeSuspension() *animWait {
+	w := r.suspended
+	r.suspended = nil
+	return w
+}
+
+// suspend stops the endless runs owned within s, a list cell going spare:
+// nothing shows what they move, and they would keep the platform drawing
+// frames. Their answers wait for resume, so done sees no end.
+func (a *animations) suspend(s *Scope) {
+	for r := range a.endless {
+		if r.ended || r.suspended != nil || !within(r.owner, s) {
+			continue
+		}
+		w := a.waits[r.id]
+		delete(a.waits, r.id)
+		r.suspended = &w
+		a.add(driver.AnimationOp{Kind: driver.AnimStop, ID: r.id})
+	}
+}
+
+// resume starts again the runs suspend stopped within s, a list cell
+// showing a row again, from the start of their animations. Each starts
+// under a new request: the platform's answer to the stop may still be on
+// its way, and must not end the restarted run.
+func (a *animations) resume(s *Scope) {
+	for r := range a.endless {
+		if r.suspended == nil || !within(r.owner, s) || r.owner.heldBack() != nil {
+			continue
+		}
+		if !r.anim.NoReset {
+			a.add(driver.AnimationOp{Kind: driver.AnimReset, ID: r.resetID})
+		}
+		a.requests++
+		r.id = a.requests
+		a.waits[r.id] = *r.takeSuspension()
+		a.add(driver.AnimationOp{Kind: driver.AnimStart, ID: r.id, Animation: r.anim, Endless: true})
+		// Reset always uses the first request, even for LoopOn.
+		a.add(driver.AnimationOp{Kind: driver.AnimForgetRun, ID: r.id})
+	}
+}
+
+// within reports whether owner is s or under it.
+func within(owner, s *Scope) bool {
+	for ; owner != nil; owner = owner.parent {
+		if owner == s {
+			return true
+		}
+	}
+	return false
 }
 
 // animationEvent answers a request.

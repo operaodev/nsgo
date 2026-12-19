@@ -972,6 +972,9 @@ func startRun(app engine.App, opts Options) (w *window, end func()) {
 	// A hidden root is no window the app shows: the main window the app opens takes it.
 	w.maximizeFirst = opts.Maximized && !opts.Hidden && !fullScreen && !opts.Constraints.NoMaximize
 	windows[hwnd] = w
+	if runningIcon.big != 0 {
+		showRunningIcon(hwnd)
+	}
 	hearTaskbarButton(hwnd)
 	beginToastActivation(w)
 	undo = append(undo, func() { endToastActivation(w) })
@@ -1412,6 +1415,9 @@ func (w *window) openSurface(cfg driver.SurfaceConfig) {
 		setWindowPos.Call(hwnd, 0, 0, 0, uintptr(child.px(opts.Width)), uintptr(child.px(opts.Height)), swpNoActivate|swpNoZOrder)
 	}
 	windows[hwnd] = child
+	if runningIcon.big != 0 {
+		showRunningIcon(hwnd)
+	}
 	child.setPointerEvents(cfg.PointerEvents)
 	// Before it first shows, so no frame of it is ever captured.
 	if cfg.ExcludeFromCapture && child.canExcludeFromCapture() {
@@ -2038,6 +2044,10 @@ func (w *window) apply(b *driver.MountBatch) {
 		case driver.ItemDock:
 			// Windows has no Dock policy.
 			continue
+		case driver.ItemAppIcon:
+			data, _ := it.Data().([]byte)
+			setAppIcon(data)
+			continue
 		case driver.ItemRequestReview:
 			// Windows has no in-app store review prompt.
 			continue
@@ -2172,7 +2182,7 @@ func (w *window) apply(b *driver.MountBatch) {
 			w.redrawView(v)
 		}
 		switch it.Kind {
-		case driver.ItemText, driver.ItemInputValue, driver.ItemSelection, driver.ItemInsertText, driver.ItemImage,
+		case driver.ItemText, driver.ItemInputValue, driver.ItemSelection, driver.ItemInsertText, driver.ItemEditCommand, driver.ItemImage,
 			driver.ItemCanvas, driver.ItemShader, driver.ItemShaderInput, driver.ItemShaderTransition,
 			driver.ItemVideoSeek, driver.ItemOverflow, driver.ItemNativeCommand, driver.ItemWebCommand,
 			driver.ItemViewStyle:
@@ -2277,6 +2287,10 @@ func (w *window) apply(b *driver.MountBatch) {
 		case driver.ItemInsertText:
 			if v.field != nil {
 				v.field.insertText(it.Value)
+			}
+		case driver.ItemEditCommand:
+			if v.field != nil {
+				w.editCommand(v.field, driver.EditAction(it.Count))
 			}
 		case driver.ItemEvents:
 			oldEvents := v.events
@@ -2682,9 +2696,11 @@ func (w *window) moveOffset(v *view, offset driver.Point) {
 	w.reportScroll(driver.Event{Kind: driver.EventScroll, ID: v.id, Point: v.clampOffset(offset, false), Value: v.zoomValue(), Count: v.applied})
 }
 
-// wheelTarget returns the innermost view with OnWheel under p unless a scroll view lies inside it.
-func wheelTarget(root *view, p driver.Point) *view {
-	under, _ := viewsAt(root, p, func(v *view) bool { return v.kind == driver.KindScroll || v.events.Has(driver.EventWheel) }, nil)
+// wheelTarget returns the innermost view with OnWheel under p unless a scroll view lies inside it, passing over views that take only notches when precise.
+func wheelTarget(root *view, p driver.Point, precise bool) *view {
+	under, _ := viewsAt(root, p, func(v *view) bool {
+		return v.kind == driver.KindScroll || driver.TakesWheel(v.events, v.viewProps(), precise)
+	}, nil)
 	if len(under) == 0 {
 		return nil
 	}
@@ -2704,11 +2720,11 @@ func (w *window) wheelTaken(p driver.Point, delta int16, tilt bool, wParam uintp
 	if root == nil {
 		return false
 	}
-	v := wheelTarget(root, p)
+	evDelta, precise, mods := wheelEventValues(delta, tilt, wParam, modifiers())
+	v := wheelTarget(root, p, precise)
 	if v == nil {
 		return false
 	}
-	evDelta, precise, mods := wheelEventValues(delta, tilt, wParam, modifiers())
 	ev := driver.Event{Kind: driver.EventWheel, ID: v.id, Phase: driver.GestureChanged, Point: v.surfacePoint(p),
 		Page: p, Delta: evDelta, Modifiers: mods, Precise: precise}
 	w.engine.Dispatch(ev)
@@ -2840,7 +2856,7 @@ func (w *window) beginPreciseScroll(at driver.Point) preciseScroll {
 	if root == nil {
 		return preciseScroll{}
 	}
-	if v := wheelTarget(root, at); v != nil {
+	if v := wheelTarget(root, at, true); v != nil {
 		w.engine.Dispatch(preciseWheelEvent(v.id, driver.GestureBegan, v.surfacePoint(at), at, driver.Point{}, modifiers()))
 		return preciseScroll{wheel: v}
 	}
@@ -3426,6 +3442,11 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 		if !clientCaptionButton(w.chrome.pressed) {
 			w.setHover(0)
 		}
+		if w.pointerOnDragArea() {
+			// Gone onto a drag area, whose non-client moves keep the hover.
+			w.tracking = false
+			return 0
+		}
 		w.mouseLeft()
 		return 0
 	case wmSetCursor:
@@ -3834,6 +3855,9 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 			return w.ncActivate(wParam, lParam)
 		}
 	case wmNCMouseMove, wmNCMouseHover, wmNCMouseLeave, wmNCLButtonDown, wmNCLButtonUp, wmNCLButtonDblClk:
+		if !w.embedded && w.engine != nil {
+			w.ncPointer(message, wParam, lParam)
+		}
 		if !w.embedded && w.ncMouse(message, wParam) {
 			return 0
 		}

@@ -687,3 +687,175 @@ func TestCullColumnFallsBackForZeroSizedScroll(t *testing.T) {
 		}
 	}
 }
+
+// A scroll alone walks the scroll view that moved, not every other one on the surface.
+func TestScrollCullWalksOnlyTheScrollViewThatMoved(t *testing.T) {
+	h := newHost(t, Size{Width: 600, Height: 300}, func(cx *Scope) Node {
+		scroll := func(id string) Node {
+			rows := make([]Node, 200)
+			for i := range rows {
+				rows[i] = View{Style: Style{Height: Pt(30), FlexShrink: NoShrink}}
+			}
+			return Scroll{TestID: id, Style: Style{Width: Pt(200), Height: Pt(300)}, Children: rows}
+		}
+		return View{Style: Style{Direction: Row, Height: Pt(300)}, Children: []Node{scroll("a"), scroll("b"), scroll("c")}}
+	})
+	h.commit()
+	h.paced()
+	h.tree.cull.dirty = true
+	h.tree.cull.visited = 0
+	h.commit()
+	full := h.tree.cull.visited
+	h.tree.cull.visited = 0
+	h.tree.Dispatch(driver.Event{Kind: driver.EventScroll, ID: h.find("a").id, Point: Point{Y: 30}})
+	h.commit()
+	if moved := h.tree.cull.visited; moved == 0 || moved*2 > full {
+		t.Fatalf("a scroll of one of three scroll views visited %d views, a full walk %d", moved, full)
+	}
+}
+
+// A list's own scroll view is not culled against: scrolling it walks only the scroll views the full walk does, none here.
+func TestAListScrollDoesNotCullItsRows(t *testing.T) {
+	h := newHost(t, Size{Width: 200, Height: 300}, func(cx *Scope) Node {
+		return List{Count: func() int { return 1000 }, Style: Style{FlexGrow: 1}, TestID: "list",
+			Row: func(cx *Scope, row ListRow) Node {
+				return View{Style: Style{Height: Pt(30)}}
+			}}
+	})
+	h.commit()
+	h.paced()
+	list := h.find("list")
+	for y := Points(3); y <= 30; y += 3 {
+		h.tree.cull.visited = 0
+		h.tree.Dispatch(driver.Event{Kind: driver.EventScroll, ID: list.id, Point: Point{Y: y}})
+		h.commit()
+		if v := h.tree.cull.visited; v != 0 {
+			t.Fatalf("a list scroll to %v walked %d views, want none", y, v)
+		}
+	}
+}
+
+// Scrolling only an outer scroll view still makes the items of a scroll view nested in it that come into sight.
+func TestAnOuterScrollMakesTheNestedScrollItemsItBringsIntoSight(t *testing.T) {
+	h := newHost(t, Size{Width: 300, Height: 300}, func(cx *Scope) Node {
+		rows := make([]Node, 100)
+		for i := range rows {
+			rows[i] = View{Style: Style{Height: Pt(30), FlexShrink: NoShrink}}
+		}
+		items := make([]Node, 20)
+		for i := range items {
+			items[i] = View{TestID: "item " + strconv.Itoa(i), Style: Style{Width: Pt(100), Height: Pt(100), FlexShrink: NoShrink}}
+		}
+		rows[60] = Scroll{Horizontal: true, Style: Style{Height: Pt(100), FlexShrink: NoShrink}, Children: items}
+		return Scroll{TestID: "outer", Style: Style{Height: Pt(300)}, Children: rows}
+	})
+	h.commit()
+	h.paced()
+	if h.find("item 0").created {
+		t.Fatal("an item far below the outer viewport was made")
+	}
+	scrollTo(t, h, h.find("outer").id, 1700)
+	if !h.find("item 0").created || !h.find("item 1").created {
+		t.Fatal("scrolling the outer view did not make the nested items it brought into sight")
+	}
+}
+
+// Scrolling a list walks the scroll views nested in its rows and no other:
+// not the list's own rows, which it makes and releases itself, nor a scroll
+// view beside it, which did not move.
+func TestAListScrollWalksOnlyTheScrollViewsInItsRows(t *testing.T) {
+	h := newHost(t, Size{Width: 300, Height: 300}, func(cx *Scope) Node {
+		aside := make([]Node, 30)
+		for i := range aside {
+			aside[i] = View{Style: Style{Width: Pt(60), Height: Pt(40), FlexShrink: NoShrink}}
+		}
+		return View{Style: Style{FlexGrow: 1, Direction: Column}, Children: []Node{
+			Scroll{TestID: "aside", Horizontal: true, Style: Style{Height: Pt(40), FlexShrink: NoShrink}, Children: aside},
+			List{Count: func() int { return 100 }, Style: Style{FlexGrow: 1}, TestID: "list", EstimatedSize: 100,
+				Row: func(cx *Scope, row ListRow) Node {
+					items := make([]Node, 8)
+					for i := range items {
+						items[i] = View{Style: Style{Width: Pt(100), Height: Pt(100), FlexShrink: NoShrink}}
+					}
+					return Scroll{Horizontal: true, Style: Style{Height: Pt(100), FlexShrink: NoShrink}, Children: items}
+				}},
+		}}
+	})
+	h.commit()
+	h.paced()
+	h.tree.cull.visited = 0
+	h.tree.Dispatch(driver.Event{Kind: driver.EventScroll, ID: h.find("list").id, Point: Point{Y: 3}})
+	h.commit()
+	moved := h.tree.cull.visited
+	h.tree.cull.visited = 0
+	h.tree.cull.dirty = true
+	h.tree.syncCulled()
+	full := h.tree.cull.visited
+	if moved == 0 || moved >= full {
+		t.Fatalf("a list scroll visited %d views, a full walk %d: want the rows' scroll views alone", moved, full)
+	}
+}
+
+// A scroll alone does not walk into the rows whose views the last walk made
+// all of, while they stay within the reclaim margin.
+func TestAScrollSkipsRowsThatStayInSight(t *testing.T) {
+	h := culledRows(t, 1000)
+	h.commit()
+	h.paced()
+	scroll := h.find("scroll")
+	scrollTo(t, h, scroll.id, 30)
+	h.tree.cull.visited = 0
+	scrollTo(t, h, scroll.id, 60)
+	moved := h.tree.cull.visited
+	h.tree.cull.dirty = true
+	h.tree.cull.visited = 0
+	h.commit()
+	if full := h.tree.cull.visited; moved == 0 || moved*3 > full*2 {
+		t.Errorf("a scroll in sight visited %d views, a full walk %d, want a third fewer", moved, full)
+	}
+	// Rows that come into the window are walked and keep their children.
+	scrollTo(t, h, scroll.id, 600)
+	if !h.find("row 25").created || !h.find("text 25").created || !h.find("cell 25").created {
+		t.Fatal("a row scrolled into sight is not made with its children")
+	}
+}
+
+// A view laid out past its row's frame is made when it comes into the window,
+// whether its row stays wholly in the window or lies past it.
+func TestAScrollMakesViewsLaidOutPastTheirRow(t *testing.T) {
+	h := newHost(t, Size{Width: 200, Height: 300}, func(cx *Scope) Node {
+		rows := make([]Node, 100)
+		for i := range rows {
+			var kids []Node
+			switch i {
+			case 0:
+				kids = []Node{View{TestID: "below", Style: Style{Position: Absolute, Top: Pt(800), Width: Pt(20), Height: Pt(20)}}}
+			case 40:
+				kids = []Node{View{TestID: "above", Style: Style{Position: Absolute, Top: Pt(-700), Width: Pt(20), Height: Pt(20)}}}
+			}
+			rows[i] = View{TestID: "row " + strconv.Itoa(i), Style: Style{Height: Pt(30), FlexShrink: NoShrink}, Children: kids}
+		}
+		return Scroll{TestID: "scroll", Style: Style{Width: Pt(200), Height: Pt(300)}, Children: rows}
+	})
+	h.commit()
+	h.paced()
+	scroll := h.find("scroll")
+	if h.find("below").created {
+		t.Fatal("a view far past the window was made")
+	}
+	scrollTo(t, h, scroll.id, 30)
+	// Row 0 stays wholly in the window while the view below it comes in.
+	scrollTo(t, h, scroll.id, 250)
+	if !h.find("below").created {
+		t.Fatal("a view below its row, which stays in the window, is not made when it comes into the window")
+	}
+	scrollTo(t, h, scroll.id, 900)
+	if !h.find("row 40").created || h.find("above").created {
+		t.Fatal("row 40 is not made, or the view far above it is")
+	}
+	// Row 40 lies past the window while the view above it comes in.
+	scrollTo(t, h, scroll.id, 300)
+	if !h.find("above").created {
+		t.Fatal("a view above its row, which lies past the window, is not made when it comes into the window")
+	}
+}

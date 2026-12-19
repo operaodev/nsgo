@@ -96,6 +96,8 @@ runtime.wantFrame runtime.requestFrame
 runtime.wantFrame runtime.requestSurfaceFrame
 sightWithin Point
 sightWithin Points
+withinSight Point
+withinSight Points
 
 scheduler -> lifecycle
 Scope.ObserveWork runtime.check
@@ -173,8 +175,11 @@ Tree.cullWalk Tree
 Tree.cullWalk Tree.cull
 Tree.cullWalk node
 Tree.cullWalk node.created
+Tree.cullWalk node.cullMade
+Tree.cullWalk node.cullStamp
 Tree.cullWalk node.deleted
 Tree.cullWalk node.frame
+Tree.cullWalk node.hidden
 Tree.cullWalk node.isRoot
 Tree.cullWalk node.kind
 Tree.cullWalk node.nativeChildren
@@ -273,6 +278,7 @@ Tree.resetReleased flagSentVSOwned
 Tree.resetReleased node
 Tree.resetReleased node.childrenDirty
 Tree.resetReleased node.created
+Tree.resetReleased node.cullMade
 Tree.resetReleased node.dirty
 Tree.resetReleased node.dirtyKids
 Tree.resetReleased node.flags
@@ -303,6 +309,7 @@ Tree.syncCulled Tree.scrolls
 Tree.syncCulled Tree.views
 Tree.syncCulled node
 Tree.syncCulled node.created
+Tree.syncCulled node.cullStamp
 Tree.syncCulled node.deleted
 Tree.syncCulled node.hidden
 Tree.syncCulled node.nativeParent
@@ -377,6 +384,14 @@ sightWithin node.isRoot
 sightWithin node.nativeParent
 sightWithin nodeExtra.scroll
 sightWithin scrollNode.config
+withinSight node
+withinSight node.created
+withinSight node.frame
+withinSight node.hidden
+withinSight node.isRoot
+withinSight node.nativeParent
+withinSight nodeExtra.scroll
+withinSight scrollNode.config
 
 reactive -> lifecycle
 AsyncMemo.Err runtime.check
@@ -1262,6 +1277,7 @@ attachNode.shownSize attachNode.size
 fittedAttachmentNode node
 fittedAttachmentNode.Measure nodeExtra.canvas
 fittedAttachmentNode.Measure nodeExtra.icon
+fittedAttachmentNode.Measure nodeExtra.native
 fittedAttachmentNode.apply Tree
 fittedAttachmentNode.apply Tree.mark
 fittedAttachmentNode.apply node.frame
@@ -1272,6 +1288,7 @@ fittedAttachmentNode.apply nodeExtra.canvas
 fittedAttachmentNode.apply textNode.box
 fittedAttachmentNode.apply textNode.dropTextLayout
 fittedAttachmentNode.descent nodeExtra.canvas
+fittedAttachmentNode.descent nodeExtra.native
 fittedAttachmentNode.firstBaseline firstLineBaseline
 fittedAttachmentNode.firstBaseline node.style
 fittedAttachmentNode.firstBaseline node.text
@@ -1306,12 +1323,16 @@ fittedAttachmentNode.Measure emNode.measure
 fittedAttachmentNode.Measure emNode.naturalSize
 fittedAttachmentNode.Measure iconNode.documentSize
 fittedAttachmentNode.Measure iconNode.naturalSize
+fittedAttachmentNode.Measure nativeNode.size
+fittedAttachmentNode.Measure nativeNode.symbol
 fittedAttachmentNode.apply canvasNode.effect
 fittedAttachmentNode.apply canvasNode.em
 fittedAttachmentNode.apply emNode.fitFontSize
 fittedAttachmentNode.apply emNode.fontSize
 fittedAttachmentNode.descent canvasNode.em
 fittedAttachmentNode.descent emNode.descentAt
+fittedAttachmentNode.descent nativeNode.symbol
+fittedAttachmentNode.descent symbolNode.descentAt
 
 layout -> lifecycle
 ParseEnvLength EnvInset
@@ -2229,6 +2250,7 @@ Tree.setClasses Tree.queuePeerSiblings
 auditToggle Canvas
 auditToggle Canvas.Draw
 auditToggle Canvas.Style
+classSelectorPart.matches nativeNode.symbol
 node.Measure EmBox.Ascent
 node.Measure EmBox.Descent
 node.Measure EmBox.Width
@@ -2325,6 +2347,8 @@ Tree.applyElementProp imageNode.config
 Tree.applyElementProp naturalOf
 Tree.baselineDescent canvasNode.em
 Tree.baselineDescent emNode.descentAt
+Tree.baselineDescent nativeNode.symbol
+Tree.baselineDescent symbolNode.descentAt
 Tree.childrenChanged Tree.queuePeerParent
 Tree.commit Tree.Graph
 Tree.commit Tree.emitOrientation
@@ -2352,17 +2376,20 @@ Tree.emitParts Tree.emitNative
 Tree.emitParts Tree.emitSeeks
 Tree.emitParts Tree.endEvalsDeferred
 Tree.emitParts Tree.enforceWebCapabilities
+Tree.emitParts Tree.holdPixels
 Tree.emitParts Tree.pickScale
 Tree.emitParts Tree.refuseImage
 Tree.emitParts Tree.refuseSource
 Tree.emitParts Tree.restrictWeb
 Tree.emitParts canvasNode.color
 Tree.emitParts canvasNode.drawing
+Tree.emitParts canvasNode.frames
 Tree.emitParts canvasNode.fresh
 Tree.emitParts canvasNode.paint
 Tree.emitParts canvasNode.scaled
 Tree.emitParts canvasNode.withFrames
 Tree.emitParts cloneWebHeaders
+Tree.emitParts drawingFramesStale
 Tree.emitParts errWebNoJS
 Tree.emitParts gpuNode.cfg
 Tree.emitParts gpuNode.fresh
@@ -2372,7 +2399,11 @@ Tree.emitParts imageNode.refused
 Tree.emitParts imageNode.refusedPlaceholder
 Tree.emitParts imageNode.sent
 Tree.emitParts pixelFrame.of
+Tree.emitParts pixelFrame.stale
+Tree.emitParts shaderFramesStale
+Tree.emitParts shaderNode.frames
 Tree.emitParts shaderNode.fresh
+Tree.emitParts shaderNode.sent
 Tree.emitParts shaderNode.withFrames
 Tree.emitParts videoNode.config
 Tree.emitParts videoNode.loadError
@@ -2393,6 +2424,7 @@ Tree.mount devState.component
 Tree.mountDevOverlay devSurface
 Tree.mountModal Tree.navShader
 Tree.pressLabel nativeNode.component
+Tree.resolveNode Tree.inheritSymbol
 Tree.resolveNode Tree.resolvePaint
 Tree.resolveNode Tree.setInputFontDeps
 Tree.resolveNode Tree.setTextFontDeps
@@ -2401,6 +2433,7 @@ Tree.resolveNode canvasNode.measureFont
 Tree.resolveNode emNode.fontSize
 Tree.resolveNode iconNode.color
 Tree.resolveNode iconNode.fontSize
+Tree.resolveNode nativeNode.symbol
 Tree.restyle Tree.queuePeerSiblings
 Tree.restyleGroup Tree.queuePeerSiblings
 Tree.setImage alphaThreshold

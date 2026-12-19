@@ -15,16 +15,18 @@ import (
 // the readings (engine.PerfSnapshot.Readings) and the trace of the last
 // frames' main-thread cost, drawn at the top right of the surface over
 // the root view and redrawn twice a second. While it measures, a tick
-// callback on the surface's frame clock runs at every refresh and closes
-// the frame (Vsync); the main thread's work is the batches applied, the
-// animation ticks, standalone GTK-thread Pango text operations, and each
-// frame's layout and paint (from the frame clock's layout signal to its
-// after-paint one).
+// callback keeps the surface's frame clock running at every refresh, whose
+// after-paint closes the frame (Vsync). The main thread's work is the
+// batches applied, the animation ticks, standalone GTK-thread Pango text
+// operations, and each frame's layout and paint: from the frame clock's
+// layout signal, or the first NsgoView snapshot of a frame that only paints
+// and so emits no layout, to its after-paint signal.
 
 var (
 	gtkWidgetGetFrameClock      func(widget uintptr) uintptr
 	gdkFrameClockGetRefreshInfo func(clock uintptr, base int64, interval, presentation *int64)
 	cbPerfTick, cbPerfLayout    uintptr
+	cbPerfBeforePaint           uintptr
 	cbPerfPainted               uintptr
 	perfBound                   bool
 )
@@ -39,6 +41,7 @@ func bindPerf() {
 	reg(&gdkFrameClockGetRefreshInfo, gtkLib, "gdk_frame_clock_get_refresh_info")
 	cbPerfTick = newCallback(perfTickCallback)
 	cbPerfLayout = newCallback(perfLayoutCallback)
+	cbPerfBeforePaint = newCallback(perfBeforePaintCallback)
 	cbPerfPainted = newCallback(perfPaintedCallback)
 }
 
@@ -90,6 +93,7 @@ func (w *window) startPerf() *engine.PerfMonitor {
 	h := &hud{monitor: m, work: perfWork{monitor: m}, done: make(chan struct{}), owner: w}
 	w.hud = h
 	w.textGate.setPerfWork(&h.work)
+	startVfuncPerf()
 	gtkWidgetAddTickCallback(w.surface, cbPerfTick, w.handle, 0)
 	go func() {
 		ticker := time.NewTicker(engine.PerfInterval)
@@ -163,13 +167,15 @@ func (h *hud) update() {
 		return
 	}
 	h.snapshot = h.monitor.Snapshot()
+	logVfuncPerf()
 	h.text = h.snapshot.Readings()
 	h.dropNode()
 	gtkWidgetQueueDraw(h.owner.surface)
 }
 
-// perfTickCallback closes a frame at each refresh of the surface's frame
-// clock, and connects to the clock's phases once.
+// perfTickCallback keeps the surface's frame clock running at every
+// refresh, so each refresh ends in after-paint, which closes the frame, and
+// connects to the clock's phases once.
 func perfTickCallback(widget, clock, data uintptr) int32 {
 	w := windowOf(data)
 	if w == nil || w.closing.Load() || w.hud == nil || w.hud.owner != w {
@@ -178,25 +184,53 @@ func perfTickCallback(widget, clock, data uintptr) int32 {
 	h := w.hud
 	if h.clock != clock {
 		h.clock = clock
+		gSignalConnect(clock, "before-paint", cbPerfBeforePaint, w.handle)
 		gSignalConnect(clock, "layout", cbPerfLayout, w.handle)
 		gSignalConnect(clock, "after-paint", cbPerfPainted, w.handle)
 	}
-	var interval, presentation int64
-	gdkFrameClockGetRefreshInfo(clock, gdkFrameClockGetFrameTime(clock), &interval, &presentation)
-	h.monitor.Vsync(time.Now(), time.Duration(interval)*time.Microsecond)
 	return 1
+}
+
+func perfBeforePaintCallback(clock, data uintptr) {
+	if w := windowOf(data); w != nil && w.hud != nil && w.hud.owner == w {
+		w.hud.tracker().beforePaint()
+	}
+}
+
+// perfPaint starts the span of a frame that only paints, from the surface's
+// first NsgoView snapshot of the frame.
+func (w *window) perfPaint() {
+	if h := w.hud; h != nil && h.owner == w {
+		h.tracker().beginPaint()
+	}
 }
 
 func perfLayoutCallback(clock, data uintptr) {
 	if w := windowOf(data); w != nil && w.hud != nil && w.hud.owner == w {
 		w.hud.tracker().beginLayout()
+		if p := vfuncObserver; p != nil {
+			p.beginFrame()
+		}
 	}
 }
 
+// perfPaintedCallback closes the frame at the end of the refresh that drew
+// it: the batches applied since the last frame and the layout and paint
+// that show them count together, where a close at the tick, before the
+// layout, split a batch from its paint into two frames.
 func perfPaintedCallback(clock, data uintptr) {
-	if w := windowOf(data); w != nil && w.hud != nil && w.hud.owner == w {
-		w.hud.tracker().endLayout()
+	w := windowOf(data)
+	if w == nil || w.closing.Load() || w.hud == nil || w.hud.owner != w {
+		return
 	}
+	h := w.hud
+	h.tracker().endLayout()
+	if p := vfuncObserver; p != nil {
+		p.endFrame()
+	}
+	var interval, presentation int64
+	gdkFrameClockGetRefreshInfo(clock, gdkFrameClockGetFrameTime(clock), &interval, &presentation)
+	h.monitor.Vsync(time.Now(), time.Duration(interval)*time.Microsecond)
 }
 
 // snapshotPerf draws the panel over the surface's width, caching its render

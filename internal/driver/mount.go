@@ -485,9 +485,16 @@ const (
 	// ItemCancelDrag cancels the active desktop drag session identified by
 	// DragSession (*DragSessionConfig, SessionID).
 	ItemCancelDrag
+	// ItemEditCommand runs the EditAction in Count on text field ID as its
+	// own edit menu would: cut, copy, paste through the field's own paste
+	// (EventPaste), select all, undo or redo. A field that cannot run it,
+	// such as Cut in a readonly one, does nothing.
+	ItemEditCommand
+	// ItemAppIcon shows the PNG Data ([]byte) as the running app's icon, or the packaged icon again when it is empty, without changing the app's files. Core sends it only where Environment.CanSetAppIcon is set, with an image it decoded.
+	ItemAppIcon
 )
 
-// EditAction is an editing action of an input's touch edit menu (ItemEditMenu, EventEditAction).
+// EditAction is an editing action of an input's edit menus (ItemEditMenu, EventEditAction, ItemEditCommand), and a bitmask of them, such as the actions an input's EventContextMenu reports it can take.
 type EditAction uint32
 
 const (
@@ -499,6 +506,10 @@ const (
 	EditPaste
 	// EditSelectAll selects the whole document or field.
 	EditSelectAll
+	// EditUndo undoes the field's last edit.
+	EditUndo
+	// EditRedo redoes the edit EditUndo undid.
+	EditRedo
 )
 
 // PageHead is the merged metadata of the visible web.Head components. An unset field restores the page's original value; a set empty one clears it.
@@ -1441,6 +1452,10 @@ type ViewProps struct {
 	// PanScrollHandoff: the view's pan shares a drag with the scroll view
 	// inside it where the drag starts, on iOS and Android (View.PanScrollHandoff).
 	PanScrollHandoff bool
+	// WheelNotchesOnly: the view's OnWheel takes only a mouse wheel's
+	// notches, leaving a touchpad's scrolls to the scroll views around it
+	// (View.WheelNotchesOnly).
+	WheelNotchesOnly bool
 	// ScrollTarget, when non-zero, names the scroll view that scrolls starting
 	// on this view go to (View.ScrollTarget).
 	ScrollTarget NodeID

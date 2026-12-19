@@ -750,7 +750,9 @@ func (w *window) wheelTaken(state uint32, p driver.Point, dx, dy float64, touchp
 				return false
 			}
 		}
-		under, _ := viewsAt(root, p, func(v *view) bool { return v.kind == driver.KindScroll || v.events.Has(driver.EventWheel) }, nil)
+		under, _ := viewsAt(root, p, func(v *view) bool {
+			return v.kind == driver.KindScroll || driver.TakesWheel(v.events, v.viewProps(), touchpad)
+		}, nil)
 		if len(under) == 0 || under[len(under)-1].kind == driver.KindScroll {
 			return false
 		}
@@ -857,6 +859,9 @@ func keyPressedCallback(controller uintptr, keyval, keycode, state uint32, data 
 	if keyval < gdkShiftL || keyval > gdkHyperR {
 		w.engine.InputModality(driver.ModalityKeyboard)
 		w.blinkCaret(w.focus)
+	}
+	if w.inputMenuKey(keyval, state) {
+		return 1
 	}
 	if w.keyDown(keycode, keyval, state, repeat) {
 		// Alt released after a key it took does not toggle the menu bar.
@@ -1965,6 +1970,11 @@ func (w *window) shieldEvent(event uintptr, fromPopup bool) bool {
 				w.mouseButtonUp(btn, at, mods)
 			}
 		}
+	}
+	if typ == gdkButtonPress && !fromPopup && gdkButtonEventGetButton(event) == 3 && !isTouch(gdkEventGetDevice(event)) &&
+		w.inputMenuAt(at, modifiers(gdkEventGetModifierState(event))) {
+		// An input that asks for its menu takes the click from GtkText's and GtkTextView's own.
+		return true
 	}
 	if w.shielding {
 		// The press went to the app; its moves and release follow.

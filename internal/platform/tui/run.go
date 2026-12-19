@@ -54,6 +54,11 @@ type surface struct {
 	pasting       bool
 	paste         strings.Builder
 	held          map[string]driver.NodeID
+	// epoch is when the surface started, for the animations' clock;
+	// ticking says a frame for them is due, and animating that they run.
+	epoch     time.Time
+	ticking   bool
+	animating atomic.Bool
 }
 
 func terminalEnvironment() driver.Environment {
@@ -92,13 +97,15 @@ func openScreen() (tcell.Screen, error) {
 }
 
 func newSurface(screen tcell.Screen) *surface {
-	w := &surface{screen: screen, wake: make(chan struct{}, 1), done: make(chan struct{})}
+	w := &surface{screen: screen, wake: make(chan struct{}, 1), done: make(chan struct{}), epoch: time.Now()}
 	w.tree = newTree(func(ev driver.Event) {
 		if w.engine != nil {
 			w.engine.Dispatch(ev)
 		}
 	})
 	w.tree.quit = w.stop
+	w.tree.post = w.post
+	w.tree.locale = terminalEnvironment().Locale
 	if screen != nil {
 		w.width, w.height = screen.Size()
 		w.tree.title = screen.SetTitle
@@ -113,6 +120,7 @@ func (w *surface) start(app engine.App, o engine.Options) {
 		o.Size = driver.Size{Width: driver.Points(w.width) * cellWidth, Height: driver.Points(w.height) * cellHeight}
 	}
 	w.width, w.height = max(int(o.Size.Width/cellWidth), 1), max(int(o.Size.Height/cellHeight), 1)
+	w.tree.width, w.tree.height = w.width, w.height
 	w.engine = engine.Start(w, app, o)
 	w.engine.SetFrameWindow(true, true)
 }
@@ -143,11 +151,37 @@ func Run(app engine.App, o Options) error {
 func runScreen(screen tcell.Screen, app engine.App, title string, opts engine.Options, signals <-chan os.Signal) error {
 	defer screen.Fini()
 	w := newSurface(screen)
+	w.bridgeClipboard()
 	screen.SetTitle(safeText(title))
 	w.start(app, opts)
 	defer w.tree.close()
 	defer w.engine.Close()
 	return w.loop(signals)
+}
+
+// bridgeClipboard joins the app's clipboard to the user's terminal's, so
+// copies reach other apps and reads see theirs where the terminal answers.
+// Tests keep the process's copy alone, as other hosts' tests do.
+func (w *surface) bridgeClipboard() {
+	screen := w.screen
+	w.tree.system = systemClipboard{
+		write: func(text string) { screen.SetClipboard([]byte(text)) },
+		read: func() bool {
+			if !screen.HasClipboard() {
+				return false
+			}
+			screen.GetClipboard()
+			round := w.tree.clipboardRound
+			time.AfterFunc(clipboardWait, func() {
+				w.post(func() {
+					if w.tree.clipboardRound == round {
+						w.tree.clipboardAnswer("", false)
+					}
+				})
+			})
+			return true
+		},
+	}
 }
 
 func (w *surface) stop() {
@@ -332,7 +366,28 @@ func termColor(c driver.Color) color.Color {
 	return color.NewRGBColor(int32(c>>24), int32(c>>16&255), int32(c>>8&255))
 }
 
+// tick asks for the next frame of the animations, a display frame on.
+func (w *surface) tick() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closed || w.ticking {
+		return
+	}
+	w.ticking = true
+	time.AfterFunc(time.Second/60, func() {
+		w.mu.Lock()
+		w.ticking = false
+		w.mu.Unlock()
+		w.notify()
+	})
+}
+
 func (w *surface) paint() {
+	running := w.tree.step(time.Since(w.epoch))
+	w.animating.Store(running)
+	if running {
+		w.tick()
+	}
 	g := w.tree.render(w.width, w.height)
 	if w.screen != nil {
 		for y := range g.height {
@@ -344,7 +399,7 @@ func (w *surface) paint() {
 				if old := w.previous; old != nil && old.width == g.width && old.height == g.height && *old.at(x, y) == *c {
 					continue
 				}
-				style := tcell.StyleDefault.Foreground(termColor(c.fg)).Background(termColor(c.bg)).Bold(c.bold).Italic(c.italic).StrikeThrough(c.strike).Underline(c.underline)
+				style := tcell.StyleDefault.Foreground(termColor(c.fg)).Background(termColor(c.bg)).Bold(c.bold).Italic(c.italic).StrikeThrough(c.strike).Underline(c.underline).Reverse(c.reverse).Dim(c.dim)
 				w.screen.Put(x, y, c.text, style)
 			}
 		}
@@ -397,6 +452,7 @@ func (w *surface) event(ev tcell.Event) error {
 			return nil
 		}
 		w.width, w.height = ev.Size()
+		w.tree.width, w.tree.height = w.width, w.height
 		w.previous = nil
 		w.screen.Sync()
 		if w.engine != nil {
@@ -423,6 +479,8 @@ func (w *surface) event(ev tcell.Event) error {
 			w.screen.EnablePaste()
 			w.screen.EnableFocus()
 		}
+	case *tcell.EventClipboard:
+		w.tree.clipboardAnswer(string(ev.Data()), true)
 	case *tcell.EventPaste:
 		w.pasting = ev.Start()
 		if ev.End() {
@@ -457,6 +515,11 @@ func (w *surface) event(ev tcell.Event) error {
 		}
 		if !ev.Pressed() {
 			w.reportKey(name, mods, false, false)
+			return nil
+		}
+		if w.tree.overlay() {
+			// An alert or a menu takes every key from the app.
+			w.tree.key(name, text, mods, ev.Repeat() > 1)
 			return nil
 		}
 		consumed := w.reportKey(name, mods, true, ev.Repeat() > 1)

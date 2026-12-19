@@ -79,3 +79,62 @@ func TestCellTextEllipsisAfterHardBreak(t *testing.T) {
 		t.Fatalf("hard-break ellipsis: %q %+v", text, l.size)
 	}
 }
+
+func TestCellTextHeadAndMiddleEllipsis(t *testing.T) {
+	text := func(l *textLayout) (s string) {
+		for _, g := range l.glyphs {
+			s += g.text
+		}
+		return s
+	}
+	for _, tc := range []struct {
+		mode     driver.EllipsizeMode
+		in       string
+		maxLines int
+		want     string
+	}{
+		{driver.EllipsizeHead, "abcdefghij", 1, "…fghij"},
+		{driver.EllipsizeMiddle, "abcdefghij", 1, "abc…ij"},
+		{driver.EllipsizeTail, "abcdefghij", 1, "abcde…"},
+		{driver.EllipsizeHead, "abcdefghijklmnop", 2, "abcdef…lmnop"},
+		{driver.EllipsizeMiddle, "abcdefghijklmnop", 2, "abcdefghi…op"},
+		{driver.EllipsizeHead, "abc", 1, "abc"},
+	} {
+		w := 6 * cellWidth
+		l := (textEngine{}).Prepare(&driver.AttributedText{Text: tc.in, MaxLines: tc.maxLines, Ellipsize: tc.mode}).Layout(driver.Size{Width: w}).(*textLayout)
+		if got := text(l); got != tc.want || len(l.lines) > tc.maxLines {
+			t.Errorf("%v %q in %d lines = %q (%d lines), want %q", tc.mode, tc.in, tc.maxLines, got, len(l.lines), tc.want)
+		}
+	}
+}
+
+func TestCellTextBidirectionalOrder(t *testing.T) {
+	shown := func(l *textLayout) string {
+		cells := map[driver.Points]string{}
+		var last driver.Points
+		for _, g := range l.glyphs {
+			cells[g.x] = g.text
+			last = max(last, g.x)
+		}
+		var s string
+		for x := driver.Points(0); x <= last; x += cellWidth {
+			s += cells[x]
+		}
+		return s
+	}
+	for _, tc := range []struct {
+		in, want string
+		rtl      bool
+	}{
+		{"abc", "abc", false},
+		{"ab אבג cd", "ab גבא cd", false},
+		{"אבג 123 דה", "הד 123 גבא", false},
+		{"שלום abc", "abc םולש", false},
+		{"abc", "abc", true},
+	} {
+		l := (textEngine{}).Prepare(&driver.AttributedText{Text: tc.in, Style: driver.TextStyle{RTL: tc.rtl}}).Layout(driver.Size{Width: driver.Auto}).(*textLayout)
+		if got := shown(l); got != tc.want {
+			t.Errorf("%q (rtl %v) shows %q, want %q", tc.in, tc.rtl, got, tc.want)
+		}
+	}
+}

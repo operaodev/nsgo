@@ -34,7 +34,7 @@ type winAudioPlayer struct {
 	a                   *windowAudio
 	id                  uint32
 	source              driver.ImageSource
-	media               *comObject
+	media               *mediaEngine
 	serial              uint64
 	cancel              context.CancelFunc
 	loadTimer, ticker   *time.Timer
@@ -48,6 +48,8 @@ type winAudioPlayer struct {
 	interval            time.Duration
 	// loopStart is where a loop starts over once the first pass ends.
 	loopStart time.Duration
+	// downmix is the engine's audio effect that mixes it down to mono while the surface's output is.
+	downmix *monoTransform
 }
 
 func (p *winAudioPlayer) apply(r *driver.AudioRequest) {
@@ -157,16 +159,14 @@ func (p *winAudioPlayer) open(uri string, data []byte, serial uint64) {
 	p.media = media
 	media.call(meSetPreload, mePreloadAuto)
 	p.applySettings()
+	p.insertDownmix()
 	if err := setAudioSource(media, uri, data); err != nil {
 		p.fail(p.sourceError(), err.Error())
 	}
 }
 
-func (p *winAudioPlayer) makeEngine(serial uint64) (*comObject, error) {
+func (p *winAudioPlayer) makeEngine(serial uint64) (*mediaEngine, error) {
 	audioOutputOpens.Add(1)
-	if err := initCOM(); err != nil {
-		return nil, err
-	}
 	if err := mfStarted(); err != nil {
 		return nil, err
 	}
@@ -186,10 +186,57 @@ func (p *winAudioPlayer) makeEngine(serial uint64) (*comObject, error) {
 	if hr := attributes.call(attributesSetUnknown, uintptr(unsafe.Pointer(&mfMediaEngineCallback)), notify.ptr()); failed(hr) {
 		return nil, hresultError("cannot observe the audio player", hr)
 	}
-	return createMediaEngine(mfMediaAudioOnly, attributes)
+	media, err := newMediaEngineOn(mfMediaAudioOnly, attributes, mediaCallWait)
+	if err != nil {
+		return nil, err
+	}
+	media.onStuck = func() {
+		p.a.w.post(func() {
+			if p.media == media {
+				p.fail(driver.AudioFailed, "Media Foundation stopped responding")
+			}
+		})
+	}
+	return media, nil
 }
 
-func setAudioSource(media *comObject, uri string, data []byte) error {
+// insertDownmix gives the engine the effect that mixes it down to mono, before the source loads, as the engine applies effects as it loads one. The effect is optional, so a format it cannot pass still plays, in stereo.
+func (p *winAudioPlayer) insertDownmix() {
+	t := newMonoTransform(p.a.mono)
+	// The engine's thread holds the effect, as the call may outlive the wait.
+	t.addRef()
+	inserted := false
+	p.media.do(func(o *comObject) {
+		defer t.release()
+		ext := o.query(&iidMediaEngineEx)
+		if ext == nil {
+			return
+		}
+		defer ext.release()
+		inserted = !failed(ext.call(meInsertAudioEffect, t.ptr(), 1))
+	})
+	if !inserted {
+		t.release()
+		return
+	}
+	p.downmix = t
+}
+
+// setMono mixes the player down to mono, or not, from its next buffer.
+func (p *winAudioPlayer) setMono(on bool) {
+	if p.downmix != nil {
+		p.downmix.mono.Store(on)
+	}
+}
+
+func setAudioSource(media *mediaEngine, uri string, data []byte) error {
+	err := hresultError("cannot open the audio source", mediaEngineHung)
+	media.do(func(o *comObject) { err = setAudioSourceOn(o, uri, data) })
+	return err
+}
+
+// setAudioSourceOn opens uri, or data named uri, on the engine's thread.
+func setAudioSourceOn(media *comObject, uri string, data []byte) error {
 	name, _, _ := sysAllocString.Call(uintptr(unsafe.Pointer(wide(uri))))
 	if name == 0 {
 		return errors.New("cannot allocate the audio source name")
@@ -267,7 +314,7 @@ func (p *winAudioPlayer) seek() {
 	}
 	p.seekQueued = false
 	hr := p.media.callDouble(meSetCurrentTime, p.position.Seconds())
-	p.seeking = !failed(hr) && p.media.call(meIsSeeking) != 0
+	p.seeking = !failed(hr) && p.media.isTrue(meIsSeeking)
 	if !p.seeking {
 		p.reportPosition(driver.AudioProgress)
 	}
@@ -279,7 +326,7 @@ func (p *winAudioPlayer) notified(event uint32, param1, param2 uintptr) {
 		if p.opened {
 			return
 		}
-		if p.media.call(meHasAudio) == 0 {
+		if !p.media.isTrue(meHasAudio) {
 			p.fail(driver.AudioDecode, "the source has no audio")
 			return
 		}
@@ -308,12 +355,12 @@ func (p *winAudioPlayer) notified(event uint32, param1, param2 uintptr) {
 			p.setBuffering(true)
 		}
 	case mediaSeeked:
-		if p.seeking && p.media.call(meIsSeeking) == 0 {
+		if p.seeking && !p.media.isTrue(meIsSeeking) {
 			p.seeking = false
 			p.reportPosition(driver.AudioProgress)
 		}
 	case mediaEnded:
-		if p.wanted && p.media.call(meIsEnded) != 0 {
+		if p.wanted && p.media.isTrue(meIsEnded) {
 			p.finished()
 		}
 	case mediaError:
@@ -417,10 +464,11 @@ func (p *winAudioPlayer) close() {
 	p.serial++
 	p.stopLoading()
 	p.stopTicker()
-	if p.media != nil {
-		p.media.call(meShutdown)
-		p.media.release()
-		p.media = nil
+	p.media.close()
+	p.media = nil
+	if p.downmix != nil {
+		p.downmix.release()
+		p.downmix = nil
 	}
 	p.opened, p.playing, p.playSent, p.wanted = false, false, false, false
 	p.buffering, p.seeking = false, false

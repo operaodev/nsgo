@@ -62,7 +62,7 @@ An app started with a function, `nsgo.Run(func(app *core.Scope) {...})`, is test
 ## Steps
 
 - **Press and type**: `Press`, `DoublePress`, `LongPress`, `Type`, `Clear`, `Key("mod+a")`, `DragCaret`.
-- **Pointer**: `Hover`, `RightClick`, `Drag`, `DragTo`, `Pan`, `SwipeAction`, `Pinch`, `Wheel`, `Scroll`, `Fling`, `ScrollIntoView`.
+- **Pointer**: `Hover`, `RightClick`, `RightClickAt`, `Drag`, `DragTo`, `Pan`, `SwipeAction`, `Pinch`, `Wheel`, `Scroll`, `Fling`, `ScrollIntoView`.
 - **Focus**: `Focus`, then `Key("Return")`.
 - **Menus and alerts**: `ChooseMenu`, `ChoosePopup`; `Alerts()` lists alerts and `Answer` picks an action. An unanswered alert gets its cancel action.
 - **Navigation and back gestures**: `Back`, `HeaderBack`, `SwipeClose`, and headless predictive back `StartBack(edge, progress)` (`Progress`, `Cancel`, `Finish`, and `BackPreview()`).
@@ -134,6 +134,7 @@ Targets include `macos`, `windows`, `linux`, `tui`, `web`, `ios`, `ios_simulator
 - `-env KEY=VALUE` passes a variable to the tests, even on a phone.
 - `nsgotest.Measure()` runs on the real clock, to measure speed; `app.Mark` labels readings and `nsgotest.ProcessMemory()` reads memory.
 - Inside a web view, `page.SendInput(core.WebClick(...))` sends real clicks and keys; `Env.CanSendWebInput` says what the platform supports.
+- On the web, the test browser has fake microphones and cameras and allows them without asking.
 - `nsgotest.RunBackendContract` runs the shared cross-backend contract suite (lifecycle/disposal, clipping/hit-testing, focus/unmount, gestures/input, accessibility parity, and deterministic fallbacks); single-app targets can invoke each `Contract*` helper in its own test function.
 - `nsgotest.RunTextIMECorpus` runs the shared Unicode, selection, and IME composition corpus (CJK preedit/commit/cancel, multi-codepoint Emoji ZWJ & skin tones, RTL/BiDi selection, focus loss, external value updates, and window teardown mid-composition); pass `-env NSGO_REQUIRE_IME=1` on CI runners with IMEs installed to fail instead of skipping when no host IME can compose.
 

@@ -3,6 +3,7 @@ package updatemanifest
 import (
 	"context"
 	"errors"
+	"maps"
 	"math"
 	"slices"
 	"strings"
@@ -191,7 +192,13 @@ func (s *server) get(_ context.Context, u string) ([]byte, error) {
 
 func signed(t *testing.T, key updatekey.SecretKey, releases ...Release) []byte {
 	t.Helper()
-	m := Manifest{Name: "Hello", Releases: releases}
+	return signedFor(t, key, "", releases...)
+}
+
+// signedFor signs a manifest naming app, "" naming none.
+func signedFor(t *testing.T, key updatekey.SecretKey, app string, releases ...Release) []byte {
+	t.Helper()
+	m := Manifest{Name: "Hello", App: app, Releases: releases}
 	body, err := m.Marshal()
 	if err != nil {
 		t.Fatal(err)
@@ -224,7 +231,8 @@ func TestFind(t *testing.T) {
 		if err != nil || found == nil || found.Build != "12" || found.Manifest != feed.URL {
 			t.Fatalf("Find = %+v, %v", found, err)
 		}
-		if !slices.Equal(s.asked, Sources(feed.URL, mirrors)[:2]) {
+		// The origin is asked after the mirror that served, in case it lists a newer build.
+		if !slices.Equal(s.asked, Sources(feed.URL, mirrors)) {
 			t.Errorf("asked %q", s.asked)
 		}
 		// On the default stream alone, the beta in the same feed is not taken.
@@ -245,7 +253,7 @@ func TestFind(t *testing.T) {
 		if err != nil || found == nil || found.Build != "12" || found.Manifest != "https://example.com/beta.yaml" {
 			t.Fatalf("Find = %+v, %v", found, err)
 		}
-		want := append(Sources("https://example.com/beta.yaml", mirrors), Sources(feed.URL, mirrors)[:2]...)
+		want := append(Sources("https://example.com/beta.yaml", mirrors), Sources(feed.URL, mirrors)...)
 		if !slices.Equal(s.asked, want) {
 			t.Errorf("asked %q, want %q", s.asked, want)
 		}
@@ -280,6 +288,11 @@ func TestReader(t *testing.T) {
 	feed := Feed{URL: "https://example.com/nsgo-update.yaml"}
 	mirrors := []string{"https://m1.example/", "https://m2.example/"}
 	q := Query{Target: "linux_x64", Build: "9", Now: published.AddDate(0, 0, 1)}
+	// What was accepted on the default stream is kept under the manifest's URL and its channel.
+	key0 := feed.URL + " "
+	if got := q.acceptedKey(feed.URL); got != key0 {
+		t.Fatalf("acceptedKey = %q", got)
+	}
 	ctx := context.Background()
 
 	t.Run("prefixes", func(t *testing.T) {
@@ -309,12 +322,12 @@ func TestReader(t *testing.T) {
 		if found, err := r.Find(ctx, q); err != nil || found == nil || found.Build != "10" {
 			t.Fatalf("Find = %+v, %v", found, err)
 		}
-		if r.Source != "https://m2.example/" || r.Accepted[feed.URL] != "10" {
+		if r.Source != "https://m2.example/" || r.Accepted[key0] != "10" {
 			t.Errorf("served by %q, accepted %v", r.Source, r.Accepted)
 		}
-		// The next check asks the mirror that served first.
+		// The next check asks the mirror that served first, then the origin, whose manifest lists no newer build, so the mirror still serves.
 		s.asked = nil
-		if _, err := r.Find(ctx, q); err != nil || !slices.Equal(s.asked, []string{"https://m2.example/" + feed.URL}) {
+		if _, err := r.Find(ctx, q); err != nil || !slices.Equal(s.asked, []string{"https://m2.example/" + feed.URL, feed.URL}) || r.Source != "https://m2.example/" {
 			t.Errorf("asked %q, %v", s.asked, err)
 		}
 		// Once the mirrors fail, the origin serves, and is asked first next.
@@ -334,7 +347,7 @@ func TestReader(t *testing.T) {
 			"https://m1.example/" + feed.URL: signed(t, key, release("", "10", 0, "linux_x64")),
 			feed.URL:                         signed(t, key, release("", "11", 1, "linux_x64")),
 		}}
-		r := Reader{Feed: feed, Mirrors: mirrors, Get: s.get, Keys: keys, Accepted: map[string]string{feed.URL: "11"}}
+		r := Reader{Feed: feed, Mirrors: mirrors, Get: s.get, Keys: keys, Accepted: map[string]string{key0: "11"}}
 		found, err := r.Find(ctx, q)
 		if err != nil || found == nil || found.Build != "11" || r.Source != OriginSource {
 			t.Fatalf("Find = %+v, %v, from %q", found, err, r.Source)
@@ -346,14 +359,135 @@ func TestReader(t *testing.T) {
 			t.Errorf("only a replay: %+v, %v", found, err)
 		}
 		// The same newest build, or a newer one, is accepted, and recorded.
-		r.Accepted = map[string]string{feed.URL: "10"}
+		r.Accepted = map[string]string{key0: "10"}
 		if found, err := r.Find(ctx, q); err != nil || found == nil {
 			t.Errorf("the same build: %+v, %v", found, err)
 		}
-		s.files[feed.URL] = signed(t, key, release("", "12", 2, "linux_x64"), release("beta", "13", 2, "linux_x64"))
+		s.files[feed.URL] = signed(t, key, release("", "12", 2, "linux_x64"), release("beta", "15", 2, "linux_x64"))
 		r.Source = OriginSource
-		if _, err := r.Find(ctx, q); err != nil || r.Accepted[feed.URL] != "13" {
-			t.Errorf("accepted %v, %v: the newest build of any channel", r.Accepted, err)
+		if _, err := r.Find(ctx, q); err != nil || !maps.Equal(r.Accepted, map[string]string{key0: "12"}) {
+			t.Errorf("accepted %v, %v: the newest build the installation takes", r.Accepted, err)
+		}
+		// A replay of a combined feed is measured on the installation's channels alone, so a beta newer than the build accepted on the default stream does not hide it.
+		s.files["https://m1.example/"+feed.URL] = signed(t, key, release("", "10", 0, "linux_x64"), release("beta", "13", 0, "linux_x64"))
+		delete(s.files, feed.URL)
+		r.Source = ""
+		if found, err := r.Find(ctx, q); found != nil || !errors.Is(err, ErrReplayed) || r.Accepted[key0] != "12" {
+			t.Errorf("a combined feed's replay: %+v, %v, accepted %v", found, err, r.Accepted)
+		}
+		// A manifest listing nothing for the installation, as a release that leaves its target out, offers nothing newer and records nothing.
+		s.files["https://m1.example/"+feed.URL] = signed(t, key, release("beta", "20", 0, "linux_x64"), release("", "21", 0, "windows_x64"))
+		if found, err := r.Find(ctx, q); found != nil || err != nil || r.Accepted[key0] != "12" {
+			t.Errorf("a manifest listing nothing for the installation: %+v, %v, accepted %v", found, err, r.Accepted)
+		}
+		// Served by a mirror to withhold a release, the origin's newer one replaces it.
+		s.files[feed.URL] = signed(t, key, release("", "13", 2, "linux_x64"))
+		if found, err := r.Find(ctx, q); err != nil || found == nil || found.Build != "13" || r.Source != OriginSource {
+			t.Errorf("a withholding mirror: %+v, %v, from %q", found, err, r.Source)
+		}
+		delete(s.files, feed.URL)
+
+		// A record of the beta's channels is its own, so moving to the default stream in the same feed is not a replay.
+		s.files[feed.URL] = signed(t, key, release("", "12", 2, "linux_x64"), release("beta", "15", 2, "linux_x64"))
+		beta := q
+		beta.Channels = Channels(nil).Allowed("beta")
+		r = Reader{Feed: feed, Get: s.get, Keys: keys}
+		if found, err := r.Find(ctx, beta); err != nil || found == nil || found.Build != "15" || r.Accepted[feed.URL+" beta,"] != "15" {
+			t.Fatalf("beta: %+v, %v, accepted %v", found, err, r.Accepted)
+		}
+		if found, err := r.Find(ctx, q); err != nil || found == nil || found.Build != "12" || r.Accepted[key0] != "12" || r.Accepted[feed.URL+" beta,"] != "15" {
+			t.Errorf("after the beta: %+v, %v, accepted %v", found, err, r.Accepted)
+		}
+
+		// A record kept under the URL alone, the newest build of any channel, is measured against the newest build of any channel, and replaced once a manifest is accepted.
+		r.Accepted = map[string]string{feed.URL: "16"}
+		if found, err := r.Find(ctx, q); found != nil || !errors.Is(err, ErrReplayed) {
+			t.Errorf("older than a kept record: %+v, %v", found, err)
+		}
+		r.Accepted = map[string]string{feed.URL: "15"}
+		if found, err := r.Find(ctx, q); err != nil || found == nil || found.Build != "12" || !maps.Equal(r.Accepted, map[string]string{key0: "12"}) {
+			t.Errorf("a kept record: %+v, %v, accepted %v", found, err, r.Accepted)
+		}
+	})
+
+	t.Run("other app", func(t *testing.T) {
+		s := &server{files: map[string][]byte{
+			// A mirror serves another app's manifest, signed by a key both apps trust.
+			"https://m1.example/" + feed.URL: signedFor(t, key, "dev.example.other", release("", "20", 0, "linux_x64")),
+			feed.URL:                         signedFor(t, key, "dev.example.hello", release("", "11", 0, "linux_x64")),
+		}}
+		r := Reader{Feed: feed, Mirrors: mirrors, Get: s.get, Keys: keys, App: "dev.example.hello"}
+		found, err := r.Find(ctx, q)
+		if err != nil || found == nil || found.Build != "11" || r.Source != OriginSource {
+			t.Fatalf("Find = %+v, %v, from %q", found, err, r.Source)
+		}
+		// Alone, it is refused as another app's.
+		delete(s.files, feed.URL)
+		if found, err := r.Find(ctx, q); found != nil || !errors.Is(err, ErrOtherApp) {
+			t.Errorf("only another app's: %+v, %v", found, err)
+		}
+		// A manifest that names no app, and a reader that names none, take any.
+		s.files["https://m1.example/"+feed.URL] = signed(t, key, release("", "12", 0, "linux_x64"))
+		if found, err := r.Find(ctx, q); err != nil || found == nil || found.Build != "12" {
+			t.Errorf("a manifest naming no app: %+v, %v", found, err)
+		}
+		s.files["https://m1.example/"+feed.URL] = signedFor(t, key, "dev.example.other", release("", "13", 0, "linux_x64"))
+		r = Reader{Feed: feed, Mirrors: mirrors, Get: s.get, Keys: keys}
+		if found, err := r.Find(ctx, q); err != nil || found == nil || found.Build != "13" {
+			t.Errorf("a reader naming no app: %+v, %v", found, err)
+		}
+	})
+
+	t.Run("stale mirror", func(t *testing.T) {
+		s := &server{files: map[string][]byte{
+			// A mirror keeps serving a signed manifest the origin has since replaced.
+			"https://m1.example/" + feed.URL: signed(t, key, release("", "10", 0, "linux_x64")),
+			feed.URL:                         signed(t, key, release("", "11", 1, "linux_x64")),
+		}}
+		// On a first check, and on later ones that start with the mirror that served, the origin's newer manifest is taken.
+		for _, source := range []string{"", "https://m1.example/"} {
+			r := Reader{Feed: feed, Mirrors: mirrors, Get: s.get, Keys: keys, Source: source}
+			found, err := r.Find(ctx, q)
+			if err != nil || found == nil || found.Build != "11" || r.Source != OriginSource || r.Accepted[key0] != "11" {
+				t.Errorf("Source %q: Find = %+v, %v, from %q, accepted %v", source, found, err, r.Source, r.Accepted)
+			}
+		}
+		// An origin that does not answer within OriginCheck leaves the mirror's manifest.
+		get := func(ctx context.Context, u string) ([]byte, error) {
+			if u == feed.URL {
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}
+			return s.get(ctx, u)
+		}
+		ctx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+		defer cancel()
+		r := Reader{Feed: feed, Mirrors: mirrors, Get: get, Keys: keys}
+		if found, err := r.Find(ctx, q); err != nil || found == nil || found.Build != "10" || r.Source != "https://m1.example/" {
+			t.Errorf("origin unreachable: %+v, %v, from %q", found, err, r.Source)
+		}
+	})
+
+	t.Run("other channel's manifest", func(t *testing.T) {
+		stable := Feed{URL: feed.URL, Channels: map[string]string{"beta": "https://example.com/beta.yaml"}}
+		s := &server{files: map[string][]byte{
+			// A mirror serves the beta's signed manifest at the default stream's URL once.
+			"https://m1.example/" + feed.URL: signed(t, key, release("beta", "20", 1, "linux_x64")),
+		}}
+		r := Reader{Feed: stable, Mirrors: mirrors, Get: s.get, Keys: keys}
+		if found, err := r.Find(ctx, q); found != nil || err != nil || len(r.Accepted) != 0 {
+			t.Fatalf("Find = %+v, %v, accepted %v: a manifest of a channel the installation does not take records nothing", found, err, r.Accepted)
+		}
+		// A manifest for another target records nothing either.
+		s.files["https://m1.example/"+feed.URL] = signed(t, key, release("", "20", 1, "windows_x64"))
+		if _, err := r.Find(ctx, q); err != nil || len(r.Accepted) != 0 {
+			t.Fatalf("another target: %v, accepted %v", err, r.Accepted)
+		}
+		// So the default stream's own manifest is still taken once it is served.
+		delete(s.files, "https://m1.example/"+feed.URL)
+		s.files[feed.URL] = signed(t, key, release("", "11", 1, "linux_x64"))
+		if found, err := r.Find(ctx, q); err != nil || found == nil || found.Build != "11" || r.Accepted[key0] != "11" {
+			t.Errorf("the origin's own: %+v, %v, accepted %v", found, err, r.Accepted)
 		}
 	})
 

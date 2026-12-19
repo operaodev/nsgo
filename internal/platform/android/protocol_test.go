@@ -253,7 +253,7 @@ func TestJavaMessagesMatchTheBackend(t *testing.T) {
 		return string(data)
 	}
 	goSource, java := read("android.go"), read("java", "dev", "oneo", "nsgo", "Protocol.java")
-	for goName, javaName := range map[string]string{"msgBulkReply": "BULK_REPLY", "msgGeometryReport": "GEOMETRY_REPORT", "msgRecording": "RECORDING", "msgAssetReply": "ASSET_REPLY", "msgRecordingReport": "RECORDING_REPORT", "msgCookies": "COOKIES", "msgCookiesSet": "COOKIES_SET", "msgCanvasImage": "CANVAS_IMAGE", "msgCanvasRequest": "CANVAS_REQUEST", "msgPixelFrame": "PIXEL_FRAME", "msgDiskSpace": "DISK_SPACE", "msgDiskSpaceReply": "DISK_SPACE_REPLY", "msgPerfPanel": "PERF_PANEL", "msgPerfFrame": "PERF_FRAME", "msgDiscoveryReply": "DISCOVERY_REPLY", "msgPlayUpdateReply": "PLAY_UPDATE_REPLY", "msgShaderRelease": "SHADER_RELEASE", "msgDownloadReport": "DOWNLOAD_REPORT", "msgGPUEvent": "GPU_EVENT", "msgAudioOutputReport": "AUDIO_OUTPUT_REPORT", "msgCloudStorageReport": "CLOUD_STORAGE_REPORT", "msgCaptureReply": "CAPTURE_REPLY", "msgAgeSignalsReply": "AGE_SIGNALS_REPLY", "msgAttestReport": "ATTEST_REPORT", "msgMemoryPressure": "MEMORY_PRESSURE", "msgPurchaseReply": "PURCHASE_REPLY", "msgBackgroundRefresh": "BACKGROUND_REFRESH", "msgAppShortcutsReply": "APP_SHORTCUTS_REPLY", "msgCameraReport": "CAMERA_REPORT", "msgVoiceReport": "VOICE_REPORT", "msgVideoFrameReply": "VIDEO_FRAME_REPLY"} {
+	for goName, javaName := range map[string]string{"msgBulkReply": "BULK_REPLY", "msgGeometryReport": "GEOMETRY_REPORT", "msgRecording": "RECORDING", "msgAssetReply": "ASSET_REPLY", "msgRecordingReport": "RECORDING_REPORT", "msgCookies": "COOKIES", "msgCookiesSet": "COOKIES_SET", "msgCanvasImage": "CANVAS_IMAGE", "msgCanvasRequest": "CANVAS_REQUEST", "msgPixelFrame": "PIXEL_FRAME", "msgDiskSpace": "DISK_SPACE", "msgDiskSpaceReply": "DISK_SPACE_REPLY", "msgPerfPanel": "PERF_PANEL", "msgPerfFrame": "PERF_FRAME", "msgDiscoveryReply": "DISCOVERY_REPLY", "msgPlayUpdateReply": "PLAY_UPDATE_REPLY", "msgShaderRelease": "SHADER_RELEASE", "msgDownloadReport": "DOWNLOAD_REPORT", "msgGPUEvent": "GPU_EVENT", "msgAudioOutputReport": "AUDIO_OUTPUT_REPORT", "msgCloudStorageReport": "CLOUD_STORAGE_REPORT", "msgCaptureReply": "CAPTURE_REPLY", "msgAgeSignalsReply": "AGE_SIGNALS_REPLY", "msgAttestReport": "ATTEST_REPORT", "msgMemoryPressure": "MEMORY_PRESSURE", "msgPurchaseReply": "PURCHASE_REPLY", "msgBackgroundRefresh": "BACKGROUND_REFRESH", "msgAppShortcutsReply": "APP_SHORTCUTS_REPLY", "msgCameraReport": "CAMERA_REPORT", "msgVoiceReport": "VOICE_REPORT", "msgVideoFrameReply": "VIDEO_FRAME_REPLY", "msgAssetPacks": "ASSET_PACKS", "extAssetPacks": "EXT_ASSET_PACKS"} {
 		g := regexp.MustCompile(`\b` + goName + ` += (\d+)`).FindStringSubmatch(goSource)
 		j := regexp.MustCompile(`static final int ` + javaName + ` = (\d+);`).FindStringSubmatch(java)
 		if g == nil || j == nil || g[1] != j[1] {
@@ -1309,6 +1309,29 @@ func TestWriteAlertEmptyActionsSuppliesLocalizedDismissal(t *testing.T) {
 		sheet, cancelable := r.byte(), r.byte()
 		if sheet != 0 || cancelable != 1 || len(r.buf) != 0 {
 			t.Fatalf("%s: sheet=%d cancelable=%d leftover=%d", tc.lang, sheet, cancelable, len(r.buf))
+		}
+	}
+}
+
+// TestWriteDrawingMarksGeometricText checks that a canvas text op tells CanvasNode its glyphs are geometric-precision (bit 8 of its font flags), which it shears off the axes so Skia keeps them off the pixel grid.
+func TestWriteDrawingMarksGeometricText(t *testing.T) {
+	for _, r := range []driver.TextRendering{driver.TextRenderingAuto, driver.TextRenderingGeometricPrecision} {
+		var w writer
+		writeDrawing(&w, &driver.Drawing{
+			Ops: []driver.DrawOp{{Kind: driver.DrawFillText, Text: "Hg", Font: driver.Font{Size: 18, Weight: 400}, TextRendering: r}},
+		})
+		rd := reader{w.buf}
+		_ = rd.u32() // op bytes length
+		_ = rd.byte()
+		_ = rd.str()                // text
+		_ = rd.float()              // x
+		_ = rd.float()              // y
+		_ = rd.str()                // family
+		_ = rd.float()              // size
+		_, _ = rd.byte(), rd.byte() // weight
+		flags := rd.byte()
+		if got, want := flags&8 != 0, r == driver.TextRenderingGeometricPrecision; got != want {
+			t.Errorf("text rendering %v: geometric flag = %v, want %v", r, got, want)
 		}
 	}
 }

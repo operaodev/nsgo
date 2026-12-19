@@ -654,6 +654,22 @@ func TestMenus(t *testing.T) {
 	app.Find("text:New note")
 }
 
+// TestFieldMenu right-clicks a text field in a context menu, which opens the app's menu in place of the platform's, and cuts through it.
+func TestFieldMenu(t *testing.T) {
+	app := startDesktop(t)
+	open(app, "Menu")
+	app.Select("id:menu-field", 0, 7)
+	// On the selected word: a click past it would move the caret there.
+	app.RightClickAt("id:menu-field", driver.Point{X: 16, Y: 12})
+	if app.Enabled("role:menuitem Undo") {
+		t.Error("Undo is offered with nothing to undo")
+	}
+	app.Press("role:menuitem Cut")
+	if got := app.Find("id:menu-field").Text; got != "some of this text" {
+		t.Fatalf("the field holds %q after Cut", got)
+	}
+}
+
 // TestNativePopupMenu right-clicks the area that shows the platform's own
 // context menu and chooses an item of its submenu there.
 func TestNativePopupMenu(t *testing.T) {

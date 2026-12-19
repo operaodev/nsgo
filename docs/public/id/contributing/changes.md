@@ -30,9 +30,11 @@ Tambahkan tes untuk yang Anda ubah, dan jalankan [galeri](../contributing.md#gal
 
 Bot memberi label pull request `local-ci-pass`, `local-ci-fail`, atau `local-ci-skipped` dari blok itu. Pemeriksaan wajib tetap yang menentukan penggabungan.
 
+`fix` yang mengubah kode tanpa mengubah tes (berkas `_test.go`, fixture `testdata`, atau `internal/moduletest`) diberi label `needs-regression-test` sampai menambahkan tes, atau sampai deskripsinya memuat baris yang diawali `No test:` beserta alasannya, misalnya bug yang hanya muncul di perangkat nyata, metode input, atau saat perangkat GPU hilang. Label ini tidak pernah memblokir penggabungan.
+
 ## Dokumentasi dan changelog
 
 - Perbarui dokumen yang faktanya berubah: `docs/architecture/` untuk cara kerja NSGo, `docs/public/` untuk cara aplikasi memakainya ([Dokumentasi dan situs web](docs.md)).
 - Jaga `README.md` dan `docs/readme/README.zh-CN.md` tetap setara.
 - Catat yang terlihat pengguna dalam satu baris, seperti `(#12 by @you)`, di file tersendiri di `changelog.d/` di bawah judulnya, seperti `### Fixed` ([format](https://github.com/nsgo-dev/nsgo/blob/main/changelog.d/README.md)).
-- Taruh perubahan yang memaksa aplikasi mengubah kodenya di bawah `### Breaking`, beserta cara memperbarui.
+- Taruh perubahan yang memaksa aplikasi mengubah kodenya di bawah `### Breaking`, beserta cara memperbarui. Penggantian nama atau pemindahan murni justru mempertahankan nama lama selama satu rilis minor sebagai deklarasi penerus bertanda `//go:fix inline` dan `Deprecated:`, dicatat di bawah `### Deprecated` ([ganti nama dan pindah](https://github.com/nsgo-dev/nsgo/blob/main/docs/architecture/api-stability.md#renames-and-moves)).

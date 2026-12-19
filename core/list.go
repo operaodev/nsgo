@@ -570,6 +570,7 @@ func (ln *listNode) spare(c *listCell) {
 		c.scope.rt.park(c.scope.park)
 		c.scope.park.spare.Set(true)
 	})
+	c.scope.tree().anim.suspend(c.scope)
 	ln.free = append(ln.free, c)
 }
 
@@ -611,6 +612,7 @@ func (ln *listNode) reuse(c *listCell, i int) {
 		c.scope.park.spare.Set(false)
 		c.pos.index.Set(i)
 	})
+	c.scope.tree().anim.resume(c.scope)
 }
 
 // freeFrom frees the cells of rows count and after.
@@ -751,14 +753,16 @@ func (t *Tree) updateList(v *node) bool {
 		if c.node.layoutDirty || c.node.frame.Size == (Size{}) {
 			continue
 		}
-		ln.measured = append(ln.measured, measuredItem{index: i, size: ln.main(c.node.frame.Size)})
+		if size := ln.main(c.node.frame.Size); size != st.sizes[i] {
+			ln.measured = append(ln.measured, measuredItem{index: i, size: size})
+		}
 	}
 	var extras [3]Points
 	var hasExtra [3]bool
 	for kind, c := range ln.extras {
 		if c != nil && !c.layoutDirty {
 			extras[kind] = ln.main(c.frame.Size)
-			hasExtra[kind] = true
+			hasExtra[kind] = extras[kind] != st.extras[kind].size
 		}
 	}
 	anchor := st.measureBatch(ln.measured, extras, hasExtra)
@@ -900,11 +904,23 @@ func (t *Tree) updateList(v *node) bool {
 	wanted := func(i int) bool {
 		return ok && i >= first && i <= last || slices.Contains(stickies, i) || slices.Contains(held, i)
 	}
+	spares := len(ln.free)
 	for i, c := range ln.byIndex {
 		if !wanted(i) || (ln.spec.RowType != nil && i < count && ln.rowType(i) != c.rowType) {
 			delete(ln.byIndex, i)
 			ln.spare(c)
 		}
+	}
+	// A scroll often leaves the same rows in the window, here and in
+	// sibling lists. After recycling, an exact fit needs no binding or
+	// placement. RowType can change independently of Count and Key.
+	sameLayout := !v.dirty && !v.dirtyKids && len(ln.measured) == 0 && hasExtra == [3]bool{} && !ln.spec.FitCross
+	sameRows := ok && len(ln.byIndex) == last-first+1 && len(ln.free) == spares &&
+		len(held) == 0 && len(st.sticky) == 0 && len(ln.waiting) == 0
+	if sameLayout && sameRows && !changed && !st.parent && anchor == 0 {
+		t.loadMore(ln, v)
+		t.reportViewable(ln)
+		return false
 	}
 	bind := func(i int) {
 		if _, has := ln.byIndex[i]; has || i >= count {
@@ -1293,12 +1309,18 @@ func (t *Tree) updateLists() bool {
 			clear(o.scroll.dependents)
 			o.scroll.dependents = o.scroll.dependents[:0]
 		}
+		if !l.deleted {
+			live = append(live, l)
+		}
 	}
+	// Finish compacting before a row mounts another list. It joins the
+	// next pass once layout has given it a viewport.
+	clear(t.lists[len(live):])
+	t.lists = live
 	for _, l := range t.lists {
-		if l.deleted {
+		if l.deleted { // an earlier list may have discarded this one's row
 			continue
 		}
-		live = append(live, l)
 		if t.detached(l) {
 			l.list.cmds = slices.DeleteFunc(l.list.cmds, func(c listCommand) bool { return c.transient })
 			continue
@@ -1310,8 +1332,6 @@ func (t *Tree) updateLists() bool {
 		}
 		changed = t.runListUpdate(l) || changed
 	}
-	clear(t.lists[len(live):]) // still in the array, which would keep the lists removed
-	t.lists = live
 	slices.SortStableFunc(parents, func(a, b *node) int { return a.list.depth - b.list.depth })
 	for _, l := range parents {
 		changed = t.runListUpdate(l) || changed
@@ -1483,7 +1503,7 @@ func (t *Tree) listCommand(ln *listNode, c listCommand) {
 // scrollTo sends scroll view n to p, counting the scroll.
 func (t *Tree) scrollTo(n *node, p Point, animated bool) {
 	n.scroll.Issue(true, animated, p)
-	t.cull.dirty = true
+	t.cullScrolled(n)
 	if devtools.Available && t.devDrawn != nil {
 		t.devDrawnScroll(n, p)
 	}
@@ -1497,6 +1517,30 @@ func (t *Tree) scrollTo(n *node, p Point, animated bool) {
 	}
 }
 
+// cullScrolled notes that scroll view n moved, for the next walk. A list's own scroll view is not one the walk culls, as frames alone do not say what of a list shows, so it walks every scroll view as before: those in its rows move with it.
+func (t *Tree) cullScrolled(n *node) {
+	if t.cull.dirty {
+		return
+	}
+	if n.list == nil {
+		t.cullMoved(n)
+		return
+	}
+	// A list's rows are its own to make and release; what its scroll moves
+	// within reach of the cull is the scroll views nested in its rows.
+	for _, s := range t.scrolls {
+		if s != n && !s.deleted && s.within(n) {
+			t.cullMoved(s)
+		}
+	}
+}
+
+func (t *Tree) cullMoved(n *node) {
+	if !slices.Contains(t.cull.scrolled, n) {
+		t.cull.scrolled = append(t.cull.scrolled, n)
+	}
+}
+
 // scrolled records where the platform reports scroll view n is, for the
 // lists that scroll with it.
 func (t *Tree) scrolled(n *node, ev driver.Event) {
@@ -1504,7 +1548,7 @@ func (t *Tree) scrolled(n *node, ev driver.Event) {
 	if !sc.Report(ev.Point, ev.Count) {
 		return
 	}
-	t.cull.dirty = true
+	t.cullScrolled(n)
 	if !t.views.off && t.cullScope(n) == n {
 		// A native scroll moves the content without changing the tree; ask
 		// for the commit that redoes the cull window at the new offset.
@@ -1551,7 +1595,7 @@ func (t *Tree) emitScrollBy(n *node, before bool) {
 		}
 	}
 	sc.Issue(false, false, d)
-	t.cull.dirty = true
+	t.cullScrolled(n)
 	t.items = append(t.items, driver.MountItem{Kind: driver.ItemScrollBy, ID: n.id, Point: d})
 	if t.overlayOps != nil {
 		t.overlayOps.followAnchoredOverlays(t)

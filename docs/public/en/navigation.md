@@ -1,6 +1,6 @@
 ---
 title: Navigation
-description: Navigation stacks, headers, modals, menus and tab bars.
+description: Navigation stacks, headers, modals, menus, split views and tab bars.
 group: Core concepts
 order: 27
 ---
@@ -27,7 +27,7 @@ return nav.Stack(core.Style{FlexGrow: 1}, func(cx *core.Scope, route string, dep
 
 On iOS and Android, the system draws the header, its back button and its transition. Elsewhere `ui` draws it.
 
-Set `Animation: core.ScreenShared` on the page you push to fade it in and move matching views between pages. Give a thumbnail and its detail view the same `core.View.MatchID`, unique within each page. The same pair moves back on pop. Each stack matches its own content, excluding overlays and nested stacks. A page's `TransitionShader` takes precedence.
+Set `Animation: core.ScreenShared` on the page you push to fade it in and move matching views between pages. Give a thumbnail and its detail view the same `core.View.MatchID`, unique within each page. The same pair moves back on pop, and a view scrolled out of its scroll view pairs with nothing. Each stack matches its own content, excluding overlays and nested stacks. A page's `TransitionShader` takes precedence. `Animation: core.ScreenFade` fades the page without moving matched views.
 
 `OnTransitionStart`, `OnTransitionEnd` and `OnGestureCancel` take a `core.ScreenTransitionEvent`. Its `Closing` field is true when the page leaves. A cancelled back gesture sends `OnGestureCancel` in place of `OnTransitionEnd`. A change without animation reports start and end together.
 
@@ -83,6 +83,21 @@ ui.Popover{Trigger: ui.Button{Text: "Ship", Disabled: nothingToShip}, OnPress: f
 	}
 	return protected()
 }, Children: []core.Node{confirmShip}}
+```
+
+## Split views
+
+`base.SplitView` shows a sidebar, an optional content column and a detail side by side, each a stack of its own. The user resizes the columns within the bounds you set. `Visibility` says which show: `base.AllColumns`, `base.DoubleColumn` (no sidebar) or `base.DetailOnly`. While the window is narrower than `CompactWidth`, only the first column it shows fills the view, and every stack keeps its pages.
+
+```go
+return base.SplitView{
+	Sidebar:      folders.Stack(core.Style{FlexGrow: 1}, folderPage),
+	Detail:       messages.Stack(core.Style{FlexGrow: 1}, messagePage),
+	Visibility:   visibility.Get, // set base.DetailOnly to open a message when compact
+	CompactWidth: 600,
+	SidebarWidth: base.SplitColumnWidth{Min: 180, Ideal: 240, Max: 320},
+	HandleStyle:  core.Style{Background: core.RGB(0xdddddd)},
+}
 ```
 
 ## Tabs

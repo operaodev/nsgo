@@ -51,6 +51,7 @@ public class View {
     }
 
     public void invalidate() { dirty = true; }
+    public boolean isDirty() { return dirty; }
 
     public int getLeft() { return left; }
     public int getTop() { return top; }
@@ -82,6 +83,11 @@ public class View {
         m.preConcat(matrix);
     }
     public long getDrawingTime() { return 0; }
+    public android.view.animation.Animation getAnimation() { return null; }
+    public int getPaddingLeft() { return 0; }
+    public int getPaddingTop() { return 0; }
+    public int getPaddingRight() { return 0; }
+    public int getPaddingBottom() { return 0; }
 
     public void draw(Canvas canvas) {
         if (background != null) background.draw(canvas);

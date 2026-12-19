@@ -16,6 +16,11 @@ import (
 
 func mouseApp(t *testing.T, preference func(*core.Scope) func() bool) (*nsgotest.App, *Terminal, *recordingConn, *Ref) {
 	t.Helper()
+	return mouseAppIn(t, core.Environment{OS: core.OSMacOS, Idiom: core.IdiomDesktop}, preference)
+}
+
+func mouseAppIn(t *testing.T, env core.Environment, preference func(*core.Scope) func() bool) (*nsgotest.App, *Terminal, *recordingConn, *Ref) {
+	t.Helper()
 	conn := newRecordingConn()
 	term, err := New(Options{Conn: conn})
 	if err != nil {
@@ -33,7 +38,7 @@ func mouseApp(t *testing.T, preference func(*core.Scope) func() bool) (*nsgotest
 		}
 		return View{Terminal: term, Ref: ref, TestID: "terminal", MouseReporting: enabled,
 			Style: core.Style{Width: core.Pct(100), Height: core.Pct(100)}}
-	}, nsgotest.Size(640, 320), nsgotest.Environment(core.Environment{OS: core.OSMacOS, Idiom: core.IdiomDesktop}))
+	}, nsgotest.Size(640, 320), nsgotest.Environment(env))
 	app.WaitUntil(5*time.Second, func() bool { return len(app.Query("id:terminal-screen")) == 1 && ref.v.cols > 0 })
 	return app, term, conn, ref
 }
@@ -61,9 +66,15 @@ func mouseInput(t *testing.T, app *nsgotest.App, term *Terminal, conn *recording
 	}
 }
 
+// wheelCaptured reports whether the hit layer takes every wheel and touchpad
+// scroll for a program, rather than only notches for the scrollback.
+func wheelCaptured(v *nsgotest.View) bool {
+	return v.Events.Has(driver.EventWheel) && !v.Props.WheelNotchesOnly
+}
+
 func mouseMode(app *nsgotest.App, term *Terminal, sequence string, capture bool) {
 	term.Feed([]byte(sequence))
-	app.WaitUntil(5*time.Second, func() bool { return app.Find("id:terminal-screen").Events.Has(driver.EventWheel) == capture })
+	app.WaitUntil(5*time.Second, func() bool { return wheelCaptured(app.Find("id:terminal-screen")) == capture })
 	app.Settle()
 }
 
@@ -131,32 +142,49 @@ func TestViewReportsRequestedMouseEvents(t *testing.T) {
 	mouseInput(t, app, term, conn, "")
 }
 
+// TestViewWheelReportsAndAlternateScreenKeys turns a mouse wheel notch while a program asks for wheel reports or alternate-screen cursor keys: each notch sends Ghostty's three, on macOS's line and the notch of Linux, Windows, Android and browsers, a web build running as another OS included.
 func TestViewWheelReportsAndAlternateScreenKeys(t *testing.T) {
 	if nsgotest.Target() != "" {
 		t.Skip("model discrete-wheel reports; real touchpad covered by TestTerminalNativeMouseAndTouchpad")
 	}
-	app, term, conn, _ := mouseApp(t, nil)
-	id := app.Find("id:terminal-screen").ID
-	mouseMode(app, term, "\x1b[?1000h\x1b[?1006h", true)
-	app.Wheel("id:terminal-screen", core.Point{Y: -40}, core.Modifiers{})
-	// Wheel's point is the content's center; only the button/count matter here, while the mouse test checks exact cell conversion.
-	const marker = "\x00wheel-barrier\x00"
-	term.Send([]byte(marker))
-	var got string
-	app.WaitUntil(5*time.Second, func() bool { got += conn.take(); return strings.Contains(got, marker) })
-	if strings.Count(got, "\x1b[<65;") != 3 {
-		t.Fatalf("wheel reports = %q, want three down reports", got)
-	}
-	mouseMode(app, term, "\x1b[?1000l\x1b[?1049h\x1b[?1007h\x1b[?1h", true)
-	app.Wheel("id:terminal-screen", core.Point{Y: 40}, core.Modifiers{})
-	mouseInput(t, app, term, conn, strings.Repeat("\x1bOA", 3))
-	mouseMode(app, term, "\x1b[?1l", true)
-	app.Wheel("id:terminal-screen", core.Point{Y: -40}, core.Modifiers{})
-	mouseInput(t, app, term, conn, strings.Repeat("\x1b[B", 3))
-	mouseMode(app, term, "\x1b[?1007l", false)
-	mouseInput(t, app, term, conn, "")
-	if got := app.Find("id:terminal-screen"); got.ID != id || got.Events.Has(driver.EventWheel) {
-		t.Fatalf("normal scrolling remounted the hit layer or kept interception: %+v", got)
+	for _, tc := range []struct {
+		name      string
+		os        core.OS
+		simulated bool
+		notch     core.Points
+	}{
+		{"macOS", core.OSMacOS, false, 40},
+		{"Linux", core.OSLinux, false, 99},
+		{"Windows", core.OSWindows, false, 99},
+		{"Android", core.OSAndroid, false, 99},
+		{"web", core.OSWeb, false, 100},
+		{"web as macOS", core.OSMacOS, true, 100},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			app, term, conn, _ := mouseAppIn(t, core.Environment{OS: tc.os, Simulated: tc.simulated, Idiom: core.IdiomDesktop}, nil)
+			id := app.Find("id:terminal-screen").ID
+			mouseMode(app, term, "\x1b[?1000h\x1b[?1006h", true)
+			app.Wheel("id:terminal-screen", core.Point{Y: -tc.notch}, core.Modifiers{})
+			// Wheel's point is the content's center; only the button/count matter here, while the mouse test checks exact cell conversion.
+			const marker = "\x00wheel-barrier\x00"
+			term.Send([]byte(marker))
+			var got string
+			app.WaitUntil(5*time.Second, func() bool { got += conn.take(); return strings.Contains(got, marker) })
+			if strings.Count(got, "\x1b[<65;") != 3 {
+				t.Fatalf("wheel reports = %q, want three down reports", got)
+			}
+			mouseMode(app, term, "\x1b[?1000l\x1b[?1049h\x1b[?1007h\x1b[?1h", true)
+			app.Wheel("id:terminal-screen", core.Point{Y: tc.notch}, core.Modifiers{})
+			mouseInput(t, app, term, conn, strings.Repeat("\x1bOA", 3))
+			mouseMode(app, term, "\x1b[?1l", true)
+			app.Wheel("id:terminal-screen", core.Point{Y: -tc.notch}, core.Modifiers{})
+			mouseInput(t, app, term, conn, strings.Repeat("\x1b[B", 3))
+			mouseMode(app, term, "\x1b[?1007l", false)
+			mouseInput(t, app, term, conn, "")
+			if got := app.Find("id:terminal-screen"); got.ID != id || wheelCaptured(got) {
+				t.Fatalf("normal scrolling remounted the hit layer or kept interception: %+v", got)
+			}
+		})
 	}
 }
 
@@ -167,7 +195,7 @@ func TestMouseReportingPreferenceRestoresSelection(t *testing.T) {
 	id := app.Find("id:terminal-screen").ID
 	app.Post(func() { enabled.Set(false) })
 	app.Settle()
-	if got := app.Find("id:terminal-screen"); got.ID != id || got.Events.Has(driver.EventWheel) {
+	if got := app.Find("id:terminal-screen"); got.ID != id || wheelCaptured(got) {
 		t.Fatal("reporting preference did not restore native scrolling in place")
 	}
 	point := mouseAt(app, ref, 1, 0)
@@ -252,6 +280,71 @@ func TestTerminalNativeMouseAndTouchpad(t *testing.T) {
 	term.Feed([]byte("\x1b[HMouse buttons and precision wheel reached the session.\r\n"))
 	app.Settle()
 	app.Screenshot("terminal-mouse/native")
+}
+
+// TestScrollbackWheelStepsLinesByMultiplier turns a mouse wheel over the main screen's scrollback: each notch moves it Ghostty's three lines, or as many as MouseScrollMultiplier.Discrete says, on macOS's line and the notch of Linux, Windows, Android and browsers, a web build running as another OS included, while a touchpad's scrolls stay with the native scroll layer.
+func TestScrollbackWheelStepsLinesByMultiplier(t *testing.T) {
+	if nsgotest.Target() != "" {
+		t.Skip("models discrete wheel notches")
+	}
+	for _, tc := range []struct {
+		name      string
+		os        core.OS
+		simulated bool
+		notch     core.Points
+		discrete  float64
+		want      int
+	}{
+		{"macOS default", core.OSMacOS, false, 40, 0, 3},
+		{"macOS one", core.OSMacOS, false, 40, 1, 1},
+		{"Linux default", core.OSLinux, false, 99, 0, 3},
+		{"Linux five", core.OSLinux, false, 99, 5, 5},
+		{"Windows default", core.OSWindows, false, 99, 0, 3},
+		{"Android default", core.OSAndroid, false, 99, 0, 3},
+		{"web default", core.OSWeb, false, 100, 0, 3},
+		{"web two", core.OSWeb, false, 100, 2, 2},
+		{"web as macOS", core.OSMacOS, true, 100, 0, 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			term, err := New(Options{Conn: newRecordingConn()})
+			if err != nil {
+				if !vt.Supported {
+					t.Skip(err)
+				}
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { term.Close() })
+			ref := &Ref{}
+			app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+				return View{Terminal: term, Ref: ref, TestID: "terminal", MouseScrollMultiplier: MouseScrollMultiplier{Discrete: tc.discrete},
+					Style: core.Style{Width: core.Pct(100), Height: core.Pct(100)}}
+			}, nsgotest.Size(640, 320), nsgotest.Environment(core.Environment{OS: tc.os, Simulated: tc.simulated, Idiom: core.IdiomDesktop}))
+			term.Feed([]byte(strings.Repeat("line\r\n", 200)))
+			app.WaitUntil(5*time.Second, func() bool { return ref.v != nil && ref.v.rows > 0 && ref.v.content.GetUntracked() > 400 })
+			app.Settle()
+			offset := func() int {
+				term.mu.Lock()
+				defer term.mu.Unlock()
+				return int(term.term.Scrollbar().Offset)
+			}
+			screen := app.Find("id:terminal-screen")
+			if !screen.Events.Has(driver.EventWheel) || !screen.Props.WheelNotchesOnly {
+				t.Fatalf("the scrollback's hit layer takes events %v, notches only %v; want notches only", screen.Events, screen.Props.WheelNotchesOnly)
+			}
+			bottom := offset()
+			app.Wheel("id:terminal-screen", core.Point{Y: tc.notch}, core.Modifiers{})
+			app.WaitUntil(5*time.Second, func() bool { return offset() != bottom })
+			if got := bottom - offset(); got != tc.want {
+				t.Fatalf("a notch up scrolled %d lines, want %d", got, tc.want)
+			}
+			app.Settle()
+			if y := app.Find("id:terminal-scroll").Offset.Y; math.Abs(float64(y)-float64(offset())*float64(ref.v.cellH)) > .5 {
+				t.Fatalf("the scroll layer is at %v, want row %d", y, offset())
+			}
+			app.Wheel("id:terminal-screen", core.Point{Y: -tc.notch}, core.Modifiers{})
+			app.WaitUntil(5*time.Second, func() bool { return offset() == bottom })
+		})
+	}
 }
 
 func TestWheelStepsPreserveFractionAndDirection(t *testing.T) {

@@ -137,8 +137,6 @@ type view struct {
 	// parent once.
 	keyframeDrawn bool
 	scrolling     *scrollbar.OffsetAnimation
-	// wheeling is a mouse wheel's eased movement of a scroll view (wheelEase).
-	wheeling *scrollbar.OffsetAnimation
 	// animated holds the values the animator binds over the style, nil
 	// while none are bound.
 	animated *driver.AnimatedValues
@@ -779,7 +777,7 @@ func (w *window) pressOutside(at driver.Point) {
 // asks for it, at p in the view's coordinates.
 func (w *window) contextMenu(at driver.Point) {
 	root := w.view(w.root)
-	if root == nil {
+	if root == nil || w.inputMenuAt(at, w.down.Modifiers) {
 		return
 	}
 	if v := viewAt(root, at, func(v *view) bool { return v.events.Has(driver.EventContextMenu) }); v != nil {

@@ -30,9 +30,11 @@ Değiştirdiğiniz şey için bir test ekleyin ve dokunduğunuz platformlarda [g
 
 Bir bot pull request'i bu bloktan `local-ci-pass`, `local-ci-fail` veya `local-ci-skipped` olarak etiketler. Birleştirmeye yine zorunlu denetimler karar verir.
 
+Bir test değiştirmeden (bir `_test.go` dosyası, bir `testdata` fikstürü ya da `internal/moduletest`) kod değiştiren bir `fix`, test ekleyene ya da açıklamasında nedenini söyleyen ve `No test:` ile başlayan bir satır olana kadar `needs-regression-test` etiketini alır; yalnızca gerçek bir cihazın, bir giriş yönteminin ya da GPU cihaz kaybının gösterdiği bir hata buna örnektir. Etiket birleştirmeyi asla engellemez.
+
 ## Belgeler ve değişiklik günlüğü
 
 - Bilgileri değişen belgeyi güncelleyin: NSGo'nun nasıl çalıştığı için `docs/architecture/`, uygulamaların onu nasıl kullandığı için `docs/public/` ([Belgeler ve web sitesi](docs.md)).
 - `README.md` ve `docs/readme/README.zh-CN.md`'yi eşdeğer tutun.
 - Kullanıcıların görebildiklerini `(#12 by @you)` gibi tek bir satır olarak, `changelog.d/` içinde kendine ait bir dosyada, `### Fixed` gibi başlığının altında kaydedin ([biçim](https://github.com/nsgo-dev/nsgo/blob/main/changelog.d/README.md)).
-- Uygulamaları kodlarını düzenlemeye zorlayan değişiklikleri, nasıl güncelleneceğini söyleyerek `### Breaking` altına koyun.
+- Uygulamaları kodlarını düzenlemeye zorlayan değişiklikleri, nasıl güncelleneceğini söyleyerek `### Breaking` altına koyun. Salt yeniden adlandırma ya da taşıma ise eski adı bir küçük sürüm boyunca `//go:fix inline` ve `Deprecated:` ile işaretli bir yönlendirme bildirimi olarak tutar ve `### Deprecated` altına yazılır ([yeniden adlandırma ve taşıma](https://github.com/nsgo-dev/nsgo/blob/main/docs/architecture/api-stability.md#renames-and-moves)).

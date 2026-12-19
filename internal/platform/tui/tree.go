@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"context"
 	"math"
 	"slices"
 	"strings"
@@ -12,7 +13,10 @@ type cell struct {
 	text                            string
 	fg, bg                          driver.Color
 	bold, italic, underline, strike bool
-	width                           int // zero is the continuation of a wide character
+	// reverse and dim are the terminal's own marks: a focused or chosen
+	// row, and lines and disabled items.
+	reverse, dim bool
+	width        int // zero is the continuation of a wide character
 }
 
 type grid struct {
@@ -59,6 +63,7 @@ func (g *grid) put(x, y int, text string, width int, style driver.TextStyle) {
 	}
 	c := g.at(x, y)
 	c.text, c.width, c.fg = text, width, style.Color
+	c.reverse, c.dim = false, false
 	c.bold, c.italic = style.Font.Weight >= driver.FontWeightSemibold, style.Font.Italic
 	c.underline = style.Decoration&driver.TextDecorationUnderline != 0
 	c.strike = style.Decoration&driver.TextDecorationLineThrough != 0
@@ -90,6 +95,15 @@ type view struct {
 	overflow           driver.Bounds
 	transformed        bool
 	sticky             []driver.StickyCell
+	presented          bool
+	// An image view's source, its pixels once decoded and its load; a
+	// canvas's drawing and its dots once played.
+	image    *driver.ImageConfig
+	pixels   *pixels
+	loading  context.CancelFunc
+	imageGen int
+	drawing  *driver.Drawing
+	dots     *dots
 }
 
 type tree struct {
@@ -103,10 +117,27 @@ type tree struct {
 	quit                    func()
 	title                   func(string)
 	clipboard               driver.MemoryClipboard
+	system                  systemClipboard
+	clipboardWaits          []func()
+	clipboardRound          int
+	covers                  []cover
+	alerts                  []*alert
+	menu                    *popup
+	// width and height are the screen's in cells, as it last drew;
+	// locale the app's language, for a bare alert's dismissal.
+	width, height int
+	locale        string
+	// post runs a function on the tree's goroutine, for loads that end
+	// off it; nil leaves images unloaded.
+	post func(func())
+	// animator plays the app's native animations, which step draws.
+	animator *driver.Animator
 }
 
 func newTree(send func(driver.Event)) *tree {
-	return &tree{views: map[driver.NodeID]*view{}, send: send}
+	t := &tree{views: map[driver.NodeID]*view{}, send: send, width: 80, height: 24, locale: "en"}
+	t.animator = driver.NewAnimator(t.emit)
+	return t
 }
 func (t *tree) emit(e driver.Event) {
 	if t.send != nil {
@@ -124,6 +155,8 @@ func detach(v *view) {
 func (t *tree) apply(b *driver.MountBatch) {
 	t.root = b.Root
 	var detached driver.DetachBatch[view]
+	var presented []*view
+	var dismissed []cover
 	compact := func(p *view) {
 		p.children = slices.DeleteFunc(p.children, func(c *view) bool { return c.parent != p })
 	}
@@ -153,7 +186,7 @@ func (t *tree) apply(b *driver.MountBatch) {
 			}
 		case driver.ItemAlert:
 			if it.Alert() != nil {
-				t.emit(driver.Event{Kind: driver.EventAlert, Count: it.Alert().ID, Index: -1})
+				t.alerts = append(t.alerts, newAlert(*it.Alert(), t.locale))
 			}
 		case driver.ItemCapture:
 			t.emit(driver.Event{Kind: driver.EventFiles, Count: it.Count, Text: driver.NoCapture})
@@ -197,7 +230,10 @@ func (t *tree) apply(b *driver.MountBatch) {
 			}
 		case driver.ItemWebCookies:
 			t.emit(driver.NoWebCookies(&it))
-		case driver.ItemPopupMenu, driver.ItemTrayMenu:
+		case driver.ItemPopupMenu:
+			t.openPopup(it.Count, it.Menu(), it.Point)
+		case driver.ItemTrayMenu:
+			// A terminal has no tray to show it at.
 			t.emit(driver.Event{Kind: driver.EventMenuClosed, Count: it.Count})
 		case driver.ItemCheckForUpdates:
 			if it.Count != 0 {
@@ -211,21 +247,13 @@ func (t *tree) apply(b *driver.MountBatch) {
 		case driver.ItemDismissKeyboard:
 			t.setFocus(nil)
 		case driver.ItemSetClipboard, driver.ItemClearClipboard, driver.ItemReadClipboard, driver.ItemSetClipboardImage:
-			if ev, answer, _ := t.clipboard.Take(&it); answer {
-				t.emit(ev)
-			}
+			t.takeClipboard(&it)
 		case driver.ItemNotificationPermission, driver.ItemShowNotification:
 			t.emit(driver.NoNotification(&it))
 		case driver.ItemBiometricAvailability, driver.ItemBiometricAuthenticate:
 			t.emit(driver.NoBiometric(&it))
 		case driver.ItemAnimation:
-			// The terminal backend does not apply animated transforms, so
-			// every bound node evaluates to 0 in its layout coordinates.
-			for _, op := range it.Animation() {
-				if op.Kind == driver.AnimRead {
-					t.emit(driver.Event{Kind: driver.EventAnimation, Count: op.ID, Finished: true})
-				}
-			}
+			t.animator.Apply(it.Animation())
 		default:
 			if v == nil {
 				continue
@@ -244,6 +272,11 @@ func (t *tree) apply(b *driver.MountBatch) {
 					}
 					v.parent.children = slices.Insert(v.parent.children, at, v)
 				}
+				if v.kind == driver.KindModal && !v.presented {
+					v.presented = true
+					t.covers = append(t.covers, cover{modal: v, focus: t.focus})
+					presented = append(presented, v)
+				}
 			case driver.ItemRemove:
 				detached.Detach(&v.parent)
 			case driver.ItemDelete:
@@ -256,13 +289,40 @@ func (t *tree) apply(b *driver.MountBatch) {
 				if t.hovered == v {
 					t.hovered = nil
 				}
+				if i := slices.IndexFunc(t.covers, func(c cover) bool { return c.modal == v }); i >= 0 {
+					dismissed = append(dismissed, t.covers[i])
+					t.covers = slices.Delete(t.covers, i, i+1)
+				}
 				detached.Detach(&v.parent)
 				if v.text != nil && v.text.Layout != nil {
 					v.text.Layout.Release()
 				}
+				t.stopImage(v)
+				v.drawing.Release()
+				v.drawing = nil
+				t.animator.Forget(v.id)
 				delete(t.views, it.ID)
 			case driver.ItemFrame:
+				if v.frame.Size != it.Frame.Size {
+					v.dots = nil
+				}
 				v.frame = it.Frame
+			case driver.ItemImage:
+				var cfg *driver.ImageConfig
+				if it.Image() != nil {
+					c := *it.Image()
+					cfg = &c
+				}
+				t.setImage(v, cfg)
+			case driver.ItemCanvas:
+				v.drawing.Release()
+				v.drawing, v.dots = it.Drawing, nil
+				v.drawing.Retain()
+				var slots []driver.DrawSlot
+				if v.drawing != nil {
+					slots = v.drawing.Slots
+				}
+				t.animator.BindCanvas(v.id, slots)
 			case driver.ItemViewStyle:
 				if it.ViewStyle != nil {
 					v.style = *it.ViewStyle
@@ -327,6 +387,14 @@ func (t *tree) apply(b *driver.MountBatch) {
 	if t.focus != nil && !enabled(t.focus) {
 		t.setFocus(nil)
 	}
+	for _, c := range dismissed {
+		t.dismiss(c)
+	}
+	for _, m := range presented {
+		if t.views[m.id] == m {
+			t.present(m)
+		}
+	}
 }
 
 func (t *tree) close() {
@@ -334,6 +402,8 @@ func (t *tree) close() {
 		if v.text != nil && v.text.Layout != nil {
 			v.text.Layout.Release()
 		}
+		t.stopImage(v)
+		v.drawing.Release()
 	}
 	clear(t.views)
 }
@@ -373,17 +443,26 @@ func (t *tree) setFocus(v *view) {
 }
 
 func (t *tree) hit(p driver.Point, match func(*view) bool) *view {
+	// Nothing behind the newest modal takes the pointer.
+	if top := t.topModal(); top != nil {
+		inner := match
+		match = func(v *view) bool { return within(v, top) && inner(v) }
+	}
 	var visit func(*view, driver.Point) *view
 	visit = func(v *view, p driver.Point) *view {
 		if !visible(v) {
 			return nil
 		}
-		local, ok := driver.IntoView(v.frame, v.style.Matrix(v.frame.Size), p)
+		st := t.styleOf(v)
+		if st.Opacity < .03 {
+			return nil
+		}
+		local, ok := driver.IntoView(v.frame, st.Matrix(v.frame.Size), p)
 		if !ok {
 			return nil
 		}
 		self, children := driver.ReachView(v.frame.Size, &v.props, v.overflow, v.transformed, local)
-		if (v.style.Clip || v.kind == driver.KindScroll) && !(driver.Bounds{Size: v.frame.Size}).Contains(local) {
+		if (st.Clip || v.kind == driver.KindScroll) && !(driver.Bounds{Size: v.frame.Size}).Contains(local) {
 			children = false
 		}
 		if children {
@@ -419,12 +498,17 @@ func inside(clips []clip, p driver.Point) bool {
 
 func (t *tree) render(width, height int) *grid {
 	g := newGrid(width, height)
+	t.width, t.height = g.width, g.height
 	var draw func(*view, driver.Matrix3D, []clip)
 	draw = func(v *view, parent driver.Matrix3D, clips []clip) {
-		if !visible(v) {
+		if v == nil {
 			return
 		}
-		matrix := parent.Mul(driver.Translate3D(float64(v.frame.Origin.X), float64(v.frame.Origin.Y), 0)).Mul(v.style.Matrix(v.frame.Size))
+		st := t.styleOf(v)
+		if !visible(v) || st.Hidden || st.Opacity < .03 {
+			return
+		}
+		matrix := parent.Mul(driver.Translate3D(float64(v.frame.Origin.X), float64(v.frame.Origin.Y), 0)).Mul(st.Matrix(v.frame.Size))
 		for y := range g.height {
 			for x := range g.width {
 				p := driver.Point{X: (driver.Points(x) + 0.5) * cellWidth, Y: (driver.Points(y) + 0.5) * cellHeight}
@@ -435,14 +519,14 @@ func (t *tree) render(width, height int) *grid {
 				if !ok || !(driver.Bounds{Size: v.frame.Size}).Contains(q) {
 					continue
 				}
-				if v.style.Background&255 != 0 {
+				if st.Background&255 != 0 {
 					g.put(x, y, " ", 1, driver.TextStyle{})
 					c := g.at(x, y)
-					c.bg = v.style.Background.Over(c.bg)
+					c.bg = st.Background.Over(c.bg)
 					c.text = " "
 					c.width = 1
 				}
-				if v.style.BorderWidth > 0 && v.style.BorderColor&255 != 0 {
+				if st.BorderWidth > 0 && st.BorderColor&255 != 0 {
 					left, right, top, bottom := q.X < cellWidth, q.X >= v.frame.Size.Width-cellWidth, q.Y < cellHeight, q.Y >= v.frame.Size.Height-cellHeight
 					b := ""
 					switch {
@@ -460,14 +544,23 @@ func (t *tree) render(width, height int) *grid {
 						b = "│"
 					}
 					if b != "" {
-						g.put(x, y, b, 1, driver.TextStyle{Color: v.style.BorderColor})
+						g.put(x, y, b, 1, driver.TextStyle{Color: st.BorderColor})
 					}
+				}
+				if v.kind == driver.KindCanvas || v.kind == driver.KindImage {
+					t.drawContent(g, v, x, y, q)
 				}
 			}
 		}
-		if v.style.Clip || v.kind == driver.KindScroll {
+		if v.kind == driver.KindCanvas && v.dots != nil {
+			drawCanvasTexts(g, v, matrix, clips)
+		}
+		if hosted(v) {
+			drawAlternative(g, v, matrix, clips)
+		}
+		if st.Clip || v.kind == driver.KindScroll {
 			// Inside the border, as CSS clips overflow to the padding box.
-			x, y, w, h, _ := v.style.ClipBox(v.frame.Size)
+			x, y, w, h, _ := st.ClipBox(v.frame.Size)
 			box := driver.Bounds{Origin: driver.Point{X: driver.Points(x), Y: driver.Points(y)}, Size: driver.Size{Width: driver.Points(w), Height: driver.Points(h)}}
 			clips = append(slices.Clip(clips), clip{matrix, box})
 		}
@@ -498,8 +591,12 @@ func (t *tree) render(width, height int) *grid {
 				}
 			}
 		}
+		animColor, animated := t.textColor(v)
 		if layout != nil {
 			for _, glyph := range layout.glyphs {
+				if animated && v.kind == driver.KindText {
+					glyph.style.Color = animColor
+				}
 				if glyph.hidden {
 					continue
 				}
@@ -538,5 +635,6 @@ func (t *tree) render(width, height int) *grid {
 		}
 	}
 	draw(t.views[t.root], driver.Identity3D, nil)
+	t.drawOverlays(g)
 	return g
 }

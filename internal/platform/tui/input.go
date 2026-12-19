@@ -102,6 +102,10 @@ func (t *tree) tab(back bool) {
 }
 
 func (t *tree) key(name, text string, mods driver.Modifiers, repeat bool) bool {
+	if t.overlay() {
+		t.overlayKey(name, text, mods)
+		return true
+	}
 	v := t.focus
 	use := driver.KeyUse(0)
 	if v != nil && enabled(v) {
@@ -194,16 +198,13 @@ func (t *tree) editKey(v *view, name, text string, mods driver.Modifiers) bool {
 				return true
 			}
 			from, to := driver.UTF16Offset(v.value, min(v.selection.Start, v.selection.End)), driver.UTF16Offset(v.value, max(v.selection.Start, v.selection.End))
-			t.clipboard.Take(&driver.MountItem{Kind: driver.ItemSetClipboard, Value: v.value[from:to]})
-			// The user's copy, which an expiry of the app's leaves.
-			t.clipboard.Written = 0
+			t.copyText(v.value[from:to])
 			if name == "x" {
 				t.replace(v, "")
 			}
 			return true
 		case "v":
-			ev, _, _ := t.clipboard.Take(&driver.MountItem{Kind: driver.ItemReadClipboard})
-			t.pasteText(v, ev.Text)
+			t.pasteFromClipboard(v)
 			return true
 		}
 	}
@@ -301,6 +302,10 @@ func (t *tree) local(v *view, p driver.Point) driver.Point {
 
 func (t *tree) mouseDown(p driver.Point, mods driver.Modifiers) {
 	t.keyMatcher.Reset()
+	if t.overlay() {
+		t.overlayPointer(p, true, false)
+		return
+	}
 	v := t.hit(p, func(v *view) bool {
 		return enabled(v) && (v.kind == driver.KindInput || v.events.Has(driver.EventPress) || v.events.Has(driver.EventPressDown) || v.events.Has(driver.EventPressUp))
 	})
@@ -326,6 +331,11 @@ func (t *tree) mouseDown(p driver.Point, mods driver.Modifiers) {
 }
 
 func (t *tree) mouseUp(p driver.Point, mods driver.Modifiers) {
+	if t.overlay() {
+		t.pressed = nil
+		t.overlayPointer(p, false, true)
+		return
+	}
 	v := t.pressed
 	t.pressed = nil
 	if v == nil || !enabled(v) {
@@ -338,6 +348,10 @@ func (t *tree) mouseUp(p driver.Point, mods driver.Modifiers) {
 }
 
 func (t *tree) hover(p driver.Point, mods driver.Modifiers) {
+	if t.overlay() {
+		t.overlayPointer(p, false, false)
+		return
+	}
 	v := t.hit(p, func(v *view) bool {
 		return v.events.Has(driver.EventMouseEnter) || v.events.Has(driver.EventMouseLeave) || v.events.Has(driver.EventMouseMove)
 	})
@@ -356,14 +370,21 @@ func (t *tree) hover(p driver.Point, mods driver.Modifiers) {
 }
 
 func (t *tree) wheel(p, delta driver.Point) {
+	if t.overlay() {
+		return
+	}
 	v := t.hit(p, func(v *view) bool { return v.kind == driver.KindScroll && !v.scroll.Behavior.NoScroll })
 	if v != nil {
-		t.scrollTo(v, driver.Point{X: v.offset.X + delta.X, Y: v.offset.Y + delta.Y})
+		t.scrollTo(v, snapStep(v, delta))
 		t.emit(driver.Event{Kind: driver.EventScrollEnd, ID: v.id, Point: v.offset, Count: v.scrollCount, Value: 1})
 	}
 }
 
 func (t *tree) contextMenu(p driver.Point, mods driver.Modifiers) {
+	if t.overlay() {
+		t.overlayPointer(p, true, false)
+		return
+	}
 	if v := t.hit(p, func(v *view) bool { return enabled(v) && v.events.Has(driver.EventContextMenu) }); v != nil {
 		t.emit(driver.Event{Kind: driver.EventContextMenu, ID: v.id, Page: p, Point: t.local(v, p), Modifiers: mods})
 	}
@@ -398,4 +419,33 @@ func (t *tree) pasteText(v *view, text string) {
 	if v.input.PasteBehavior != driver.PasteReport {
 		t.replace(v, text)
 	}
+}
+
+// snapStep is where a wheel's notch of delta takes scroll view v: delta
+// on, or the next snap point or page that way when it snaps. A terminal
+// reports notches alone, with no gesture to glide on after, so nothing
+// moves with inertia.
+func snapStep(v *view, delta driver.Point) driver.Point {
+	to := driver.Point{X: v.offset.X + delta.X, Y: v.offset.Y + delta.Y}
+	b := &v.scroll.Behavior
+	if !b.Snaps() {
+		return to
+	}
+	axis := func(offset, d, viewport, content driver.Points) driver.Points {
+		if d == 0 {
+			return offset
+		}
+		velocity := float32(1)
+		if d < 0 {
+			velocity = -1
+		}
+		if at, ok := b.SnapTarget(offset, offset+d, velocity, viewport, content); ok {
+			return at
+		}
+		return offset + d
+	}
+	inset := b.ContentInset
+	to.X = axis(v.offset.X, delta.X, v.frame.Size.Width, v.content.Width+inset.Left+inset.Right)
+	to.Y = axis(v.offset.Y, delta.Y, v.frame.Size.Height, v.content.Height+inset.Top+inset.Bottom)
+	return to
 }

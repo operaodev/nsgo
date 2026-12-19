@@ -169,6 +169,8 @@ type View struct {
 	// Scroll. A scroll view inside the view takes its own first. Turns
 	// with Control held stay pinches where the platform makes them one.
 	OnWheel func(WheelEvent)
+	// WheelNotchesOnly gives OnWheel only a mouse wheel's notches: a touchpad's scrolls pass on to the scroll views around the view, keeping their native feel and glide, as a terminal's scrollback steps lines for a wheel but follows the fingers.
+	WheelNotchesOnly bool
 	// PanValues are animated values a drag on the view moves on the
 	// platform's main thread, by its translation from where they were as
 	// it began, with no engine work per move. They need no OnPan.
@@ -564,6 +566,8 @@ type Input struct {
 	OnPaste func(PasteEvent)
 	// OnEditAction receives Cut, Copy or Select All chosen from the edit menu Ref.OpenEditMenu opened on the input; Paste runs OnPaste.
 	OnEditAction func(EditAction)
+	// OnContextMenu, set, replaces the platform's context menu on the field: a secondary click, Control-click, the menu key or Shift+F10, and the touch edit menu a long press or a tap on the selection opens on iOS and Android, report here instead, while selecting a word and its handles stay the platform's. Ref.EditActions then says which of Ref's edit actions the field can take, for the app's menu to offer. Unset, the field keeps the platform's menu, unless ProvideInputContextMenu gives it one.
+	OnContextMenu func(ContextMenuEvent)
 	// OnTextCommand, set, takes the editing commands the platform's key bindings give the input, so the field no longer runs them on its own text: an editor that draws its own text, behind a hidden sink, runs them on its document instead. macOS and iOS report them, named by Cocoa's NSResponder selectors ("moveToBeginningOfParagraph:", "deleteToEndOfParagraph:", "yank:"): macOS from Control and Emacs keys and ~/Library/KeyBindings alike, iOS from a hardware keyboard's standard Control and Emacs keys; neither while an input method composes.
 	OnTextCommand func(command string)
 	// OnCaretDrag, set, takes a keyboard's caret control, as iOS's
@@ -1428,7 +1432,7 @@ type Screen struct {
 	HeaderTitleStyleFunc, HeaderLargeTitleStyleFunc func() Style
 	// HeaderClass gives the system header its colors as classes: bg-*, text-* for the title, tint-* for the buttons. HeaderStyle wins over them. The header has no siblings: peer-* variants are logged and ignored.
 	HeaderClass string
-	// Animation is how the screen enters and leaves. ScreenShared fades between pages and moves views with matching MatchIDs between their frames.
+	// Animation is how the screen enters and leaves. ScreenShared fades between pages and moves views with matching MatchIDs between their frames; ScreenFade fades the page alone.
 	Animation ScreenAnimation
 	// OnTransitionStart and OnTransitionEnd bracket a push or pop. Without motion both run together. A cancelled interactive pop reports OnGestureCancel instead of OnTransitionEnd.
 	OnTransitionStart, OnTransitionEnd, OnGestureCancel func(ScreenTransitionEvent)

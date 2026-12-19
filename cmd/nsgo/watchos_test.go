@@ -161,6 +161,25 @@ func TestWatchHostUsageDescriptionGuards(t *testing.T) {
 	}
 }
 
+// TestWatchHostSymbolLikeAppleSymbolView checks that the watch host's SwiftUI views, which no test runs, animate SF Symbols as apple.SymbolView does: the plain variable color effect, which is not iterative, and a content transition chosen by whether the node was renamed, which TestWatchHostReaderAndStoreApply checks the Store sets.
+func TestWatchHostSymbolLikeAppleSymbolView(t *testing.T) {
+	src := string(watchHost)
+	if strings.Contains(src, ".variableColor.iterative") {
+		t.Error("watch/Host.swift plays an iterative variable color effect; apple.SymbolView plays the plain one")
+	}
+	for _, want := range []string{
+		".symbolEffect(.variableColor, isActive: effect == 2)",
+		".symbolEffect(.variableColor, options: .nonRepeating, value: plays[2])",
+		"renamed: node.symbolRenamed",
+		".replace.magic(fallback: .replace)",
+		".symbolEffect(.automatic)",
+	} {
+		if !strings.Contains(src, want) {
+			t.Errorf("watch/Host.swift is missing %s", want)
+		}
+	}
+}
+
 // TestWatchHostReaderAndStoreApply extracts Reader and Store verbatim from
 // watch/Host.swift, compiles them with swiftc on macOS, and runs regression
 // checks for:
@@ -527,6 +546,59 @@ do {
 	check(answers.isEmpty, "opDismiss must not invoke onAlertAnswer, got \(answers)")
 	store.presentNextAlert()
 	check(store.alert?.id == 42, "alert 42 should present after dismissing 40 and 41, got \(String(describing: store.alert?.id))")
+}
+
+// 9. opSymbol sets a node's symbol with its colors and natural size,
+//    opPlaySymbol counts a one-shot effect's plays, and a corrupt color
+//    count fails cleanly without desyncing what follows.
+do {
+	let store = Store()
+	var w = Writer()
+	w.op(.create, 3); w.u8(10) // driver.KindNative
+	w.op(.symbol, 3); w.str("heart.fill"); w.u8(2); w.u32(2); w.u32(0xff0000ff); w.u32(0x00ff0080)
+	w.f64(17); w.u32(700); w.u8(2); w.u8(1); w.f64(0.5); w.u8(1); w.f64(21); w.f64(18.5)
+	w.op(.playSymbol, 3); w.u8(5)
+	w.op(.playSymbol, 3); w.u8(5)
+	w.op(.playSymbol, 3); w.u8(200) // no such effect
+	w.op(.symbol, 999); w.str("star"); w.u8(0); w.u32(0); w.f64(10); w.u32(400); w.u8(0); w.u8(0); w.f64(0); w.u8(0); w.f64(0); w.f64(0)
+	w.op(.crown); w.u8(2)
+	apply(store, w.buf)
+
+	guard let n = store.nodes[3], let sym = n.symbol else { fail("node 3 has no symbol") }
+	check(sym.name == "heart.fill" && sym.mode == 2 && sym.colors == [0xff0000ff, 0x00ff0080], "symbol = \(sym)")
+	check(sym.size == 17 && sym.weight == 700 && sym.fontWeight == .bold && sym.imageScale == .large, "symbol size = \(sym)")
+	check(sym.variable && sym.value == 0.5 && sym.effect == 1 && sym.natural == CGSize(width: 21, height: 18.5), "symbol rest = \(sym)")
+	check(n.symbolPlays[5] == 2 && n.symbolPlays.reduce(0, +) == 2, "plays = \(n.symbolPlays)")
+	check(store.crownMode == 2, "trailing crownMode after opSymbol = \(store.crownMode)")
+
+	var bad = Writer()
+	bad.op(.symbol, 3); bad.str("x"); bad.u8(0); bad.u32(UInt32.max)
+	apply(store, bad.buf)
+	check(store.nodes[3]?.symbol?.name == "heart.fill", "corrupt opSymbol color count must not mutate")
+}
+
+// 10. symbolRenamed picks the replace transition only for a new name: a new variable value clears it, and a change that does not animate, such as a new color, leaves it as the last animated change set it.
+do {
+	let store = Store()
+	func send(_ name: String, value: Double, color: UInt32) {
+		var w = Writer()
+		w.op(.symbol, 4); w.str(name); w.u8(2); w.u32(1); w.u32(color)
+		w.f64(17); w.u32(400); w.u8(2); w.u8(1); w.f64(value); w.u8(0); w.f64(20); w.f64(20)
+		apply(store, w.buf)
+	}
+	var w = Writer()
+	w.op(.create, 4); w.u8(10) // driver.KindNative
+	apply(store, w.buf)
+
+	send("wifi", value: 0.2, color: 0xff0000ff)
+	check(store.nodes[4]?.symbolRenamed == false, "first symbol must not count as renamed")
+	send("speaker.wave.3", value: 0.2, color: 0xff0000ff)
+	check(store.nodes[4]?.symbolRenamed == true, "new name must play the replace transition")
+	send("speaker.wave.3", value: 0.2, color: 0x00ff00ff)
+	check(store.nodes[4]?.symbolRenamed == true, "a color change must not reset symbolRenamed")
+	send("speaker.wave.3", value: 0.8, color: 0x00ff00ff)
+	check(store.nodes[4]?.symbolRenamed == false, "new value must play the automatic transition")
+	check(store.nodes[4]?.symbol?.value == 0.8, "value = \(String(describing: store.nodes[4]?.symbol?.value))")
 }
 `
 

@@ -387,7 +387,7 @@ func (t *Tree) commitRound() {
 		t.fastTextsOverflow = true
 	}
 	if !t.fastTextsOverflow && !t.fullRound && !t.remounting && !t.checking &&
-		!t.cull.dirty && len(t.placeholderAsks) == 0 &&
+		!t.cull.dirty && len(t.cull.scrolled) == 0 && len(t.placeholderAsks) == 0 &&
 		len(t.fastTexts) > 0 && len(t.stacks) == 0 && len(t.canvases) == 0 &&
 		len(t.deleted) == 0 && len(t.commands) == 0 && len(t.classParents) == 0 &&
 		len(t.peerParents) == 0 && len(t.anchoredScrolls) == 0 &&
@@ -768,6 +768,9 @@ func (t *Tree) resolveNode(n *node, inherited textFields, inheritedPS *Scope, fo
 		if in.color.GetUntracked() != ts.Color {
 			t.within(n.owner, func() { in.color.Set(ts.Color) })
 		}
+	case n.native != nil && n.native.symbol != nil:
+		// A symbol stands for a character of its text.
+		t.inheritSymbol(n, t.scaled(inherited.textStyle()))
 	case n.canvas != nil:
 		t.resolvePaint(n, &inherited)
 		if em := n.canvas.em; em != nil {
@@ -1044,6 +1047,14 @@ func (t *Tree) baselineDescent(w *node, align VerticalAlign) Points {
 	c := w
 	if kids := w.flatChildren(); len(kids) == 1 {
 		c = kids[0]
+	}
+	if c.native != nil && c.native.symbol != nil {
+		l := c.roundedLayout()
+		descent := c.native.symbol.descentAt(Size{Width: Points(l.Size.Width), Height: Points(l.Size.Height)})
+		if c != w {
+			return max(Points(w.roundedLayout().Size.Height)-Points(l.Location.Y)-Points(l.Size.Height)+descent, 0)
+		}
+		return descent
 	}
 	if c.canvas == nil || c.canvas.em == nil {
 		if baseline, ok := t.firstTextBaseline(w); ok {
@@ -1438,7 +1449,8 @@ func (t *Tree) emitParts(n *node) bool {
 			t.refuseImage(n, &c.Source, &im.refused, n.h.loadError)
 			t.refuseImage(n, &c.Placeholder, &im.refusedPlaceholder, n.h.loadError)
 		}
-		if first || !c.Same(im.sent) {
+		// A view first mounted copies its pixels even in the background, so the platform has its config.
+		if (first || !c.Same(im.sent)) && (first || !t.holdPixels(n, im.frame.stale(c.Source))) {
 			im.sent = c
 			c.Source.Pixels = im.frame.of(c.Source)
 			add(driver.MountItem{Kind: driver.ItemImage, ID: n.id, Payload: &c})
@@ -1452,12 +1464,12 @@ func (t *Tree) emitParts(n *node) bool {
 				StatusBarTranslucent: m.Android.StatusBarTranslucent}})
 		}
 	case n.canvas != nil:
-		if cn := n.canvas; cn.fresh && cn.drawing != nil {
+		if cn := n.canvas; cn.fresh && cn.drawing != nil && !t.holdPixels(n, drawingFramesStale(cn.drawing, cn.frames)) {
 			cn.fresh = false
 			add(driver.MountItem{Kind: driver.ItemCanvas, ID: n.id, Drawing: cn.scaled(cn.withFrames(cn.drawing.Painted(&cn.paint, cn.color)))})
 		}
 	case n.shader != nil:
-		if sn := n.shader; sn.fresh {
+		if sn := n.shader; sn.fresh && !t.holdPixels(n, shaderFramesStale(sn.sent, sn.frames)) {
 			sn.fresh = false
 			add(driver.MountItem{Kind: driver.ItemShader, ID: n.id, Payload: sn.withFrames()})
 		}

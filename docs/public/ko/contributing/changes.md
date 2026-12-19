@@ -30,9 +30,11 @@ go tool nsgo test    # every package's tests
 
 봇이 그 블록으로 `local-ci-pass`, `local-ci-fail`, `local-ci-skipped` 레이블을 답니다. 병합은 필수 검사가 결정합니다.
 
+테스트(`_test.go` 파일, `testdata` 픽스처, `internal/moduletest`)를 바꾸지 않고 코드를 바꾸는 `fix`에는 테스트를 추가하거나, 본문에 이유를 적은 `No test:`로 시작하는 줄을 넣을 때까지 `needs-regression-test` 레이블이 붙습니다. 실기기, 입력기, GPU 장치 손실에서만 드러나는 버그가 그런 이유입니다. 이 레이블은 병합을 막지 않습니다.
+
 ## 문서와 변경 기록
 
 - 사실이 바뀐 문서를 업데이트하세요. NSGo의 작동 방식은 `docs/architecture/`, 앱의 사용법은 `docs/public/`입니다([문서와 웹사이트](docs.md)).
 - `README.md`와 `docs/readme/README.zh-CN.md`의 내용을 맞추세요.
 - 사용자에게 보이는 변경은 `(#12 by @you)`처럼 한 줄로, `changelog.d/`의 별도 파일에 `### Fixed` 같은 제목 아래 적습니다([형식](https://github.com/nsgo-dev/nsgo/blob/main/changelog.d/README.md)).
-- 앱이 코드를 고쳐야 하는 변경은 `### Breaking` 아래에 업데이트 방법과 함께 적습니다.
+- 앱이 코드를 고쳐야 하는 변경은 `### Breaking` 아래에 업데이트 방법과 함께 적습니다. 단순한 이름 변경이나 이동은 `//go:fix inline`과 `Deprecated:`를 붙인 전달 선언으로 옛 이름을 마이너 릴리스 하나 동안 남기고 `### Deprecated` 아래에 적습니다([이름 변경과 이동](https://github.com/nsgo-dev/nsgo/blob/main/docs/architecture/api-stability.md#renames-and-moves)).

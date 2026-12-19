@@ -39,8 +39,10 @@ type Tree struct {
 	root *Scope
 	// env is a window's own environment (Scope.Env); the first tree's is
 	// the graph's. reported is the platform's last report of it, and reportedLocale its locale for DevTools' agent, which reads it from another goroutine (devtools.Surface.Locale).
-	env            *Env
-	reported       Environment
+	env      *Env
+	reported Environment
+	// pixelsHeld is whether a view held back a new copy of an app's pixels while the surface was in the background (holdPixels).
+	pixelsHeld     bool
 	reportedLocale atomic.Pointer[string]
 	// id numbers an opened surface's tree, 0 the first's; window is its
 	// handle, closed set once it is gone.
@@ -487,7 +489,8 @@ type node struct {
 	ownPointer PointerEvents
 	pace       uint8 // paceWaiting or paceNow, until its view is made
 	flags      nodeFlags
-	scrollAxes uint8 // cached unconstrained scroll axes + container main axis (syncScrollAxes)
+	scrollAxes uint8  // cached unconstrained scroll axes + container main axis (syncScrollAxes)
+	cullStamp  uint32 // the cull walk that found a scroll view under it
 
 	showsExpanded              bool
 	pointerNone, pointerTarget bool
@@ -510,6 +513,7 @@ type node struct {
 	rtl                        bool // laid out right to left
 	isRoot                     bool // a layout root: the root view, an overlay or a modal
 	created                    bool
+	cullMade                   bool // the last cull walk under it found every view made
 	deleted                    bool
 	childrenDirty              bool
 	dirty, dirtyKids           bool
@@ -986,6 +990,8 @@ type inputNode struct {
 	caret       func(CaretEvent)
 	paste       func(PasteEvent)
 	editAction  func(EditAction)
+	// edits are the edit actions the field could take as it last asked for its context menu (Ref.EditActions).
+	edits       EditAction
 	textCommand func(string)
 	caretDrag   func(CaretDrag)
 	// measured is what a multiline field is measured with: its value, or
@@ -1363,8 +1369,9 @@ func (t *Tree) SetEnvironment(env Environment) {
 	if e.safe.GetUntracked() != safe || e.headers != headers {
 		t.markLayout(t.view)
 	}
-	// Resolving and emitting read parts of the environment directly, such as an image's scale.
-	if environmentNeedsFullRound(previous, env) {
+	// Resolving and emitting read parts of the environment directly, such as an image's scale; views that held back pixels send their latest version once the surface shows.
+	if environmentNeedsFullRound(previous, env) || t.pixelsHeld && env.Lifecycle != LifecycleBackground {
+		t.pixelsHeld = false
 		t.markAll()
 	}
 	t.recordDevWindowState(env)
@@ -2701,7 +2708,7 @@ func (t *Tree) setViewParts(n *node, v View) {
 	n.setProps(driver.ViewProps{Role: v.Role, Label: v.Label, Hint: v.Hint, Description: v.AccessibilityDescription,
 		LiveRegion: liveRegion(v.Role, v.LiveRegion), TestID: v.TestID, MultiSelectable: v.MultiSelectable, WindowDrag: v.Desktop.WindowDrag, SelectionArea: v.Selectable, PointerEvents: v.PointerEvents, HitSlop: v.HitSlop,
 		DelayLongPress: v.DelayLongPress, NoFocus: v.NoFocus, FocusScope: v.FocusScope, Ripple: v.Android.Ripple,
-		PanActivation: v.PanActivation, PanScrollHandoff: v.PanScrollHandoff, DragFilesMove: v.Desktop.DragFilesMove,
+		PanActivation: v.PanActivation, PanScrollHandoff: v.PanScrollHandoff, WheelNotchesOnly: v.WheelNotchesOnly, DragFilesMove: v.Desktop.DragFilesMove,
 		AcceptsValueDrop: v.Desktop.OnValueDrop != nil, DropValueActions: driver.DragActions(v.Desktop.DropValueActions), DropValueTypes: dropValueTypes})
 	if v.IOS.BackdropMaterial != 0 || v.Android.Elevation != 0 || n.nodeExtra != &zeroExtra {
 		ex := n.ownExtra()
@@ -2987,7 +2994,11 @@ func (t *Tree) mountInput(cx *Scope, parent *node, v Input) {
 	t.setClasses(n, v.Class)
 	t.bindStyle(cx, n, v.Style, v.StyleFunc)
 	focus, blur := t.inputSourced(v)
-	n.setHandlers(handlers{change: v.OnChange, submit: v.OnSubmit, layout: v.OnLayout, focus: focus, blur: blur, action: v.OnAccessibilityAction})
+	menu := v.OnContextMenu
+	if menu == nil {
+		menu = inputContextMenuKey.Use(cx)
+	}
+	n.setHandlers(handlers{change: v.OnChange, submit: v.OnSubmit, layout: v.OnLayout, focus: focus, blur: blur, contextMenu: menu, action: v.OnAccessibilityAction})
 	n.setProps(driver.ViewProps{Role: cmpOr(v.Role, RoleTextField), Label: v.Label, Description: v.AccessibilityDescription, TestID: v.TestID})
 	if v.Invalid != nil {
 		t.bindBool(cx, n, v.Invalid, &n.ownProps().Invalid)
@@ -3728,6 +3739,9 @@ func (t *Tree) Dispatch(ev driver.Event) {
 			})
 		}
 	case driver.EventContextMenu:
+		if in := n.input; in != nil {
+			in.edits = EditAction(ev.Count)
+		}
 		if h.contextMenu != nil && !n.labelProps().Disabled {
 			t.within(n.owner, func() { h.contextMenu(ContextMenuEvent{ev.Point, ev.Page, ev.Modifiers}) })
 		}
