@@ -50,6 +50,7 @@ const (
 	epImportantForAccessibility
 	epAccessibilityElementsHidden
 	epLiveRegion
+	epAccessibilityOrientation
 	epLabelFor
 	epLabelledBy
 	epDescribedBy
@@ -291,6 +292,9 @@ func PropAccessibilityElementsHidden(hidden bool) ElementProp {
 	return ElementProp{kind: epAccessibilityElementsHidden, num: boolNum(hidden)}
 }
 func PropLiveRegion(r LiveRegion) ElementProp { return ElementProp{kind: epLiveRegion, num: uint64(r)} }
+func PropAccessibilityOrientation(o AccessibilityOrientation) ElementProp {
+	return ElementProp{kind: epAccessibilityOrientation, num: uint64(o)}
+}
 func PropLabelFor(ref *Ref) ElementProp       { return ElementProp{kind: epLabelFor, val: ref} }
 func PropLabelledBy(refs []*Ref) ElementProp  { return ElementProp{kind: epLabelledBy, val: refs} }
 func PropDescribedBy(refs []*Ref) ElementProp { return ElementProp{kind: epDescribedBy, val: refs} }
@@ -438,10 +442,10 @@ func PropOnPinch(fn func(GestureEvent)) ElementProp { return ElementProp{kind: e
 func PropOnRotation(fn func(GestureEvent)) ElementProp {
 	return ElementProp{kind: epOnRotation, val: fn}
 }
-func PropOnWheel(fn func(WheelEvent)) ElementProp  { return ElementProp{kind: epOnWheel, val: fn} }
-func PropOnFileDrop(fn func([]string)) ElementProp { return ElementProp{kind: epOnFileDrop, val: fn} }
-func PropOnFileDragEnter(fn func()) ElementProp    { return ElementProp{kind: epOnFileDragEnter, val: fn} }
-func PropOnFileDragLeave(fn func()) ElementProp    { return ElementProp{kind: epOnFileDragLeave, val: fn} }
+func PropOnWheel(fn func(WheelEvent) bool) ElementProp { return ElementProp{kind: epOnWheel, val: fn} }
+func PropOnFileDrop(fn func([]string)) ElementProp     { return ElementProp{kind: epOnFileDrop, val: fn} }
+func PropOnFileDragEnter(fn func()) ElementProp        { return ElementProp{kind: epOnFileDragEnter, val: fn} }
+func PropOnFileDragLeave(fn func()) ElementProp        { return ElementProp{kind: epOnFileDragLeave, val: fn} }
 func PropOnTextSelection(fn func(TextSelection)) ElementProp {
 	return ElementProp{kind: epOnTextSelection, val: fn}
 }
@@ -1224,6 +1228,13 @@ func (t *Tree) applyElementProp(cx *Scope, n *node, prop ElementProp) elemDirty 
 		}
 		n.ownProps().LiveRegion = lr
 		return edTouch
+	case epAccessibilityOrientation:
+		o := AccessibilityOrientation(prop.num)
+		if n.props.Orientation == o {
+			return 0
+		}
+		n.ownProps().Orientation = o
+		return edTouch
 	case epLabelFor:
 		ref, _ := prop.val.(*Ref)
 		var by []*Ref
@@ -1690,7 +1701,7 @@ func (t *Tree) applyElementProp(cx *Scope, n *node, prop ElementProp) elemDirty 
 		n.syncGestureFlags()
 		return d
 	case epOnWheel:
-		fn, _ := prop.val.(func(WheelEvent))
+		fn, _ := prop.val.(func(WheelEvent) bool)
 		return setHandler(n, fn == nil, func(h *handlers) { h.wheel = fn })
 	case epOnFileDrop:
 		fn, _ := prop.val.(func([]string))

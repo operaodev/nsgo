@@ -68,6 +68,8 @@ type view struct {
 	oversizedText        bool
 	// up is the view the batches inserted v in, nil while v is out of the tree.
 	up *view
+	// menuButton is the clear button over v's content that opens its menu (ItemViewMenu), 0 when it has none.
+	menuButton objc.ID
 	// transformed is set once the layer has drawn a transform or keyframes,
 	// and stays set while a transition back to identity may still play.
 	transformed bool
@@ -134,7 +136,9 @@ type view struct {
 	// scrolls and notches are its scroll-only pans while it takes the
 	// wheel: a trackpad's two fingers and a mouse wheel's turns.
 	scrolls, notches objc.ID
-	hand             *handScroll // its hand off to its ScrollTarget
+	// wheelAsked is the one of them whose first event OnWheel answered as it began (wheelAnswer).
+	wheelAsked objc.ID
+	hand       *handScroll // its hand off to its ScrollTarget
 
 	// A text's content, spans and selection, whether a view is an area,
 	// and the long press that selects in it.
@@ -167,6 +171,9 @@ type view struct {
 	animated    driver.AnimatedValues
 	bound       uint16
 	transformTr *driver.StyleTransition
+	// effectTr steps a filter or clip path transition on the frame
+	// clock, which Core Animation has no transition for.
+	effectTr *driver.StyleTransition
 	// drawn is the style its layer was last drawn with, once styled, and
 	// the default style before. born is the batch that created it, whose
 	// style shows at once.
@@ -184,7 +191,10 @@ type view struct {
 }
 
 type surface struct {
-	viewDrop bool
+	// commitPool drains Objective-C autoreleased objects created on the engine
+	// goroutine during each commit (BeginCommit/EndCommit).
+	commitPool apple.CommitPool
+	viewDrop   bool
 	// shareWake schedules the App Group inbox when the containing app activates.
 	shareWake func()
 
@@ -1334,6 +1344,24 @@ var lifecycleNote = map[string]driver.Lifecycle{
 	"UIApplicationWillEnterForegroundNotification": driver.LifecycleInactive,
 }
 
+// backgroundTrimPosted says the shared caches' background trim waits on
+// the main queue, after every surface's observer has trimmed its own.
+var backgroundTrimPosted bool
+
+// trimBackgroundSoon lets go of the shared caches kept only to draw faster
+// once every surface has seen the app enter the background.
+func trimBackgroundSoon() {
+	if backgroundTrimPosted {
+		return
+	}
+	backgroundTrimPosted = true
+	apple.OnMain(func() {
+		backgroundTrimPosted = false
+		trim, _ := canvasImageTrim.Get()
+		apple.TrimBackgroundCaches(trim)
+	})
+}
+
 // lifecycleNow is the state the last notification moved to, 255 before
 // one.
 var lifecycleNow driver.Lifecycle = 255
@@ -1416,6 +1444,10 @@ func (s *surface) observe() {
 			// Players pause as the app leaves the foreground, as NSH's do.
 			if state == driver.LifecycleBackground && s.audio != nil {
 				s.audio.PausePlayers()
+			}
+			if state == driver.LifecycleBackground {
+				s.effects.Trim()
+				trimBackgroundSoon()
 			}
 			if state == driver.LifecycleBackground {
 				s.wakePictureInPictures()
@@ -1502,20 +1534,39 @@ func (s *surface) alert(a *driver.AlertConfig) {
 		apple.NSString(a.Title), apple.NSString(a.Message), style)
 	s.directTree(ctrl.Send(sel("view")))
 	id := a.ID
-	add := func(label string, style, index int) {
+	field := a.Input != nil && !a.Sheet
+	if field {
+		in := *a.Input
+		configure := objcblock.New(func(_ objc.Block, f objc.ID) {
+			f.Send(sel("setText:"), apple.NSString(in.Value))
+			if in.Placeholder != "" {
+				f.Send(sel("setPlaceholder:"), apple.NSString(in.Placeholder))
+			}
+		})
+		ctrl.Send(sel("addTextFieldWithConfigurationHandler:"), configure)
+		configure.Release()
+	}
+	stopField := func() {}
+	add := func(label string, style, index int) objc.ID {
 		handler := objcblock.New(func(_ objc.Block, _ objc.ID) {
 			if s.alerts != nil {
 				delete(s.alerts, id)
 			}
-			s.engine.Dispatch(driver.Event{Kind: driver.EventAlert, Count: id, Index: index})
+			stopField()
+			s.engine.Dispatch(alertAnswer(ctrl, id, index))
 		})
 		action := objc.ID(apple.Class("UIAlertAction")).Send(sel("actionWithTitle:style:handler:"),
 			apple.NSString(label), style, handler)
 		handler.Release()
 		ctrl.Send(sel("addAction:"), action)
+		return action
 	}
 	const actionDefault, actionCancel, actionDestructive = 0, 1, 2
 	cancel := false
+	// needText are the actions a required field's text enables, and
+	// preferred the one Return chooses: the last default one.
+	var needText []objc.ID
+	var preferred objc.ID
 	for i, act := range a.Actions {
 		style := actionDefault
 		switch act.Role {
@@ -1527,7 +1578,34 @@ func (s *surface) alert(a *driver.AlertConfig) {
 		case driver.AlertDestructive:
 			style = actionDestructive
 		}
-		add(act.Label, style, i)
+		action := add(act.Label, style, i)
+		if act.Role != driver.AlertCancel {
+			needText = append(needText, action)
+		}
+		if act.Role == driver.AlertDefault {
+			preferred = action
+		}
+	}
+	if field {
+		if preferred != 0 {
+			ctrl.Send(sel("setPreferredAction:"), preferred)
+		}
+		if a.Input.Required {
+			f := ctrl.Send(sel("textFields")).Send(sel("firstObject"))
+			enable := func() {
+				on := objc.Send[uint](f.Send(sel("text")), sel("length")) > 0
+				for _, action := range needText {
+					action.Send(sel("setEnabled:"), on)
+				}
+			}
+			enable()
+			center := objc.ID(apple.Class("NSNotificationCenter")).Send(sel("defaultCenter"))
+			stopField = apple.Observe(center, apple.Global(uikitPath, "UITextFieldTextDidChangeNotification"), func(note objc.ID) {
+				if note.Send(sel("object")) == f {
+					enable()
+				}
+			})
+		}
 	}
 	if len(a.Actions) == 0 {
 		add(locales.In(s.language).Ok(), actionCancel, -1)
@@ -1557,7 +1635,33 @@ func (s *surface) alert(a *driver.AlertConfig) {
 	if s.alerts != nil {
 		s.alerts[id] = shownAlert{ctrl, a.Actions}
 	}
-	top.Send(sel("presentViewController:animated:completion:"), ctrl, true, objc.ID(0))
+	if !field || !a.Input.SelectAll {
+		top.Send(sel("presentViewController:animated:completion:"), ctrl, true, objc.ID(0))
+		return
+	}
+	// The field takes the focus as the alert shows; then its text is
+	// selected, so typing replaces it.
+	shown := objcblock.New(func(_ objc.Block) {
+		if f := ctrl.Send(sel("textFields")).Send(sel("firstObject")); f != 0 {
+			f.Send(sel("selectAll:"), objc.ID(0))
+		}
+	})
+	top.Send(sel("presentViewController:animated:completion:"), ctrl, true, shown)
+	shown.Release()
+}
+
+// alertAnswer is the EventAlert answering alert id of controller ctrl with the action at index, carrying the text in its field, if it has one.
+func alertAnswer(ctrl objc.ID, id uint32, index int) driver.Event {
+	ev := driver.Event{Kind: driver.EventAlert, Count: id, Index: index}
+	if ctrl == 0 {
+		return ev
+	}
+	fields := ctrl.Send(sel("textFields"))
+	if fields == 0 || objc.Send[uint](fields, sel("count")) == 0 {
+		return ev
+	}
+	ev.Text, ev.Finished = apple.GoString(fields.Send(sel("firstObject")).Send(sel("text"))), true
+	return ev
 }
 
 // pressOutside reports a touch going down to each view listening for
@@ -1645,6 +1749,13 @@ func (s *surface) BindEngine(e *engine.Engine) {
 func (s *surface) BarrierCapabilities() engine.BarrierCapabilities {
 	return engine.BarrierCapabilities{Applied: true, Presented: true}
 }
+
+// BeginCommit locks the engine goroutine to its OS thread and opens an
+// Objective-C autorelease pool for CoreText and Foundation work during the commit.
+func (s *surface) BeginCommit() { s.commitPool.Begin() }
+
+// EndCommit drains the commit's autorelease pool and unlocks the OS thread.
+func (s *surface) EndCommit() { s.commitPool.End() }
 
 // Mount implements engine.Platform.
 func (s *surface) Mount(b *driver.MountBatch) {
@@ -1824,6 +1935,8 @@ func (s *surface) apply(b *driver.MountBatch) {
 		case driver.ItemSetClipboard:
 			if pasteboard := generalPasteboard(); pasteboard != 0 {
 				generalWrite.setClipboard(pasteboard, it.Value, it.On, it.Time)
+			} else if it.Count != 0 {
+				s.engine.Dispatch(driver.Event{Kind: driver.EventClipboard, Count: it.Count, Data: driver.ClipboardResult{Err: errNoPasteboard}})
 			}
 			continue
 		case driver.ItemClearClipboard:
@@ -2103,6 +2216,10 @@ func (s *surface) apply(b *driver.MountBatch) {
 				s.presenting = append(s.presenting, v)
 				s.updateOrientations()
 			}
+			if p := s.views[it.Parent]; p.menuButton != 0 {
+				// The menu button stays over the content it opens the menu from.
+				parent.Send(sel("bringSubviewToFront:"), p.menuButton)
+			}
 			if p := s.views[it.Parent]; p.bar != nil {
 				// The header stays over the screen's content.
 				parent.Send(sel("bringSubviewToFront:"), p.bar.bar)
@@ -2143,6 +2260,7 @@ func (s *surface) apply(b *driver.MountBatch) {
 			v.style = it.ViewStyle
 			v.setBackdrop(it.ViewStyle)
 			v.updateTransformTransition(*prev)
+			v.updateEffectTransition(*prev)
 			v.restyleWith(true)
 			if v.layout != nil {
 				// A rounded text's layer takes its exact frame (sizeContent).
@@ -2362,6 +2480,14 @@ func (s *surface) apply(b *driver.MountBatch) {
 			if v.input != nil {
 				v.input.editCommand(driver.EditAction(it.Count))
 			}
+		case driver.ItemViewMenu:
+			if !onTV() {
+				v.setMenu(it.Menu())
+			}
+		case driver.ItemCommitComposition:
+			if v.input != nil {
+				v.input.commitComposition()
+			}
 		case driver.ItemEditMenu:
 			if v.input != nil && !onTV() {
 				if it.Count == 0 {
@@ -2430,6 +2556,9 @@ func (s *surface) apply(b *driver.MountBatch) {
 		s.revisit()
 		s.applyAnimated()
 	})
+	// Start image loads after stepMotions so animated views already have their
+	// placed bounds before decoding begins.
+	s.startImages()
 	if sh := shaders.Load(); sh != nil {
 		sh.drawShaders(s)
 	}
@@ -2440,10 +2569,8 @@ func (s *surface) apply(b *driver.MountBatch) {
 	}
 }
 
-// finish starts what a batch asked for once its frames are set: image
-// loads at the views' sizes and modals' entrances.
+// finish updates modals and starts their entrances once a batch's frames are set.
 func (s *surface) finish() {
-	s.startImages()
 	s.updateModals()
 	if v := s.focused; !onTV() && v != nil && !v.focusable() {
 		v.native.Send(selResign)
@@ -2556,6 +2683,7 @@ func (s *surface) delete(v *view, kept bool) {
 	if v.input != nil {
 		v.input.closeEditMenu()
 	}
+	v.dropMenu()
 	if v.tsel != nil {
 		v.resignText()
 		v.tsel = nil

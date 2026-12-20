@@ -844,15 +844,17 @@ func TestWriteEditingEncodesPadding(t *testing.T) {
 }
 
 // TestWriteScrollConfigEncodesEdges checks that writeScrollConfig appends the
-// four scroll edge effects (top, right, bottom, left) after HeaderInset in the
-// order Scrolling.Config.read decodes them (#1608).
+// four scroll edge effects (top, right, bottom, left) after HeaderInset, and
+// the scroll bar's inset after them, in the order Scrolling.Config.read
+// decodes them (#1608).
 func TestWriteScrollConfigEncodesEdges(t *testing.T) {
 	topTint, topLine := driver.RGB(0xfafafa), driver.RGBA(0x000000, 0.1)
 	botTint, botLine := driver.RGB(0x111111), driver.RGBA(0xffffff, 0.07)
 	cfg := &driver.ScrollConfig{
 		Behavior: driver.ScrollBehavior{
-			SnapToOffsets: []driver.Points{100, 200},
-			ContentInset:  driver.Edges{Top: 95, Bottom: 34},
+			SnapToOffsets:  []driver.Points{100, 200},
+			ContentInset:   driver.Edges{Top: 95, Bottom: 34},
+			ScrollbarInset: driver.Edges{Top: 60, Right: -4, Bottom: 83, Left: 2},
 		},
 		MinZoomScale: 1,
 		MaxZoomScale: 1,
@@ -906,6 +908,10 @@ func TestWriteScrollConfigEncodesEdges(t *testing.T) {
 	// Left: none (0)
 	if mode := r.byte(); mode != 0 {
 		t.Fatalf("left edge mode = %d, want 0", mode)
+	}
+	// The scroll bar's inset, none below 0.
+	if bar, want := (driver.Edges{Top: r.points(), Right: r.points(), Bottom: r.points(), Left: r.points()}), (driver.Edges{Top: 60, Bottom: 83, Left: 2}); bar != want {
+		t.Fatalf("bar inset = %+v, want %+v", bar, want)
 	}
 	if len(r.buf) != 0 {
 		t.Fatalf("%d unexpected trailing bytes", len(r.buf))
@@ -1313,7 +1319,41 @@ func TestWriteAlertEmptyActionsSuppliesLocalizedDismissal(t *testing.T) {
 	}
 }
 
-// TestWriteDrawingMarksGeometricText checks that a canvas text op tells CanvasNode its glyphs are geometric-precision (bit 8 of its font flags), which it shears off the axes so Skia keeps them off the pixel grid.
+func TestWriteAlertSendsItsFieldOnlyToRuntimesThatReadIt(t *testing.T) {
+	in := &driver.AlertInput{Value: "Trip", Placeholder: "Name", SelectAll: true, Required: true}
+	alert := &driver.AlertConfig{ID: 7, Title: "Rename", Input: in, Actions: []driver.AlertAction{{Label: "Save"}}}
+	var w writer
+	writeAlert(&w, alert, "en")
+	r := reader{w.buf}
+	r.u32()
+	r.str()
+	r.str()
+	r.u32()
+	r.str()
+	r.byte()
+	if sheet, flags := r.byte(), r.byte(); sheet != 0 || flags != 2 {
+		t.Fatalf("sheet=%d flags=%d, want 0 and the field's bit", sheet, flags)
+	}
+	if value, placeholder, flags := r.str(), r.str(), r.byte(); value != "Trip" || placeholder != "Name" || flags != 3 || len(r.buf) != 0 {
+		t.Fatalf("field = %q %q %d, leftover %d", value, placeholder, flags, len(r.buf))
+	}
+
+	b := &driver.MountBatch{Items: []driver.MountItem{{Kind: driver.ItemAlert, Payload: alert}}}
+	old := withoutAlertInputs(b)
+	if old == b || old.Items[0].Alert().Input != nil || b.Items[0].Alert().Input != in {
+		t.Fatal("an older runtime's batch kept the field, or the field left the engine's batch")
+	}
+	var plain writer
+	writeAlert(&plain, old.Items[0].Alert(), "en")
+	if got := plain.buf[len(plain.buf)-1]; got != 0 || len(plain.buf) != len(w.buf)-len("Trip")-len("Name")-9 {
+		t.Fatalf("an older runtime's alert ends with %d in %d bytes", got, len(plain.buf))
+	}
+	if b2 := (&driver.MountBatch{}); withoutAlertInputs(b2) != b2 {
+		t.Fatal("a batch without fields was copied")
+	}
+}
+
+// TestWriteDrawingMarksGeometricText checks that a canvas text op tells CanvasNode its glyphs are geometric-precision (bit 8 of its font flags), which it draws as outlines, and that the drawing asks for the CPU rasterizer (bit 2 of its trailing flags), as the GPU's path renderer moves small outlines unevenly.
 func TestWriteDrawingMarksGeometricText(t *testing.T) {
 	for _, r := range []driver.TextRendering{driver.TextRenderingAuto, driver.TextRenderingGeometricPrecision} {
 		var w writer
@@ -1332,6 +1372,10 @@ func TestWriteDrawingMarksGeometricText(t *testing.T) {
 		flags := rd.byte()
 		if got, want := flags&8 != 0, r == driver.TextRenderingGeometricPrecision; got != want {
 			t.Errorf("text rendering %v: geometric flag = %v, want %v", r, got, want)
+		}
+		trailer := w.buf[len(w.buf)-1]
+		if got, want := trailer&2 != 0, r == driver.TextRenderingGeometricPrecision; got != want {
+			t.Errorf("text rendering %v: drawing's CPU raster flag = %v, want %v", r, got, want)
 		}
 	}
 }

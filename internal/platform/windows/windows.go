@@ -25,6 +25,7 @@ package windows
 
 import (
 	"cmp"
+	"context"
 	"errors"
 	"fmt"
 	"math"
@@ -451,6 +452,7 @@ type window struct {
 	saves        driver.SavePreflights
 	devFrame     devWindowFrame
 	devGeometry  driver.GeometryObserver
+	wheelLatch   wheelLatch // the answer a precision touchpad's scroll follows
 
 	powerNotification         uintptr
 	batteryNotification       uintptr
@@ -757,6 +759,12 @@ type window struct {
 	pressFrom *view
 	// fingers are the views' touches: the mouse as finger 0, a touchscreen's from 1 (touch.go).
 	fingers finger.Fingers
+	// pen is the pen the last pointer messages were about, and device and
+	// deviceSamples the device behind the mouse message being handled and
+	// the samples merged into its move (pen.go).
+	pen           penState
+	device        driver.PointerState
+	deviceSamples []driver.PointerSample
 	// pressing is the left button's press on a view, as it happens.
 	pressing *pressing
 
@@ -1849,7 +1857,10 @@ func (w *window) apply(b *driver.MountBatch) {
 			w.blockNative = it.ID != 0
 			continue
 		case driver.ItemSetClipboard:
-			w.writeClipboardText(it.Value, it.On)
+			err := w.writeClipboardText(it.Value, it.On)
+			if it.Count != 0 {
+				w.engine.Dispatch(driver.Event{Kind: driver.EventClipboard, Count: it.Count, Data: driver.ClipboardResult{Err: err}})
+			}
 			continue
 		case driver.ItemClearClipboard:
 			w.clearClipboard(it.Value)
@@ -2182,7 +2193,7 @@ func (w *window) apply(b *driver.MountBatch) {
 			w.redrawView(v)
 		}
 		switch it.Kind {
-		case driver.ItemText, driver.ItemInputValue, driver.ItemSelection, driver.ItemInsertText, driver.ItemEditCommand, driver.ItemImage,
+		case driver.ItemText, driver.ItemInputValue, driver.ItemSelection, driver.ItemInsertText, driver.ItemEditCommand, driver.ItemCommitComposition, driver.ItemImage,
 			driver.ItemCanvas, driver.ItemShader, driver.ItemShaderInput, driver.ItemShaderTransition,
 			driver.ItemVideoSeek, driver.ItemOverflow, driver.ItemNativeCommand, driver.ItemWebCommand,
 			driver.ItemViewStyle:
@@ -2291,6 +2302,10 @@ func (w *window) apply(b *driver.MountBatch) {
 		case driver.ItemEditCommand:
 			if v.field != nil {
 				w.editCommand(v.field, driver.EditAction(it.Count))
+			}
+		case driver.ItemCommitComposition:
+			if v.field != nil {
+				v.field.commitComposition()
 			}
 		case driver.ItemEvents:
 			oldEvents := v.events
@@ -2696,39 +2711,80 @@ func (w *window) moveOffset(v *view, offset driver.Point) {
 	w.reportScroll(driver.Event{Kind: driver.EventScroll, ID: v.id, Point: v.clampOffset(offset, false), Value: v.zoomValue(), Count: v.applied})
 }
 
-// wheelTarget returns the innermost view with OnWheel under p unless a scroll view lies inside it, passing over views that take only notches when precise.
-func wheelTarget(root *view, p driver.Point, precise bool) *view {
+// wheelTargets returns the views with OnWheel under p from the innermost out to the first scroll view around them, passing over views that take only notches when precise.
+func wheelTargets(root *view, p driver.Point, precise bool) []*view {
 	under, _ := viewsAt(root, p, func(v *view) bool {
 		return v.kind == driver.KindScroll || driver.TakesWheel(v.events, v.viewProps(), precise)
 	}, nil)
-	if len(under) == 0 {
-		return nil
+	var out []*view
+	for i := len(under) - 1; i >= 0 && under[i].kind != driver.KindScroll; i-- {
+		out = append(out, under[i])
 	}
-	v := under[len(under)-1]
-	if v.kind == driver.KindScroll {
-		return nil
-	}
-	return v
+	return out
 }
 
-// wheelTaken sends a wheel's turn of delta at p to the innermost view with
-// OnWheel under it, unless a scroll view inside it is there, and reports
-// whether one took it. A precision touchpad's scrolls are turns of less
-// than a notch; Windows sends its momentum on as more of them.
+// wheelAnswer reports wheel event ev to view v and waits for its OnWheel's answer, whether it used the event; one it declines, or does not answer in time, goes on to the views around v.
+func (w *window) wheelAnswer(v *view, ev driver.Event) bool {
+	if w.destroying || w.destroyed {
+		return false
+	}
+	ev.ID = v.id
+	consumed, status := dispatchKeyDownBounded(w.closed, windowsKeyDownWait, func(ctx context.Context) (bool, error) {
+		return w.engine.DispatchWheelContext(ctx, ev)
+	})
+	return status == winWaitCompleted && consumed
+}
+
+// wheelTaken sends a wheel's turn of delta at p to the innermost view with OnWheel under it, unless a scroll view inside it is there, and reports whether one took it: one that declines passes it on to the views around it, as though it had no OnWheel. A precision touchpad's scrolls are turns of less than a notch; Windows sends its momentum on as more of them, which follow their first turn's answer (wheelLatch).
 func (w *window) wheelTaken(p driver.Point, delta int16, tilt bool, wParam uintptr) bool {
 	root := w.view(w.root)
 	if root == nil {
 		return false
 	}
 	evDelta, precise, mods := wheelEventValues(delta, tilt, wParam, modifiers())
-	v := wheelTarget(root, p, precise)
-	if v == nil {
-		return false
+	under := wheelTargets(root, p, precise)
+	var first *view
+	if len(under) > 0 {
+		first = under[0]
 	}
-	ev := driver.Event{Kind: driver.EventWheel, ID: v.id, Phase: driver.GestureChanged, Point: v.surfacePoint(p),
-		Page: p, Delta: evDelta, Modifiers: mods, Precise: precise}
-	w.engine.Dispatch(ev)
-	return true
+	l := &w.wheelLatch
+	if !precise {
+		*l = wheelLatch{}
+	} else if l.asked && l.under == first && time.Since(l.at) <= wheelLatchGap {
+		l.at = time.Now()
+		v := l.v
+		if v == nil || w.view(v.id) != v {
+			l.v = nil
+			return false
+		}
+		w.engine.Dispatch(driver.Event{Kind: driver.EventWheel, ID: v.id, Phase: driver.GestureChanged, Point: v.surfacePoint(p),
+			Page: p, Delta: evDelta, Modifiers: mods, Precise: precise})
+		return true
+	}
+	var taker *view
+	for _, v := range under {
+		ev := driver.Event{Kind: driver.EventWheel, Phase: driver.GestureChanged, Point: v.surfacePoint(p),
+			Page: p, Delta: evDelta, Modifiers: mods, Precise: precise}
+		if w.wheelAnswer(v, ev) {
+			taker = v
+			break
+		}
+	}
+	if precise {
+		*l = wheelLatch{under: first, v: taker, at: time.Now(), asked: true}
+	}
+	return taker != nil
+}
+
+// wheelLatchGap is how long a precision touchpad's turns, which Windows sends with no phases, may pause and still be one scroll, as the web's wheelLockGap.
+const wheelLatchGap = 200 * time.Millisecond
+
+// wheelLatch is the answer a precision touchpad's scroll follows: its first turn asks the views with OnWheel, and the rest of it and its momentum, which come while the pointer stays over the same view, go to the view that took that turn unasked, or to the scroll views around when none did, as native scroll views latch a gesture; so they are not waited on and the engine adds them up.
+type wheelLatch struct {
+	under *view     // the innermost view with OnWheel under the scroll's first turn
+	v     *view     // the view that took the scroll, nil when none did
+	at    time.Time // when its last turn came
+	asked bool      // a scroll is latched
 }
 
 // wheel scrolls the innermost scroll view under at that can still move
@@ -2844,7 +2900,7 @@ type preciseScroll struct {
 	web      bool  // scrollable WebView2 under the pointer took the gesture
 }
 
-// beginPreciseScroll starts a precise touchpad-style scroll gesture at at. An OnWheel view under at (not covered by a scroll view or scrollable WebView) claims the gesture and receives GestureBegan with Precise set.
+// beginPreciseScroll starts a precise touchpad-style scroll gesture at at. An OnWheel view under at (not covered by a scroll view or scrollable WebView) that takes its GestureBegan, with Precise set, claims the gesture.
 func (w *window) beginPreciseScroll(at driver.Point) preciseScroll {
 	w.applyBatches()
 	if len(w.webs) > 0 && w.scale > 0 {
@@ -2856,9 +2912,11 @@ func (w *window) beginPreciseScroll(at driver.Point) preciseScroll {
 	if root == nil {
 		return preciseScroll{}
 	}
-	if v := wheelTarget(root, at, true); v != nil {
-		w.engine.Dispatch(preciseWheelEvent(v.id, driver.GestureBegan, v.surfacePoint(at), at, driver.Point{}, modifiers()))
-		return preciseScroll{wheel: v}
+	// The gesture's first event asks: the view that takes it keeps the rest, and one that declines leaves it to those around it.
+	for _, v := range wheelTargets(root, at, true) {
+		if w.wheelAnswer(v, preciseWheelEvent(v.id, driver.GestureBegan, v.surfacePoint(at), at, driver.Point{}, modifiers())) {
+			return preciseScroll{wheel: v}
+		}
 	}
 	w.stopWheelScrolls(scrollsAt(root, at, nil), nil)
 	return preciseScroll{}
@@ -2947,7 +3005,7 @@ func (v *view) bar() scrollbar.Bar {
 		return v.field.bar()
 	}
 	b := scrollbar.Bar{Horizontal: v.scrollConfig().Horizontal, RTL: v.window != nil && v.window.rtl, Frame: v.frame.Size, Content: v.size, Offset: v.offset,
-		Inset: v.scrollConfig().Behavior.ContentInset, VirtualTotal: v.scrollConfig().VirtualTotal, VirtualOrigin: v.scrollConfig().VirtualOrigin}
+		Inset: v.scrollConfig().Behavior.ContentInset, BarInset: v.scrollConfig().Behavior.BarInset(), VirtualTotal: v.scrollConfig().VirtualTotal, VirtualOrigin: v.scrollConfig().VirtualOrigin}
 	if v.window != nil && v.window.barDrag != nil && v.window.barDrag.v == v && v.window.barDrag.virtual {
 		b.VirtualAt, b.HasVirtualAt = v.window.barDrag.virtualAt, true
 	}
@@ -3142,6 +3200,9 @@ func (w *window) mouseMoved() {
 // reportMouseMove sends a move to where the mouse is to the views under it
 // that hear moves, innermost first.
 func (w *window) reportMouseMove() {
+	// The samples belong to the move that brought them: a modifier key's resent move has none.
+	samples := w.deviceSamples
+	w.deviceSamples = nil
 	root := w.view(w.root)
 	under, _ := viewsAt(root, w.pointer, func(v *view) bool { return v.events.Has(driver.EventMouseMove) }, nil)
 	if len(under) == 0 {
@@ -3150,7 +3211,8 @@ func (w *window) reportMouseMove() {
 	mods, button := modifiers(), hover.Pressed(uint32(w.held), mouseButtons)
 	for _, v := range slices.Backward(under) {
 		local := v.surfacePoint(w.pointer)
-		w.engine.Dispatch(driver.Event{Kind: driver.EventMouseMove, ID: v.id, Point: local, Page: w.pointer, Modifiers: mods, Button: button})
+		w.engine.Dispatch(driver.Event{Kind: driver.EventMouseMove, ID: v.id, Point: local, Page: w.pointer, Modifiers: mods, Button: button,
+			PointerState: w.device, Coalesced: samples})
 	}
 }
 
@@ -3394,6 +3456,13 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 				return 0
 			}
 		}
+	}
+	switch message {
+	case wmMouseMove, wmLButtonDown, wmLButtonUp, wmRButtonDown, wmRButtonUp, wmMButtonDown, wmMButtonUp,
+		wmXButtonDown, wmXButtonUp:
+		w.mouseMessage(message, wParam)
+	case wmPointerDown, wmPointerUpdate, wmPointerUp:
+		w.penPointer(message, wParam)
 	}
 	if message == wmMouseMove {
 		if w.opts.test != nil && w.kind == driver.SurfacePanel {

@@ -6,10 +6,10 @@ func allowedPublicDriverType(name string) bool {
 	switch name {
 	// Values apps and tests build or read.
 	case
-		"AccessibilityAction", "AccessibilityDocument", "AccessibilityPosition", "AccessibilityValue", "Accessible", "Affinity",
+		"AccessibilityAction", "AccessibilityDocument", "AccessibilityOrientation", "AccessibilityPosition", "AccessibilityValue", "Accessible", "Affinity",
 		"AgeDeclaration", "AgeRange", "AgeSupervision",
-		"UpdateAction", "UpdateNotes", "UpdateOrigin", "UpdateOriginKind",
-		"AlertAction", "AlertConfig", "AlertRole", "AndroidEventMapper",
+		"UpdateAction", "UpdateNotes", "UpdateOrigin", "UpdateOriginKind", "UpdatePatch",
+		"AlertAction", "AlertConfig", "ClipPath", "AlertInput", "AlertRole", "AndroidEventMapper",
 		"AndroidPropMapper", "AndroidViewProp", "AnimatedArg", "AnimatedProp",
 		"AnimatedPropSetter", "Animation", "AnimationKind",
 		"Appearance", "AtlasSprite", "AtlasSprites", "AtlasTransform", "Attester", "AttributedText", "AudioSession", "AutoCapitalize",
@@ -46,7 +46,7 @@ func allowedPublicDriverType(name string) bool {
 		"Paint", "PaintStyle", "PanActivation", "PasteBehavior",
 		"PasteEvent", "PastedFile", "Path", "PathSegment", "PathSegmentKind", "PeriodUnit",
 		"PickFormat", "PickedFile", "PictureInPictureState", "Pictures",
-		"Point", "Pointer", "PointerEvents", "PointerKind", "Points", "PositionAxis",
+		"Point", "Pointer", "PointerEvents", "PointerKind", "PointerSample", "PointerState", "Points", "PositionAxis",
 		"PreparedText", "Product", "ProductType", "PromotionalOffer",
 		"Region", "RenewalState", "ResizeMode", "ReturnKeyType", "Ripple",
 		"Role", "SVG", "ScannedCode", "ScreenAnimation",

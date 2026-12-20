@@ -176,6 +176,9 @@ type view struct {
 	style       *driver.ViewStyle
 	animated    driver.AnimatedValues
 	transformTr *driver.StyleTransition
+	// effectTr steps a filter or clip path transition on the frame
+	// clock, which Core Animation has no transition for.
+	effectTr *driver.StyleTransition
 	// drawn is the style its layer was last drawn with, once styled, and
 	// the default style before. born is the batch that created it, whose
 	// style shows at once.
@@ -240,9 +243,13 @@ type view struct {
 	axEnabled, axSelected, axExpandedSet bool
 	axExpanded                           bool
 	area                                 bool
+	axOrientation                        driver.AccessibilityOrientation
 }
 
 type surface struct {
+	// commitPool drains Objective-C autoreleased objects created on the engine
+	// goroutine during each commit (BeginCommit/EndCommit).
+	commitPool apple.CommitPool
 	// gpuLayers are the GPU views' layers by view, which the engine goroutine submits frames to.
 	gpuLayers    sync.Map
 	sensors      apple.Sensors
@@ -353,6 +360,8 @@ type surface struct {
 	overlayAreaSent bool
 	// mouse is finger 0 of the views' touches; touched is the last NSEvent reported, which AppKit passes up the views.
 	mouse finger.Fingers
+	// device is the pen or mouse behind the mouse button event being reported (pen.go).
+	device driver.PointerState
 	// clicks is restartClicks': the view the window's last left mouse down hit, and how many of the window server's count of that click came before it.
 	clicks struct {
 		view    objc.ID
@@ -580,6 +589,7 @@ func loadAppKit() {
 		{Cmd: sel("quickLookWithEvent:"), Fn: quickLookWithEvent},
 		{Cmd: sel("mouseEntered:"), Fn: mouseEntered},
 		{Cmd: sel("mouseMoved:"), Fn: mouseMoved},
+		{Cmd: sel("tabletProximity:"), Fn: func(_ objc.ID, _ objc.SEL, event objc.ID) { tabletProximity(event) }},
 		{Cmd: sel("mouseExited:"), Fn: mouseExited},
 		{Cmd: sel("cursorUpdate:"), Fn: cursorUpdate},
 		// A click on an inactive window is the app's, as NSH's views take
@@ -1714,38 +1724,39 @@ func (s *surface) buildEnvironment(lazy bool) driver.Environment {
 			HandleSchemes:        true,
 			Proxy:                isolatedWebStore,
 		},
-		SignInWithApple:    apple.AppleSignInAvailable(),
-		Purchases:          purchasesOK,
-		CanRequestReview:   reviewOK,
-		CanUseGameServices: gameOK,
-		CloudStorage:       cloudOK,
-		RTL:                rtl,
-		PixelRatio:         s.backingScale(),
-		Locale:             locale,
-		LocaleSettings:     apple.LocaleSettings(),
-		KeyCodeNames:       s.keyboardCodeNames(),
-		Displays:           displays,
-		DisplayID:          displayID,
-		OS:                 driver.OSMacOS,
-		Idiom:              driver.IdiomDesktop,
-		OSVersion:          ver,
-		TitleBar:           s.titleBarArea(),
-		WindowMaterial:     s.material,
-		Maximized:          !s.embedded && objc.Send[bool](s.window, sel("isZoomed")),
-		FullScreen:         !s.embedded && s.window != 0 && !s.fullScreenEntering && objc.Send[uint](s.window, selStyleMask)&maskFullScreen != 0,
-		CanFullScreen:      s.ownWindow(),
-		Minimized:          s.window != 0 && objc.Send[bool](s.window, sel("isMiniaturized")),
-		WindowFrame:        s.windowFrame(),
-		NativeWindow:       s.nativeWindow(),
-		Lifecycle:          s.lifecycle(),
-		ThermalState:       thermal,
-		LowPowerMode:       lowPower,
-		Battery:            batt,
-		LaunchedAtLogin:    s.opts.LaunchedAtLogin,
-		FrontmostApp:       frontmostApp(),
-		ClipboardItems:     true,
-		ClipboardFiles:     true,
-		NowPlaying:         true,
+		SignInWithApple:      apple.AppleSignInAvailable(),
+		Purchases:            purchasesOK,
+		CanRequestReview:     reviewOK,
+		CanUseGameServices:   gameOK,
+		CloudStorage:         cloudOK,
+		RTL:                  rtl,
+		PixelRatio:           s.backingScale(),
+		Locale:               locale,
+		LocaleSettings:       apple.LocaleSettings(),
+		KeyCodeNames:         s.keyboardCodeNames(),
+		Displays:             displays,
+		DisplayID:            displayID,
+		OS:                   driver.OSMacOS,
+		Idiom:                driver.IdiomDesktop,
+		OSVersion:            ver,
+		TitleBar:             s.titleBarArea(),
+		WindowMaterial:       s.material,
+		Maximized:            !s.embedded && objc.Send[bool](s.window, sel("isZoomed")),
+		FullScreen:           !s.embedded && s.window != 0 && !s.fullScreenEntering && objc.Send[uint](s.window, selStyleMask)&maskFullScreen != 0,
+		CanFullScreen:        s.ownWindow(),
+		Minimized:            s.window != 0 && objc.Send[bool](s.window, sel("isMiniaturized")),
+		WindowFrame:          s.windowFrame(),
+		NativeWindow:         s.nativeWindow(),
+		Lifecycle:            s.lifecycle(),
+		ThermalState:         thermal,
+		LowPowerMode:         lowPower,
+		Battery:              batt,
+		LaunchedAtLogin:      s.opts.LaunchedAtLogin,
+		FrontmostApp:         frontmostApp(),
+		ClipboardItems:       true,
+		ClipboardFiles:       true,
+		ClipboardWriteResult: true,
+		NowPlaying:           true,
 
 		// Any window of the surface's own turns transparent and leaves the Window menu (look.go); a panel's look is its own.
 		CanMakeWindowsTransparent: s.ownWindow(),
@@ -1887,6 +1898,37 @@ func (s *surface) refresh() {
 			s.placeDockedPanel()
 		}
 	}
+	syncBackgroundTrim()
+}
+
+// backgroundTrim latches the trim of caches kept only to draw faster while
+// every surface is in the background.
+var backgroundTrim apple.BackgroundTrim
+
+// syncBackgroundTrim trims those caches once every live surface reports
+// itself in the background (the app hidden, or its windows minimized,
+// closed or covered), once per stay there.
+func syncBackgroundTrim() {
+	background := false
+	for s := range surfaces {
+		if s.closed || s.engine == nil {
+			continue
+		}
+		if s.env.Lifecycle != driver.LifecycleBackground {
+			background = false
+			break
+		}
+		background = true
+	}
+	backgroundTrim.Sync(background, func() {
+		for s := range surfaces {
+			if !s.closed {
+				s.effects.Trim()
+			}
+		}
+		trim, _ := canvasImageTrim.Get()
+		apple.TrimBackgroundCaches(trim)
+	})
 }
 
 // requestRefresh refreshes the surface on the main queue's next turn, once however many requests arrive before then. Notifications that can come in storms request it rather than refresh at once: a display's change of parameters, profile or backing scale, and a camera coming or going.
@@ -2355,6 +2397,8 @@ func (s *surface) mouseButtonDown(btn driver.MouseButton, event objc.ID) bool {
 	loc := eventLocation(event)
 	mods := apple.Modifiers(objc.Send[uint](event, sel("modifierFlags")))
 	clicks := uint32(max(objc.Send[int](event, sel("clickCount")), 1))
+	s.device = eventDevice(event)
+	defer func() { s.device = driver.PointerState{} }()
 	return s.mouseButtonDownAt(btn, loc, mods, clicks)
 }
 
@@ -2377,22 +2421,24 @@ func (s *surface) mouseButtonDownAt(btn driver.MouseButton, loc apple.CGPoint, m
 		s.mouseHeld[btn] = heldMouseButton{id: v.id, v: v}
 		p := v.windowPoint(loc)
 		v.report(driver.Event{
-			Kind:      driver.EventMouseDown,
-			Point:     driver.Point{X: driver.Points(p.X), Y: driver.Points(p.Y)},
-			Page:      v.page(loc),
-			Modifiers: mods,
-			Button:    btn,
-			Count:     clicks,
+			Kind:         driver.EventMouseDown,
+			Point:        driver.Point{X: driver.Points(p.X), Y: driver.Points(p.Y)},
+			Page:         v.page(loc),
+			Modifiers:    mods,
+			Button:       btn,
+			Count:        clicks,
+			PointerState: s.device,
 		})
 		return true
 	}
 	s.mouseHeld[btn] = heldMouseButton{}
 	s.engine.Dispatch(driver.Event{
-		Kind:      driver.EventMouseDown,
-		Page:      s.surfacePagePointAt(loc),
-		Modifiers: mods,
-		Button:    btn,
-		Count:     clicks,
+		Kind:         driver.EventMouseDown,
+		Page:         s.surfacePagePointAt(loc),
+		Modifiers:    mods,
+		Button:       btn,
+		Count:        clicks,
+		PointerState: s.device,
 	})
 	return false
 }
@@ -2402,6 +2448,8 @@ func (s *surface) mouseButtonUp(btn driver.MouseButton, event objc.ID) {
 	loc := eventLocation(event)
 	mods := apple.Modifiers(objc.Send[uint](event, sel("modifierFlags")))
 	clicks := uint32(max(objc.Send[int](event, sel("clickCount")), 1))
+	s.device = released(eventDevice(event))
+	defer func() { s.device = driver.PointerState{} }()
 	s.mouseButtonUpAt(btn, loc, mods, clicks)
 }
 
@@ -2415,34 +2463,37 @@ func (s *surface) mouseButtonUpAt(btn driver.MouseButton, loc apple.CGPoint, mod
 		if h.v != nil && views[h.v.native] == h.v && h.v.native.Send(selWindow) != 0 {
 			p := h.v.windowPoint(loc)
 			h.v.report(driver.Event{
-				Kind:      driver.EventMouseUp,
-				Point:     driver.Point{X: driver.Points(p.X), Y: driver.Points(p.Y)},
-				Page:      h.v.page(loc),
-				Modifiers: mods,
-				Button:    btn,
-				Count:     clicks,
+				Kind:         driver.EventMouseUp,
+				Point:        driver.Point{X: driver.Points(p.X), Y: driver.Points(p.Y)},
+				Page:         h.v.page(loc),
+				Modifiers:    mods,
+				Button:       btn,
+				Count:        clicks,
+				PointerState: s.device,
 			})
 			return
 		}
 		s.engine.Dispatch(driver.Event{
-			Kind:      driver.EventMouseUp,
-			ID:        h.id,
-			Page:      s.surfacePagePointAt(loc),
-			Modifiers: mods,
-			Button:    btn,
-			Count:     clicks,
+			Kind:         driver.EventMouseUp,
+			ID:           h.id,
+			Page:         s.surfacePagePointAt(loc),
+			Modifiers:    mods,
+			Button:       btn,
+			Count:        clicks,
+			PointerState: s.device,
 		})
 		return
 	}
 	if v := s.mouseViewAt(loc); v != nil {
 		p := v.windowPoint(loc)
 		v.report(driver.Event{
-			Kind:      driver.EventMouseUp,
-			Point:     driver.Point{X: driver.Points(p.X), Y: driver.Points(p.Y)},
-			Page:      v.page(loc),
-			Modifiers: mods,
-			Button:    btn,
-			Count:     clicks,
+			Kind:         driver.EventMouseUp,
+			Point:        driver.Point{X: driver.Points(p.X), Y: driver.Points(p.Y)},
+			Page:         v.page(loc),
+			Modifiers:    mods,
+			Button:       btn,
+			Count:        clicks,
+			PointerState: s.device,
 		})
 	}
 }
@@ -2709,12 +2760,18 @@ func (s *surface) alert(a *driver.AlertConfig) {
 		hidden.Send(sel("setKeyEquivalent:"), apple.NSString("\x1b"))
 		hidden.Send(sel("setHidden:"), true)
 	}
+	field, placeCaret, stopField := alertField(alert, a, order)
 	if s.directed {
 		alert.Send(sel("layout"))
 		s.directTree(alert.Send(sel("window")).Send(sel("contentView")))
 	}
 	id := a.ID
 	answer := func(response int) {
+		text := ""
+		if field != 0 {
+			text = apple.GoString(field.Send(sel("stringValue")))
+			stopField()
+		}
 		const firstButton = 1000
 		index := response - firstButton
 		if index < 0 || index >= len(order) {
@@ -2723,7 +2780,7 @@ func (s *surface) alert(a *driver.AlertConfig) {
 			index = order[index]
 		}
 		if !s.closed {
-			s.engine.Dispatch(driver.Event{Kind: driver.EventAlert, Count: id, Index: index})
+			s.engine.Dispatch(driver.Event{Kind: driver.EventAlert, Count: id, Index: index, Text: text, Finished: field != 0})
 		}
 		if s.alerts != nil {
 			delete(s.alerts, id)
@@ -2743,6 +2800,7 @@ func (s *surface) alert(a *driver.AlertConfig) {
 				return
 			}
 			activateApp()
+			placeCaret()
 			response := objc.Send[int](alert, sel("runModal"))
 			alert.Send(selWindow).Send(sel("orderOut:"), objc.ID(0))
 			answer(response)
@@ -2752,6 +2810,78 @@ func (s *surface) alert(a *driver.AlertConfig) {
 	done := objcblock.New(func(_ objc.Block, response int) { answer(response) })
 	alert.Send(sel("beginSheetModalForWindow:completionHandler:"), window, done)
 	done.Release()
+	placeCaret()
+}
+
+// alertField gives alert a's text field, as its accessory view, focused
+// as it shows; order is the action of each of its buttons. placeCaret,
+// called as the alert shows, puts the caret at the end unless the text is
+// to be selected, and stop ends the field's watch of its text, which keeps
+// the actions disabled while a required field is empty.
+func alertField(alert objc.ID, a *driver.AlertConfig, order []int) (field objc.ID, placeCaret, stop func()) {
+	in := a.Input
+	placeCaret, stop = func() {}, func() {}
+	if in == nil || a.Sheet {
+		return 0, placeCaret, stop
+	}
+	field = objc.ID(apple.Class("NSTextField")).Send(selAlloc).Send(sel("initWithFrame:"), apple.Rect(0, 0, 260, 24))
+	field.Send(sel("setStringValue:"), apple.NSString(in.Value))
+	if in.Placeholder != "" {
+		field.Send(sel("setPlaceholderString:"), apple.NSString(in.Placeholder))
+	}
+	alert.Send(sel("setAccessoryView:"), field)
+	field.Send(selRelease)
+	alert.Send(sel("window")).Send(sel("setInitialFirstResponder:"), field)
+	// Return chooses the last default action, as on the other platforms.
+	buttons := alert.Send(sel("buttons"))
+	enter := -1
+	for b, i := range order {
+		if a.Actions[i].Role == driver.AlertDefault {
+			enter = b
+		}
+	}
+	if enter >= 0 {
+		for b := range order {
+			button := buttons.Send(sel("objectAtIndex:"), uint(b))
+			if b == enter {
+				button.Send(sel("setKeyEquivalent:"), apple.NSString("\r"))
+			} else if apple.GoString(button.Send(sel("keyEquivalent"))) == "\r" {
+				button.Send(sel("setKeyEquivalent:"), apple.NSString(""))
+			}
+		}
+	}
+	// AppKit selects a field's text as it takes the focus: without
+	// SelectAll the caret goes to the end once the alert shows, on the
+	// main queue, which runs inside the modal loop too.
+	if !in.SelectAll {
+		placeCaret = func() {
+			apple.OnMain(func() {
+				if editor := field.Send(sel("currentEditor")); editor != 0 {
+					n := objc.Send[uint](editor.Send(sel("string")), sel("length"))
+					editor.Send(sel("setSelectedRange:"), apple.NSRange{Location: n})
+				}
+			})
+		}
+	}
+	if !in.Required {
+		return field, placeCaret, stop
+	}
+	enable := func() {
+		on := objc.Send[uint](field.Send(sel("stringValue")), sel("length")) > 0
+		for b, i := range order {
+			if a.Actions[i].Role != driver.AlertCancel {
+				buttons.Send(sel("objectAtIndex:"), uint(b)).Send(sel("setEnabled:"), on)
+			}
+		}
+	}
+	enable()
+	center := objc.ID(apple.Class("NSNotificationCenter")).Send(sel("defaultCenter"))
+	stop = apple.Observe(center, apple.Global(appKitPath, "NSControlTextDidChangeNotification"), func(note objc.ID) {
+		if note.Send(sel("object")) == field {
+			enable()
+		}
+	})
+	return field, placeCaret, stop
 }
 
 // pasteboardText is NSPasteboardTypeString.
@@ -2800,6 +2930,13 @@ func (s *surface) BindEngine(e *engine.Engine) {
 func (s *surface) BarrierCapabilities() engine.BarrierCapabilities {
 	return engine.BarrierCapabilities{Applied: true, Presented: true}
 }
+
+// BeginCommit locks the engine goroutine to its OS thread and opens an
+// Objective-C autorelease pool for CoreText and Foundation work during the commit.
+func (s *surface) BeginCommit() { s.commitPool.Begin() }
+
+// EndCommit drains the commit's autorelease pool and unlocks the OS thread.
+func (s *surface) EndCommit() { s.commitPool.End() }
 
 // Mount implements engine.Platform.
 func (s *surface) Mount(b *driver.MountBatch) {
@@ -2968,7 +3105,10 @@ func (s *surface) apply(b *driver.MountBatch) {
 			}
 			continue
 		case driver.ItemSetClipboard:
-			generalWrite.setClipboard(generalPasteboard(), it.Value, it.On)
+			err := generalWrite.setClipboard(generalPasteboard(), it.Value, it.On)
+			if it.Count != 0 {
+				s.engine.Dispatch(driver.Event{Kind: driver.EventClipboard, Count: it.Count, Data: driver.ClipboardResult{Err: err}})
+			}
 			continue
 		case driver.ItemClearClipboard:
 			generalWrite.clearClipboard(generalPasteboard(), it.Value)
@@ -3327,11 +3467,13 @@ func (s *surface) apply(b *driver.MountBatch) {
 				// A rounded text's layer takes its exact frame (sizeContent).
 				v.sizeContent()
 			}
-			if apple.UsesFilters(it.ViewStyle) {
+			// A blur going to none still draws through its transition.
+			if apple.UsesFilters(it.ViewStyle) || apple.UsesFilters(prev) {
 				v.native.Send(sel("setLayerUsesCoreImageFilters:"), true)
 			}
 			v.setBackdrop(it.ViewStyle)
 			v.updateTransformTransition(*prev)
+			v.updateEffectTransition(*prev)
 			v.restyleWith(true)
 			if it.ViewStyle.Hidden != prev.Hidden {
 				v.setNativeHidden(it.ViewStyle.Hidden)
@@ -3513,6 +3655,15 @@ func (s *surface) apply(b *driver.MountBatch) {
 					v.input.editCommand(driver.EditAction(it.Count))
 				}
 			}
+		case driver.ItemCommitComposition:
+			if v.input != nil {
+				if len(focus) > 0 {
+					focus = append(focus, *it)
+					hasDeferredInsert = true
+				} else {
+					v.input.commitComposition()
+				}
+			}
 		case driver.ItemScrollConfig:
 			v.configureScroll(it.Scroll())
 		case driver.ItemScrollContent:
@@ -3551,6 +3702,10 @@ func (s *surface) apply(b *driver.MountBatch) {
 				if v.input != nil {
 					v.input.editCommand(driver.EditAction(it.Count))
 				}
+			case driver.ItemCommitComposition:
+				if v.input != nil {
+					v.input.commitComposition()
+				}
 			}
 		}
 	}
@@ -3586,6 +3741,9 @@ func (s *surface) apply(b *driver.MountBatch) {
 			})
 		}
 	}
+	// Start image loads after stepMotions so animated views already have their
+	// placed bounds before decoding begins.
+	s.startImages()
 	if sh := shaders.Load(); sh != nil {
 		sh.drawShaders(s)
 	}
@@ -3610,10 +3768,8 @@ func (s *surface) apply(b *driver.MountBatch) {
 	}
 }
 
-// finish starts what a batch asked for once its frames are set: image
-// loads at the views' sizes and modals' entrances.
+// finish starts modal entrances once a batch's frames are set.
 func (s *surface) finish() {
-	s.startImages()
 	for _, v := range s.presenting {
 		if s.views[v.id] == v && v.native.Send(selSuperview) != 0 {
 			id := v.id
@@ -3914,8 +4070,12 @@ func (v *view) pointer(kind driver.EventKind, event objc.ID) driver.Event {
 		loc = objc.Send[apple.CGPoint](v.surface.window, sel("convertPointFromScreen:"), loc)
 	}
 	p := v.windowPoint(loc)
-	return driver.Event{Kind: kind, Point: driver.Point{X: driver.Points(p.X), Y: driver.Points(p.Y)}, Page: v.page(loc),
+	ev := driver.Event{Kind: kind, Point: driver.Point{X: driver.Points(p.X), Y: driver.Points(p.Y)}, Page: v.page(loc),
 		Modifiers: apple.Modifiers(objc.Send[uint](event, sel("modifierFlags")))}
+	if kind == driver.EventMouseMove {
+		ev.PointerState = eventDevice(event)
+	}
+	return ev
 }
 
 // page converts a window point to the root view v is in: the modal
@@ -4014,6 +4174,7 @@ func (s *surface) touch(event objc.ID, report func(*surface, driver.Point) (driv
 	s.touched = seen
 	loc := eventLocation(event)
 	p := objc.Send[apple.CGPoint](s.native, selConvertPoint, loc, objc.ID(0))
+	s.mouse.Mouse = eventDevice(event)
 	if ev, ok := report(s, driver.Point{X: driver.Points(p.X), Y: driver.Points(p.Y)}); ok {
 		s.captureTouches(&ev)
 		s.engine.Dispatch(ev)

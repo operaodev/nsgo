@@ -82,6 +82,7 @@ var coreSubsystemAllowedImports = map[coreSubsystem][]string{
 		"internal/logging",
 	},
 	subReconciler: {
+		"core/internal/parse",
 		"core/internal/scroll",
 		"core/internal/text",
 		"internal/devtools",
@@ -174,6 +175,7 @@ var coreFileSubsystem = map[string]coreSubsystem{
 	"audit.go":                subLayout,
 	"classes.go":              subLayout,
 	"classrelations.go":       subLayout,
+	"containers.go":           subLayout,
 	"classselector.go":        subLayout,
 	"dynamiccolors.go":        subLayout,
 	"systemaccent.go":         subLayout,
@@ -216,6 +218,7 @@ var coreFileSubsystem = map[string]coreSubsystem{
 	"hoist.go":                  subReconciler,
 	"input.go":                  subReconciler,
 	"keys.go":                   subReconciler,
+	"actions.go":                subReconciler,
 	"labels.go":                 subReconciler,
 	"list.go":                   subReconciler,
 	"listindexed.go":            subReconciler,

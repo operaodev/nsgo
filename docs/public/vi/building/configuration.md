@@ -27,6 +27,7 @@ Tên hệ thống đứng một mình nghĩa là mọi kiến trúc của nó: `
 
 - `build.tags`: build tag của Go cho mọi lần build, kiểm thử và kiểm tra.
 - `build.release_tags`: tag bổ sung cho `nsgo build -release` và bản build cửa hàng.
+- `build.cgo`: bật cgo (`CGO_ENABLED=1`) khi một thư viện hoặc binding C cần đến. `true` bật cho mọi mục tiêu native hỗ trợ cgo (không đụng tới các mục tiêu WebAssembly như `web`), `false` (mặc định) giữ `CGO_ENABLED=0`, hoặc một danh sách mục tiêu native và nhóm như `[macos]` hay `[macos_arm64, linux_x64]`. Khi bật cgo, macOS dùng `clang` của Xcode, `android_arm64` dùng Android NDK (`ANDROID_NDK_HOME`), còn Windows và Linux dùng toolchain của máy hoặc `CC`/`CXX`/`CGO_*` đã đặt.
 - `build.ldflags`: cờ linker của bạn, như `-X main.releaseDate=2026-11-17`. `-ldflags` trên dòng lệnh được cộng thêm vào.
 
 `-h` liệt kê mọi cờ dòng lệnh. Mọi bản build cũng nhận [cờ thời gian chạy](../debugging.md#cờ-của-mọi-bản-build) của NSGo.
@@ -107,6 +108,7 @@ build:
   output: dist
   tags: []              # Go build tags every build, test and check of the app takes, such as timetzdata
   release_tags: [release]  # additional Go build tags for release builds
+  # cgo: false          # true for all native targets, or a list of native targets/groups such as [macos, linux_x64]
   # allow_resources: [resources/.well-known/]  # exact exceptions to the bundled asset checks
   ldflags: []           # the app's own linker flags, such as -X main.releaseDate=2026-11-17
   open: false           # true opens the output directory after building
@@ -128,6 +130,7 @@ build:
 # android: { data_sync: true }  # generic dataSync foreground service for mobile.StartDataSync
 # android: { background_motion: true }  # explicit finite motion shortService; streams also need a notification title
 # android: { loopback_cleartext: true }  # allow plain HTTP to loopback in the APK and App Bundle
+# android: { allow_backup: false }  # keep the app's data out of Android's backups and device-to-device transfers (android:allowBackup="false" and data extraction rules)
 # commands: [{ name: hello-cli, package: ./cmd/hello-cli }]  # command-line programs the desktop packages ship beside the app: see Commands
 # windows: { command_line: true }  # add <name>.com, a console companion that forwards arguments and streams to <name>.exe; not in store builds
 # windows: { path: true }  # the installer puts the app's folder on the user's Path, so consoles find its commands

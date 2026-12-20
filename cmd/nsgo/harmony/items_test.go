@@ -35,12 +35,12 @@ var unsupportedItems = map[string]string{
 		ItemShaderTransition ItemGPU`,
 	"accessibility":            `ItemAccessibilityFocus`,
 	"notifications and badges": `ItemBadge ItemCloseNotification ItemHaptic`,
-	"desktop only": `ItemAppIcon ItemDock ItemMenu ItemPopupMenu ItemLaunchAtLogin
+	"desktop only": `ItemAppIcon ItemDock ItemMenu ItemLaunchAtLogin
 		ItemSetLaunchAtLogin ItemOpenSurface ItemQuit ItemTray ItemTrayMenu
 		ItemWindow ItemHotKeys ItemQuitResponse ItemDockMenu ItemRecentFile
 		ItemQuickLook ItemCursorPoint ItemIdleTime ItemPointerLock ItemWatchPointer
 		ItemStartDrag ItemCancelDrag`,
-	"Apple only":         `ItemAppleCredentialState ItemSignInWithApple ItemAppClipOverlay`,
+	"Apple only":         `ItemAppleCredentialState ItemSignInWithApple ItemAppClipOverlay ItemViewMenu`,
 	"Android wire only":  `ItemSaveFilePreflight ItemSavePhoto`,
 	"mini programs only": `ItemMiniProgramSignIn`,
 	"web only":           `ItemPageHead`,
@@ -50,7 +50,7 @@ var unsupportedItems = map[string]string{
 	// Commands and settings that expect no answer, which no HarmonyOS kit carries out here yet.
 	"no answer expected": `ItemPictureInPicture ItemPictureInPictureCommand
 		ItemReleaseOffscreen ItemSavePreflightAnswer ItemSystemGestures
-		ItemHapticPattern ItemEditMenu ItemInsertText ItemEditCommand`,
+		ItemHapticPattern ItemEditMenu ItemInsertText ItemEditCommand ItemCommitComposition`,
 	// The core answers these before the platform sees them: it resolves a
 	// path with os.Stat, which js/wasm does not implement, answers the
 	// install family itself off Android, and sends no audio or clipboard
@@ -72,7 +72,7 @@ var unsupportedEvents = map[string]string{
 		EventAnimation EventBuffer EventVideoPause EventVideoPlay`,
 	"overlays, navigation and windows": `EventRequestClose EventModalSize
 		EventScreenHeader EventScreenSearch EventOverlayArea EventOverlayPlaced
-		EventMenu EventMenuClosed
+		EventMenu
 		EventBackStarted EventBackProgress EventBackCancelled EventWindowClose
 		EventWindowHidden EventReopen EventOpenFiles
 		EventFullScreenError EventOrientationError`,

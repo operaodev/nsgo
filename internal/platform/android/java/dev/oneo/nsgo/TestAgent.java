@@ -62,11 +62,14 @@ final class TestAgent {
         final AlertDialog dialog;
         final int[] buttons;
         final int[] items;
+        /** The alert's text field, null without one. */
+        final android.widget.EditText field;
 
-        Alert(AlertDialog dialog, int[] buttons, int[] items) {
+        Alert(AlertDialog dialog, int[] buttons, int[] items, android.widget.EditText field) {
             this.dialog = dialog;
             this.buttons = buttons;
             this.items = items;
+            this.field = field;
         }
     }
 
@@ -462,6 +465,11 @@ final class TestAgent {
                 int alert = op.getInt("id");
                 view.inputGate.enterScripted();
                 try {
+                    if (op.has("text")) {
+                        Alert a = view.alerts.get(alert);
+                        if (a == null || a.field == null) throw new IllegalStateException("alert " + alert + " shows no text field");
+                        a.field.setText(op.getString("text"));
+                    }
                     answer(alert, op.getInt("index"));
                 } finally {
                     view.inputGate.leaveScripted();
@@ -1108,13 +1116,17 @@ final class TestAgent {
             a.dialog.cancel();
             return;
         }
+        // A disabled action, as a required field's while it is empty, takes no press, as a user's would not.
         if (a.buttons != null && index < a.buttons.length) {
-            a.dialog.getButton(a.buttons[index]).performClick();
+            android.widget.Button button = a.dialog.getButton(a.buttons[index]);
+            if (!button.isEnabled()) throw new IllegalStateException("the alert's action " + index + " is disabled");
+            button.performClick();
             return;
         }
         for (int i = 0; i < a.items.length; i++) {
             if (a.items[i] == index) {
                 android.widget.ListView list = a.dialog.getListView();
+                if (!list.getAdapter().isEnabled(i)) throw new IllegalStateException("the alert's action " + index + " is disabled");
                 list.performItemClick(list.getChildAt(i - list.getFirstVisiblePosition()), i, list.getItemIdAtPosition(i));
                 return;
             }

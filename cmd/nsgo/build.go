@@ -1126,7 +1126,7 @@ func listedPackagesUseThirdPartyNotices(pkgs []licensePackage, overlayFiles map[
 		if !slices.Contains(pkg.Imports, corePath) {
 			continue
 		}
-		for _, name := range pkg.GoFiles {
+		for _, name := range slices.Concat(pkg.GoFiles, pkg.CgoFiles) {
 			path := filepath.Join(pkg.Dir, name)
 			if !pkg.DepOnly {
 				if mapped, ok := overlayFiles[name]; ok {
@@ -1470,7 +1470,7 @@ func listedPackagesCoreFeatures(pkgs []licensePackage, overlayFiles map[string]s
 		checkWebView := !inFramework
 		checkGlass := !inFramework
 		checkImg := !inFramework
-		for _, name := range pkg.GoFiles {
+		for _, name := range slices.Concat(pkg.GoFiles, pkg.CgoFiles) {
 			fSel := checkSel
 			if p == nsgoModule+"/ui" && name == "textview.go" {
 				fSel = false
@@ -1642,6 +1642,40 @@ func withSmallJSONCache(ctx context.Context) context.Context {
 	return context.WithValue(ctx, smallJSONCacheKey{}, &sync.Map{})
 }
 
+// smallJSONCacheKeys returns the exact cache key for listArgs (ignoring -p, which does not affect dependencies) and, when every pattern in listArgs is relative to dir, the corresponding "./..." key so a negative module-wide scan satisfies subset scans under the same environment and build tags.
+func smallJSONCacheKeys(dir string, env, listArgs []string) (exact, all string) {
+	var flags, patterns []string
+	allRelative := true
+	for i := 0; i < len(listArgs); i++ {
+		arg := listArgs[i]
+		if arg == "-p" && i+1 < len(listArgs) {
+			i++
+			continue
+		}
+		if strings.HasPrefix(arg, "-p=") {
+			continue
+		}
+		if len(patterns) == 0 && strings.HasPrefix(arg, "-") {
+			flags = append(flags, arg)
+			if (arg == "-tags" || arg == "-overlay") && i+1 < len(listArgs) {
+				i++
+				flags = append(flags, listArgs[i])
+			}
+			continue
+		}
+		patterns = append(patterns, arg)
+		if arg != "." && !strings.HasPrefix(arg, "./") {
+			allRelative = false
+		}
+	}
+	prefix := dir + "\x00" + strings.Join(env, "\x1f") + "\x00" + strings.Join(flags, "\x1f") + "\x00"
+	exact = prefix + strings.Join(patterns, "\x1f")
+	if len(patterns) > 0 && allRelative {
+		all = prefix + "./..."
+	}
+	return exact, all
+}
+
 // smallJSON adds nojsonv2 to shrink the binary unless GOEXPERIMENT already names the experiment or the packages loaded by listArgs use json/v2 or jsontext.
 func smallJSON(ctx context.Context, dir string, env []string, listArgs ...string) ([]string, error) {
 	cur, err := goExperiment(ctx, dir, env)
@@ -1652,14 +1686,19 @@ func smallJSON(ctx context.Context, dir string, env []string, listArgs ...string
 		return env, nil
 	}
 	cache, _ := ctx.Value(smallJSONCacheKey{}).(*sync.Map)
-	cacheKey := ""
+	cacheKey, allKey := "", ""
 	if cache != nil && !hasCustomRunner(ctx) {
-		cacheKey = dir + "\x00" + strings.Join(env, "\x1f") + "\x00" + strings.Join(listArgs, "\x1f")
+		cacheKey, allKey = smallJSONCacheKeys(dir, env, listArgs)
 		if v, ok := cache.Load(cacheKey); ok {
 			if v.(bool) {
 				return env, nil
 			}
 			return append(env, "GOEXPERIMENT="+experiments(cur, "nojsonv2")), nil
+		}
+		if allKey != "" && allKey != cacheKey {
+			if v, ok := cache.Load(allKey); ok && !v.(bool) {
+				return append(env, "GOEXPERIMENT="+experiments(cur, "nojsonv2")), nil
+			}
 		}
 	}
 	args := append([]string{"list", "-deps", "-f", `{{if not .Standard}}{{join .Imports "\n"}}{{end}}`}, listArgs...)
@@ -1725,7 +1764,11 @@ func buildMacApp(ctx context.Context, p *project, dir, arch string) (string, err
 	}
 	app := filepath.Join(dir, p.Name+".app")
 	bin := filepath.Join(app, "Contents", "MacOS", p.Name)
-	if err := goBuildWith(ctx, p, bin, []string{"GOOS=darwin", "GOARCH=" + arch, "CGO_ENABLED=0"}, buildExtra{target: "macos_" + goArchName(arch)}, "-macos="+minimum); err != nil {
+	env, err := macOSEnv(ctx, p, arch, minimum)
+	if err != nil {
+		return "", err
+	}
+	if err := goBuildWith(ctx, p, bin, env, buildExtra{target: "macos_" + goArchName(arch)}, "-macos="+minimum); err != nil {
 		return "", err
 	}
 	stage(ctx, "bundling the app")
@@ -1792,8 +1835,12 @@ func compileWindowsExe(ctx context.Context, p *project, dir, arch string) ([]byt
 	if err != nil {
 		return nil, err
 	}
+	env, err := desktopEnv(ctx, p, "windows", arch)
+	if err != nil {
+		return nil, err
+	}
 	err = goBuildWith(ctx, p, filepath.Join(dir, p.Name+".exe"),
-		[]string{"GOOS=windows", "GOARCH=" + arch, "CGO_ENABLED=0"},
+		env,
 		buildExtra{target: target, files: files}, "-H=windowsgui")
 	return syso, err
 }
@@ -1824,8 +1871,12 @@ func buildWindows(ctx context.Context, p *project, dir, arch string) error {
 
 // buildLinux writes <dir>/<name> with the resources, icon and the app's commands beside it.
 func buildLinux(ctx context.Context, p *project, dir, arch string) error {
+	env, err := desktopEnv(ctx, p, "linux", arch)
+	if err != nil {
+		return err
+	}
 	if err := goBuildWith(ctx, p, filepath.Join(dir, p.Name),
-		[]string{"GOOS=linux", "GOARCH=" + arch, "CGO_ENABLED=0"}, buildExtra{target: "linux_" + goArchName(arch)}); err != nil {
+		env, buildExtra{target: "linux_" + goArchName(arch)}); err != nil {
 		return err
 	}
 	stage(ctx, "copying resources")

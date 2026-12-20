@@ -5,6 +5,45 @@ import (
 	"testing"
 )
 
+func TestPenAnglesBecomeTheDOMsTilt(t *testing.T) {
+	near := func(a, b float32) bool { return math.Abs(float64(a-b)) < 0.01 }
+	for _, c := range []struct {
+		name              string
+		altitude, azimuth float64
+		x, y              float32
+	}{
+		{"upright", math.Pi / 2, 1, 0, 0},
+		{"leaning right", math.Pi / 4, 0, 45, 0},
+		{"leaning down", math.Pi / 4, math.Pi / 2, 0, 45},
+		{"leaning left", math.Pi / 3, math.Pi, -30, 0},
+		{"leaning up and right", math.Pi / 4, -math.Pi / 4, 35.26, -35.26},
+		{"flat, right", 0, 0, 90, 0},
+		{"flat, up", 0, -math.Pi / 2, 0, -90},
+	} {
+		x, y := TiltFromAngles(c.altitude, c.azimuth)
+		if !near(x, c.x) || !near(y, c.y) {
+			t.Errorf("%s: tilt (%v, %v), want (%v, %v)", c.name, x, y, c.x, c.y)
+		}
+	}
+}
+
+func TestTouchesStayComparableWithTheirSamples(t *testing.T) {
+	a := Touch{ID: 1}
+	if a.Coalesced() != nil || a != (Touch{ID: 1}) {
+		t.Fatal("a touch without samples is not the plain touch")
+	}
+	a.SetCoalesced([]PointerSample{{Pressure: 0.5}})
+	if got := a.Coalesced(); len(got) != 1 || got[0].Pressure != 0.5 {
+		t.Fatalf("coalesced = %+v", got)
+	}
+	if a.SetCoalesced(nil); a.Coalesced() != nil || a != (Touch{ID: 1}) {
+		t.Fatal("clearing the samples left them")
+	}
+	if DefaultPressure(true) != 0.5 || DefaultPressure(false) != 0 {
+		t.Fatal("the DOM's default pressure is 0.5 down and 0 up")
+	}
+}
+
 func TestUnprojectFindsTheDrawnPlane(t *testing.T) {
 	for _, tr := range []Transform{
 		{TranslateY: -100}, {ScaleX: -2, ScaleY: .5, Rotate: 37},
@@ -42,7 +81,7 @@ func TestReachTransformedChildrenOutsideTheLayoutBounds(t *testing.T) {
 		{"untransformed-area", PointerEventsAuto, false, Bounds{Origin: Point{Y: -100}, Size: Size{Width: 40, Height: 140}}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			self, children := ReachView(Size{Width: 40, Height: 40}, &ViewProps{PointerEvents: tc.mode}, tc.area, tc.transformed, Point{X: 10, Y: -90})
+			self, children := ReachView(Size{Width: 40, Height: 40}, &ViewProps{PointerEvents: tc.mode}, tc.area, tc.transformed, nil, Point{X: 10, Y: -90})
 			if self || children != tc.want {
 				t.Fatalf("reach outside bounds = (%v, %v), want (false, %v)", self, children, tc.want)
 			}

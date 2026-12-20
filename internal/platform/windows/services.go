@@ -185,23 +185,25 @@ func (w *window) mouseButtonDown(btn driver.MouseButton, at driver.Point, clicks
 	if v != nil {
 		w.mouseHeld[btn] = heldMouseButton{id: v.id, v: v, clicks: clicks}
 		w.engine.Dispatch(driver.Event{
-			Kind:      driver.EventMouseDown,
-			ID:        v.id,
-			Point:     v.surfacePoint(at),
-			Page:      at,
-			Modifiers: mods,
-			Button:    btn,
-			Count:     clicks,
+			Kind:         driver.EventMouseDown,
+			ID:           v.id,
+			Point:        v.surfacePoint(at),
+			Page:         at,
+			Modifiers:    mods,
+			Button:       btn,
+			Count:        clicks,
+			PointerState: w.device,
 		})
 		return true
 	}
 	w.mouseHeld[btn] = heldMouseButton{clicks: clicks}
 	w.engine.Dispatch(driver.Event{
-		Kind:      driver.EventMouseDown,
-		Page:      at,
-		Modifiers: mods,
-		Button:    btn,
-		Count:     clicks,
+		Kind:         driver.EventMouseDown,
+		Page:         at,
+		Modifiers:    mods,
+		Button:       btn,
+		Count:        clicks,
+		PointerState: w.device,
 	})
 	return false
 }
@@ -215,12 +217,13 @@ func (w *window) mouseButtonUp(btn driver.MouseButton, at driver.Point) {
 	if h, ok := w.mouseHeld[btn]; ok {
 		delete(w.mouseHeld, btn)
 		ev := driver.Event{
-			Kind:      driver.EventMouseUp,
-			ID:        h.id,
-			Page:      at,
-			Modifiers: mods,
-			Button:    btn,
-			Count:     h.clicks,
+			Kind:         driver.EventMouseUp,
+			ID:           h.id,
+			Page:         at,
+			Modifiers:    mods,
+			Button:       btn,
+			Count:        h.clicks,
+			PointerState: w.releasedDevice(),
 		}
 		if h.v != nil && !h.v.deleted {
 			ev.Point = h.v.surfacePoint(at)
@@ -230,13 +233,14 @@ func (w *window) mouseButtonUp(btn driver.MouseButton, at driver.Point) {
 	}
 	if v := w.mouseViewAt(at); v != nil {
 		w.engine.Dispatch(driver.Event{
-			Kind:      driver.EventMouseUp,
-			ID:        v.id,
-			Point:     v.surfacePoint(at),
-			Page:      at,
-			Modifiers: mods,
-			Button:    btn,
-			Count:     1,
+			Kind:         driver.EventMouseUp,
+			ID:           v.id,
+			Point:        v.surfacePoint(at),
+			Page:         at,
+			Modifiers:    mods,
+			Button:       btn,
+			Count:        1,
+			PointerState: w.releasedDevice(),
 		})
 	}
 }
@@ -301,9 +305,23 @@ func heldName(vk uintptr) (name string, modifier bool) {
 	return "", false
 }
 
+// fullScreenKey toggles full screen on F11 alone, the window's own shortcut before the app's views and keymap, in a window of the app's own that can go full screen now (canGoFullScreen), reporting whether it took the key; an auto-repeat is taken without toggling again. Elsewhere F11 goes on to the app, and so it does when one of the app's menu items has F11 as its shortcut: one with OnSelect, which replaces the full screen role's action, or one for another command (menuShortcut).
+func (w *window) fullScreenKey(vk, lParam uintptr) bool {
+	if vk != vkF11 || keyDown(vkControl) || keyMessageAlt(lParam) || keyDown(vkShift) || keyDown(vkLWin) || keyDown(vkRWin) || !w.canGoFullScreen() {
+		return false
+	}
+	if ref, ok := w.chrome.keys["f11"]; ok && (ref.id != 0 || ref.role != driver.MenuToggleFullScreen) {
+		return false
+	}
+	if !repeated(lParam) {
+		w.toggleFullScreen()
+	}
+	return true
+}
+
 // keyDown offers a key going down to the focused view that hears keys (View.OnKeyDown), before the keymap and the view's own keys, and reports whether it consumed the key. A modifier alone is reported but never consumed: no binding takes one, and the window follows the modifiers through its messages. Where no view that hears keys has the focus and the surface asked for held keys, the down is reported asynchronously with ID 0 and consumes nothing. Either way the window records the key with the view and the name it reported, the first time the key is seen going down, even as an auto-repeat (a key held as the window got the keyboard), so its up reaches the same view (keyUp); a recorded key going down again without repeating lost its up, which it reports first. Keys typed while a text field or a page has the focus are neither reported nor recorded; an input method composing sends VK_PROCESSKEY, which has no name.
 func (w *window) keyDown(vk, lParam uintptr) bool {
-	if w.escapePointer(vk) {
+	if w.escapePointer(vk) || w.fullScreenKey(vk, lParam) {
 		return true
 	}
 	if w.engine == nil {
@@ -534,7 +552,7 @@ func (v *view) PointerReach(p driver.Point) (local driver.Point, self, children 
 		return local, false, false
 	}
 	size := frameOf(v).Size
-	self, children = driver.ReachView(size, v.viewProps(), v.overflow, v.transformedKids, local)
+	self, children = driver.ReachView(size, v.viewProps(), v.overflow, v.transformedKids, v.shownStyle().ClipPath(), local)
 	if self && v.imageConfig().HitTestAlpha > 0 && v.window.pointerMode == driver.WindowPointerPainted {
 		self = v.window.imageHit(v, size, local)
 	}

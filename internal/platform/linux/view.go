@@ -400,7 +400,7 @@ func (v *view) PointerReach(p driver.Point) (local driver.Point, self, children 
 	if math.IsInf(float64(local.X), 0) || math.IsInf(float64(local.Y), 0) {
 		return local, false, false
 	}
-	self, children = driver.ReachView(v.shownFrame().Size, v.viewProps(), v.overflow, v.transformedKids, local)
+	self, children = driver.ReachView(v.shownFrame().Size, v.viewProps(), v.overflow, v.transformedKids, v.shownStyle().ClipPath(), local)
 	return local, self, children
 }
 
@@ -606,6 +606,9 @@ var mouseButtons = [5]uint32{gdkButton1, gdkButton3, gdkButton2}
 // mouseMoved reports the pointer's move to the views under it that
 // follow moves, innermost first.
 func (w *window) mouseMoved(state uint32) {
+	// The samples belong to the move that brought them: a modifier key's resent move has none.
+	samples := w.deviceSamples
+	w.deviceSamples = nil
 	root := w.view(w.root)
 	if root == nil {
 		return
@@ -614,7 +617,7 @@ func (w *window) mouseMoved(state uint32) {
 	for _, v := range slices.Backward(under) {
 		local := v.surfacePoint(w.lastPointer)
 		w.engine.Dispatch(driver.Event{Kind: driver.EventMouseMove, ID: v.id, Point: local, Page: w.lastPointer,
-			Modifiers: modifiers(state), Button: hover.Pressed(state, mouseButtons)})
+			Modifiers: modifiers(state), Button: hover.Pressed(state, mouseButtons), PointerState: w.device, Coalesced: samples})
 	}
 }
 
@@ -650,7 +653,7 @@ type barDrag struct {
 // bar returns a scroll view's scroll bar.
 func (v *view) bar() scrollbar.Bar {
 	b := scrollbar.Bar{Horizontal: v.scrollConfig().Horizontal, RTL: v.win != nil && v.win.dir == gtkTextDirRTL, Frame: v.frame.Size, Content: v.size, Offset: v.offset,
-		Inset: v.scrollConfig().Behavior.ContentInset, VirtualTotal: v.scrollConfig().VirtualTotal, VirtualOrigin: v.scrollConfig().VirtualOrigin}
+		Inset: v.scrollConfig().Behavior.ContentInset, BarInset: v.scrollConfig().Behavior.BarInset(), VirtualTotal: v.scrollConfig().VirtualTotal, VirtualOrigin: v.scrollConfig().VirtualOrigin}
 	if v.win != nil && v.win.barDrag != nil && v.win.barDrag.v == v && v.win.barDrag.virtual {
 		b.VirtualAt, b.HasVirtualAt = v.win.barDrag.virtualAt, true
 	}

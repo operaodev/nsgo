@@ -24,6 +24,21 @@ cx.ShowAlert(core.AlertConfig{
 })
 ```
 
+`Input` 给提醒框加一个文本框，操作表不能加：macOS、iOS、tvOS、Android 和 Web 显示系统自己的文本框并让它获得焦点，其他平台显示不带文本框的提醒框。`done` 运行前，`Input.Value` 是用户留在框里的文字；没有显示文本框时，它保持初始文字。`SelectAll` 选中初始文字，`Required` 在文本框为空时禁用取消以外的所有操作。测试用 `App.AnswerInput` 往里输入：
+
+```go
+name := &core.AlertInput{Value: "旅行", SelectAll: true, Required: true}
+cx.ShowAlert(core.AlertConfig{
+	Title:   "重命名",
+	Input:   name,
+	Actions: []core.AlertAction{{Label: "取消", Role: core.AlertCancel}, {Label: "重命名"}},
+}, func(index int) {
+	if index == 1 {
+		rename(name.Value)
+	}
+})
+```
+
 读写剪贴板；读取是异步应答的：
 
 ```go
@@ -38,6 +53,12 @@ cx.SetClipboard(token, core.ClipboardOptions{Sensitive: true, Expire: time.Minut
 ```
 
   iOS 自己让它过期，应用挂起后也有效；其他平台由引擎在应用运行期间清空，无论是应用的哪个窗口复制的。Android 只允许拥有输入焦点的应用检查剪贴板，所以在应用处于后台时到期的内容，会在应用回到前台时清空。再次复制（包括相同文本）会取消之前的过期。Web 没有标记，只在页面已能读取剪贴板时才清空；HarmonyOS 和小程序暂时都不支持。测试用 `App.ClipboardSensitive` 读取标记，`Advance` 越过过期时间后剪贴板为空。
+- `ClipboardOptions.Done` 告诉应用这次写入的结果：系统会回报的平台（macOS、Windows 和 Web）给出 `ClipboardWritten` 或 `ClipboardFailed`，没有剪贴板的 tvOS 和 watchOS 给出 `ClipboardFailed`，不回报的平台（iOS、Android、Linux、HarmonyOS、小程序和终端）立即给出 `ClipboardRequested`。测试中为 `ClipboardWritten`：
+
+```go
+cx.SetClipboard(link, core.ClipboardOptions{Done: func(w core.ClipboardWrite) { copied.Set(w != core.ClipboardFailed) }})
+```
+
 - `SetClipboardImage` 和 `ReadClipboardImage` 处理图片。
 - 在桌面上，`WriteClipboardFiles` 像文件管理器一样复制文件：
 

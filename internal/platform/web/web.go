@@ -829,6 +829,11 @@ func fontStyle(t driver.TextStyle) map[string]string {
 	if t.RTL {
 		direction = "rtl"
 	}
+	// each-line starts every paragraph's first line in, not only the text's.
+	indent := "0px"
+	if t.Indent > 0 {
+		indent = webstyle.Px(t.Indent) + " each-line"
+	}
 	caps, numeric := "normal", "normal"
 	if t.Font.Variant&driver.FontSmallCaps != 0 {
 		caps = "small-caps"
@@ -856,6 +861,11 @@ func fontStyle(t driver.TextStyle) map[string]string {
 			features = f
 		}
 	}
+	// An explicit auto also overrides smoothing a host page sets.
+	smoothing, mozSmoothing := "auto", "auto"
+	if t.Antialiased {
+		smoothing, mozSmoothing = "antialiased", "grayscale"
+	}
 	return map[string]string{
 		"font-family": family, "font-size": webstyle.Px(t.Font.Size), "font-weight": fmt.Sprint(t.Font.Weight),
 		"vertical-align": webstyle.Px(t.BaselineShift), "font-style": italic, "line-height": lineHeight, "letter-spacing": webstyle.Px(t.LetterSpacing),
@@ -864,7 +874,8 @@ func fontStyle(t driver.TextStyle) map[string]string {
 		"text-decoration-thickness": thickness, "text-underline-offset": offset,
 		"font-variant-caps": caps, "font-variant-numeric": numeric,
 		"font-variation-settings": variations, "font-feature-settings": features,
-		"direction": direction, "word-break": wordBreak,
+		"direction": direction, "word-break": wordBreak, "text-indent": indent,
+		"-webkit-font-smoothing": smoothing, "-moz-osx-font-smoothing": mozSmoothing,
 	}
 }
 
@@ -1077,6 +1088,7 @@ func (s *surface) Prepare(t *driver.AttributedText) driver.PreparedText {
 		// Alignment is the paragraph's.
 		css := fontStyle(sp.Style)
 		delete(css, "text-align")
+		delete(css, "text-indent")
 		if sp.Background.Color != 0 {
 			spanBackground(css, sp.Background)
 		}
@@ -1110,7 +1122,8 @@ func (s *surface) Prepare(t *driver.AttributedText) driver.PreparedText {
 	}
 	p := &preparedText{s: s, text: t.Text, language: t.Style.Font.Language, style: style, spans: spans,
 		attachments: t.Attachments, copies: copies, copyItems: copyItems, drawn: drawn, maxLines: t.MaxLines, para: ps}
-	if len(spans) == 0 && len(t.Attachments) == 0 && oneLine(t.Text) {
+	// A canvas measures no indent, so an indented text takes the DOM's.
+	if len(spans) == 0 && len(t.Attachments) == 0 && oneLine(t.Text) && t.Style.Indent <= 0 {
 		p.line = ps.line
 	}
 	if t.Ellipsize == driver.EllipsizeHead || t.Ellipsize == driver.EllipsizeMiddle {
@@ -1775,7 +1788,7 @@ func (s *surface) mount(b *driver.MountBatch) {
 			}
 			continue
 		case driver.ItemSetClipboard:
-			s.setClipboard(it.Value)
+			s.answerSetClipboard(it)
 			continue
 		case driver.ItemClearTextSelection:
 			s.clearSelection()
@@ -2282,6 +2295,10 @@ func (s *surface) mount(b *driver.MountBatch) {
 			if v.input != nil {
 				s.editCommand(v, driver.EditAction(it.Count))
 			}
+		case driver.ItemCommitComposition:
+			if v.input != nil {
+				s.commitComposition(v)
+			}
 		case driver.ItemEvents:
 			s.setEvents(v, it.Events)
 		case driver.ItemAccessibilityLabel:
@@ -2538,7 +2555,7 @@ func viewCSS(c *cssText, vs *driver.ViewStyle, size driver.Size, kind driver.Vie
 	}
 	c.add("opacity", webstyle.Opacity(vs.Opacity))
 	c.add("transform", webstyle.Transform(vs.Transform))
-	c.add("transition", webstyle.Transition(vs.Transition))
+	c.add("transition", webstyle.Transition(webstyle.ViewTransition(vs)))
 	decorCSS(c, vs, size, glassActive, dark)
 	border, colors := driver.All(vs.BorderWidth), driver.AllColors(vs.BorderColor)
 	if vs.Borders != (driver.Edges{}) {
@@ -2805,6 +2822,8 @@ var colorSchemes = [...]string{driver.AppearanceLight: "light", driver.Appearanc
 
 var liveRegions = [...]string{driver.LiveRegionPolite: "polite", driver.LiveRegionAssertive: "assertive"}
 
+var orientations = [...]string{driver.AccessibilityHorizontal: "horizontal", driver.AccessibilityVertical: "vertical"}
+
 // actionKeys are the keys that perform a focused view's standard actions,
 // as ARIA's sliders and dialogs take them.
 var actionKeys = map[string]string{
@@ -2916,6 +2935,7 @@ func setViewProps(v *view, p *driver.ViewProps) {
 	setAttr(el, "aria-valuenow", now)
 	setAttr(el, "aria-valuetext", p.Value.Text)
 	setAttr(el, "aria-live", liveRegions[p.LiveRegion])
+	setAttr(el, "aria-orientation", orientations[p.Orientation])
 	atomic := ""
 	if p.Role == driver.RoleStatus {
 		atomic = "true"
@@ -3062,11 +3082,11 @@ func (s *surface) setEvents(v *view, m driver.EventMask) {
 		v.listeners.on(v.el, "pointerleave", func(e js.Value) { s.send(v, s.mouseEvent(v, driver.EventMouseLeave, e)) })
 	}
 	// Moves bubble, so each view under the pointer hears them, innermost
-	// first. Touches and pens never hover.
+	// first. Touches never hover; a pen over a tablet does, as the mouse.
 	if !v.moves && m.Has(driver.EventMouseMove) {
 		v.moves = true
 		v.listeners.on(v.el, "pointermove", func(e js.Value) {
-			if e.Get("pointerType").String() == "mouse" && v.events.Has(driver.EventMouseMove) {
+			if k := e.Get("pointerType").String(); (k == "mouse" || k == "pen") && v.events.Has(driver.EventMouseMove) {
 				s.send(v, s.mouseEvent(v, driver.EventMouseMove, e))
 			}
 		})
@@ -3276,12 +3296,21 @@ func (s *surface) mouseEvent(v *view, kind driver.EventKind, e js.Value) driver.
 // e holds.
 func (s *surface) pointerAt(v *view, kind driver.EventKind, x, y float64, e js.Value) driver.Event {
 	lx, ly := v.localPoint(x, y)
-	return driver.Event{Kind: kind,
+	ev := driver.Event{Kind: kind,
 		Point: driver.Point{X: driver.Points(lx), Y: driver.Points(ly)},
 		Page:  s.pagePoint(v, x, y),
 		Modifiers: driver.Modifiers{Control: e.Get("ctrlKey").Bool(), Alt: e.Get("altKey").Bool(),
 			Shift: e.Get("shiftKey").Bool(), Platform: e.Get("metaKey").Bool()},
 	}
+	if e.Get("clientX").Type() == js.TypeNumber {
+		ev.PointerState = pointerStateOf(e)
+		if kind == driver.EventMouseMove {
+			// The page's offset from the client is the same for each sample.
+			px, py := float64(ev.Page.X)-x, float64(ev.Page.Y)-y
+			ev.Coalesced = coalescedOf(e, -px, -py)
+		}
+	}
+	return ev
 }
 
 // pagePoint is the client point (x, y) in v's page: the modal v is in, else the surface.

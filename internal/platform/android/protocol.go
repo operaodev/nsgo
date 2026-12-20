@@ -515,7 +515,7 @@ func writeDirection(w *writer, it *driver.MountItem) {
 	w.str(forcedLanguage(it))
 }
 
-// writeAlert writes ItemAlert as NsgoView.alert reads it. When Actions is
+// writeAlert writes ItemAlert as NsgoView.alert reads it, with its text field after the flags when bit 1 of the last says so. When Actions is
 // empty (for example from a direct driver.AlertConfig that bypassed
 // core.ShowAlert), it supplies a localized dismissal action in lang and marks
 // the alert cancelable so Android never presents a buttonless modal dialog.
@@ -535,7 +535,49 @@ func writeAlert(w *writer, a *driver.AlertConfig, lang string) {
 		w.byte(byte(act.Role))
 	}
 	w.flags(a.Sheet)
-	w.flags(cancelable)
+	in := a.Input
+	if a.Sheet {
+		in = nil
+	}
+	w.flags(cancelable, in != nil)
+	if in != nil {
+		w.str(in.Value)
+		w.str(in.Placeholder)
+		w.flags(in.SelectAll, in.Required)
+	}
+}
+
+// withoutAlertInputs is b with its alerts' text fields left out, for a runtime without capAlertInput; b itself when it has none.
+func withoutAlertInputs(b *driver.MountBatch) *driver.MountBatch {
+	var out *driver.MountBatch
+	for i, it := range b.Items {
+		if it.Kind != driver.ItemAlert || it.Alert() == nil || it.Alert().Input == nil {
+			continue
+		}
+		if out == nil {
+			c := *b
+			c.Items = slices.Clone(b.Items)
+			out = &c
+		}
+		a := *it.Alert()
+		a.Input = nil
+		out.Items[i].Payload = &a
+	}
+	if out == nil {
+		return b
+	}
+	return out
+}
+
+// writeMenuEntries writes a menu as NsgoView.readMenu reads it: the count, then each entry's ID, label, flags (disabled, checkable, checked, radio, separator) and its own entries.
+func writeMenuEntries(w *writer, entries []driver.MenuEntry) {
+	w.u32(uint32(len(entries)))
+	for _, e := range entries {
+		w.u32(e.ID)
+		w.str(e.Label)
+		w.flags(e.Disabled, e.Checkable, e.Checked, e.Radio, e.Separator)
+		writeMenuEntries(w, e.Items)
+	}
 }
 
 // writePermission writes ItemPermission as NsgoView.apply reads it: the request's count, its command (PermissionCheck, ...) and the permission's key.
@@ -874,13 +916,16 @@ const capActiveDescendant = 8
 // capImageFile is the seventh capability byte's bit for a runtime that reads a verified local file's path or an APK asset's name in place of an image's bytes, marked by imageFromFile or imageFromAsset on msgImage's part byte and on msgCanvasImage's flags, and decodes it itself (Protocol.CAP_IMAGE_FILE). One built before it is sent the bytes.
 const capImageFile = 16
 
+// capAlertInput is the seventh capability byte's bit for a runtime that reads bit 1 of ItemAlert's last flags byte and the text field that follows it, and answers with its text (Protocol.CAP_ALERT_INPUT). One built before it would misread the rest of the batch, so Go sends it alerts without their fields (withoutAlertInputs).
+const capAlertInput = 32
+
 // Where a msgImage's or msgCanvasImage's payload comes from, which a runtime with capImageFile reads: OR'd onto msgImage's part byte, and as bits of msgCanvasImage's flags. Neither set: the image's bytes.
 const (
 	imageFromFile  = 0x10 // a verified local file's absolute path
 	imageFromAsset = 0x20 // an asset's name in the APK, which Java opens through AssetManager
 )
 
-// readSeventhCapabilities reads the seventh capability byte, which follows the sixth, whose bits are all taken, and comes before the dynamic colors (readDynamicColors); older runtimes leave it absent and read as 0. Its bits: capFolderWrite, capNotificationImage, capPanScrollHandoff, capActiveDescendant, capImageFile.
+// readSeventhCapabilities reads the seventh capability byte, which follows the sixth, whose bits are all taken, and comes before the dynamic colors (readDynamicColors); older runtimes leave it absent and read as 0. Its bits: capFolderWrite, capNotificationImage, capPanScrollHandoff, capActiveDescendant, capImageFile, capAlertInput.
 func readSeventhCapabilities(r *reader) byte {
 	if len(r.buf) > 0 {
 		return r.byte()
@@ -1187,7 +1232,7 @@ func readEvent(r *reader, ids *eventIDs) (uint32, driver.Event, string, uint64) 
 		// A pan's page point comes in the pointer's page slot.
 		ev.PagePosition = ev.Page
 		ev.ScreenPosition = ev.Page
-		ev.PointerKind = driver.PointerTouch
+		ev.Pointer = driver.PointerTouch
 	}
 	if ev.Kind == driver.EventScreenInsets {
 		// A screen's insets come in the point (top, right) and size (bottom, left) slots.
@@ -1328,7 +1373,8 @@ func writeEditing(w *writer, in *driver.InputConfig) {
 // scroll behavior, insets, zoom limits, header inset, and each side's drawn
 // scroll edge effect (top, right, bottom, left): 0 for none, 1 for soft and 2
 // for hard, followed when drawn by the bar's extent in points and its tint and
-// hairline colors (RGBA).
+// hairline colors (RGBA), then the scroll bar's inset (top, right, bottom,
+// left; ScrollBehavior.BarInset).
 func writeScrollConfig(w *writer, c *driver.ScrollConfig) {
 	b := &c.Behavior
 	w.flags(c.Horizontal, c.HideIndicator)
@@ -1369,6 +1415,11 @@ func writeScrollConfig(w *writer, c *driver.ScrollConfig) {
 		w.u32(uint32(e.Tint))
 		w.u32(uint32(e.Line))
 	}
+	bar := b.BarInset()
+	w.points(bar.Top)
+	w.points(bar.Right)
+	w.points(bar.Bottom)
+	w.points(bar.Left)
 }
 
 // readPaste reads the paste an EventPaste carries in its data: lines of "html\t" and UTF-8 HTML in base64, "uri\t" and a file: URL, or "file\t", a MIME type, a tab and the bytes in base64.
@@ -1551,6 +1602,10 @@ func writeTextPrepare(w *writer, t *driver.AttributedText, surface uint32) {
 	// Last, one byte per span saying whether it is hidden: the payload is length-framed, so a runtime that predates them stops before these and draws every span.
 	for _, sp := range t.Spans {
 		w.flags(sp.Hidden)
+	}
+	// A first-line indent follows them only when there is one, so a runtime that predates it reads every other text unchanged.
+	if t.Style.Indent > 0 {
+		w.points(t.Style.Indent)
 	}
 	// The surface ID comes after everything else, which a runtime that predates it never reads; the base style's flag says it is there.
 	w.u32(surface)

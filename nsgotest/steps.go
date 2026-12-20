@@ -243,6 +243,9 @@ func (a *App) pressAt(v *View, at driver.Point, index int, mods driver.Modifiers
 		a.dispatch(driver.Event{Kind: driver.EventNative, ID: v.ID, Text: "change", Data: !checked})
 		return
 	}
+	if a.openViewMenu(v) {
+		return
+	}
 	a.countClick(v)
 	a.inputBy(driver.ModalityPointer)
 	a.keyMatcher.Reset()
@@ -375,7 +378,11 @@ func (a *App) viewAt(p driver.Point, ok func(*View) bool) *View {
 			return nil
 		}
 		props := v.Props.driverProps()
-		self, children := driver.ReachView(v.Frame.Size, &props, driver.Bounds{}, !s.Clip && v.Kind != KindScroll, local)
+		var clip *driver.ClipPath
+		if s.Effects != nil {
+			clip = s.Effects.ClipPath
+		}
+		self, children := driver.ReachView(v.Frame.Size, &props, driver.Bounds{}, !s.Clip && v.Kind != KindScroll, clip, local)
 		if children {
 			inner := v.intoContent(local)
 			for _, v0 := range slices.Backward(v.Children) {

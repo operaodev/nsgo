@@ -129,6 +129,8 @@ type View struct {
 	OnKeyUp func(KeyEvent)
 	// OnFocusIn and OnFocusOut hear the keyboard focus come to the view or a view inside it from elsewhere, and leave them: a move inside the view is neither, as CSS's :focus-within sees it. A view that stays hears OnFocusOut as the focused view inside it leaves the tree.
 	OnFocusIn, OnFocusOut func()
+	// KeyContext turns key contexts on while the keyboard focus is on the view or a view inside it, for the keymap's bindings (Scope.Keymap): names and key=value pairs separated by spaces, such as "Editor mode=single_line read_only". Of the views around the focus, the innermost with a context that binds a key decides what it runs.
+	KeyContext string
 	// PointerEvents says which of the view and its children take
 	// touches and the pointer.
 	PointerEvents PointerEvents
@@ -163,12 +165,10 @@ type View struct {
 	// OnRotation a two-finger rotation.
 	OnPinch    func(GestureEvent)
 	OnRotation func(GestureEvent)
-	// OnWheel takes the mouse wheel's turns and touchpads' scrolls over
-	// the view, before the scroll views around it, for what pans and
-	// zooms itself, such as a canvas; content that scrolls takes a
-	// Scroll. A scroll view inside the view takes its own first. Turns
-	// with Control held stay pinches where the platform makes them one.
-	OnWheel func(WheelEvent)
+	// OnWheel takes the mouse wheel's turns and touchpads' scrolls over the view, before the scroll views around it, for what pans and zooms itself, such as a canvas; content that scrolls takes a Scroll. A scroll view inside the view takes its own first. Turns with Control held stay pinches where the platform makes them one.
+	//
+	// It returns whether it used the event. One it declines goes on to the views with OnWheel and the scroll views around the view, and past the window's content to its host, as though the view had no OnWheel, as native scroll views chain at their edges: a scrollback at its top passes a notch up to the page around it. A touchpad's gesture follows the answer to its first event, GestureBegan where the platform reports phases, and its momentum the gesture; the answers to the rest are not asked for.
+	OnWheel func(WheelEvent) bool
 	// WheelNotchesOnly gives OnWheel only a mouse wheel's notches: a touchpad's scrolls pass on to the scroll views around the view, keeping their native feel and glide, as a terminal's scrollback steps lines for a wheel but follows the fingers.
 	WheelNotchesOnly bool
 	// PanValues are animated values a drag on the view moves on the
@@ -306,6 +306,8 @@ type View struct {
 	AccessibilityElementsHidden func() bool
 	// LiveRegion has screen readers announce changes of the label and text inside the view; a RoleStatus view is a polite one when 0, and reads its whole text.
 	LiveRegion LiveRegion
+	// AccessibilityOrientation is the axis the element runs along for screen readers, as a vertical slider's: AXOrientation on macOS, UI Automation's Orientation on Windows, GTK's orientation property on Linux and aria-orientation on the web and mini programs. iOS, Android and HarmonyOS have none to report.
+	AccessibilityOrientation AccessibilityOrientation
 	// Tooltip shows above the view, 4 points away, once the pointer has
 	// rested on it for half a second on desktops, until the pointer leaves
 	// or presses; it never takes the pointer. The keyboard moving the

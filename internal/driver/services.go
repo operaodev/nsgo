@@ -28,14 +28,26 @@ type Update struct {
 	Sources  []string
 	SHA256   string
 	Size     int64
-	Managed  UpdateManaged
-	Store    string
+	// Patches make the package from earlier versions' packages, for a copy that is one of them (updatepatch).
+	Patches []UpdatePatch
+	Managed UpdateManaged
+	Store   string
 	// Source and Accepted are what the updater keeps for the next check (UpdateRequest).
 	Source   string
 	Accepted map[string]string
 	// Releases lists, where the platform's feed says, the releases since the running one, newest first: Version's own first, then those it supersedes.
 	Releases []UpdateRelease
 	Err      string
+}
+
+// UpdatePatch is a patch that makes an update's package from the package whose size and SHA-256 are BaseSize and BaseSHA256: its URL at its origin, the Sources it is read from, in order, and its own size and SHA-256, which the verified manifest lists.
+type UpdatePatch struct {
+	URL        string
+	Sources    []string
+	Size       int64
+	SHA256     string
+	BaseSize   int64
+	BaseSHA256 string
 }
 
 // UpdateDownloadProgress reports bytes received by a platform update
@@ -93,8 +105,24 @@ type AlertConfig struct {
 	// Cancelable lets Escape, back and a press outside close it without
 	// an action, answered with -1.
 	Cancelable bool
+	// Input is a text field in an alert, never an action sheet, focused as it shows: the system's own on macOS, iOS, tvOS, Android and the web, whose EventAlert carries its text in Text, with Finished; elsewhere the alert shows without it, answered without Finished, and Value stays as it was.
+	Input *AlertInput
 	// ID numbers the alert; the engine sets it.
 	ID uint32
+}
+
+// AlertInput is the text field of an alert.
+type AlertInput struct {
+	// Value is the text the field starts with; once the alert closes,
+	// core.Scope.ShowAlert writes the text the user left there into it
+	// before it calls done.
+	Value       string
+	Placeholder string
+	// SelectAll selects Value as the field shows, so typing replaces it.
+	SelectAll bool
+	// Required disables every action but the cancel ones while the field
+	// is empty.
+	Required bool
 }
 
 // AlertAction is one button of an alert.
@@ -409,9 +437,7 @@ type WindowControls struct {
 	// two after it. A zero X keeps them 16 points in, and a zero Y
 	// centers them in the title bar.
 	TrafficLights Point
-	// Offset moves the traffic lights this far from where TrafficLights
-	// puts them, so they follow what moves beside them without the app
-	// knowing their size.
+	// Offset moves the traffic lights this far from where TrafficLights puts them, so they follow what moves beside them without the app knowing their size. On Windows it moves the caption buttons X in from the right edge and Y down, keeping them Y above the bar's bottom too, so they stay in its middle: Windows 11's style fills that band. Negative lengths count as 0 there.
 	Offset Point
 }
 
@@ -1008,6 +1034,9 @@ func (c *MemoryClipboard) Take(it *MountItem) (ev Event, answer, taken bool) {
 		c.Sensitive = it.On
 		c.ChangeCount++
 		c.Written = c.ChangeCount
+		if it.Count != 0 {
+			return Event{Kind: EventClipboard, Count: it.Count, Data: ClipboardResult{}}, true, true
+		}
 	case ItemClearClipboard:
 		// What was copied since, the same text included, stays.
 		if it.Value != "" && c.Text == it.Value && c.Written != 0 && c.Written == c.ChangeCount {

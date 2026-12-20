@@ -10,7 +10,7 @@ import (
 	"github.com/nsgo-dev/nsgo/internal/logging"
 )
 
-// List renders a long run of rows lazily, as NSH's <List>: only the rows
+// List renders a long run of rows lazily, as NSH's <List>: by default only the rows
 // within a viewport of the visible ones are mounted, each in a cell that
 // is reused for another row when it scrolls away. A cell's content is
 // built once; its ListRow changes, so the content's bindings update
@@ -38,6 +38,10 @@ type List struct {
 	Row func(cx *Scope, row ListRow) Node
 	// EstimatedSize is a row's expected size along the list; 50 when 0.
 	EstimatedSize Points
+	// RetainNearbyRows keeps rows already bound for three more viewports
+	// past the usual one on either side. A short reversal can reuse them
+	// in place. They stay active and do not count toward MaxCells.
+	RetainNearbyRows bool
 	// MaxCells bounds the spare cells a list keeps for reuse; beyond it
 	// the oldest are disposed with their content, freeing what they hold,
 	// such as decoded images. 0 keeps every spare cell.
@@ -901,21 +905,27 @@ func (t *Tree) updateList(v *node) bool {
 	count := st.count
 	first, last, ok, stickies := st.window()
 	held := t.heldRows(ln, count)
-	wanted := func(i int) bool {
-		return ok && i >= first && i <= last || slices.Contains(stickies, i) || slices.Contains(held, i)
+	keepFirst, keepLast, keepRows := first, last, ok
+	if ln.spec.RetainNearbyRows && st.viewport > 0 {
+		at, margin := st.naturalOffset(), st.viewport*(listOverscan+listRetain)
+		keepFirst, keepLast, keepRows = st.itemsIn(at-margin, at+st.viewport+margin)
 	}
 	spares := len(ln.free)
+	retained := 0
 	for i, c := range ln.byIndex {
-		if !wanted(i) || (ln.spec.RowType != nil && i < count && ln.rowType(i) != c.rowType) {
+		keep := keepRows && i >= keepFirst && i <= keepLast || slices.Contains(stickies, i) || slices.Contains(held, i)
+		if !keep || (ln.spec.RowType != nil && i < count && ln.rowType(i) != c.rowType) {
 			delete(ln.byIndex, i)
 			ln.spare(c)
+		} else if !ok || i < first || i > last {
+			retained++
 		}
 	}
 	// A scroll often leaves the same rows in the window, here and in
 	// sibling lists. After recycling, an exact fit needs no binding or
 	// placement. RowType can change independently of Count and Key.
 	sameLayout := !v.dirty && !v.dirtyKids && len(ln.measured) == 0 && hasExtra == [3]bool{} && !ln.spec.FitCross
-	sameRows := ok && len(ln.byIndex) == last-first+1 && len(ln.free) == spares &&
+	sameRows := ok && len(ln.byIndex)-retained == last-first+1 && len(ln.free) == spares &&
 		len(held) == 0 && len(st.sticky) == 0 && len(ln.waiting) == 0
 	if sameLayout && sameRows && !changed && !st.parent && anchor == 0 {
 		t.loadMore(ln, v)

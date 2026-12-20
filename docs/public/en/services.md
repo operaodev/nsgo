@@ -24,6 +24,21 @@ cx.ShowAlert(core.AlertConfig{
 })
 ```
 
+`Input` adds a text field to an alert, never an action sheet: macOS, iOS, tvOS, Android and the web show the system's own, focused, and elsewhere the alert shows without it. Before `done` runs, `Input.Value` holds the text the user left there, or the text it started with where no field showed. `SelectAll` selects the starting text, and `Required` disables every action but the cancel ones while the field is empty. A test types into it with `App.AnswerInput`:
+
+```go
+name := &core.AlertInput{Value: "Trip", SelectAll: true, Required: true}
+cx.ShowAlert(core.AlertConfig{
+	Title:   "Rename",
+	Input:   name,
+	Actions: []core.AlertAction{{Label: "Cancel", Role: core.AlertCancel}, {Label: "Rename"}},
+}, func(index int) {
+	if index == 1 {
+		rename(name.Value)
+	}
+})
+```
+
 Read and write the clipboard; reads answer asynchronously:
 
 ```go
@@ -38,6 +53,12 @@ cx.SetClipboard(token, core.ClipboardOptions{Sensitive: true, Expire: time.Minut
 ```
 
   iOS expires it itself, even once the app is suspended; elsewhere the engine empties it while the app runs, whichever of the app's windows copied it. Android lets an app check the clipboard only while it has the input focus, so an expiry that falls while the app is in the background empties it when the app returns to the foreground. Copying again, the same text included, cancels the earlier expiry. The web has no mark and expires it only where the page may already read the clipboard; HarmonyOS and mini programs do neither yet. A test reads the mark in `App.ClipboardSensitive` and sees the clipboard empty once `Advance` passes the expiry.
+- `ClipboardOptions.Done` hears what became of a write: `ClipboardWritten` or `ClipboardFailed` where the system says (macOS, Windows and the web), `ClipboardFailed` on tvOS and watchOS, which have no clipboard, `ClipboardRequested` at once where it does not (iOS, Android, Linux, HarmonyOS, mini programs and the terminal). In tests it is `ClipboardWritten`:
+
+```go
+cx.SetClipboard(link, core.ClipboardOptions{Done: func(w core.ClipboardWrite) { copied.Set(w != core.ClipboardFailed) }})
+```
+
 - `SetClipboardImage` and `ReadClipboardImage` handle images.
 - On desktops, `WriteClipboardFiles` copies files as a file manager does:
 

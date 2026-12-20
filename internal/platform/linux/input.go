@@ -121,6 +121,7 @@ func clickPressedCallback(gesture uintptr, n int32, x, y float64, data uintptr) 
 	defer func() { w.currentEvent = 0 }()
 	w.noteInputController(gesture)
 	at := driver.Point{X: driver.Points(x), Y: driver.Points(y)}
+	w.noteDevice(w.currentEvent, at)
 	button := gtkGestureSingleGetCurrentButton(gesture)
 	device := gtkGestureGetDevice(gesture)
 	if device != 0 && !isTouch(device) {
@@ -334,7 +335,9 @@ func clickReleasedCallback(gesture uintptr, n int32, x, y float64, data uintptr)
 		return
 	}
 	w.noteInputController(gesture)
-	w.pointerUp(driver.Point{X: driver.Points(x), Y: driver.Points(y)})
+	at := driver.Point{X: driver.Points(x), Y: driver.Points(y)}
+	w.noteDevice(gtkEventControllerGetCurrentEvent(gesture), at)
+	w.pointerUp(at)
 }
 
 // pointerUp follows the release of a press at surface point at.
@@ -369,10 +372,12 @@ func motionCallback(controller uintptr, x, y float64, data uintptr) {
 	}
 	w.noteInputController(controller)
 	var state uint32
+	at := driver.Point{X: driver.Points(x), Y: driver.Points(y)}
 	if controller != 0 { // tests move the pointer without one
 		state = gtkEventControllerGetCurrentEventState(controller)
+		w.noteDevice(gtkEventControllerGetCurrentEvent(controller), at)
 	}
-	w.movePointer(driver.Point{X: driver.Points(x), Y: driver.Points(y)}, state)
+	w.movePointer(at, state)
 	if w.barDrag == nil {
 		w.hoverBars(w.lastPointer)
 	}
@@ -464,7 +469,7 @@ func dragUpdateCallback(gesture uintptr, offsetX, offsetY float64, data uintptr)
 		g.active = true
 		g.lastPage = now
 		g.lastScreen = screen
-		w.reportGesture(driver.Event{Kind: driver.EventPan, ID: g.v.id, Phase: driver.GestureBegan, Point: d, Position: g.v.local(now), PagePosition: now, ScreenPosition: screen, PointerKind: g.pointer})
+		w.reportGesture(driver.Event{Kind: driver.EventPan, ID: g.v.id, Phase: driver.GestureBegan, Point: d, Position: g.v.local(now), PagePosition: now, ScreenPosition: screen, Pointer: g.pointer})
 	} else {
 		screen = w.panScreenPoint(now, gesture)
 	}
@@ -476,7 +481,7 @@ func dragUpdateCallback(gesture uintptr, offsetX, offsetY float64, data uintptr)
 	g.last, g.lastTime, g.velocity = now, time.Now(), velocity
 	g.lastPage = now
 	g.lastScreen = screen
-	w.reportGesture(driver.Event{Kind: driver.EventPan, ID: g.v.id, Phase: driver.GestureChanged, Point: d, Position: g.v.local(now), PagePosition: now, ScreenPosition: screen, Velocity: velocity, PointerKind: g.pointer})
+	w.reportGesture(driver.Event{Kind: driver.EventPan, ID: g.v.id, Phase: driver.GestureChanged, Point: d, Position: g.v.local(now), PagePosition: now, ScreenPosition: screen, Velocity: velocity, Pointer: g.pointer})
 }
 
 func dragEndCallback(gesture uintptr, offsetX, offsetY float64, data uintptr) {
@@ -515,9 +520,9 @@ func dragEndCallback(gesture uintptr, offsetX, offsetY float64, data uintptr) {
 	screen := w.panScreenPoint(now, gesture)
 	if !g.active {
 		g.active = true
-		w.reportGesture(driver.Event{Kind: driver.EventPan, ID: g.v.id, Phase: driver.GestureBegan, Point: d, Position: g.v.local(now), PagePosition: now, ScreenPosition: screen, PointerKind: g.pointer})
+		w.reportGesture(driver.Event{Kind: driver.EventPan, ID: g.v.id, Phase: driver.GestureBegan, Point: d, Position: g.v.local(now), PagePosition: now, ScreenPosition: screen, Pointer: g.pointer})
 	}
-	w.reportGesture(driver.Event{Kind: driver.EventPan, ID: g.v.id, Phase: driver.GestureEnded, Point: d, Position: g.v.local(now), PagePosition: now, ScreenPosition: screen, Velocity: g.velocity, PointerKind: g.pointer})
+	w.reportGesture(driver.Event{Kind: driver.EventPan, ID: g.v.id, Phase: driver.GestureEnded, Point: d, Position: g.v.local(now), PagePosition: now, ScreenPosition: screen, Velocity: g.velocity, Pointer: g.pointer})
 }
 
 // cancelPan cancels an in-progress pan when the window loses focus, reporting
@@ -537,7 +542,7 @@ func (w *window) cancelPan() {
 		Position:       g.v.local(g.lastPage),
 		PagePosition:   g.lastPage,
 		ScreenPosition: g.lastScreen,
-		PointerKind:    g.pointer,
+		Pointer:        g.pointer,
 	})
 }
 
@@ -670,6 +675,7 @@ func (w *window) wheelBegin() {
 	w.wheelLast = time.Time{}
 	w.wheelGesture = true
 	w.wheelTaker = nil // the scroll finds its view anew
+	w.wheelDeclined = false
 }
 
 // scrollEndCallback follows a touchpad's fingers lifting, ending the
@@ -685,6 +691,7 @@ func scrollEndCallback(_, data uintptr) {
 // wheeled for the decelerate callback that follows.
 func (w *window) wheelEnd() {
 	w.wheelGesture = false
+	w.wheelDeclined = false
 }
 
 // scrollDecelerateCallback follows a touchpad's fingers lifting at a
@@ -729,17 +736,16 @@ func (w *window) wheelDecelerate(state uint32, vx, vy float64, inPoints bool) {
 	w.wheelGlide(float32(vx/1000), float32(vy/1000))
 }
 
-// wheelTaken sends a wheel turn or touchpad scroll of (dx, dy), in
-// points, at p to the innermost view with OnWheel under it, unless a
-// scroll view inside it is there, and reports whether one took it. A
-// touchpad's scroll stays on the view it began on until its fingers lift.
+// wheelTaken sends a wheel turn or touchpad scroll of (dx, dy), in points, at p to the innermost view with OnWheel under it, unless a scroll view inside it is there, and reports whether one took it. A notch, and a touchpad scroll's first event, ask the views with OnWheel from the innermost out, and one that declines passes the event on, as though it had no OnWheel; a touchpad's scroll stays on the view that took its first event until its fingers lift, or with the scroll views when none did.
 func (w *window) wheelTaken(state uint32, p driver.Point, dx, dy float64, touchpad bool) bool {
 	v := w.wheelTaker
-	began := false
 	if v == nil || v.deleted || !touchpad {
 		w.wheelTaker = nil
+		if !touchpad {
+			w.wheelDeclined = false
+		}
 		root := w.view(w.root)
-		if root == nil {
+		if root == nil || touchpad && w.wheelDeclined {
 			return false
 		}
 		if state&gdkControl == 0 {
@@ -753,23 +759,46 @@ func (w *window) wheelTaken(state uint32, p driver.Point, dx, dy float64, touchp
 		under, _ := viewsAt(root, p, func(v *view) bool {
 			return v.kind == driver.KindScroll || driver.TakesWheel(v.events, v.viewProps(), touchpad)
 		}, nil)
-		if len(under) == 0 || under[len(under)-1].kind == driver.KindScroll {
-			return false
+		for i := len(under) - 1; i >= 0 && under[i].kind != driver.KindScroll; i-- {
+			c := under[i]
+			ev := w.wheelEventAt(c, p, state)
+			ev.Phase, ev.Precise, ev.Delta = wheelPhase(touchpad, true), touchpad, driver.Point{X: driver.Points(-dx), Y: driver.Points(-dy)}
+			if !w.wheelAnswer(ev) {
+				continue
+			}
+			if touchpad {
+				w.wheelTaker = c
+			}
+			w.wheelLast = time.Time{}
+			if w.wheelMotion == nil {
+				w.wheeled = nil
+			}
+			return true
 		}
-		v = under[len(under)-1]
-		if touchpad {
-			w.wheelTaker = v
-			began = true
-		}
-		w.wheelLast = time.Time{}
-		if w.wheelMotion == nil {
-			w.wheeled = nil
-		}
+		// A touchpad's scroll stays with the scroll views until its fingers lift.
+		w.wheelDeclined = touchpad
+		return false
 	}
 	ev := w.wheelEventAt(v, p, state)
-	ev.Phase, ev.Precise, ev.Delta = wheelPhase(touchpad, began), touchpad, driver.Point{X: driver.Points(-dx), Y: driver.Points(-dy)}
+	ev.Phase, ev.Precise, ev.Delta = wheelPhase(touchpad, false), touchpad, driver.Point{X: driver.Points(-dx), Y: driver.Points(-dy)}
 	w.engine.Dispatch(ev)
 	return true
+}
+
+// wheelAnswer reports wheel event ev and waits for the OnWheel answer of the view it names while pumping pure Pango work, as a key down does, and reports whether the view used it; one it declines, or does not answer in time, goes on to the views around it.
+func (w *window) wheelAnswer(ev driver.Event) bool {
+	if w.isTextClosed() {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), keyDownWait)
+	defer cancel()
+	done := make(chan bool, 1)
+	go func() {
+		consumed, _ := w.engine.DispatchWheelContext(ctx, ev)
+		done <- consumed
+	}()
+	consumed, res := pangoDispatcher.waitForEngineBool(engineWaitWheel, &w.textGate, done, keyDownWait)
+	return res == waitCompleted && consumed
 }
 
 // wheelEventAt is a wheel event at surface point p over v.
@@ -1566,23 +1595,25 @@ func (w *window) mouseButtonDown(btn driver.MouseButton, at driver.Point, mods d
 	if v != nil {
 		w.mouseHeld[btn] = heldMouseBtn{id: v.id, v: v, clicks: clicks}
 		w.engine.Dispatch(driver.Event{
-			Kind:      driver.EventMouseDown,
-			ID:        v.id,
-			Point:     v.surfacePoint(at),
-			Page:      at,
-			Modifiers: mods,
-			Button:    btn,
-			Count:     clicks,
+			Kind:         driver.EventMouseDown,
+			ID:           v.id,
+			Point:        v.surfacePoint(at),
+			Page:         at,
+			Modifiers:    mods,
+			Button:       btn,
+			Count:        clicks,
+			PointerState: w.device,
 		})
 		return true
 	}
 	w.mouseHeld[btn] = heldMouseBtn{clicks: clicks}
 	w.engine.Dispatch(driver.Event{
-		Kind:      driver.EventMouseDown,
-		Page:      at,
-		Modifiers: mods,
-		Button:    btn,
-		Count:     clicks,
+		Kind:         driver.EventMouseDown,
+		Page:         at,
+		Modifiers:    mods,
+		Button:       btn,
+		Count:        clicks,
+		PointerState: w.device,
 	})
 	return false
 }
@@ -1595,12 +1626,13 @@ func (w *window) mouseButtonUp(btn driver.MouseButton, at driver.Point, mods dri
 	if h, ok := w.mouseHeld[btn]; ok {
 		delete(w.mouseHeld, btn)
 		ev := driver.Event{
-			Kind:      driver.EventMouseUp,
-			ID:        h.id,
-			Page:      at,
-			Modifiers: mods,
-			Button:    btn,
-			Count:     h.clicks,
+			Kind:         driver.EventMouseUp,
+			ID:           h.id,
+			Page:         at,
+			Modifiers:    mods,
+			Button:       btn,
+			Count:        h.clicks,
+			PointerState: w.releasedDevice(),
 		}
 		if h.v != nil && !h.v.deleted {
 			ev.Point = h.v.surfacePoint(at)
@@ -1611,13 +1643,14 @@ func (w *window) mouseButtonUp(btn driver.MouseButton, at driver.Point, mods dri
 	if root := w.view(w.root); root != nil {
 		if v := viewAt(root, at, func(v *view) bool { return v.events.Has(driver.EventMouseDown) }); v != nil {
 			w.engine.Dispatch(driver.Event{
-				Kind:      driver.EventMouseUp,
-				ID:        v.id,
-				Point:     v.surfacePoint(at),
-				Page:      at,
-				Modifiers: mods,
-				Button:    btn,
-				Count:     1,
+				Kind:         driver.EventMouseUp,
+				ID:           v.id,
+				Point:        v.surfacePoint(at),
+				Page:         at,
+				Modifiers:    mods,
+				Button:       btn,
+				Count:        1,
+				PointerState: w.releasedDevice(),
 			})
 		}
 	}
@@ -1921,6 +1954,9 @@ func (w *window) shieldEvent(event uintptr, fromPopup bool) bool {
 		return false
 	}
 	fromPopup = fromPopup || popupEv
+	if typ == gdkMotionNotify || typ == gdkButtonPress || typ == gdkButtonRelease {
+		w.noteDevice(event, at)
+	}
 	if !fromPopup && typ == gdkButtonPress && !w.shielding &&
 		w.beginWindowResize(gdkButtonEventGetButton(event), gdkEventGetDevice(event), at) {
 		w.chrome.altAlone = false

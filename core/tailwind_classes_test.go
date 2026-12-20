@@ -380,6 +380,9 @@ func TestTransitionsAndAnimations(t *testing.T) {
 	want(t, "transition", styled(t, "transition").Transition.Duration, 150*time.Millisecond)
 	want(t, "transition leaves layout", styled(t, "transition").Transition.Properties&TransitionLayout != 0, false)
 	want(t, "transition-all moves layout", styled(t, "transition-all").Transition.Properties&TransitionLayout != 0, true)
+	want(t, "transition moves filters", styled(t, "transition").Transition.Properties&TransitionFilter != 0, true)
+	want(t, "transition leaves clip paths", styled(t, "transition").Transition.Properties&TransitionClipPath != 0, false)
+	want(t, "transition-all moves filters and clip paths", styled(t, "transition-all").Transition.Properties&(TransitionFilter|TransitionClipPath), TransitionFilter|TransitionClipPath)
 	want(t, "animate-spin", styled(t, "animate-spin").Animation.Keyframes, KeyframesSpin)
 }
 
@@ -633,7 +636,7 @@ func TestStackedPositionalVariantsRequireAllBits(t *testing.T) {
 }
 
 func TestUnknownUtilitiesAndVariantsAreReported(t *testing.T) {
-	want(t, "unknown", strings.Join(unknownOf(defaultTailwindTheme(), "p-4 bg-nope-500 flexx hover:wat antialiased"), " "),
+	want(t, "unknown", strings.Join(unknownOf(defaultTailwindTheme(), "p-4 bg-nope-500 flexx hover:wat box-border"), " "),
 		"bg-nope-500 flexx hover:wat")
 }
 
@@ -912,4 +915,18 @@ func TestObjectFitClassesReachImagesAndVideos(t *testing.T) {
 	want(t, "image position", h.find("img").image.sent.Position, top)
 	want(t, "a class over the element's mode", h.find("own").image.sent.ResizeMode, Contain)
 	want(t, "video", h.find("video").video.sent.ResizeMode, Cover)
+}
+
+func TestFontSmoothingClassesAreInherited(t *testing.T) {
+	want(t, "antialiased", styled(t, "antialiased").FontSmoothing, FontSmoothingAntialiased)
+	want(t, "subpixel-antialiased", styled(t, "subpixel-antialiased").FontSmoothing, FontSmoothingAuto)
+	antialiased := func(s Style, parent textFields) bool {
+		t := s.inherit(parent)
+		return t.textStyle().Antialiased
+	}
+	parent := styled(t, "antialiased")
+	inherited := parent.inherit(textFields{})
+	want(t, "unset under antialiased", antialiased(Style{}, inherited), true)
+	want(t, "subpixel-antialiased under antialiased", antialiased(styled(t, "subpixel-antialiased"), inherited), false)
+	want(t, "default", antialiased(Style{}, textFields{}), false)
 }

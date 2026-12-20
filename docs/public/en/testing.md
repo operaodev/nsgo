@@ -62,9 +62,9 @@ An app started with a function, `nsgo.Run(func(app *core.Scope) {...})`, is test
 ## Steps
 
 - **Press and type**: `Press`, `DoublePress`, `LongPress`, `Type`, `Clear`, `Key("mod+a")`, `DragCaret`.
-- **Pointer**: `Hover`, `RightClick`, `RightClickAt`, `Drag`, `DragTo`, `Pan`, `SwipeAction`, `Pinch`, `Wheel`, `Scroll`, `Fling`, `ScrollIntoView`.
+- **Pointer**: `Hover`, `RightClick`, `RightClickAt`, `Drag`, `DragTo`, `Touch`, `TouchWith` (a pen with its pressure and tilt), `Pan`, `SwipeAction`, `Pinch`, `Wheel`, `Scroll`, `Fling`, `ScrollIntoView`.
 - **Focus**: `Focus`, then `Key("Return")`.
-- **Menus and alerts**: `ChooseMenu`, `ChoosePopup`; `Alerts()` lists alerts and `Answer` picks an action. An unanswered alert gets its cancel action.
+- **Menus and alerts**: `ChooseMenu`, `ChoosePopup`; under an iOS `Environment`, `Press` on a `base.MenuButton` opens its menu (`View.Menu`) as `app.PopupMenu` for `ChoosePopup`; `Alerts()` lists alerts, `Answer` picks an action and `AnswerInput` types into an alert's field first, which an environment of Windows, Linux or a watch does not show. An unanswered alert gets its cancel action.
 - **Navigation and back gestures**: `Back`, `HeaderBack`, `SwipeClose`, and headless predictive back `StartBack(edge, progress)` (`Progress`, `Cancel`, `Finish`, and `BackPreview()`).
 - **Windows and tray**: `Surfaces()` lists windows, panels and tray views; `Surface("title:Settings")` acts on one, and `Surface.Window()` reads the window commands it sent. `Trays()` and `Tray("index:0")` inspect live tray icons (`Title`, `Tooltip`, `Icon`, `Template`, `HasView`, `Visible`, `Surface`), and `ClickTray` invokes primary or secondary tray clicks headless and on macOS, Windows and Linux targets. `CloseWindow` and `RequestQuit` test closing.
 - **System**: `HotKey("mod+shift+6")` presses a registered global shortcut (`HotKeyTaken` and `HotKeyUnsupported` simulate failures), `OpenLinks`, `ReceiveShare`, `DropFiles`, `DragFilesOut`, and the requests the app made, such as `app.Shares`, `app.RecentFiles` (`RecentFilesCleared`), `app.FilePicks` and `app.DirectoryPicks` (`PickImages`, `PickFiles` and `PickDirectories` answer headless and on macOS, Windows and Linux targets without opening a system panel).
@@ -135,6 +135,7 @@ Targets include `macos`, `windows`, `linux`, `tui`, `web`, `ios`, `ios_simulator
 - `nsgotest.Measure()` runs on the real clock, to measure speed; `app.Mark` labels readings and `nsgotest.ProcessMemory()` reads memory.
 - Inside a web view, `page.SendInput(core.WebClick(...))` sends real clicks and keys; `Env.CanSendWebInput` says what the platform supports.
 - On the web, the test browser has fake microphones and cameras and allows them without asking.
+- On the web, each test runs in a browser context of its own, two at once by default; `-- -parallel=N` sets how many (and still limits `t.Parallel` inside each test), and `-failfast`, `-fps` and `-trace` run them one at a time.
 - `nsgotest.RunBackendContract` runs the shared cross-backend contract suite (lifecycle/disposal, clipping/hit-testing, focus/unmount, gestures/input, accessibility parity, and deterministic fallbacks); single-app targets can invoke each `Contract*` helper in its own test function.
 - `nsgotest.RunTextIMECorpus` runs the shared Unicode, selection, and IME composition corpus (CJK preedit/commit/cancel, multi-codepoint Emoji ZWJ & skin tones, RTL/BiDi selection, focus loss, external value updates, and window teardown mid-composition); pass `-env NSGO_REQUIRE_IME=1` on CI runners with IMEs installed to fail instead of skipping when no host IME can compose.
 

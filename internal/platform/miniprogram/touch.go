@@ -356,7 +356,7 @@ func (m *mounter) hitView(v *view, p driver.Point) *view {
 	} else if !transformed {
 		transformed = m.hasTransformedDescendant(v)
 	}
-	self, children := driver.ReachView(f.Size, &v.props, area, transformed, local)
+	self, children := driver.ReachView(f.Size, &v.props, area, transformed, st.ClipPath(), local)
 	if children {
 		childPoint := local
 		if v.kind == driver.KindScroll {
@@ -447,7 +447,7 @@ func (m *mounter) panEvent(p *pointer, phase driver.GesturePhase) driver.Event {
 	ev.PagePosition = p.at
 	ev.ScreenPosition = p.at
 	ev.Velocity = driver.Point{X: driver.Points(vx), Y: driver.Points(vy)}
-	ev.PointerKind = driver.PointerTouch
+	ev.Pointer = driver.PointerTouch
 	return ev
 }
 

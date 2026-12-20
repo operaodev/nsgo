@@ -39,6 +39,9 @@ type View struct {
 	Ellipsize  driver.EllipsizeMode
 	// Hovered says the mouse is over the view, as Hover left it.
 	Hovered bool
+	// Menu is the system's menu a tap on the view opens on iOS (core.IOSViewProps.Menu): Press opens it as PopupMenu, and ChoosePopup chooses from it.
+	Menu    []MenuItem
+	menu    []driver.MenuEntry
 	Input   InputConfig
 	Content driver.Size  // a scroll view's content
 	Offset  driver.Point // and its offset
@@ -622,6 +625,7 @@ var viewItemNames = map[driver.ItemKind]string{
 	driver.ItemInsertText:         "ItemInsertText",
 	driver.ItemEditMenu:           "ItemEditMenu",
 	driver.ItemEditCommand:        "ItemEditCommand",
+	driver.ItemCommitComposition:  "ItemCommitComposition",
 	driver.ItemScrollBy:           "ItemScrollBy",
 	driver.ItemStickyCells:        "ItemStickyCells",
 	driver.ItemAccessibilityLabel: "ItemAccessibilityLabel",
@@ -821,6 +825,11 @@ func (a *App) apply(b *driver.MountBatch) {
 			if a.target == nil {
 				a.editCommand(v, core.EditAction(it.Count))
 			}
+		case driver.ItemViewMenu:
+			v.menu = it.Menu()
+			v.Menu = menuItems(v.menu)
+		case driver.ItemCommitComposition:
+			a.commitComposition(v)
 		case driver.ItemEditMenu:
 			if it.Count == 0 {
 				if a.EditMenu != nil && a.EditMenu.Input == v {
@@ -926,7 +935,7 @@ func (a *App) apply(b *driver.MountBatch) {
 			if sh := it.Shader(); sh != nil {
 				v.Shader = &Shader{Role: sh.Role, WGSL: sh.Program != nil && sh.Program.WGSL, Lanes: sh.Lanes,
 					Images: slices.Clone(sh.Images), Nodes: sh.Nodes,
-					Pictures: sh.Pictures, Overflow: sh.Overflow, Running: sh.Running, Backwards: sh.Backwards}
+					Pictures: sh.Pictures, Overflow: sh.Overflow, Running: sh.Running, Backwards: sh.Backwards, RenderScale: sh.RenderScale}
 				pass := a.canvasImageUse
 				for _, src := range sh.Images {
 					if !src.Empty() {
@@ -2226,6 +2235,24 @@ func (a *App) commitComposingOnEnd(v *View) {
 			a.syncInputContent(v)
 		}
 	}
+}
+
+// commitComposition is ItemCommitComposition in headless mode: what v composes goes into its text as the user's commit, then the composition ends. A value the app set while it composed replaces what was composed instead, as platforms that keep the composition out of the text do, unless an edit since made it stale, when the composition commits as there.
+func (a *App) commitComposition(v *View) {
+	if a.target != nil || v == nil || v.Composing == "" {
+		return
+	}
+	if v.held == nil || a.edits[v.ID] > v.held.Count {
+		a.commitComposingOnEnd(v)
+		return
+	}
+	v.Composing = ""
+	if v.Events.Has(driver.EventCompositionChange) {
+		a.post(driver.Event{Kind: driver.EventCompositionChange, ID: v.ID, Finished: true})
+	}
+	v.setValue(v.held.Value)
+	v.held = nil
+	a.syncInputContent(v)
 }
 
 // insertText is ItemInsertText in headless mode: replaces v's current

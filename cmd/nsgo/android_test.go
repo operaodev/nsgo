@@ -455,7 +455,7 @@ func TestAndroidDebuggableBuilds(t *testing.T) {
 func TestAndroidAutomationStartArgs(t *testing.T) {
 	plain := androidStartArgs("dev.example.app", devOptions{fps: true, lang: "de"})
 	wantPlain := []string{
-		"shell", "am", "start", "-S", "-n", "dev.example.app/dev.oneo.nsgo.NsgoActivity",
+		"shell", "am", "start", "-S", "--activity-clear-task", "-n", "dev.example.app/dev.oneo.nsgo.NsgoActivity",
 		"--ez", "nsgo-fps", "true", "--es", "nsgo-lang", "de",
 	}
 	if !slices.Equal(plain, wantPlain) {
@@ -576,7 +576,7 @@ func TestAndroidSessionAutomationOverADB(t *testing.T) {
 			if tc.failOn != "" {
 				return
 			}
-			wantStart := "-s EMU123 shell am start -S -n dev.example.demo/dev.oneo.nsgo.NsgoActivity --ez nsgo-fps true"
+			wantStart := "-s EMU123 shell am start -S --activity-clear-task -n dev.example.demo/dev.oneo.nsgo.NsgoActivity --ez nsgo-fps true"
 			if tc.automation {
 				wantStart += " --ez nsgo.automation true"
 			}

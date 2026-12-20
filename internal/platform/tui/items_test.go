@@ -35,7 +35,7 @@ var unsupportedItems = map[string]string{
 		ItemOverlayPermission ItemPickScreenColor ItemPurchase
 		ItemRenderDrawing ItemScanCode ItemSetClipboardFiles
 		ItemSetClipboardItems ItemSignInWithApple ItemSpeak ItemSpeech
-		ItemStartDrag ItemCancelDrag ItemTakePhoto`,
+		ItemStartDrag ItemCancelDrag ItemTakePhoto ItemViewMenu`,
 	// Fire-and-forget view, layout, or platform-only commands that expect no
 	// reply event and do not register a wait in core.Tree.
 	"no-reply commands and view items": `ItemAccessibilityFocus ItemAnnounce
@@ -43,7 +43,7 @@ var unsupportedItems = map[string]string{
 		ItemBadge ItemBlockNative ItemClearTextSelection ItemCloseNotification ItemDirection
 		ItemDock ItemDockMenu ItemEditMenu ItemGPU ItemHaptic ItemHapticPattern
 		ItemHistory ItemHotKeys ItemImageCacheLimit ItemInputSource
-		ItemEditCommand ItemInsertText ItemKeepAwake ItemKeepImage ItemLookUp ItemMatch ItemMenu ItemModal
+		ItemCommitComposition ItemEditCommand ItemInsertText ItemKeepAwake ItemKeepImage ItemLookUp ItemMatch ItemMenu ItemModal
 		ItemNative ItemNativeCommand ItemNowPlaying ItemOpenSurface
 		ItemOrientation ItemPageHead ItemPictureInPicture
 		ItemPictureInPictureCommand ItemPointerLock ItemQuickLook

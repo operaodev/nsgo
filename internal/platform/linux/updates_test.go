@@ -1,4 +1,4 @@
-//go:build linux && !android && !nsgo_steam
+//go:build linux && !android && !nsgo_steam && !nsgo_noupdates
 
 package linux
 
@@ -579,5 +579,42 @@ echo "pacman $@" >> '`+mgrLog+`'
 	}
 	if info, err := os.Stat(target); err != nil || info.Mode().Perm()&0o100 == 0 {
 		t.Fatalf("AppImage mode = %v, %v", info.Mode(), err)
+	}
+}
+
+// A patch applies only to the AppImage the update replaces, as the files dpkg or pacman installed are no package.
+func TestPatchBaseIsTheAppImageTheUpdateReplaces(t *testing.T) {
+	image := driver.UpdateOrigin{Kind: driver.UpdateOriginAppImage, Path: "/home/me/Hello.AppImage", Writable: true}
+	useConfig(t, "1.0", image, driver.UpdateActionReplace)
+	if got := linuxPatchBase(driver.Update{Download: "https://example.com/Hello-2.0.AppImage"}); got != image.Path {
+		t.Errorf("the AppImage's base is %q", got)
+	}
+	if got := linuxPatchBase(driver.Update{Download: "https://example.com/hello_2.0_amd64.deb"}); got != "" {
+		t.Errorf("a package's base is %q", got)
+	}
+	useConfig(t, "1.0", image, driver.UpdateActionPage)
+	if got := linuxPatchBase(driver.Update{Download: "https://example.com/Hello-2.0.AppImage"}); got != "" {
+		t.Errorf("an AppImage the update does not replace has base %q", got)
+	}
+	useConfig(t, "1.0", driver.UpdateOrigin{Kind: driver.UpdateOriginPackage, Manager: "dpkg", Package: "hello", Path: "/usr/bin/hello"}, driver.UpdateActionPackage)
+	if got := linuxPatchBase(driver.Update{Download: "https://example.com/hello_2.0_amd64.deb"}); got != "" {
+		t.Errorf("dpkg's copy has base %q", got)
+	}
+}
+
+// The downloader's hooks are set once, as the updates are configured, rather than by each check while a download in the background may read them.
+func TestConfigureUpdatesSetsTheDownloaderHooks(t *testing.T) {
+	wasVerify, wasBase, wasDownload := updatedownload.VerifyPackage, updatedownload.PatchBase, driver.UpdateDownload
+	t.Cleanup(func() {
+		updatedownload.VerifyPackage, updatedownload.PatchBase, driver.UpdateDownload = wasVerify, wasBase, wasDownload
+	})
+	updatedownload.VerifyPackage, updatedownload.PatchBase, driver.UpdateDownload = nil, nil, nil
+	configureUpdates(updates.Config{ManifestKey: "key", PageOnly: true})
+	if updatedownload.PatchBase != nil || driver.UpdateDownload != nil {
+		t.Fatal("a copy that only shows the release's page set the downloader")
+	}
+	configureUpdates(updates.Config{ManifestKey: "key"})
+	if updatedownload.VerifyPackage == nil || updatedownload.PatchBase == nil || driver.UpdateDownload == nil {
+		t.Fatal("configureUpdates left the downloader unset")
 	}
 }

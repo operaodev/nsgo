@@ -106,6 +106,12 @@ type View struct {
 	OnSelectionChange func(s Selection)
 	// OnPasteFiles receives pasted files and images, which insert nothing.
 	OnPasteFiles func(paths []string)
+	// ScrollMargin keeps a revealed selection or position this far clear
+	// of the viewport's edges, such as below a header floating over the
+	// editor, as ProseMirror's scrollMargin; it never moves the content.
+	// Only Top and Bottom count, as the editor scrolls vertically, and
+	// margins larger than the room left shrink in proportion.
+	ScrollMargin core.Edges
 	OnFocus      func()
 	OnBlur       func()
 	AutoFocus    bool
@@ -1442,6 +1448,17 @@ func (v *rv) contentBox() core.Node {
 				v.hoverLink(e.Position)
 			}
 			box.OnMouseLeave = func(core.MouseEvent) { v.link.leave() }
+		}
+		// A right click opens the edit menu where the platform shows context menus of its own; the browser keeps its own.
+		env := v.cx.Env()
+		native := !env.Simulated()
+		switch core.Untracked(v.cx, env.OS) {
+		case core.OSMacOS, core.OSWindows, core.OSLinux:
+		default:
+			native = false
+		}
+		if app := core.InputContextMenu(v.cx); app != nil || native {
+			box.OnContextMenu = v.contextMenu(app)
 		}
 		box.Responder = &core.Responder{Claims: []core.TouchClaim{{OnMove: true}},
 			OnMove:      func(e core.ResponderEvent) { v.dragMove(e.Position) },

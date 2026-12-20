@@ -108,7 +108,7 @@ type Config struct {
 	// URLSchemes are the schemes of the app's own links, which its desktop, iOS
 	// and Android packages register.
 	URLSchemes []string `yaml:"url_schemes"`
-	// SingleInstance is "strict" for an app whose data two of its processes must never share, such as a database: on macOS, Windows and Linux its dev builds claim the single-instance lock too, quitting rather than handing their launch to a running copy, a lock it cannot take keeps it from starting, and nsgo dev stops the old process before it starts a reloaded one. Empty keeps the default, where dev builds run beside any copy.
+	// SingleInstance is "strict" for an app whose data two of its processes must never share, such as a database: on macOS, Windows and Linux its dev builds claim the single-instance lock too, quitting rather than handing their launch to a running copy, a lock it cannot take keeps it from starting, and nsgo dev stops the old process before it starts a reloaded one. On Android the app's process locks a file in NSGO_DATA_DIR and does not start while another process holds it. Empty keeps the default, where dev builds run beside any copy.
 	SingleInstance string `yaml:"single_instance"`
 	// AppLinks are the HTTPS hosts associated with the full app on iOS and
 	// Android; the app's server supplies their association files.
@@ -732,6 +732,8 @@ type AndroidConfig struct {
 	MediaPlayback        bool `yaml:"media_playback"`
 	LoopbackCleartext    bool `yaml:"loopback_cleartext"`
 	UsesCleartextTraffic bool `yaml:"uses_cleartext_traffic"`
+	// AllowBackup set to false keeps the app's data out of Android's backups and device transfers (true when omitted, as Android has it).
+	AllowBackup *bool `yaml:"allow_backup"`
 	// PlayIntegrityProject is the Google Cloud project number used by
 	// attest.IntegrityToken (Google Play Integrity Standard API), written to
 	// AndroidManifest.xml as dev.oneo.nsgo.play_integrity_project.
@@ -740,6 +742,9 @@ type AndroidConfig struct {
 	PlayGames AndroidPlayGamesConfig    `yaml:"play_games"`
 	Channels  map[string]AndroidChannel `yaml:"channels"`
 }
+
+// AllowsBackup reports whether the app's data may leave the device in backups and device transfers (true when allow_backup is omitted).
+func (a AndroidConfig) AllowsBackup() bool { return a.AllowBackup == nil || *a.AllowBackup }
 
 // AndroidPlayGamesConfig is nsgo.yaml's android.play_games section.
 type AndroidPlayGamesConfig struct {
@@ -985,17 +990,18 @@ type Signing struct {
 
 // BuildConfig is nsgo.yaml's build section.
 type BuildConfig struct {
-	Output           string   `yaml:"output"`
-	Targets          []string `yaml:"targets"`
-	LDFlags          []string `yaml:"ldflags"`
-	Tags             []string `yaml:"tags"`
-	ReleaseTags      []string `yaml:"release_tags"`
-	Open             *bool    `yaml:"open"`
-	FPS              any      `yaml:"fps"`
-	Installers       *bool    `yaml:"installers"`
-	SkipInstallers   []string `yaml:"skip_installers"`
-	Jobs             int      `yaml:"jobs"`
-	HarmonyosBundles string   `yaml:"harmonyos_bundles"`
+	Output           string         `yaml:"output"`
+	Targets          []string       `yaml:"targets"`
+	LDFlags          []string       `yaml:"ldflags"`
+	Tags             []string       `yaml:"tags"`
+	ReleaseTags      []string       `yaml:"release_tags"`
+	Cgo              BuildCgoConfig `yaml:"cgo"`
+	Open             *bool          `yaml:"open"`
+	FPS              any            `yaml:"fps"`
+	Installers       *bool          `yaml:"installers"`
+	SkipInstallers   []string       `yaml:"skip_installers"`
+	Jobs             int            `yaml:"jobs"`
+	HarmonyosBundles string         `yaml:"harmonyos_bundles"`
 
 	// AllowResources lists exact project-relative files and dot-directories
 	// to include despite the default resource packaging checks.
@@ -1322,6 +1328,9 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("nsgo.yaml: %w", err)
 	}
 	c.Build.Targets = expanded
+	if err := c.validateBuildCgo(); err != nil {
+		return fmt.Errorf("nsgo.yaml: %w", err)
+	}
 	if err := c.resolveIcons(); err != nil {
 		return fmt.Errorf("nsgo.yaml: %w", err)
 	}

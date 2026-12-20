@@ -13,6 +13,7 @@ import android.content.ContextWrapper;
 import android.content.DialogInterface;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
 import android.content.res.AssetManager;
 import android.content.res.ColorStateList;
@@ -276,6 +277,8 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
     private Permissions systemPermissions;
     private Gamepads gamepads;
     private boolean ownsEngine;
+    /** Set by NsgoActivity for standalone apps so startup serializes against any prior engine on the same data directory. */
+    private boolean standalone;
     /** Set while engine is the one BackgroundRefreshService started without a view, whose running process this view's start shows rather than start another. */
     private boolean adoptedEngine;
     private boolean attached;
@@ -791,7 +794,9 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
         if (!attached) {
             if (!attachmentWanted) return;
             if (engine == null) {
-                engine = adoptBackgroundEngine();
+                synchronized (NsgoEngine.startLock) {
+                    engine = adoptBackgroundEngine();
+                }
                 if (engine == null) engine = new NsgoEngine(getContext());
                 ownsEngine = true;
                 if (pendingBillingBridge != null) {
@@ -1389,10 +1394,7 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
     }
 
     private void start() {
-        if (adoptedEngine) {
-            // BackgroundRefreshService started the app's process with the launch this view's would have.
-            adoptedEngine = false;
-        } else if (hostSocket != null) {
+        if (hostSocket != null) {
             prepareAgent(null);
             try {
                 engine.start(hostSocket);
@@ -1401,9 +1403,35 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
             }
             hostSocket = null;
         } else {
-            // Two processes of the app would write its data at once.
-            BackgroundRefreshService.endHeadless();
-            startProcess();
+            synchronized (NsgoEngine.startLock) {
+                if (adoptedEngine && !engine.isAlive()) {
+                    adoptedEngine = false;
+                    engine.destroy();
+                    engine = new NsgoEngine(getContext());
+                    ownsEngine = true;
+                    if (pendingBillingBridge != null) {
+                        engine.setBillingBridge(pendingBillingBridge);
+                    }
+                }
+                if (!adoptedEngine && ownsEngine && engine.canStart()) {
+                    // BackgroundRefreshService may have started a headless engine while this view waited on folds.
+                    NsgoEngine running = adoptBackgroundEngine();
+                    if (running != null) {
+                        engine = running;
+                        if (pendingBillingBridge != null) {
+                            engine.setBillingBridge(pendingBillingBridge);
+                        }
+                    }
+                }
+                if (adoptedEngine) {
+                    // BackgroundRefreshService started the app's process with the launch this view's would have.
+                    adoptedEngine = false;
+                } else {
+                    // Two processes of the app would write its data at once.
+                    BackgroundRefreshService.endHeadless();
+                    startProcess();
+                }
+            }
         }
         // Install process-wide services on the engine using only application Context (zero View/Activity refs).
         if (!engine.hasProcessHandler()) {
@@ -1424,6 +1452,10 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
 
     void setHostSocket(LocalSocket socket) {
         hostSocket = socket;
+    }
+
+    void setStandalone(boolean standalone) {
+        this.standalone = standalone;
     }
 
     /** Creates a process-wide message handler that retains only the application Context and NsgoEngine. */
@@ -1616,7 +1648,11 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
         if (!host.params.isEmpty()) builder.environment().put("NSGO_HOST_PARAMS", host.params);
         prepareAgent(builder);
         try {
-            engine.start(builder);
+            if (standalone) {
+                engine.startExclusive(builder);
+            } else {
+                engine.start(builder);
+            }
         } catch (IOException e) {
             throw new IllegalStateException("cannot start " + builder.command().get(0), e);
         }
@@ -1636,6 +1672,11 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
         builder.environment().put("NSGO_CACHE_DIR", context.getCacheDir().getAbsolutePath());
         String installer = installer(context);
         if (installer != null) builder.environment().put("NSGO_INSTALLER", installer);
+        // The installed APK, which an update's patch from its version applies to; none for an app installed from split APKs, which are no APK a release lists.
+        ApplicationInfo info = context.getApplicationInfo();
+        if (info.sourceDir != null && (info.splitSourceDirs == null || info.splitSourceDirs.length == 0)) {
+            builder.environment().put("NSGO_APK", info.sourceDir);
+        }
         String installChannel = InstallChannel.read(context);
         if (installChannel != null) builder.environment().put("NSGO_INSTALL_CHANNEL", installChannel);
         // Pass the Java host's launch time before Go can enter main.
@@ -1737,6 +1778,9 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
      * Ends the app's process and destroys its native components. On a view showing a host-owned engine it only detaches the view, as NsgoEngine.destroy ends that engine.
      */
     public void stop() {
+        startHeld = false;
+        adoptedEngine = false;
+        removeCallbacks(startUnheld);
         hapticPatterns.stop();
         if (engine != null && !ownsEngine) {
             detachFromEngine();
@@ -2433,9 +2477,9 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
                     | Protocol.CAP_DEVICE_CREDENTIAL
                     | Protocol.CAP_HEADER_SEARCH
                     | (hasPurchases ? Protocol.CAP_PURCHASES : 0));
-            // The sixth capability byte's bits are all taken: a seventh follows. Its bits: Protocol.CAP_FOLDER_WRITE, Protocol.CAP_NOTIFICATION_IMAGE, Protocol.CAP_PAN_SCROLL_HANDOFF, Protocol.CAP_ACTIVE_DESCENDANT, Protocol.CAP_IMAGE_FILE.
+            // The sixth capability byte's bits are all taken: a seventh follows. Its bits: Protocol.CAP_FOLDER_WRITE, Protocol.CAP_NOTIFICATION_IMAGE, Protocol.CAP_PAN_SCROLL_HANDOFF, Protocol.CAP_ACTIVE_DESCENDANT, Protocol.CAP_IMAGE_FILE, Protocol.CAP_ALERT_INPUT.
             d.writeByte(Protocol.CAP_FOLDER_WRITE | Protocol.CAP_NOTIFICATION_IMAGE | Protocol.CAP_PAN_SCROLL_HANDOFF | Protocol.CAP_ACTIVE_DESCENDANT
-                    | Protocol.CAP_IMAGE_FILE);
+                    | Protocol.CAP_IMAGE_FILE | Protocol.CAP_ALERT_INPUT);
             DynamicColors.write(getContext(), d);
             Protocol.writeString(d, first.shortDatePattern(formatLocale));
         } catch (IOException impossible) {
@@ -3153,11 +3197,12 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
             // Nearest-neighbor scaling needs the original raster pixels.
             boolean nearest = n.image.nearest;
             boolean still = n.image.still;
+            boolean cover = part == Protocol.IMAGE_SOURCE && n.image.reduceCover(encoded);
             int width = nearest ? Integer.MAX_VALUE : (lp != null && lp.width > 0 ? lp.width : screen.widthPixels);
             int height = nearest ? Integer.MAX_VALUE : (lp != null && lp.height > 0 ? lp.height : screen.heightPixels);
             decoder.execute(() -> {
                 if (n.image.request != request) return;
-                ImageNode.Decoded image = ImageNode.decodeDrawable(getContext(), encoded, scale, width, height, still);
+                ImageNode.Decoded image = ImageNode.decodeDrawable(getContext(), encoded, scale, width, height, still, cover);
                 ui.post(() -> {
                     if (nodes.get(id) != n || n.image.request != request) return;
                     if (part == Protocol.IMAGE_PLACEHOLDER) {
@@ -3167,7 +3212,7 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
                     if (image == null) {
                         report(n, Protocol.EVENT_ERROR, 0, 0, "the image cannot be decoded");
                     } else {
-                        n.image.showSource(image.drawable);
+                        n.image.showSource(image, encoded, scale, decoder);
                         if (n.has(Protocol.EVENT_LOAD)) {
                             boolean given = reportWidth > 0 && reportHeight > 0;
                             event(Protocol.EVENT_LOAD, id, 0, 0, 0, "", given ? reportWidth : image.width,
@@ -4359,10 +4404,24 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
                 return;
         }
         StringBuilder b = new StringBuilder();
+        int history = phase == 2 ? e.getHistorySize() : 0;
         for (int i = 0; i < e.getPointerCount(); i++) {
             if (i > 0) b.append(';');
+            // id x y changed, then the device as the Go side reads it: tool, pressure, tilt and orientation
+            // (radians), button state, and the samples merged into a move (time x y pressure tilt orientation).
             b.append(e.getPointerId(i)).append(' ').append(e.getX(i) / density).append(' ')
-                    .append(e.getY(i) / density).append(' ').append(changed < 0 || changed == i ? 1 : 0);
+                    .append(e.getY(i) / density).append(' ').append(changed < 0 || changed == i ? 1 : 0)
+                    .append(' ').append(e.getToolType(i)).append(' ').append(e.getPressure(i))
+                    .append(' ').append(e.getAxisValue(MotionEvent.AXIS_TILT, i))
+                    .append(' ').append(e.getAxisValue(MotionEvent.AXIS_ORIENTATION, i))
+                    .append(' ').append(e.getButtonState());
+            for (int k = 0; k < history; k++) {
+                b.append(' ').append(e.getHistoricalEventTime(k))
+                        .append(' ').append(e.getHistoricalX(i, k) / density).append(' ').append(e.getHistoricalY(i, k) / density)
+                        .append(' ').append(e.getHistoricalPressure(i, k))
+                        .append(' ').append(e.getHistoricalAxisValue(MotionEvent.AXIS_TILT, i, k))
+                        .append(' ').append(e.getHistoricalAxisValue(MotionEvent.AXIS_ORIENTATION, i, k));
+            }
         }
         fingers = b.toString();
         StringBuilder targets = new StringBuilder();
@@ -4397,7 +4456,7 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
         cancelViewDragLift();
         touching = false;
         event(Protocol.EVENT_TOUCH, 0, 0, 0, 0, "", 0, 0, 0, 4, 0, 0, 0, null, android.os.SystemClock.uptimeMillis(), 0,
-                false, touchGeometry(fingers.replaceAll(" [01](;|$)", " 1$1"), ""), false);
+                false, touchGeometry(fingers.replaceAll("(^|;)(\\S+ \\S+ \\S+) [01]", "$1$2 1"), ""), false);
         touchViews.clear();
     }
 
@@ -4451,7 +4510,7 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
 
     /** Native hit testing, including ancestor transforms, clipping and NSGo's pointer policy. */
     private Node touchHit(View view, float x, float y) {
-        if (view.getVisibility() != VISIBLE) return null;
+        if (view.getVisibility() != VISIBLE || Box.cutsOut(view, x, y)) return null;
         Node n = byView.get(view);
         if (n != null && n.pointerEvents == Protocol.POINTER_EVENTS_NONE) return null;
         boolean inside = x >= 0 && y >= 0 && x < view.getWidth() && y < view.getHeight();
@@ -4987,6 +5046,10 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
                 if (n != null && n.field != null) n.field.editCommand(action);
                 break;
             }
+            case Protocol.ITEM_COMMIT_COMPOSITION: {
+                if (n != null && n.field != null) n.field.commitComposition();
+                break;
+            }
             case Protocol.ITEM_EDIT_MENU: {
                 float x = in.readFloat(), y = in.readFloat(), w = in.readFloat(), h = in.readFloat();
                 int actions = in.readInt();
@@ -5173,13 +5236,14 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
                             expanded, checked, live, actions);
                 }
                 float resolution = in.readFloat();
-                boolean nearest = in.readUnsignedByte() != 0;
+                int rasterFlags = in.readUnsignedByte();
+                boolean nearest = Protocol.flag(rasterFlags, 0);
                 String[] keys = new String[in.readInt()];
                 for (int i = 0; i < keys.length; i++) keys[i] = Protocol.readString(in);
                 n.canvas.handlesActions = n.has(Protocol.EVENT_ACCESSIBILITY_ACTION);
                 n.canvas.setPixels(keys, frames);
                 n.canvas.setResolution(resolution, !nearest);
-                n.canvas.setOps(ops, offsets, colors, parts);
+                n.canvas.setOps(ops, offsets, colors, parts, Protocol.flag(rasterFlags, 1));
                 animator.bindCanvas(n.id, nodes);
                 applyAnimated();
                 break;
@@ -5498,7 +5562,7 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
                 break;
             }
             case Protocol.ITEM_POPUP_MENU:
-                // Desktops' only; Go writes no fields.
+                popupMenu(in);
                 break;
             case Protocol.ITEM_ANNOUNCE: {
                 String text = Protocol.readString(in);
@@ -7585,10 +7649,112 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
         }
     }
 
-    /**
-     * Shows an alert without waiting for it and answers with the index of
-     * the action chosen, or, when dismissed, of the cancel action or -1.
-     */
+    /** An entry of a menu ITEM_POPUP_MENU shows, as writeMenuEntries writes it. */
+    private static final class MenuEntry {
+        int id;
+        String label;
+        boolean disabled, checkable, checked, separator;
+        MenuEntry[] items;
+    }
+
+    private static MenuEntry[] readMenu(DataInputStream in) throws IOException {
+        MenuEntry[] out = new MenuEntry[in.readInt()];
+        for (int i = 0; i < out.length; i++) {
+            MenuEntry e = new MenuEntry();
+            e.id = in.readInt();
+            e.label = Protocol.readString(in);
+            int flags = in.readUnsignedByte();
+            e.disabled = Protocol.flag(flags, 0);
+            e.checkable = Protocol.flag(flags, 1);
+            e.checked = Protocol.flag(flags, 2);
+            e.separator = Protocol.flag(flags, 4);
+            e.items = readMenu(in);
+            out[i] = e;
+        }
+        return out;
+    }
+
+    /** The popup menu ITEM_POPUP_MENU shows and the view it drops from, null while none shows. */
+    private android.widget.PopupMenu popup;
+    private View popupAnchor;
+
+    /** Shows ITEM_POPUP_MENU: Android's popup menu dropping from a point of the surface, in points, reporting the item chosen with EVENT_MENU and its closing with EVENT_MENU_CLOSED. The menu before it closes first. */
+    private void popupMenu(DataInputStream in) throws IOException {
+        int id = in.readInt();
+        float x = in.readFloat(), y = in.readFloat();
+        MenuEntry[] entries = readMenu(in);
+        closePopupMenu();
+        View anchor = new View(getContext());
+        anchor.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        anchor.setClickable(false);
+        anchor.setFocusable(false);
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(1, 1, Gravity.TOP | Gravity.LEFT);
+        anchor.setTranslationX(x * density);
+        anchor.setTranslationY(y * density - 1);
+        addView(anchor, lp);
+        android.content.Context themed = new android.view.ContextThemeWrapper(getContext(), dark()
+                ? android.R.style.Theme_DeviceDefault : android.R.style.Theme_DeviceDefault_Light);
+        android.widget.PopupMenu menu = new android.widget.PopupMenu(themed, anchor, Gravity.NO_GRAVITY);
+        fillMenu(menu.getMenu(), entries, false, new int[] {0});
+        if (Build.VERSION.SDK_INT >= 28) menu.getMenu().setGroupDividerEnabled(true);
+        menu.setOnMenuItemClickListener(item -> {
+            if (!item.hasSubMenu() && item.getItemId() != 0) {
+                event(Protocol.EVENT_MENU, 0, item.getItemId() & 0xffffffffL, 0, 0, "", 0, 0, 0);
+            }
+            return true;
+        });
+        menu.setOnDismissListener(m -> {
+            if (anchor.getParent() == this) removeView(anchor);
+            if (popup == m) {
+                popup = null;
+                popupAnchor = null;
+            }
+            event(Protocol.EVENT_MENU_CLOSED, 0, id & 0xffffffffL, 0, 0, "", 0, 0, 0);
+        });
+        popup = menu;
+        popupAnchor = anchor;
+        // The anchor is laid out before the menu measures where to drop from it.
+        anchor.post(() -> {
+            if (popup == menu) menu.show();
+        });
+    }
+
+    /** Closes the popup menu showing, which reports its closing, or one not shown yet, which reports none: the core counts a replaced menu closed. */
+    private void closePopupMenu() {
+        android.widget.PopupMenu menu = popup;
+        View anchor = popupAnchor;
+        popup = null;
+        popupAnchor = null;
+        if (menu != null) menu.dismiss();
+        if (anchor != null && anchor.getParent() == this) removeView(anchor);
+    }
+
+    /** Adds entries to menu: a separator starts a group with a divider, an entry with entries a submenu, which Android nests only once, so a deeper one's entries join its submenu as a group. */
+    private static void fillMenu(android.view.Menu menu, MenuEntry[] entries, boolean sub, int[] group) {
+        for (MenuEntry e : entries) {
+            if (e.separator) {
+                group[0]++;
+                continue;
+            }
+            if (e.items.length > 0) {
+                if (sub) {
+                    group[0]++;
+                    fillMenu(menu, e.items, true, group);
+                    group[0]++;
+                } else {
+                    android.view.SubMenu s = menu.addSubMenu(group[0], 0, android.view.Menu.NONE, e.label);
+                    s.getItem().setEnabled(!e.disabled);
+                    fillMenu(s, e.items, true, new int[] {0});
+                }
+                continue;
+            }
+            android.view.MenuItem item = menu.add(group[0], e.id, android.view.Menu.NONE, e.label);
+            item.setEnabled(!e.disabled && e.id != 0);
+            if (e.checkable) item.setCheckable(true).setChecked(e.checked);
+        }
+    }
+
+    /** Shows an alert without waiting for it and answers with the index of the action chosen, or, when dismissed, of the cancel action or -1. */
     private void alert(DataInputStream in) throws IOException {
         int id = in.readInt();
         String title = Protocol.readString(in), message = Protocol.readString(in);
@@ -7601,18 +7767,40 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
             roles[i] = in.readUnsignedByte();
             if (cancel < 0 && roles[i] == Protocol.ALERT_CANCEL) cancel = i;
         }
-        boolean sheet = in.readUnsignedByte() != 0, cancelable = in.readUnsignedByte() != 0;
+        boolean sheet = in.readUnsignedByte() != 0;
+        int flags = in.readUnsignedByte();
+        boolean cancelable = (flags & 1) != 0;
+        // Bit 1: a text field follows (Protocol.CAP_ALERT_INPUT).
+        EditText field = null;
+        boolean selectAll = false, required = false;
+        if ((flags & 2) != 0) {
+            String value = Protocol.readString(in), placeholder = Protocol.readString(in);
+            int fieldFlags = in.readUnsignedByte();
+            selectAll = (fieldFlags & 1) != 0;
+            required = (fieldFlags & 2) != 0;
+            field = new EditText(getContext());
+            field.setSingleLine(true);
+            field.setInputType(InputType.TYPE_CLASS_TEXT);
+            field.setImeOptions(EditorInfo.IME_ACTION_DONE);
+            field.setText(value);
+            if (!placeholder.isEmpty()) field.setHint(placeholder);
+            field.setContentDescription(placeholder.isEmpty() ? title : placeholder);
+        }
+        EditText input = field;
         boolean[] answered = {false};
         IntConsumer answer = index -> {
             if (answered[0]) return;
             answered[0] = true;
             alerts.remove(id);
-            event(Protocol.EVENT_ALERT, 0, id, 0, 0, "", 0, 0, index);
+            // finished says the text is the field's, which the app's Input.Value takes.
+            event(Protocol.EVENT_ALERT, 0, id, 0, 0, input == null ? "" : input.getText().toString(), 0, 0, index, 0, 0,
+                    0, 0, null, 0, 0, false, "", input != null);
         };
         AlertDialog.Builder b = new AlertDialog.Builder(getContext(), dark()
                 ? android.R.style.Theme_DeviceDefault_Dialog_Alert
                 : android.R.style.Theme_DeviceDefault_Light_Dialog_Alert);
         int[] buttons = count <= 3 && !sheet ? buttons(count, cancel) : null;
+        android.widget.ArrayAdapter<String> list = null;
         if (buttons == null) {
             // A message hides a list, so the title takes it.
             String heading = title.isEmpty() || message.isEmpty() ? title + message : title + "\n\n" + message;
@@ -7625,7 +7813,25 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
             }
             String[] items = new String[n];
             for (int i = 0; i < n; i++) items[i] = labels[indices[i]];
-            b.setItems(items, (d, which) -> answer.accept(indices[which]));
+            if (field != null && required) {
+                // A required field disables the rows of every action but the cancel ones while it is empty, as it does buttons.
+                EditText typed = field;
+                list = new android.widget.ArrayAdapter<String>(b.getContext(), android.R.layout.select_dialog_item,
+                        android.R.id.text1, items) {
+                    @Override public boolean areAllItemsEnabled() { return false; }
+                    @Override public boolean isEnabled(int position) {
+                        return typed.length() > 0 || roles[indices[position]] == Protocol.ALERT_CANCEL;
+                    }
+                    @Override public View getView(int position, View convert, android.view.ViewGroup parent) {
+                        View row = super.getView(position, convert, parent);
+                        row.setEnabled(isEnabled(position));
+                        return row;
+                    }
+                };
+                b.setAdapter(list, (d, which) -> answer.accept(indices[which]));
+            } else {
+                b.setItems(items, (d, which) -> answer.accept(indices[which]));
+            }
         } else {
             if (!title.isEmpty()) b.setTitle(title);
             if (!message.isEmpty()) b.setMessage(message);
@@ -7644,17 +7850,72 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
         int dismissed = cancel;
         b.setCancelable(sheet || cancelable || cancel >= 0);
         b.setOnCancelListener(d -> answer.accept(dismissed));
+        if (input != null) {
+            // The field, inset as the dialog's message is.
+            android.widget.FrameLayout frame = new android.widget.FrameLayout(getContext());
+            int inset = Math.round(20 * getResources().getDisplayMetrics().density);
+            frame.setPadding(inset, 0, inset, 0);
+            frame.addView(input);
+            b.setView(frame);
+        }
         AlertDialog dialog = b.create();
+        if (input != null && dialog.getWindow() != null) {
+            dialog.getWindow().setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE);
+        }
         if (direction >= 0 && dialog.getWindow() != null) dialog.getWindow().getDecorView().setLayoutDirection(direction);
         // An overlay has no activity to show a dialog in, nor the first view while its overlays keep the app without one: their alerts show over other apps.
         if (activity() == null && dialog.getWindow() != null) {
             dialog.getWindow().setType(android.view.WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY);
         }
         dialog.show();
-        if (agent != null) alerts.put(id, new TestAgent.Alert(dialog, buttons, listIndices(count, sheet, roles)));
+        if (agent != null) alerts.put(id, new TestAgent.Alert(dialog, buttons, listIndices(count, sheet, roles), input));
         for (int i = 0; buttons != null && i < count; i++) {
             if (roles[i] == Protocol.ALERT_DESTRUCTIVE) dialog.getButton(buttons[i]).setTextColor(DESTRUCTIVE);
         }
+        if (input != null) alertField(dialog, input, buttons, list, roles, selectAll, required, answer);
+    }
+
+    /**
+     * Focuses an alert's text field, its text selected or the caret at its end; Return chooses the last default action, and a required field keeps every action but the cancel ones disabled while it is empty, the buttons or, for more than three actions, the rows of list, null when not required.
+     */
+    private static void alertField(AlertDialog dialog, EditText field, int[] buttons,
+            android.widget.ArrayAdapter<String> list, int[] roles, boolean selectAll, boolean required,
+            IntConsumer answer) {
+        field.requestFocus();
+        if (selectAll) field.selectAll();
+        else field.setSelection(field.length());
+        int enter = -1;
+        for (int i = 0; i < roles.length; i++) {
+            if (roles[i] == Protocol.ALERT_DEFAULT) enter = i;
+        }
+        int chosen = enter;
+        field.setOnEditorActionListener((v, action, event) -> {
+            if (chosen < 0 || required && field.length() == 0) return false;
+            if (buttons != null) {
+                dialog.getButton(buttons[chosen]).performClick();
+            } else {
+                answer.accept(chosen);
+                dialog.dismiss();
+            }
+            return true;
+        });
+        if (!required) return;
+        Runnable enable = () -> {
+            if (list != null) {
+                list.notifyDataSetChanged();
+                return;
+            }
+            boolean on = field.length() > 0;
+            for (int i = 0; i < roles.length; i++) {
+                if (roles[i] != Protocol.ALERT_CANCEL) dialog.getButton(buttons[i]).setEnabled(on);
+            }
+        };
+        enable.run();
+        field.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+            @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}
+            @Override public void afterTextChanged(Editable s) { enable.run(); }
+        });
     }
 
     /** The action of each item of an alert shown as a list. */
@@ -8129,6 +8390,12 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
             look.dropShadow.dy = in.readFloat() * density;
             look.dropShadow.blur = in.readFloat() * density;
             look.dropShadow.color = Text.argb(in.readInt());
+        }
+        if (in.readUnsignedByte() != 0) {
+            // Insets and radii in pixels, the fractions as they are.
+            float[] c = new float[12];
+            for (int i = 0; i < 12; i++) c[i] = in.readFloat() * (i >= 4 && i < 8 ? 1 : density);
+            look.clipPath = c;
         }
     }
 
@@ -8725,6 +8992,7 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
         public boolean dispatchTouchEvent(MotionEvent e) {
             int action = e.getActionMasked();
             if (node != null && node.pointerEvents == Protocol.POINTER_EVENTS_NONE) return false;
+            if (action == MotionEvent.ACTION_DOWN && Box.cutsOut(this, e.getX(), e.getY())) return false;
             if (action == MotionEvent.ACTION_DOWN) routed = route(e);
             if (routed != null) {
                 if (action != MotionEvent.ACTION_DOWN) deliver(routed, e);

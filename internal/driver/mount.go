@@ -131,7 +131,7 @@ const (
 	// ItemCanvas replaces a canvas's drawing (Drawing), in the view's
 	// coordinates.
 	ItemCanvas
-	// ItemSetClipboard puts Value on the clipboard. On marks it sensitive, a secret the platform keeps out of clipboard history, managers, other devices and its own previews where it can; Time, when positive, is how long until it expires, which platforms with a native expiration (iOS) set as well, while core sends ItemClearClipboard after it on every platform.
+	// ItemSetClipboard puts Value on the clipboard. On marks it sensitive, a secret the platform keeps out of clipboard history, managers, other devices and its own previews where it can; Time, when positive, is how long until it expires, which platforms with a native expiration (iOS) set as well, while core sends ItemClearClipboard after it on every platform. When Count is nonzero, which core sends only where Environment.ClipboardWriteResult, EventClipboard reports the outcome.
 	ItemSetClipboard
 	// ItemReadClipboard asks for what Clipboard names; the platform
 	// answers with EventClipboard carrying Count.
@@ -492,6 +492,10 @@ const (
 	ItemEditCommand
 	// ItemAppIcon shows the PNG Data ([]byte) as the running app's icon, or the packaged icon again when it is empty, without changing the app's files. Core sends it only where Environment.CanSetAppIcon is set, with an image it decoded.
 	ItemAppIcon
+	// ItemViewMenu gives view ID the system's menu of Menu, which a tap on the view opens natively, or takes it away when Menu is empty. iOS covers the view with a button whose primary action is a UIMenu of the entries in their order, reporting a chosen one with EventMenu. Core sends it only on iOS.
+	ItemViewMenu
+	// ItemCommitComposition ends the input method's composition in text field ID as the user's commit would: what it composed stays in the text, then a value set during the composition applies, as at any composition's end. Nothing happens without a composition.
+	ItemCommitComposition
 )
 
 // EditAction is an editing action of an input's edit menus (ItemEditMenu, EventEditAction, ItemEditCommand), and a bitmask of them, such as the actions an input's EventContextMenu reports it can take.
@@ -1440,6 +1444,8 @@ type ViewProps struct {
 	// technology.
 	ElementsHidden bool
 	LiveRegion     LiveRegion
+	// Orientation is the axis the element runs along, as a slider's.
+	Orientation AccessibilityOrientation
 	// Actions are the actions offered to assistive technology, reported
 	// with EventAccessibilityAction. The list is shared and never changed,
 	// so ViewProps stay comparable; read it with ActionList.

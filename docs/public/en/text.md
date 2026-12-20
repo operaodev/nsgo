@@ -77,6 +77,8 @@ core.Text{Spans: []core.Span{
 
 Text follows the user's text size unless `NoFontScaling` is set; `MaxFontSizeMultiplier` caps it.
 
+`FontSmoothing: core.FontSmoothingAntialiased`, or the `antialiased` class, draws lighter grayscale-antialiased glyphs on macOS and the web, as CSS's `-webkit-font-smoothing: antialiased`, though macOS's inputs keep the system's rendering; text inherits it, and `FontSmoothingAuto` (`subpixel-antialiased`) restores the platform's rendering.
+
 ## Selection
 
 `SelectableOn` lets the user select and copy a text. A `View` with `Selectable` selects its texts together, like a web page. `OnTextSelection` reports the selection as text, Markdown and HTML, with `Bounds`, the box of its lines, and `FocusBounds`, the caret where the user's drag ended, both in the view: move them into the surface with the view's `Ref.Bounds` to anchor an `Overlay` beside the selection. `cx.ClearTextSelection` clears any active selectable-text highlight and cancels a selection drag in progress.
@@ -122,7 +124,7 @@ search.Open()
 
 On macOS and Windows a screen reader can query the rich editor's full text and selection, including mentions as displayed. An editor built around a hidden `core.Input` can supply its own `AccessibilityDocument`, with the selection in UTF-16 units and its bounds relative to the input's parent. Masked inputs ignore the override.
 
-`ui/richeditor.View` edits rich text with the theme's look; `base/richeditor` has the unstyled form. On phones, a long press selects and the system's edit menu offers Copy, Cut and Paste. Set `AutoCapitalize` (such as `core.AutoCapitalizeNone` for literal or source text) and `NoAutoCorrect` on `View` to control the editor's hidden input; their zero values match `core.Input`.
+`ui/richeditor.View` edits rich text with the theme's look; `base/richeditor` has the unstyled form. On phones, a long press selects and the system's edit menu offers Copy, Cut and Paste. On macOS, Windows and Linux a right click opens the same edit menu at the pointer, keeping a selection it falls inside; a `base.ContextMenu` around the editor opens its own menu instead. Set `AutoCapitalize` (such as `core.AutoCapitalizeNone` for literal or source text) and `NoAutoCorrect` on `View` to control the editor's hidden input; their zero values match `core.Input`.
 
 Set `ClipboardTextSerializer` on a `base/richeditor` plugin to choose the plain text for Copy and Cut. For a source editor that stores each line in a paragraph, return `slice.Content.TextBetween(0, slice.Content.Size, "\n", "")` to preserve line breaks and blank lines.
 
@@ -136,12 +138,14 @@ editor.Run(richeditor.FindNext)
 
 `FindNext` and `FindPrev` wrap, and the `NoWrap` forms stop at the ends. `ReplaceNext` replaces the selected match and selects the next one, or selects the next match when none is selected; `ReplaceNextNoWrap` does not wrap. `ReplaceCurrent` replaces an exactly selected match and keeps its replacement selected. `ReplaceAll` takes one undo step. Run the same commands by name with `Session.RunNamed`: `setSearchState` takes a `query` (a `SearchQuery` or an object with `search`, `replace`, `caseSensitive`, `wholeWord`, `regexp` and `literal`) and an optional `range` (a `SearchRange`, a pointer to one, or an object with `from` and `to`), beside `findNext`, `findNextNoWrap`, `findPrev`, `findPrevNoWrap`, `replaceNext`, `replaceNextNoWrap`, `replaceCurrent` and `replaceAll`. Pass a `*richeditor.SearchRange` instead of `nil` to search part of the document. An empty query clears the highlights. Search ignores case unless `CaseSensitive` is set. Unless `Literal` is set, `\n`, `\r`, `\t` and `\\` in a plain query and in `Replace` are those characters. A plain query reads `\r\n` and `\r` as `\n`. With `Regexp`, Go's regular expression syntax applies. `Replace` expands `$&` (the match) and `$$` always; only `$1`..`$9` take capture groups with `Regexp`, not Go's `${name}` or `$10`. Read `Matches` and `Err` from `richeditor.SearchStateOf(editor.State())`, and call `q.Err()` or `q.Valid()` on a query.
 
-Call `Ref.RevealPosition(pos, center)` on a `base/richeditor.Ref` to scroll a document position into view once layout settles—vertically centered when `center` is true, or at the nearest edge otherwise—without changing selection, focus, undo history or active composition.
+Call `Ref.RevealPosition(pos, center)` on a `base/richeditor.Ref` to scroll a document position into view once layout settles—vertically centered when `center` is true, or at the nearest edge otherwise—without changing selection, focus, undo history or active composition. `View.ScrollMargin` keeps what it and the selection reveal that far clear of the viewport's top and bottom, such as below a header floating over the editor.
 
 For a custom text control, `Ref.OpenEditMenu` opens the system's edit menu over a focused `core.Input`, and `Input.OnCaretDrag` receives `core.CaretDrag` offsets from a software keyboard's trackpad gesture (such as iOS's spacebar drag).
 
 ## Code editing
 
 `ui/editor.Editor` edits code in the theme's look (`base/editor.Editor` is the unstyled form) with syntax highlighting, folding, search, diagnostics and decorations.
+
+A completion item with `Snippet: true` inserts its `InsertText` as an LSP snippet, as `insertTextFormat` 2 asks, such as `func ${1:name}(${2}) {\n\t$0\n}`: its first placeholder is selected, Tab and Shift+Tab move between them, and reaching `$0`, or moving the caret out of the snippet, gives Tab back to indenting. `OnScroll` reports the editor's scroll offset, content size and viewport, as a `core.Scroll`'s does, for a separator or a fade where the text scrolls under an edge.
 
 For custom syntax color schemes or font styles (bold, italic, underline) on large files without copying the whole document, set `LineSpans` to return `[]editor.StyledSpan` (byte offsets in the line's text) synchronously for each mounted line. Set `NoHighlighting: true` when `LineSpans` replaces built-in highlighting while keeping `Language` rules (comments, brackets and indentation). Spans merge over built-in highlighting and under `Decorations` and `Diagnostics`, and signals read inside `LineSpans` update only the mounted rows when they change.

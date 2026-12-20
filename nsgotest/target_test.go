@@ -1294,8 +1294,9 @@ func TestTargetWheelRoutesToSurfaceAndSkipsWithoutMouse(t *testing.T) {
 		return core.View{
 			TestID: "stage",
 			Style:  core.Style{Width: core.Pt(100), Height: core.Pt(60)},
-			OnWheel: func(e core.WheelEvent) {
+			OnWheel: func(e core.WheelEvent) bool {
 				headlessEvents = append(headlessEvents, e)
+				return true
 			},
 		}
 	}
@@ -1789,7 +1790,7 @@ func TestTargetAlertRoutingAndLifecycle(t *testing.T) {
 	tb := &liveTB{}
 	a.t = tb
 	err := tb.try(func() {
-		tg.answer(2, driver.AlertConfig{ID: 2, Title: "Gone"}, 0)
+		tg.answer(2, driver.AlertConfig{ID: 2, Title: "Gone"}, 0, nil)
 	})
 	if len(calls) != 3 {
 		t.Fatalf("closed surface answer dispatched to another surface: %+v", calls)

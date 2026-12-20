@@ -12,6 +12,10 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.Map;
 import java.util.TreeMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 
 /**
  * Reports the asset packs Google Play downloaded after install, fast-follow ones, to mobile.AssetPackReady and
@@ -22,6 +26,8 @@ import java.util.TreeMap;
 final class AssetPacks {
     /** AssetPackStatus.COMPLETED. */
     static final int COMPLETED = 4;
+    /** AssetPackStatus.FAILED and CANCELED: Play ended a download without the pack, so the process may ask for it again. WAITING_FOR_WIFI and REQUIRES_USER_CONFIRMATION are left out: Play resumes the first itself, and asking again answers neither. */
+    static final int FAILED = 5, CANCELED = 6;
     /** AssetPackStorageMethod.STORAGE_FILES: the pack's files are in a directory, not an installed split APK. */
     static final int STORAGE_FILES = 0;
 
@@ -31,8 +37,8 @@ final class AssetPacks {
     interface Client {
         /** The downloaded packs' assets directories by name, leaving out packs installed as split APKs. */
         Map<String, String> locations() throws Exception;
-        /** Calls completed, on any thread, whenever a pack finishes downloading. */
-        void listen(Runnable completed) throws Exception;
+        /** Calls completed, on any thread, whenever a pack finishes downloading, and ended with a pack's name whenever Play fails or cancels its download. */
+        void listen(Runnable completed, Consumer<String> ended) throws Exception;
         void fetch(String name) throws Exception;
     }
 
@@ -44,6 +50,12 @@ final class AssetPacks {
     private static boolean loaded;
     private static Writer writer;
     private static byte[] last;
+    /** Lists and sends the packs one report at a time, in the order they were asked for, off the threads that read messages and run Play's listeners, as listing them reads the disk. */
+    private static final ExecutorService worker = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "NsgoAssetPacks");
+        t.setDaemon(true);
+        return t;
+    });
 
     private AssetPacks() {}
 
@@ -70,7 +82,7 @@ final class AssetPacks {
                 client = loader.load(app != null ? app : context);
                 if (client != null) {
                     try {
-                        client.listen(AssetPacks::report);
+                        client.listen(() -> report(null), AssetPacks::report);
                     } catch (Exception | LinkageError error) {
                         client = null;
                     }
@@ -84,7 +96,7 @@ final class AssetPacks {
         }
         if (c == null) return;
         if (op == Protocol.ASSET_PACKS_WATCH) {
-            report();
+            report(null);
         } else if (name != null) {
             try {
                 c.fetch(name);
@@ -94,8 +106,17 @@ final class AssetPacks {
         }
     }
 
-    /** Sends the downloaded packs to the process watching them, unless it already has the same list. */
-    static void report() {
+    /** Sends the downloaded packs to the process watching them, unless it already has the same list and ended is null; ended names a pack whose download Play failed or canceled, which the process may then ask for again. */
+    static void report(String ended) {
+        worker.execute(() -> send(ended));
+    }
+
+    /** Waits until the reports asked for so far are sent; only AssetPacksCheck calls it, as nothing in the runtime waits for a report. */
+    static void settle() throws Exception {
+        worker.submit(() -> {}).get(1, TimeUnit.MINUTES);
+    }
+
+    private static void send(String ended) {
         Client c;
         synchronized (lock) {
             c = client;
@@ -107,17 +128,25 @@ final class AssetPacks {
         } catch (Exception | LinkageError error) {
             return;
         }
-        byte[] payload = encode(locations);
+        byte[] list = encode(locations);
         Writer w;
         synchronized (lock) {
-            if (writer == null || Arrays.equals(payload, last)) return;
-            last = payload;
+            if (writer == null || (ended == null && Arrays.equals(list, last))) return;
+            last = list;
             w = writer;
         }
-        w.write(Protocol.ASSET_PACKS, payload);
+        ByteArrayOutputStream payload = new ByteArrayOutputStream();
+        payload.write(list, 0, list.length);
+        DataOutputStream d = new DataOutputStream(payload);
+        try {
+            Protocol.writeString(d, ended == null ? "" : ended);
+        } catch (IOException impossible) {
+            throw new AssertionError(impossible);
+        }
+        w.write(Protocol.ASSET_PACKS, payload.toByteArray());
     }
 
-    /** ASSET_PACKS's payload: a count, then each pack's name and assets directory, in name order. */
+    /** ASSET_PACKS's list: a count, then each pack's name and assets directory, in name order; the payload follows it with the name of the pack whose download ended, or an empty string. */
     static byte[] encode(Map<String, String> locations) {
         TreeMap<String, String> sorted = new TreeMap<>();
         if (locations != null) {
@@ -142,7 +171,7 @@ final class AssetPacks {
     /** Play's Asset Delivery SDK, reached by reflection. */
     private static final class SDK implements Client {
         final Object manager;
-        final Method packLocations, storage, assetsPath, register, fetch, status;
+        final Method packLocations, storage, assetsPath, register, fetch, status, packName;
         final Class<?> listener;
 
         SDK(Context context) throws ReflectiveOperationException {
@@ -157,6 +186,7 @@ final class AssetPacks {
             register = managerClass.getMethod("registerListener", listener);
             fetch = managerClass.getMethod("fetch", java.util.List.class);
             status = state.getMethod("status");
+            packName = state.getMethod("name");
             manager = factory.getMethod("getInstance", Context.class).invoke(null, context);
             if (manager == null) throw new ReflectiveOperationException("no AssetPackManager");
         }
@@ -181,7 +211,7 @@ final class AssetPacks {
             return dirs;
         }
 
-        public void listen(Runnable completed) throws Exception {
+        public void listen(Runnable completed, Consumer<String> ended) throws Exception {
             Object callback = Proxy.newProxyInstance(listener.getClassLoader(), new Class<?>[]{listener}, (proxy, method, args) -> {
                 switch (method.getName()) {
                     case "hashCode": return System.identityHashCode(proxy);
@@ -189,8 +219,16 @@ final class AssetPacks {
                     case "toString": return "NsgoAssetPackListener";
                     case "onStateUpdate":
                         try {
-                            if (args != null && args.length == 1 && args[0] != null
-                                    && ((Integer) status.invoke(args[0])) == COMPLETED) completed.run();
+                            if (args != null && args.length == 1 && args[0] != null) {
+                                switch ((Integer) status.invoke(args[0])) {
+                                    case COMPLETED: completed.run(); break;
+                                    case FAILED: case CANCELED:
+                                        Object pack = packName.invoke(args[0]);
+                                        if (pack instanceof String) ended.accept((String) pack);
+                                        break;
+                                    default: break;
+                                }
+                            }
                         } catch (ReflectiveOperationException | LinkageError | ClassCastException ignored) {
                             // A state the SDK cannot describe changes nothing.
                         }

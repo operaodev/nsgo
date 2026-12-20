@@ -86,10 +86,11 @@ func TestWheelOnWheelAndScrollNesting(t *testing.T) {
 						core.View{
 							TestID: "canvas",
 							Style:  core.Style{Position: core.Absolute, Left: core.Pt(40), Top: core.Pt(50), Width: core.Pt(200), Height: core.Pt(160)},
-							OnWheel: func(e core.WheelEvent) {
+							OnWheel: func(e core.WheelEvent) bool {
 								mu.Lock()
 								events = append(events, e)
 								mu.Unlock()
+								return true
 							},
 							Children: []core.Node{
 								core.Scroll{
@@ -111,10 +112,11 @@ func TestWheelOnWheelAndScrollNesting(t *testing.T) {
 								Height:    core.Pt(100),
 								Transform: core.Transform{ScaleX: 2, ScaleY: 2},
 							},
-							OnWheel: func(e core.WheelEvent) {
+							OnWheel: func(e core.WheelEvent) bool {
 								mu.Lock()
 								scaledEvents = append(scaledEvents, e)
 								mu.Unlock()
+								return true
 							},
 						},
 					},
@@ -396,3 +398,116 @@ func TestPinchPositionOnWeb(t *testing.T) {
 
 // Keep driver import used if helpers are refactored.
 var _ = driver.EventWheel
+
+// A notch an OnWheel declines goes on to the scroll view around it, and one the browser no longer lets the page cancel is not asked about.
+func TestWheelDeclinedByOnWheelScrollsTheViewAround(t *testing.T) {
+	var mu sync.Mutex
+	var heard int
+	s, mount := mountTestApp(t, "nsgo-wheel-decline-test", 400, 400, func(*core.Scope) core.Node {
+		return core.Scroll{
+			TestID: "page",
+			Style:  core.Style{Width: core.Pt(400), Height: core.Pt(400)},
+			Children: []core.Node{
+				core.View{Style: core.Style{Width: core.Pt(400), Height: core.Pt(1200)}, Children: []core.Node{
+					core.View{TestID: "declines", Style: core.Style{Width: core.Pt(200), Height: core.Pt(200)}, OnWheel: func(core.WheelEvent) bool {
+						mu.Lock()
+						heard++
+						mu.Unlock()
+						return false
+					}},
+				}},
+			},
+		}
+	})
+	page := waitViewByTestID(t, s, mount, "page")
+	declines := waitViewByTestID(t, s, mount, "declines")
+	r := declines.el.Call("getBoundingClientRect")
+	at := map[string]any{"clientX": r.Get("left").Float() + 50, "clientY": r.Get("top").Float() + 50, "deltaX": 0, "deltaY": 100, "deltaMode": 0}
+	dispatchWheel(declines.el, at)
+	for deadline := time.Now().Add(3 * time.Second); page.offset().Y == 0 && time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+	}
+	if page.offset().Y == 0 {
+		t.Fatal("the page did not scroll for a notch OnWheel declined")
+	}
+	mu.Lock()
+	if heard != 1 {
+		t.Errorf("OnWheel heard %d notches, want 1", heard)
+	}
+	mu.Unlock()
+
+	at["cancelable"] = false
+	ev := js.Global().Get("WheelEvent").New("wheel", at)
+	declines.el.Call("dispatchEvent", ev)
+	mu.Lock()
+	defer mu.Unlock()
+	if heard != 1 {
+		t.Errorf("OnWheel was asked about an event the page cannot cancel")
+	}
+}
+
+// A touchpad's scroll follows its first event's answer while its events keep coming: the rest go to the view that took it unasked, or past one that declined it, and a notch asks again.
+func TestTouchpadScrollFollowsItsFirstAnswer(t *testing.T) {
+	var mu sync.Mutex
+	var heard int
+	var deltas []float64
+	take := true
+	s, mount := mountTestApp(t, "nsgo-wheel-latch-test", 400, 400, func(*core.Scope) core.Node {
+		return core.View{TestID: "pans", Style: core.Style{Width: core.Pt(200), Height: core.Pt(200)}, OnWheel: func(ev core.WheelEvent) bool {
+			mu.Lock()
+			defer mu.Unlock()
+			heard++
+			deltas = append(deltas, float64(ev.Delta.Y))
+			return take
+		}}
+	})
+	pans := waitViewByTestID(t, s, mount, "pans")
+	r := pans.el.Call("getBoundingClientRect")
+	turn := func(dy float64) bool {
+		return dispatchWheel(pans.el, map[string]any{"clientX": r.Get("left").Float() + 50, "clientY": r.Get("top").Float() + 50, "deltaX": 0, "deltaY": dy, "deltaMode": 0}).Get("defaultPrevented").Bool()
+	}
+	set := func(v bool) {
+		mu.Lock()
+		take = v
+		mu.Unlock()
+	}
+	if !turn(10) {
+		t.Fatal("the view declined a touchpad's first event it took")
+	}
+	set(false)
+	if !turn(10) || !turn(5) {
+		t.Fatal("the rest of a touchpad scroll its view took went past it")
+	}
+	// The engine adds up the unasked events it has not handled yet, so OnWheel hears them as one or two: what they add up to is what it must hear.
+	sum := func() (got, want float64) {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, d := range deltas {
+			got += d
+		}
+		return got, deltas[0] * 25 / 10
+	}
+	for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		if got, want := sum(); math.Abs(got-want) <= 1e-3 {
+			break
+		}
+	}
+	if got, want := sum(); math.Abs(got-want) > 1e-3 {
+		t.Errorf("OnWheel heard events of %v in all, want %v: the scroll's three", got, want)
+	}
+	mu.Lock()
+	heard = 0
+	mu.Unlock()
+
+	if turn(100) || turn(10) {
+		t.Fatal("the view took a notch or a touchpad's first event it declined")
+	}
+	set(true)
+	if turn(10) {
+		t.Fatal("the rest of a touchpad scroll its view declined went to it")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if heard != 2 {
+		t.Errorf("OnWheel was asked %d times, want 2: the notch and the scroll's first event", heard)
+	}
+}

@@ -552,6 +552,8 @@ each.mount Tree.placeholderSizers
 each.mount Tree.setChildren
 each.mount Tree.views
 each.mount node
+each.mount node.rowOutOfFlow
+each.mount node.verticalFlowParent
 each.withAfter Group
 each.withAfter Node
 each.wrapBuilt Node
@@ -563,8 +565,13 @@ eachRow.materializeRow Tree.discard
 eachRow.materializeRow Tree.newRegion
 eachRow.materializeRow node.deleted
 eachState node
+eachState.disablePlaceholders Tree
+eachState.disablePlaceholders node.children
+eachState.disablePlaceholders node.deleted
 eachState.settlePlaceholders Tree
 eachState.settlePlaceholders node.deleted
+eachState.settlePlaceholders node.hasOutOfFlowRow
+eachState.settlePlaceholders node.verticalFlowParent
 elementPlaceholder node
 elementPlaceholder.materializeRow Tree
 elementPlaceholder.materializeRow Tree.changed
@@ -580,8 +587,10 @@ placeholderParent.settlePlaceholders node.deleted
 placeholderSizer Tree
 rowPlaceholder Tree
 runtime DragSessionID
+runtime Keymap
 runtime Node
 runtime Tree
+runtime actionHandler
 runtime globalKey
 wrapBuild Node
 wrapsBuilt Node
@@ -1445,6 +1454,8 @@ Tree.auditLayerIn View.PointerEvents
 Tree.auditLayerIn View.Style
 Tree.auditLayerIn View.TestID
 Tree.auditLayerIn node
+Tree.beginContainers Tree
+Tree.beginContainers Tree.containers
 Tree.bindClasses Tree
 Tree.bindClasses Tree.restyle
 Tree.bindClasses Tree.restyleGroup
@@ -1475,6 +1486,11 @@ Tree.classKids Tree.restyle
 Tree.classKids node
 Tree.classKids node.cls
 Tree.classKids node.flatChildren
+Tree.containerWidth Tree
+Tree.containerWidth Tree.containers
+Tree.containerWidth node
+Tree.containerWidth node.cls
+Tree.containerWidth node.parent
 Tree.devCommittedGeometryFrame Tree
 Tree.devCommittedGeometryFrame Tree.nodes
 Tree.devCommittedGeometryFrame node.deleted
@@ -1598,6 +1614,7 @@ Tree.hitDevWith node.sent
 Tree.hitDevWith node.style
 Tree.hitDevWith nodeExtra.attach
 Tree.hitDevWith sent.overflow
+Tree.hitDevWith sent.viewStyle
 Tree.hitDrawnWith Tree
 Tree.hitDrawnWith attachNode.cut
 Tree.hitDrawnWith node
@@ -1644,6 +1661,11 @@ Tree.layout Tree.view
 Tree.layout anchored
 Tree.layout navHooks.layoutHeaderViews
 Tree.layout node.layoutDirty
+Tree.layoutContainers Tree
+Tree.layoutContainers Tree.containers
+Tree.layoutContainers Tree.resolve
+Tree.layoutContainers Tree.timeLayout
+Tree.layoutContainers Tree.view
 Tree.layoutOrigin Tree
 Tree.layoutOrigin node
 Tree.layoutOrigin node.isRoot
@@ -1830,6 +1852,15 @@ Tree.resolveSpanClasses spanNode.cls
 Tree.resolveSpanClasses spanNode.style
 Tree.resolveSpanClasses textNode.spans
 Tree.resolveSpanClasses textNode.stale
+Tree.restyleContainerReader Tree
+Tree.restyleContainerReader Tree.restyle
+Tree.restyleContainerReader Tree.restyleGroup
+Tree.restyleContainerReader node
+Tree.restyleContainerReader node.cls
+Tree.restyleContainerReaders Tree
+Tree.restyleContainerReaders node
+Tree.restyleContainerReaders node.children
+Tree.restyleContainerReaders node.deleted
 Tree.scrolledOver Tree
 Tree.scrolledOver node
 Tree.scrolledOver node.color
@@ -1888,6 +1919,12 @@ Tree.stickyShift nodeExtra.hoist
 Tree.stickyShift nodeExtra.scroll
 Tree.stickyShift scrollNode.config
 Tree.stickyShift scrollNode.sticky
+Tree.syncContainers Tree
+Tree.syncContainers Tree.containers
+Tree.syncContainers node.cls
+Tree.syncContainers node.deleted
+Tree.syncContainers node.hidden
+Tree.syncContainers node.layoutContentBox
 Tree.syncContent Tree
 Tree.syncContent Tree.mark
 Tree.syncContent inputNode.config
@@ -1948,11 +1985,19 @@ Tree.trackClassRelations Tree.relationSources
 Tree.trackClassRelations node
 Tree.trackClassRelations node.cls
 Tree.trackClassRelations node.ownClasses
+Tree.trackContainers Tree
+Tree.trackContainers Tree.changed
+Tree.trackContainers Tree.containerReaders
+Tree.trackContainers Tree.containers
+Tree.trackContainers node
 Tree.updateClassKids Tree
 Tree.updateClassKids Tree.classParents
 Tree.updateClassKids flagClassKidsQueued
 Tree.updateClassKids node.deleted
 Tree.updateClassKids node.flags
+Tree.updateContainerReaders Tree
+Tree.updateContainerReaders Tree.containerReaders
+Tree.updateContainerReaders node.deleted
 Tree.updateRelationStyles Tree
 Tree.updateRelationStyles Tree.refreshingRelations
 Tree.updateRelationStyles Tree.relationRoots
@@ -2243,6 +2288,7 @@ Tree.classKids node.peerMarked
 Tree.classKids peerWalk
 Tree.classKids peerWalk.record
 Tree.classKids peerWalk.reset
+Tree.layoutContainers Tree.updatePeerStyles
 Tree.relationCondition Tree.matchesPeer
 Tree.resolveClassesAt Tree.matchesPeer
 Tree.setClasses Tree.queuePeerParent
@@ -2265,6 +2311,7 @@ node.Measure nativeNode.size
 node.resizeMode resolveMode
 
 reconciler -> services
+IOSViewProps MenuItem
 Image.mountIn Tree.mountImage
 Modal TransitionShader
 Motion.Exit Scope.OnExit
@@ -2377,6 +2424,7 @@ Tree.emitParts Tree.emitSeeks
 Tree.emitParts Tree.endEvalsDeferred
 Tree.emitParts Tree.enforceWebCapabilities
 Tree.emitParts Tree.holdPixels
+Tree.emitParts Tree.narrowWeb
 Tree.emitParts Tree.pickScale
 Tree.emitParts Tree.refuseImage
 Tree.emitParts Tree.refuseSource
@@ -2410,6 +2458,8 @@ Tree.emitParts videoNode.loadError
 Tree.emitParts videoNode.refused
 Tree.emitParts videoNode.refusedAudio
 Tree.emitParts videoNode.sent
+Tree.emitParts viewMenu.dirty
+Tree.emitParts viewMenu.entries
 Tree.emitParts webNode.config
 Tree.emitParts webNode.sent
 Tree.forgetNativeParts canvasNode.fresh
@@ -2423,6 +2473,7 @@ Tree.inputSourced Tree.selectInputSource
 Tree.mount devState.component
 Tree.mountDevOverlay devSurface
 Tree.mountModal Tree.navShader
+Tree.mountView Tree.bindViewMenu
 Tree.pressLabel nativeNode.component
 Tree.resolveNode Tree.inheritSymbol
 Tree.resolveNode Tree.resolvePaint
@@ -2480,5 +2531,6 @@ nodeExtra nativeNode
 nodeExtra pixelFrame
 nodeExtra shaderNode
 nodeExtra videoNode
+nodeExtra viewMenu
 nodeExtra webNode
 replacingTwins Uniforms

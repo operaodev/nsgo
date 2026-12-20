@@ -10,6 +10,8 @@ import (
 	"image/gif"
 	"math"
 	"slices"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unsafe"
@@ -1908,6 +1910,54 @@ func (noopPreparedText) Measure(driver.Points) driver.Size    { return driver.Si
 func (noopPreparedText) Layout(driver.Size) driver.TextLayout { return noopPreparedText{} }
 func (noopPreparedText) Release()                             {}
 
+// wheelPlatform is noopPlatform recording the view that takes the wheel.
+type wheelPlatform struct {
+	noopPlatform
+	id atomic.Uint32
+}
+
+func (p *wheelPlatform) Mount(b *driver.MountBatch) {
+	for _, it := range b.Items {
+		if it.Kind == driver.ItemEvents && it.Events.Has(driver.EventWheel) {
+			p.id.Store(uint32(it.ID))
+		}
+	}
+}
+
+// startWheelEngine starts an engine whose app is one view whose OnWheel uses every event, as a test's made-up view taking the wheel needs the engine to answer, and returns that view's node ID, which the test's view takes.
+func startWheelEngine(t *testing.T, opts engine.Options) (*engine.Engine, driver.NodeID) {
+	t.Helper()
+	return startWheelEngineWith(t, opts, func(core.WheelEvent) bool { return true })
+}
+
+// startWheelEngineWith is startWheelEngine with onWheel the view's OnWheel.
+func startWheelEngineWith(t *testing.T, opts engine.Options, onWheel func(core.WheelEvent) bool) (*engine.Engine, driver.NodeID) {
+	t.Helper()
+	p := &wheelPlatform{}
+	eng := engine.Start(p, func(*core.Scope) core.Node {
+		return core.View{OnWheel: onWheel}
+	}, opts)
+	t.Cleanup(eng.Close)
+	eng.Sync()
+	id := driver.NodeID(p.id.Load())
+	if id == 0 {
+		t.Fatal("no view takes the wheel")
+	}
+	return eng, id
+}
+
+// placeViews returns the views indexed by their IDs, as a window keeps them.
+func placeViews(vs ...*view) []*view {
+	var out []*view
+	for _, v := range vs {
+		for len(out) <= int(v.id) {
+			out = append(out, nil)
+		}
+		out[v.id] = v
+	}
+	return out
+}
+
 type noopPlatform struct{}
 
 func (noopPlatform) Prepare(*driver.AttributedText) driver.PreparedText { return noopPreparedText{} }
@@ -2252,25 +2302,24 @@ func TestBackdropTransformAndTarget(t *testing.T) {
 
 func TestPreciseScrollDeliversTouchpadPhasesToOnWheel(t *testing.T) {
 	var events []driver.Event
-	eng := engine.Start(noopPlatform{}, func(*core.Scope) core.Node { return core.View{} }, engine.Options{
+	eng, wheelID := startWheelEngine(t, engine.Options{
 		Event: func(_ uint32, ev driver.Event) { events = append(events, ev) },
 	})
-	t.Cleanup(eng.Close)
 
 	visible := driver.ViewStyle{Opacity: 1}
-	root := &view{id: 1, kind: driver.KindView, style: new(visible), frame: driver.Bounds{Size: driver.Size{Width: 300, Height: 300}}}
+	root := &view{id: wheelID + 1, kind: driver.KindView, style: new(visible), frame: driver.Bounds{Size: driver.Size{Width: 300, Height: 300}}}
 	outerScroll := &view{
-		id: 2, kind: driver.KindScroll, parent: root, style: new(visible),
+		id: wheelID + 2, kind: driver.KindScroll, parent: root, style: new(visible),
 		frame: driver.Bounds{Size: driver.Size{Width: 300, Height: 300}},
 		size:  driver.Size{Width: 300, Height: 1000},
 	}
 	wheelView := &view{
-		id: 3, kind: driver.KindView, parent: outerScroll, style: new(visible),
+		id: wheelID, kind: driver.KindView, parent: outerScroll, style: new(visible),
 		frame:  driver.Bounds{Origin: driver.Point{X: 20, Y: 30}, Size: driver.Size{Width: 200, Height: 160}},
 		events: 1 << driver.EventWheel,
 	}
 	innerScroll := &view{
-		id: 4, kind: driver.KindScroll, parent: wheelView, style: new(visible),
+		id: wheelID + 3, kind: driver.KindScroll, parent: wheelView, style: new(visible),
 		frame: driver.Bounds{Origin: driver.Point{X: 10, Y: 10}, Size: driver.Size{Width: 80, Height: 80}},
 		size:  driver.Size{Width: 80, Height: 400},
 	}
@@ -2281,7 +2330,7 @@ func TestPreciseScrollDeliversTouchpadPhasesToOnWheel(t *testing.T) {
 	w := &window{
 		engine:   eng,
 		root:     root.id,
-		views:    []*view{nil, root, outerScroll, wheelView, innerScroll},
+		views:    placeViews(root, outerScroll, wheelView, innerScroll),
 		scale:    1.5,
 		animator: driver.NewAnimator(func(driver.Event) {}),
 		ticking:  true,
@@ -2359,6 +2408,70 @@ func TestPreciseScrollDeliversTouchpadPhasesToOnWheel(t *testing.T) {
 	}
 	if len(events) != 1 || events[0].Phase != driver.GestureChanged || events[0].Precise || events[0].Delta != (driver.Point{Y: wheelStep(false)}) {
 		t.Fatalf("real wheelTaken event = %+v, want GestureChanged Precise:false Delta:{0 %v}", events, wheelStep(false))
+	}
+}
+
+// A precision touchpad's turns, which come with no phases, follow their first turn's answer while they keep coming, so the rest are neither waited on nor asked about; a notch asks again.
+func TestTouchpadTurnsFollowTheirFirstAnswer(t *testing.T) {
+	var take atomic.Bool
+	var asked atomic.Int32
+	var mu sync.Mutex
+	var heard []float64
+	eng, wheelID := startWheelEngineWith(t, engine.Options{}, func(ev core.WheelEvent) bool {
+		asked.Add(1)
+		mu.Lock()
+		heard = append(heard, float64(ev.Delta.Y))
+		mu.Unlock()
+		return take.Load()
+	})
+	visible := driver.ViewStyle{Opacity: 1}
+	root := &view{id: wheelID + 1, kind: driver.KindView, style: new(visible), frame: driver.Bounds{Size: driver.Size{Width: 300, Height: 300}}}
+	wheelView := &view{id: wheelID, kind: driver.KindView, parent: root, style: new(visible),
+		frame: driver.Bounds{Size: driver.Size{Width: 300, Height: 300}}, events: 1 << driver.EventWheel}
+	root.children = []*view{wheelView}
+	w := &window{engine: eng, root: root.id, views: placeViews(root, wheelView), scale: 1,
+		animator: driver.NewAnimator(func(driver.Event) {}), ticking: true}
+	at := driver.Point{X: 100, Y: 100}
+
+	take.Store(true)
+	if !w.wheelTaken(at, 30, false, 0) {
+		t.Fatal("the view declined a touchpad's first turn it took")
+	}
+	take.Store(false)
+	if !w.wheelTaken(at, 30, false, 0) || !w.wheelTaken(at, 15, false, 0) {
+		t.Fatal("the rest of a touchpad scroll its view took went past it")
+	}
+	eng.Sync()
+	// The engine adds up the unasked turns it has not handled yet, so OnWheel hears them as one or two events: what they add up to is what it must hear.
+	mu.Lock()
+	var sum float64
+	for _, d := range heard {
+		sum += d
+	}
+	want := heard[0] * 75 / 30
+	mu.Unlock()
+	if math.Abs(sum-want) > 1e-3 {
+		t.Fatalf("OnWheel heard turns of %v in all, want %v: the scroll's three", sum, want)
+	}
+
+	asked.Store(0)
+	if w.wheelTaken(at, 120, false, 0) {
+		t.Fatal("the view took a notch it declined")
+	}
+	if w.wheelTaken(at, 30, false, 0) {
+		t.Fatal("the view took a touchpad's first turn it declined")
+	}
+	take.Store(true)
+	if w.wheelTaken(at, 30, false, 0) {
+		t.Fatal("the rest of a touchpad scroll its view declined went to it")
+	}
+	if n := asked.Load(); n != 2 {
+		t.Fatalf("OnWheel was asked %d times, want 2: the notch and the scroll's first turn", n)
+	}
+
+	w.wheelLatch.at = time.Now().Add(-2 * wheelLatchGap)
+	if !w.wheelTaken(at, 30, false, 0) {
+		t.Fatal("a touchpad scroll after a pause did not ask again")
 	}
 }
 
@@ -3143,5 +3256,23 @@ func TestImageStillOptionReloadsAndDecodesFirstFrame(t *testing.T) {
 	w.setImage(v, &driver.ImageConfig{Source: pxSrc, Still: false})
 	if w.setImage(v, &driver.ImageConfig{Source: pxSrc, Still: true}) {
 		t.Fatal("toggling Still on pixel source unexpectedly triggered reload")
+	}
+}
+
+// TestAccessibilityOrientation reports a view's orientation as UIA's
+// Orientation property, OrientationType_None without one.
+func TestAccessibilityOrientation(t *testing.T) {
+	vertical := &view{id: 1, kind: driver.KindView, props: &driver.ViewProps{Role: driver.RoleAdjustable, Label: "Volume", Orientation: driver.AccessibilityVertical}}
+	horizontal := &view{id: 2, kind: driver.KindView, props: &driver.ViewProps{Role: driver.RoleAdjustable, Label: "Pan", Orientation: driver.AccessibilityHorizontal}}
+	none := &view{id: 3, kind: driver.KindView, props: &driver.ViewProps{Role: driver.RoleAdjustable, Label: "Speed"}}
+	w := &window{views: []*view{nil, vertical, horizontal, none}}
+	for id, want := range map[driver.NodeID]int32{1: 2, 2: 1, 3: 0} {
+		var out variant
+		if code := uiaGetPropertyValue(&w.element(id, 0).simple, propOrientation, &out); code != sOK {
+			t.Fatalf("node %d: %x", id, code)
+		}
+		if out.vt != vtI4 || int32(out.val) != want {
+			t.Errorf("node %d Orientation = %+v, want %d", id, out, want)
+		}
 	}
 }

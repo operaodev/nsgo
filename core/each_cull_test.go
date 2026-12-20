@@ -340,3 +340,349 @@ func TestEachRowBuiltByCullingKeepsItsScrollView(t *testing.T) {
 		t.Fatal("the scroll view of a row built by culling left the tree's scroll views")
 	}
 }
+
+func TestEachInScrollWithAbsoluteRowsBuildsAndMaterializesAcrossScrolling(t *testing.T) {
+	const (
+		totalRows = 240
+		rowH      = Points(18)
+		viewH     = Points(800)
+	)
+	var scrollY *Signal[Points]
+	h := newHost(t, Size{Width: 400, Height: viewH}, func(cx *Scope) Node {
+		scrollY = NewSignal(cx, Points(0))
+		window := NewMemo(cx, func() [2]int {
+			y := scrollY.Get()
+			first := max(int(y/rowH), 0)
+			last := min(int((y+viewH)/rowH)+1, totalRows)
+			reach := max((last-first)/2, 8)
+			return [2]int{max(first-reach, 0), min(last+reach, totalRows)}
+		})
+		return Scroll{
+			TestID: "scroll",
+			Style:  Style{Height: Pt(viewH)},
+			OnScroll: func(e ScrollEvent) {
+				scrollY.Set(e.Offset.Y)
+			},
+			Children: []Node{
+				View{
+					Style: Style{Width: Pct(100), Height: Pt(Points(totalRows) * rowH)},
+					Children: []Node{
+						Each(func() []int {
+							w := window.Get()
+							out := make([]int, w[1]-w[0])
+							for i := range out {
+								out[i] = w[0] + i
+							}
+							return out
+						}, func(i int) int { return i }, func(cx *Scope, item func() int, _ func() int) Node {
+							return Dynamic(func(cx *Scope) Node {
+								i := item()
+								id := strconv.Itoa(i)
+								return View{
+									TestID: "row " + id,
+									Style: Style{
+										Position: Absolute,
+										Left:     Pt(0),
+										Right:    Pt(0),
+										Top:      Pt(Points(i) * rowH),
+										Height:   Pt(rowH),
+									},
+									Children: []Node{
+										Text{TestID: "text " + id, Content: "line " + id},
+									},
+								}
+							})
+						}),
+					},
+				},
+			},
+		}
+	})
+	h.commit()
+	h.paced()
+
+	scroll := h.find("scroll")
+	checkAt := func(y Points) {
+		t.Helper()
+		scrollTo(t, h, scroll.id, y)
+		// Every node in the tree must have zero unbuilt placeholders.
+		for _, n := range h.tree.nodes {
+			if n != nil && !n.deleted && n.placeholderRow() != nil {
+				t.Fatalf("at scrollY=%v: found unbuilt placeholder node %d", y, n.id)
+			}
+		}
+		first := max(int(y/rowH), 0)
+		last := min(int((y+viewH)/rowH)+1, totalRows)
+		for i := first; i < last; i++ {
+			id := strconv.Itoa(i)
+			if !h.has("row " + id) {
+				t.Fatalf("at scrollY=%v: visible row %d was not built", y, i)
+			}
+			row := h.find("row " + id)
+			if !row.created {
+				t.Fatalf("at scrollY=%v: visible row %d has no native view", y, i)
+			}
+			text := h.find("text " + id)
+			if !text.created {
+				t.Fatalf("at scrollY=%v: visible text %d has no native view", y, i)
+			}
+		}
+	}
+
+	// Step down past >3 viewports.
+	for y := Points(0); y <= Points(totalRows)*rowH-viewH; y += 180 {
+		checkAt(y)
+	}
+	// Jump directly across viewports.
+	for _, y := range []Points{0, 2200, 3400, 1200, 0} {
+		checkAt(y)
+	}
+}
+
+func TestEachInScrollWithInitiallyEmptyEagerRowsDisablesPlaceholdersWhenAbsolute(t *testing.T) {
+	const count = 80
+	const rowH = Points(20)
+	const spacerH = Points(1000)
+	var ready *Signal[bool]
+	h := newHost(t, Size{Width: 200, Height: 300}, func(cx *Scope) Node {
+		ready = NewSignal(cx, false)
+		return Scroll{TestID: "scroll", Style: Style{Height: Pt(300)}, Children: []Node{
+			View{Style: Style{Height: Pt(spacerH), FlexShrink: NoShrink}},
+			View{Style: Style{Width: Pct(100), Height: Pt(Points(count) * rowH), FlexShrink: NoShrink}, Children: []Node{
+				Each(func() []int { return eachItems(count) }, func(i int) int { return i }, func(cx *Scope, item func() int, _ func() int) Node {
+					return Dynamic(func(cx *Scope) Node {
+						if !ready.Get() {
+							return Group{}
+						}
+						i := item()
+						id := strconv.Itoa(i)
+						return View{
+							TestID: "row " + id,
+							Style: Style{
+								Position: Absolute,
+								Left:     Pt(0),
+								Right:    Pt(0),
+								Top:      Pt(Points(i) * rowH),
+								Height:   Pt(rowH),
+							},
+						}
+					})
+				}),
+			}},
+		}}
+	})
+	h.commit()
+	h.paced()
+
+	placeholders := 0
+	for _, n := range h.tree.nodes {
+		if n != nil && !n.deleted && n.placeholderRow() != nil {
+			placeholders++
+		}
+	}
+	if placeholders != count-eachEagerRows {
+		t.Fatalf("expected %d unbuilt placeholders while eager rows are empty, got %d", count-eachEagerRows, placeholders)
+	}
+
+	// Switch rows to Absolute: settlePlaceholders must disable placeholders
+	// and materialize all pending rows immediately even while offscreen.
+	ready.Set(true)
+	h.commit()
+	h.paced()
+
+	for i := range count {
+		if !h.has("row " + strconv.Itoa(i)) {
+			t.Fatalf("row %d was not materialized after eager rows became Absolute", i)
+		}
+	}
+
+	scroll := h.find("scroll")
+	scrollTo(t, h, scroll.id, spacerH+1000)
+	for i := 50; i < 65; i++ {
+		if !h.find("row " + strconv.Itoa(i)).created {
+			t.Fatalf("visible row %d at y=%v has no native view", i, spacerH+1000)
+		}
+	}
+}
+
+func TestEachInScrollWithDynamicStyleSwitchDisablesPlaceholders(t *testing.T) {
+	t.Run("parent switches to Row", func(t *testing.T) {
+		var rowDir *Signal[bool]
+		h := newHost(t, Size{Width: 200, Height: 300}, func(cx *Scope) Node {
+			rowDir = NewSignal(cx, false)
+			return Scroll{TestID: "scroll", Style: Style{Height: Pt(300)}, Children: []Node{
+				View{Style: Style{Height: Pt(1000), FlexShrink: NoShrink}},
+				View{
+					StyleFunc: func() Style {
+						if rowDir.Get() {
+							return Style{Direction: Row, FlexShrink: NoShrink}
+						}
+						return Style{Direction: Column, FlexShrink: NoShrink}
+					},
+					Children: []Node{
+						Each(func() []int { return eachItems(60) }, func(i int) int { return i }, func(cx *Scope, item func() int, _ func() int) Node {
+							return eachRowNode(item())
+						}),
+					},
+				},
+			}}
+		})
+		h.commit()
+		h.paced()
+		if h.has("row 59") {
+			t.Fatal("row 59 should start as a placeholder while parent is Column")
+		}
+		rowDir.Set(true)
+		h.commit()
+		h.paced()
+		for i := range 60 {
+			if !h.has("row " + strconv.Itoa(i)) {
+				t.Fatalf("row %d was not materialized after parent switched to Row", i)
+			}
+		}
+	})
+
+	t.Run("row switches to Absolute", func(t *testing.T) {
+		var abs *Signal[bool]
+		h := newHost(t, Size{Width: 200, Height: 300}, func(cx *Scope) Node {
+			abs = NewSignal(cx, false)
+			return Scroll{TestID: "scroll", Style: Style{Height: Pt(300)}, Children: []Node{
+				View{Style: Style{Width: Pct(100), Height: Pt(60 * 30)}, Children: []Node{
+					Each(func() []int { return eachItems(60) }, func(i int) int { return i }, func(cx *Scope, item func() int, _ func() int) Node {
+						i := item()
+						id := strconv.Itoa(i)
+						return View{
+							TestID: "row " + id,
+							StyleFunc: func() Style {
+								if abs.Get() {
+									return Style{Position: Absolute, Left: Pt(0), Right: Pt(0), Top: Pt(Points(i) * 30), Height: Pt(30)}
+								}
+								return Style{Height: Pt(30), FlexShrink: NoShrink}
+							},
+						}
+					}),
+				}},
+			}}
+		})
+		h.commit()
+		h.paced()
+		if h.has("row 59") {
+			t.Fatal("row 59 should start as a placeholder while rows are in-flow")
+		}
+		abs.Set(true)
+		h.commit()
+		h.paced()
+		for i := range 60 {
+			if !h.has("row " + strconv.Itoa(i)) {
+				t.Fatalf("row %d was not materialized after rows switched to Absolute", i)
+			}
+		}
+	})
+}
+
+func TestEachInScrollNonVerticalParentDisablesPlaceholders(t *testing.T) {
+	cases := []struct {
+		name       string
+		horizontal bool
+		style      Style
+	}{
+		{name: "DirectionRow", style: Style{Direction: Row}},
+		{name: "DirectionRowReverse", style: Style{Direction: RowReverse}},
+		{name: "DirectionColumnReverse", style: Style{Direction: ColumnReverse}},
+		{name: "Wrap", style: Style{Direction: Column, Wrap: Wrap, Height: Pt(300)}},
+		{name: "WrapReverse", style: Style{Direction: Column, Wrap: WrapReverse, Height: Pt(300)}},
+		{name: "DisplayGrid", style: Style{Display: DisplayGrid}},
+		{name: "RowByDefault", style: Style{RowByDefault: true}},
+		{name: "HorizontalScroll", horizontal: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			const count = 60
+			h := newHost(t, Size{Width: 300, Height: 300}, func(cx *Scope) Node {
+				list := Each(func() []int { return eachItems(count) }, func(i int) int { return i }, func(cx *Scope, item func() int, _ func() int) Node {
+					id := strconv.Itoa(item())
+					return View{TestID: "row " + id, Style: Style{Width: Pt(30), Height: Pt(30), FlexShrink: NoShrink}}
+				})
+				if tc.horizontal {
+					return Scroll{TestID: "scroll", Horizontal: true, Style: Style{Width: Pt(300), Height: Pt(300)}, Children: []Node{list}}
+				}
+				return Scroll{TestID: "scroll", Style: Style{Width: Pt(300), Height: Pt(300)}, Children: []Node{
+					View{Style: tc.style, Children: []Node{list}},
+				}}
+			})
+			h.commit()
+			h.paced()
+			for i := range count {
+				if !h.has("row " + strconv.Itoa(i)) {
+					t.Fatalf("%s: row %d was not built eagerly", tc.name, i)
+				}
+			}
+		})
+	}
+}
+
+func TestEachRowsBuiltWhileSettlingKeepTheirNestedEachSizers(t *testing.T) {
+	var rowDir *Signal[bool]
+	h := newHost(t, Size{Width: 200, Height: 300}, func(cx *Scope) Node {
+		rowDir = NewSignal(cx, false)
+		return Scroll{TestID: "scroll", Style: Style{Height: Pt(300)}, Children: []Node{
+			View{
+				StyleFunc: func() Style {
+					if rowDir.Get() {
+						return Style{Direction: Row, FlexShrink: NoShrink}
+					}
+					return Style{Direction: Column, FlexShrink: NoShrink}
+				},
+				Children: []Node{
+					Each(func() []int { return eachItems(40) }, func(i int) int { return i }, func(cx *Scope, item func() int, _ func() int) Node {
+						outer := strconv.Itoa(item())
+						return View{TestID: "outer " + outer, Style: Style{FlexShrink: NoShrink}, Children: []Node{
+							Each(func() []int { return eachItems(100) }, func(i int) int { return i }, func(cx *Scope, item func() int, _ func() int) Node {
+								return View{TestID: "inner " + outer + " " + strconv.Itoa(item()), Style: Style{Width: Pt(4), Height: Pt(30), FlexShrink: NoShrink}}
+							}),
+						}}
+					}),
+				},
+			},
+		}}
+	})
+	h.commit()
+	h.paced()
+	if h.has("outer 39") {
+		t.Fatal("outer row 39 should start as a placeholder while the parent is a column")
+	}
+	// Switching the parent to a row builds the outer placeholders while the tree settles its sizers, mounting the inner Each of each row built then.
+	rowDir.Set(true)
+	h.commit()
+	h.paced()
+	if !h.has("outer 39") {
+		t.Fatal("outer row 39 was not built after the parent switched to a row")
+	}
+	sized := map[*node]bool{}
+	for _, s := range h.tree.placeholderSizers {
+		if st, ok := s.(*eachState[int, int]); ok {
+			sized[st.region] = true
+		}
+	}
+	var region *node
+	for _, c := range h.find("outer 39").children {
+		if c.kind == 0 {
+			region = c
+		}
+	}
+	if region == nil {
+		t.Fatal("outer row 39 has no inner Each region")
+	}
+	pending := 0
+	for _, c := range region.children {
+		if c.placeholderRow() != nil {
+			pending++
+		}
+	}
+	if pending == 0 {
+		t.Fatal("the inner Each of outer row 39 has no placeholders, want rows past 32 waiting")
+	}
+	if !sized[region] {
+		t.Fatal("the inner Each of outer row 39 lost its placeholder sizer")
+	}
+}

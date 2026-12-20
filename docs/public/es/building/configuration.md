@@ -27,6 +27,7 @@ Un nombre de sistema solo significa todas sus arquitecturas: `windows` es `windo
 
 - `build.tags`: etiquetas de compilación de Go para cada compilación, prueba y comprobación.
 - `build.release_tags`: etiquetas extra para `nsgo build -release` y las compilaciones de tienda.
+- `build.cgo`: activa cgo (`CGO_ENABLED=1`) cuando una biblioteca o un binding de C lo necesita. `true` lo activa en todos los destinos nativos que admiten cgo (sin tocar los destinos WebAssembly como `web`), `false` (predeterminado) mantiene `CGO_ENABLED=0`, y también admite una lista de destinos nativos y grupos como `[macos]` o `[macos_arm64, linux_x64]`. Con cgo, macOS usa el `clang` de Xcode, `android_arm64` el NDK de Android (`ANDROID_NDK_HOME`), y Windows y Linux la cadena de herramientas del sistema o los `CC`/`CXX`/`CGO_*` configurados.
 - `build.ldflags`: tus opciones del enlazador, como `-X main.releaseDate=2026-11-17`. `-ldflags` en la línea de comandos se añade a ellas.
 
 `-h` lista todas las opciones de la línea de comandos. Cada compilación también acepta las [opciones de ejecución](../debugging.md#opciones-de-cualquier-compilación) de NSGo.
@@ -107,6 +108,7 @@ build:
   output: dist
   tags: []              # Go build tags every build, test and check of the app takes, such as timetzdata
   release_tags: [release]  # additional Go build tags for release builds
+  # cgo: false          # true for all native targets, or a list of native targets/groups such as [macos, linux_x64]
   # allow_resources: [resources/.well-known/]  # exact exceptions to the bundled asset checks
   ldflags: []           # the app's own linker flags, such as -X main.releaseDate=2026-11-17
   open: false           # true opens the output directory after building
@@ -128,6 +130,7 @@ build:
 # android: { data_sync: true }  # generic dataSync foreground service for mobile.StartDataSync
 # android: { background_motion: true }  # explicit finite motion shortService; streams also need a notification title
 # android: { loopback_cleartext: true }  # allow plain HTTP to loopback in the APK and App Bundle
+# android: { allow_backup: false }  # keep the app's data out of Android's backups and device-to-device transfers (android:allowBackup="false" and data extraction rules)
 # commands: [{ name: hello-cli, package: ./cmd/hello-cli }]  # command-line programs the desktop packages ship beside the app: see Commands
 # windows: { command_line: true }  # add <name>.com, a console companion that forwards arguments and streams to <name>.exe; not in store builds
 # windows: { path: true }  # the installer puts the app's folder on the user's Path, so consoles find its commands

@@ -1,6 +1,7 @@
 package alerts_test
 
 import (
+	"fmt"
 	"slices"
 	"testing"
 
@@ -202,5 +203,80 @@ func TestClosedSecondaryWindowAlertDoesNotCollide(t *testing.T) {
 	a.Answer(0)
 	if !mainCalled || secondCalled {
 		t.Fatalf("callbacks main=%v second=%v, want main=true second=false", mainCalled, secondCalled)
+	}
+}
+
+// TestAlertTextField types into an alert's field where the platform shows
+// one and reads the text back as the alert closes.
+func TestAlertTextField(t *testing.T) {
+	switch nsgotest.Target() {
+	case "", "macos", "web", "android", "ios_simulator", "tvos_simulator":
+	default:
+		t.Skip("the platform's alert shows no text field")
+	}
+	var got []string
+	a := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+		return ui.Button{Text: "Rename", TestID: "rename", OnPress: func() {
+			input := &core.AlertInput{Value: "Trip", Placeholder: "Name", SelectAll: true}
+			cx.ShowAlert(core.AlertConfig{Title: "Rename", Input: input,
+				Actions: []core.AlertAction{{Label: "Cancel", Role: core.AlertCancel}, {Label: "Save"}}},
+				func(i int) { got = append(got, input.Value) })
+		}}
+	}, desktopOpts()...)
+	a.Press("id:rename")
+	if alerts := a.Alerts(); len(alerts) != 1 || alerts[0].Input == nil {
+		t.Fatalf("alerts %+v, want one with a field", alerts)
+	}
+	a.AnswerInput("Holiday", 1)
+	a.Press("id:rename")
+	a.Answer(0)
+	if !slices.Equal(got, []string{"Holiday", "Trip"}) {
+		t.Fatalf("the field held %q, want the typed text, then the starting text", got)
+	}
+}
+
+// TestAlertTextFieldWithManyActions reads a required field's text back from an alert of more than three actions, which Android lists.
+func TestAlertTextFieldWithManyActions(t *testing.T) {
+	switch nsgotest.Target() {
+	case "", "macos", "web", "android", "ios_simulator", "tvos_simulator":
+	default:
+		t.Skip("the platform's alert shows no text field")
+	}
+	var got []string
+	a := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+		return ui.Button{Text: "Rename", TestID: "rename", OnPress: func() {
+			input := &core.AlertInput{Value: "Trip", Required: true}
+			cx.ShowAlert(core.AlertConfig{Title: "Rename", Message: "Name the trip", Input: input,
+				Actions: []core.AlertAction{{Label: "Cancel", Role: core.AlertCancel}, {Label: "Copy"}, {Label: "Move"}, {Label: "Save"}}},
+				func(i int) { got = append(got, fmt.Sprintf("%d %s", i, input.Value)) })
+		}}
+	}, desktopOpts()...)
+	a.Press("id:rename")
+	a.AnswerInput("Holiday", 3)
+	a.Press("id:rename")
+	a.AnswerInput("", 0)
+	if !slices.Equal(got, []string{"3 Holiday", "0 "}) {
+		t.Fatalf("answers %q, want Save with Holiday, then Cancel with the field emptied", got)
+	}
+}
+
+// TestAlertKeepsItsStartingTextWithoutAField answers a headless Windows alert, which shows no field, leaving the app's text as it was.
+func TestAlertKeepsItsStartingTextWithoutAField(t *testing.T) {
+	if nsgotest.Target() != "" {
+		t.Skip("headless only: it sets the environment")
+	}
+	got := "unset"
+	a := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+		return ui.Button{Text: "Rename", TestID: "rename", OnPress: func() {
+			input := &core.AlertInput{Value: "Trip", Required: true}
+			cx.ShowAlert(core.AlertConfig{Title: "Rename", Input: input,
+				Actions: []core.AlertAction{{Label: "Cancel", Role: core.AlertCancel}, {Label: "Save"}}},
+				func(int) { got = input.Value })
+		}}
+	}, nsgotest.PendingAlerts(), nsgotest.Environment(core.Environment{OS: core.OSWindows, Idiom: core.IdiomDesktop}))
+	a.Press("id:rename")
+	a.Answer(1)
+	if got != "Trip" {
+		t.Fatalf("done read %q, want the starting Trip", got)
 	}
 }

@@ -27,6 +27,7 @@ Ein bloßer Systemname bedeutet alle seine Architekturen: `windows` ist `windows
 
 - `build.tags`: Go-Build-Tags für jeden Build, Test und jede Prüfung.
 - `build.release_tags`: zusätzliche Tags für `nsgo build -release` und Store-Builds.
+- `build.cgo`: aktiviert cgo (`CGO_ENABLED=1`), wenn eine C-Bibliothek oder ein Binding es braucht. `true` aktiviert es für alle cgo-fähigen nativen Ziele (WebAssembly-Ziele wie `web` bleiben unberührt), `false` (Standard) behält `CGO_ENABLED=0`, oder eine Liste nativer Ziele und Gruppen wie `[macos]` oder `[macos_arm64, linux_x64]`. macOS nutzt mit cgo Xcodes `clang`, `android_arm64` das Android NDK (`ANDROID_NDK_HOME`), Windows und Linux die Toolchain des Hosts oder die gesetzten `CC`/`CXX`/`CGO_*`.
 - `build.ldflags`: deine Linker-Flags, etwa `-X main.releaseDate=2026-11-17`. `-ldflags` auf der Kommandozeile ergänzt sie.
 
 `-h` listet jedes Kommandozeilen-Flag. Jeder Build nimmt auch die [Laufzeit-Flags](../debugging.md#flags-jedes-builds) von NSGo.
@@ -107,6 +108,7 @@ build:
   output: dist
   tags: []              # Go build tags every build, test and check of the app takes, such as timetzdata
   release_tags: [release]  # additional Go build tags for release builds
+  # cgo: false          # true for all native targets, or a list of native targets/groups such as [macos, linux_x64]
   # allow_resources: [resources/.well-known/]  # exact exceptions to the bundled asset checks
   ldflags: []           # the app's own linker flags, such as -X main.releaseDate=2026-11-17
   open: false           # true opens the output directory after building
@@ -128,6 +130,7 @@ build:
 # android: { data_sync: true }  # generic dataSync foreground service for mobile.StartDataSync
 # android: { background_motion: true }  # explicit finite motion shortService; streams also need a notification title
 # android: { loopback_cleartext: true }  # allow plain HTTP to loopback in the APK and App Bundle
+# android: { allow_backup: false }  # keep the app's data out of Android's backups and device-to-device transfers (android:allowBackup="false" and data extraction rules)
 # commands: [{ name: hello-cli, package: ./cmd/hello-cli }]  # command-line programs the desktop packages ship beside the app: see Commands
 # windows: { command_line: true }  # add <name>.com, a console companion that forwards arguments and streams to <name>.exe; not in store builds
 # windows: { path: true }  # the installer puts the app's folder on the user's Path, so consoles find its commands

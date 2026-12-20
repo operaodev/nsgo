@@ -34,6 +34,11 @@ func ProvideInputContextMenu(cx *Scope, fn func(ContextMenuEvent)) {
 	inputContextMenuKey.Provide(cx, fn)
 }
 
+// InputContextMenu returns the context menu ProvideInputContextMenu gives the inputs below cx, or nil: a view that edits text of its own, such as base/richeditor's editor, opens it in place of its own menu.
+func InputContextMenu(cx *Scope) func(ContextMenuEvent) {
+	return inputContextMenuKey.Use(cx)
+}
+
 // Composition is an input method's composition in a text field.
 type Composition struct {
 	// Composing is false once the composition ended.
@@ -73,6 +78,15 @@ func (r *Ref) InsertText(text string) {
 		return
 	}
 	r.t.commands = append(r.t.commands, driver.MountItem{Kind: driver.ItemInsertText, ID: r.n.id, Value: text})
+	r.t.changed = true
+}
+
+// CommitComposition ends the input method's composition in the element, a text field, as the user's commit would: what it composed stays in the text, reported by OnChange where the platform kept it out, and a Value set during the composition applies now, as at any composition's end; where the platform keeps the composition out of the text, as Windows and Linux do, that value replaces what was composed. A chat's send button calls it before clearing the field, so the empty value is not held for a composition the user never ends. Nothing happens without a composition.
+func (r *Ref) CommitComposition() {
+	if r == nil || r.n == nil || r.n.deleted || r.n.input == nil {
+		return
+	}
+	r.t.commands = append(r.t.commands, driver.MountItem{Kind: driver.ItemCommitComposition, ID: r.n.id})
 	r.t.changed = true
 }
 

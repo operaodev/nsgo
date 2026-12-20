@@ -11,6 +11,7 @@ package watchos
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"runtime"
 	"runtime/debug"
@@ -70,6 +71,7 @@ func viewOf(n *watchNode) *view {
 }
 
 type surface struct {
+	commitPool apple.CommitPool
 	watchTree
 	sensors apple.Sensors
 	auths   authSessions
@@ -329,6 +331,13 @@ func (s *surface) EnableCanvas() {
 	}
 }
 
+// BeginCommit locks the engine goroutine to its OS thread and opens an
+// Objective-C autorelease pool for CoreText and Foundation work during the commit.
+func (s *surface) BeginCommit() { s.commitPool.Begin() }
+
+// EndCommit drains the commit's autorelease pool and unlocks the OS thread.
+func (s *surface) EndCommit() { s.commitPool.End() }
+
 // Mount implements engine.Platform.
 func (s *surface) Mount(b *driver.MountBatch) {
 	driver.RetainBatchDrawings(b)
@@ -541,6 +550,11 @@ func (s *surface) apply(b *driver.MountBatch) {
 				(*fn)(it.RenderDrawing(), it.Count, s.engine.Dispatch)
 			} else {
 				s.engine.Dispatch(driver.Event{Kind: driver.EventFiles, Count: it.Count, Text: driver.NoDrawingRenderer})
+			}
+			continue
+		case driver.ItemSetClipboard:
+			if it.Count != 0 {
+				s.engine.Dispatch(driver.Event{Kind: driver.EventClipboard, Count: it.Count, Data: driver.ClipboardResult{Err: errors.New(errUnsupported)}})
 			}
 			continue
 		case driver.ItemReadClipboard, driver.ItemPickImages, driver.ItemTakePhoto, driver.ItemPickFiles,
@@ -937,12 +951,15 @@ func clampOffset(v *view, p driver.Point) driver.Point {
 	return driver.Point{X: min(max(p.X, 0), maxX), Y: min(max(p.Y, 0), maxY)}
 }
 
-// sendScroll sends a scroll view's direction, indicator and content.
+// sendScroll sends a scroll view's direction, indicator, content and the
+// indicator's inset (top, left, bottom, right).
 func (s *surface) sendScroll(v *view) {
 	s.w.op(opScroll, v.hostID)
 	s.w.flag(v.scroll.Horizontal)
 	s.w.flag(!v.scroll.HideIndicator)
 	s.w.f64(float64(v.content.Width), float64(v.content.Height))
+	bar := v.scroll.Behavior.BarInset()
+	s.w.f64(float64(bar.Top), float64(bar.Left), float64(bar.Bottom), float64(bar.Right))
 }
 
 // sendAccess sends v's accessibility state to the host when it changes.

@@ -27,6 +27,7 @@ build:
 
 - `build.tags`：每次构建、测试和检查都使用的 Go 构建标签。
 - `build.release_tags`：`nsgo build -release` 和商店构建额外使用的标签。
+- `build.cgo`：在 C 库或原生绑定确实需要时按目标启用 cgo（`CGO_ENABLED=1`）。设为 `true` 会为所有支持 cgo 的原生目标启用（不影响 `web` 等 WebAssembly 目标），设为 `false` 或省略则保持默认 `CGO_ENABLED=0`，也可写成目标或目标组列表（如 `[macos]` 或 `[macos_arm64, linux_x64]`）。启用后 macOS 使用 Xcode 的 `clang`，`android_arm64` 需要 Android NDK（`ANDROID_NDK_HOME`），Windows/Linux 使用本机或已配置的 `CC`/`CXX`/`CGO_*` 工具链。
 - `build.ldflags`：你的链接器参数，比如 `-X main.releaseDate=2026-11-17`。命令行上的 `-ldflags` 会追加到其后。
 
 `-h` 列出所有命令行参数。每个构建也接受 NSGo 的[运行时参数](../debugging.md#所有构建都接受的参数)。
@@ -145,6 +146,7 @@ build:
   output: dist
   tags: []              # 应用每次构建、测试和检查都使用的 Go 构建标签，例如 timetzdata
   release_tags: [release]  # 发布构建额外使用的 Go 构建标签
+  # cgo: false          # true 为所有原生目标启用 cgo，或列出目标/目标组，例如 [macos, linux_x64]
   ldflags: []           # 应用自己的链接器参数，例如 -X main.releaseDate=2026-11-17
   open: false           # true 时构建后打开输出目录
   installers: true      # false 时不生成磁盘映像、Windows 安装程序和 Linux 软件包
@@ -164,6 +166,7 @@ build:
 # android: { data_sync: true }  # mobile.StartDataSync 使用的通用 dataSync 前台服务
 # android: { background_motion: true }  # 显式启用限时运动 shortService，流还需通知标题
 # android: { loopback_cleartext: true }  # 允许 APK 和 App Bundle 通过明文 HTTP 访问回环地址
+# android: { allow_backup: false }  # 不让应用的数据进入 Android 的备份和设备间迁移（android:allowBackup="false" 和数据提取规则）
 # macos: { entitlements: { com.apple.security.hypervisor: true } }  # 在 nsgo dev、nsgo test -target macos 和 nsgo build（临时签名、Developer ID 和 Mac App Store）中应用的 macOS 授权（见“签名与公证”）
 # windows: { command_line: true }  # 添加 <name>.com 控制台伴侣，把参数和标准流转给 <name>.exe；store 构建不含
 # windows: { publisher: Example Ltd }  # Windows 可执行文件的详细信息、安装程序和卸载项显示的发布者；省略时为 windows.store.publisher_name

@@ -245,6 +245,7 @@ var itemSpecs = [256]itemSpec{
 	ItemStartDrag:          {DomainInput, payloadDragSessionConfig},
 	ItemCancelDrag:         {DomainInput, payloadDragSessionConfig},
 	ItemEditCommand:        {DomainInput, payloadNone},
+	ItemCommitComposition:  {DomainInput, payloadNone},
 
 	// Surface domain: windows, surfaces, trays, menus, modals, screens, navigation, chrome, lifecycle.
 	ItemOpenSurface:             {DomainSurface, payloadSurfaceConfig},
@@ -263,6 +264,7 @@ var itemSpecs = [256]itemSpec{
 	ItemMenu:                    {DomainSurface, payloadMenuEntriesOptional},
 	ItemDockMenu:                {DomainSurface, payloadMenuEntriesOptional},
 	ItemPopupMenu:               {DomainSurface, payloadMenuEntries},
+	ItemViewMenu:                {DomainSurface, payloadMenuEntriesOptional},
 	ItemTray:                    {DomainSurface, payloadTrayConfig},
 	ItemTrayMenu:                {DomainSurface, payloadTrayMenu},
 	ItemDock:                    {DomainSurface, payloadNone},
@@ -852,6 +854,15 @@ func NewDockMenuItem(entries []MenuEntry) MountItem {
 // NewPopupMenuItem builds an ItemPopupMenu mount item.
 func NewPopupMenuItem(count uint32, at Point, entries []MenuEntry) MountItem {
 	return MountItem{Kind: ItemPopupMenu, Count: count, Point: at, Payload: entries}
+}
+
+// NewViewMenuItem builds an ItemViewMenu mount item for view id: entries, or none to take its menu away.
+func NewViewMenuItem(id NodeID, entries []MenuEntry) MountItem {
+	it := MountItem{Kind: ItemViewMenu, ID: id}
+	if len(entries) > 0 {
+		it.Payload = entries
+	}
+	return it
 }
 
 // NewTrayItem builds an ItemTray mount item.

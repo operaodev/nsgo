@@ -22,6 +22,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -42,6 +44,19 @@ type targetRunner struct {
 	timesFromStart bool
 	// fetch, when set, copies a file a test host wrote on the target, named relative to its container root, as a screenshot it saved to a file rather than printing it (screenshotFileDirEnv).
 	fetch func(file string) ([]byte, error)
+	// parallel, when at least 1, reports that run isolates each test in a context of its own, such as a headless browser's BrowserContext, so tests may run concurrently, and is how many run at once unless -parallel says otherwise; 0 runs tests one at a time.
+	parallel int
+}
+
+// targetTestWorkers returns how many tests runTargetTests runs concurrently: an explicit -parallel, or else the runner's default, on a runner that isolates each test; -failfast, -fps and -trace always run serially.
+func targetTestWorkers(runnerParallel int, flags targetTestFlags, opts testOptions) int {
+	if runnerParallel < 1 || flags.failfast || opts.fps || opts.trace {
+		return 1
+	}
+	if flags.parallel > 0 {
+		return flags.parallel
+	}
+	return runnerParallel
 }
 
 // screenshotFileDirEnv names the directory, relative to the test host's container root, nsgotest saves its screenshots to as files, printing only where it put each, for a target whose console drops a burst of output, as devicectl's does for an iPhone and logcat's does for Android: https://github.com/nsgo-dev/nsgo/issues/3390, https://github.com/nsgo-dev/nsgo/issues/3449.
@@ -154,67 +169,146 @@ func runTargetTests(ctx context.Context, p *project, opts testOptions) error {
 		return r.finish(opts, nil)
 	}
 	depth := runDepth(opts.run)
-tests:
+	var jobs []targetJob
 	for _, name := range names {
 		iteration := 0
 		for execution := range flags.executions(hosted) {
 			iteration++
-			var out bytes.Buffer
-			w := io.MultiWriter(&out, traceWriter{r.out, opts.trace, opts.fps})
-			tctx, cancel := context.WithCancel(ctx)
-			if opts.timeout > 0 && !runner.timesFromStart {
-				tctx, cancel = context.WithTimeout(ctx, opts.timeout)
+			jobs = append(jobs, targetJob{name: name, iteration: iteration, execution: execution})
+		}
+	}
+	return runTargetJobs(ctx, p, opts, flags, runner, jobs, repeated, shots, env, depth, r, savedPaths, events, finish)
+}
+
+type targetJob struct {
+	name      string
+	iteration int
+	execution []string
+}
+
+func runTargetJobs(
+	ctx context.Context,
+	p *project,
+	opts testOptions,
+	flags targetTestFlags,
+	runner targetRunner,
+	jobs []targetJob,
+	repeated bool,
+	shots string,
+	env []string,
+	depth int,
+	r *testRun,
+	savedPaths map[string]bool,
+	events *targetJSON,
+	finish func() error,
+) error {
+	workers := min(targetTestWorkers(runner.parallel, flags, opts), len(jobs))
+	runCtx, stopRun := context.WithCancel(ctx)
+	defer stopRun()
+	var (
+		next     atomic.Int64
+		mu       sync.Mutex
+		lostErr  error
+		fatalErr error
+	)
+	runOne := func(job targetJob) {
+		var out bytes.Buffer
+		var w io.Writer = &out
+		if workers == 1 {
+			w = io.MultiWriter(&out, traceWriter{r.out, opts.trace, opts.fps})
+		}
+		tctx, cancel := context.WithCancel(runCtx)
+		if opts.timeout > 0 && !runner.timesFromStart {
+			tctx, cancel = context.WithTimeout(runCtx, opts.timeout)
+		}
+		started := time.Now()
+		args := append(targetTestArgs(job.name, opts.run, opts.target, opts.timeout), job.execution...)
+		if opts.offscreen {
+			// Only the macOS host consumes this flag. Even a package with
+			// its own TestMain must not silently run ordinary tests.
+			args = append([]string{"-nsgo.offscreen"}, args...)
+		}
+		code, err := runner.run(tctx, args, env, w)
+		timedOut := errors.Is(tctx.Err(), context.DeadlineExceeded)
+		cancel()
+
+		mu.Lock()
+		defer mu.Unlock()
+		if fatalErr != nil {
+			return
+		}
+		if _, ok := errors.AsType[*targetDeviceLostError](err); ok {
+			if lostErr == nil {
+				lostErr = err
 			}
-			started := time.Now()
-			args := append(targetTestArgs(name, opts.run, opts.target, opts.timeout), execution...)
-			if opts.offscreen {
-				// Only the macOS host consumes this flag. Even a package with
-				// its own TestMain must not silently run ordinary tests.
-				args = append([]string{"-nsgo.offscreen"}, args...)
-			}
-			code, err := runner.run(tctx, args, env, w)
-			timedOut := errors.Is(tctx.Err(), context.DeadlineExceeded)
-			cancel()
-			if _, ok := errors.AsType[*targetDeviceLostError](err); ok {
-				// The tests that ran still get their summary and JUnit report; the rest did not run.
-				return errors.Join(err, finish())
-			}
-			if timedOut {
-				code, err = -1, timeoutError(opts.timeout)
-			} else if ctx.Err() != nil {
-				return ctx.Err()
-			} else if opts.offscreen && code == 2 && bytes.HasPrefix(out.Bytes(), []byte("flag provided but not defined: -nsgo.offscreen\n")) {
-				// The package linked nsgotest but bypassed the host, or
-				// linked an older one. Replace Go's test flag usage text.
-				out.Reset()
-				out.WriteString(offscreenHostHint + "\n")
-			}
-			dir := shots
-			if repeated {
-				dir = filepath.Join(shots, fmt.Sprintf("run-%d", iteration))
-			}
-			if events != nil {
-				if err := events.convert(ctx, out.String()); err != nil {
-					return err
-				}
-			}
-			t, saved := targetResult(name, depth, out.String(), code, err, dir, savedPaths, runner.fetch)
-			if t.Elapsed == 0 {
-				t.Elapsed = time.Since(started)
-			}
-			t.Package = p.ID
-			if repeated {
-				t.Name = fmt.Sprintf("%s [run %d]", t.Name, iteration)
-			}
-			r.results = append(r.results, t)
-			r.print(t)
-			for _, s := range saved {
-				io.WriteString(r.out, formatSavedScreenshot(s))
-			}
-			if flags.failfast && t.Status == "fail" {
-				break tests
+			stopRun()
+			return
+		}
+		if timedOut {
+			code, err = -1, timeoutError(opts.timeout)
+		} else if ctx.Err() != nil {
+			fatalErr = ctx.Err()
+			stopRun()
+			return
+		} else if runCtx.Err() != nil && err != nil {
+			// A sibling's device loss stopped this test; a test that returned its exit code by then still counts.
+			return
+		} else if opts.offscreen && code == 2 && bytes.HasPrefix(out.Bytes(), []byte("flag provided but not defined: -nsgo.offscreen\n")) {
+			// The package linked nsgotest but bypassed the host, or
+			// linked an older one. Replace Go's test flag usage text.
+			out.Reset()
+			out.WriteString(offscreenHostHint + "\n")
+		}
+		dir := shots
+		if repeated {
+			dir = filepath.Join(shots, fmt.Sprintf("run-%d", job.iteration))
+		}
+		if events != nil {
+			if err := events.convert(ctx, out.String()); err != nil {
+				fatalErr = err
+				stopRun()
+				return
 			}
 		}
+		t, saved := targetResult(job.name, depth, out.String(), code, err, dir, savedPaths, runner.fetch)
+		if t.Elapsed == 0 {
+			t.Elapsed = time.Since(started)
+		}
+		t.Package = p.ID
+		if repeated {
+			t.Name = fmt.Sprintf("%s [run %d]", t.Name, job.iteration)
+		}
+		if workers > 1 {
+			traceWriter{r.out, false, false}.Write(out.Bytes())
+		}
+		r.results = append(r.results, t)
+		r.print(t)
+		for _, s := range saved {
+			io.WriteString(r.out, formatSavedScreenshot(s))
+		}
+		if flags.failfast && t.Status == "fail" {
+			stopRun()
+		}
+	}
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Go(func() {
+			for runCtx.Err() == nil {
+				i := int(next.Add(1) - 1)
+				if i >= len(jobs) {
+					return
+				}
+				runOne(jobs[i])
+			}
+		})
+	}
+	wg.Wait()
+	if lostErr != nil {
+		// The tests that ran still get their summary and JUnit report; the rest did not run.
+		return errors.Join(lostErr, finish())
+	}
+	if fatalErr != nil {
+		return fatalErr
 	}
 	return finish()
 }
@@ -336,6 +430,12 @@ var hostBackends = []string{
 func goListFor(ctx context.Context, p *project, target string, args ...string) ([]byte, error) {
 	var env []string
 	if target != "" {
+		switch target {
+		case "macos", "windows", "linux":
+			target = target + "_" + goArchName(runtime.GOARCH)
+		case "tui":
+			target = tuiTarget(runtime.GOOS, runtime.GOARCH)
+		}
 		goos, arch, _ := strings.Cut(target, "_")
 		switch goos {
 		case "ios", "tvos", "watchos":
@@ -343,10 +443,27 @@ func goListFor(ctx context.Context, p *project, target string, args ...string) (
 			goarch, _ := appleArch(runtime.GOARCH, arch == "simulator")
 			env = []string{"GOOS=ios", "GOARCH=" + goarch, "CGO_ENABLED=1"}
 		case "android":
-			env = []string{"GOOS=android", "GOARCH=arm64", "CGO_ENABLED=0"}
+			goarch := "arm64"
+			if arch != "" {
+				goarch = goArch(arch)
+			}
+			env = []string{"GOOS=android", "GOARCH=" + goarch, cgoEnvValue(p.targetCgoEnabled("android_" + goArchName(goarch)))}
+		case "macos":
+			goarch := goArch(arch)
+			if target == "macos_universal" {
+				goarch = "arm64"
+			}
+			env = []string{"GOOS=darwin", "GOARCH=" + goarch, cgoEnvValue(p.targetCgoEnabled("macos_" + goArchName(goarch)))}
+		case "windows", "linux":
+			env = []string{"GOOS=" + goos, "GOARCH=" + goArch(arch), cgoEnvValue(p.targetCgoEnabled(target))}
+		case "tui":
+			var err error
+			if env, err = tuiListEnv(p.targetCgoEnabled, target); err != nil {
+				return nil, err
+			}
 		default:
 			var err error
-			if env, err = vetEnv(ctx, target); err != nil {
+			if env, err = vetEnvFor(ctx, p, target); err != nil {
 				return nil, err
 			}
 		}

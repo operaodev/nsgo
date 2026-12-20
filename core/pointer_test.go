@@ -3,7 +3,9 @@ package core
 import (
 	"fmt"
 	"math"
+	"reflect"
 	"slices"
+	"strconv"
 	"testing"
 	"time"
 
@@ -113,6 +115,50 @@ func TestOverflowFlagsChildrenTransformedOutOfTheirParent(t *testing.T) {
 	}
 }
 
+func TestOverflowFollowsHeldChildrenThatResize(t *testing.T) {
+	var tall *Signal[bool]
+	h := newHost(t, Size{Width: 200, Height: 300}, func(cx *Scope) Node {
+		tall = NewSignal(cx, false)
+		rows := make([]Node, 60)
+		for i := range rows {
+			rows[i] = View{TestID: "row " + strconv.Itoa(i), Style: Style{Height: Pt(30), FlexShrink: NoShrink}}
+		}
+		rows[59] = View{TestID: "row 59", StyleFunc: func() Style {
+			if tall.Get() {
+				return Style{Height: Pt(90), FlexShrink: NoShrink}
+			}
+			return Style{Height: Pt(30), FlexShrink: NoShrink}
+		}}
+		// The parent is shorter than its rows, which overflow it down the scroll view.
+		return Scroll{TestID: "scroll", Style: Style{Height: Pt(300)}, Children: []Node{
+			View{TestID: "parent", Style: Style{Height: Pt(30), FlexShrink: NoShrink}, Children: rows},
+		}}
+	})
+	h.commit()
+	h.paced()
+	parent, last := h.find("parent"), h.find("row 59")
+	if last.created {
+		t.Fatal("row 59 far below the viewport has a view, want it culled")
+	}
+	if got := parent.sent.overflow.Size.Height; got != 60*30 {
+		t.Fatalf("parent's overflow height = %v, want %v", got, 60*30)
+	}
+	tall.Set(true)
+	var sent *driver.MountItem
+	b := h.commit()
+	for i, it := range b.Items {
+		if it.Kind == driver.ItemOverflow && it.ID == parent.id {
+			sent = &b.Items[i]
+		}
+	}
+	if last.created {
+		t.Fatal("row 59 got a view when it resized, want it still held")
+	}
+	if sent == nil || sent.Frame.Size.Height != 59*30+90 {
+		t.Fatalf("parent's ItemOverflow after a held row resized = %+v, want height %v", sent, 59*30+90)
+	}
+}
+
 func TestPointerEventsCarryPositionsAndModifiers(t *testing.T) {
 	var presses []PressEvent
 	var moves []MouseEvent
@@ -147,7 +193,8 @@ func TestPointerEventsCarryPositionsAndModifiers(t *testing.T) {
 	}
 	h.tree.Dispatch(driver.Event{Kind: driver.EventMouseMove, ID: n.id, Point: Point{X: 1, Y: 2}, Page: Point{X: 1, Y: 42},
 		Modifiers: Modifiers{Platform: true}, Button: MouseButtonLeft})
-	if len(moves) != 1 || moves[0] != (MouseEvent{Point{X: 1, Y: 2}, Point{X: 1, Y: 42}, Modifiers{Platform: true}, MouseButtonLeft}) {
+	if want := (MouseEvent{Position: Point{X: 1, Y: 2}, PagePosition: Point{X: 1, Y: 42}, Modifiers: Modifiers{Platform: true}, PressedButton: MouseButtonLeft,
+		Pointer: PointerMouse, Pressure: 0.5}); len(moves) != 1 || !reflect.DeepEqual(moves[0], want) {
 		t.Fatalf("moves = %+v", moves)
 	}
 	h.tree.Dispatch(driver.Event{Kind: driver.EventContextMenu, ID: n.id, Point: Point{X: 7, Y: 8}, Page: Point{X: 7, Y: 48}, Modifiers: Modifiers{Control: true}})
@@ -169,11 +216,11 @@ func TestMouseEnterAndLeaveSayWhereAndPressesCountOne(t *testing.T) {
 	})
 	h.commit()
 	n := h.find("v")
-	in := MouseEvent{Position: Point{X: 1, Y: 2}, PagePosition: Point{X: 3, Y: 4}, Modifiers: Modifiers{Shift: true}}
-	out := MouseEvent{Position: Point{X: -1, Y: 2}, PagePosition: Point{X: 1, Y: 4}, PressedButton: MouseButtonRight}
+	in := MouseEvent{Position: Point{X: 1, Y: 2}, PagePosition: Point{X: 3, Y: 4}, Modifiers: Modifiers{Shift: true}, Pointer: PointerMouse}
+	out := MouseEvent{Position: Point{X: -1, Y: 2}, PagePosition: Point{X: 1, Y: 4}, PressedButton: MouseButtonRight, Pointer: PointerMouse, Pressure: 0.5}
 	h.tree.Dispatch(driver.Event{Kind: driver.EventMouseEnter, ID: n.id, Point: in.Position, Page: in.PagePosition, Modifiers: in.Modifiers})
 	h.tree.Dispatch(driver.Event{Kind: driver.EventMouseLeave, ID: n.id, Point: out.Position, Page: out.PagePosition, Button: out.PressedButton})
-	if len(got) != 2 || got[0] != in || got[1] != out {
+	if len(got) != 2 || !reflect.DeepEqual(got[0], in) || !reflect.DeepEqual(got[1], out) {
 		t.Fatalf("got %+v", got)
 	}
 	// A press from the keyboard or a screen reader knows no pointer.
@@ -326,8 +373,10 @@ func TestMouseButtonDownAndUpDeliverAllFiveButtons(t *testing.T) {
 	}
 	for i, btn := range buttons {
 		mods := Modifiers{Shift: i%2 == 1}
-		wantDown := MouseButtonEvent{Position: Point{X: 10, Y: 20}, PagePosition: Point{X: 30, Y: 40}, Modifiers: mods, Button: btn, Clicks: i + 1}
-		wantUp := MouseButtonEvent{Position: Point{X: 11, Y: 21}, PagePosition: Point{X: 31, Y: 41}, Modifiers: mods, Button: btn, Clicks: i + 1}
+		wantDown := MouseButtonEvent{Position: Point{X: 10, Y: 20}, PagePosition: Point{X: 30, Y: 40}, Modifiers: mods, Button: btn, Clicks: i + 1,
+			Pointer: PointerMouse, Pressure: 0.5}
+		wantUp := MouseButtonEvent{Position: Point{X: 11, Y: 21}, PagePosition: Point{X: 31, Y: 41}, Modifiers: mods, Button: btn, Clicks: i + 1,
+			Pointer: PointerMouse}
 		if downs[i] != wantDown || ups[i] != wantUp {
 			t.Fatalf("button %s: down=%+v up=%+v", btn, downs[i], ups[i])
 		}
@@ -432,5 +481,41 @@ func TestMouseButtonsDownFromFrameAsksPlatform(t *testing.T) {
 	}
 	if !asked {
 		t.Fatal("frame read did not commit HeldMouseButtons on ItemKeymap")
+	}
+}
+
+func TestMouseEventsNameTheirPointerAndCarryAPensState(t *testing.T) {
+	var moves []MouseEvent
+	var downs []MouseButtonEvent
+	h := newHost(t, Size{Width: 100, Height: 100}, func(cx *Scope) Node {
+		return View{Style: Style{Padding: All(10)}, Children: []Node{View{TestID: "v", Style: Style{Height: Pt(40)},
+			OnMouseMove: func(e MouseEvent) { moves = append(moves, e) },
+			OnMouseDown: func(e MouseButtonEvent) { downs = append(downs, e) }}}}
+	})
+	h.commit()
+	n := h.find("v")
+	pen := PointerState{Pointer: PointerPen, Pressure: 0.25, TiltX: 30, TiltY: -15, Eraser: true, Barrel: true}
+	h.tree.Dispatch(driver.Event{Kind: driver.EventMouseMove, ID: n.id, Point: Point{X: 5, Y: 6}, Page: Point{X: 15, Y: 16},
+		Button: MouseButtonLeft, PointerState: pen,
+		Coalesced: []PointerSample{{PagePosition: Point{X: 13, Y: 14}, Pressure: 0.2, TiltX: 29, Time: time.Millisecond}}})
+	want := MouseEvent{Position: Point{X: 5, Y: 6}, PagePosition: Point{X: 15, Y: 16}, PressedButton: MouseButtonLeft, PointerState: pen}
+	sample := []PointerSample{{Position: Point{X: 3, Y: 4}, PagePosition: Point{X: 13, Y: 14}, Pressure: 0.2, TiltX: 29, Time: time.Millisecond}}
+	if len(moves) != 1 || !reflect.DeepEqual(moves[0].Coalesced(), sample) {
+		t.Fatalf("moves = %+v, want samples %+v", moves, sample)
+	}
+	got := moves[0]
+	got.coalesced = nil
+	if got != want {
+		t.Fatalf("move = %+v, want %+v", got, want)
+	}
+	// A platform that names no device reports the mouse, at the DOM's
+	// pressure for a button down or up.
+	h.tree.Dispatch(driver.Event{Kind: driver.EventMouseDown, ID: n.id, Button: MouseButtonLeft, Count: 1})
+	h.tree.Dispatch(driver.Event{Kind: driver.EventMouseMove, ID: n.id})
+	if len(downs) != 1 || downs[0].PointerState != (PointerState{Pointer: PointerMouse, Pressure: 0.5}) {
+		t.Fatalf("downs = %+v", downs)
+	}
+	if moves[1].PointerState != (PointerState{Pointer: PointerMouse}) || moves[1].Coalesced() != nil || moves[1] != (MouseEvent{Pointer: PointerMouse}) {
+		t.Fatalf("a hovering mouse = %+v", moves[1])
 	}
 }

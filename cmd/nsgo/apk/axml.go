@@ -63,6 +63,8 @@ type Manifest struct {
 	Cleartext bool
 	// LoopbackCleartext permits HTTP only to loopback when Cleartext is false.
 	LoopbackCleartext bool
+	// NoBackup keeps the app's data out of backups (android:allowBackup="false") and, from Android 12, device transfers.
+	NoBackup bool
 	// Overlay declares the runtime's OverlayService, the specialUse foreground service an overlay over other apps takes, for an app that asks for SYSTEM_ALERT_WINDOW; Permissions name its FOREGROUND_SERVICE permissions.
 	Overlay bool
 	// Recording declares the runtime's RecordingService, the microphone foreground service microphone.RecordWAV records in, with the permissions it needs. An app without it declares no such service, as Google Play asks an app to justify each foreground-service type its manifest has.
@@ -202,6 +204,8 @@ var androidAttrs = map[string]attrSpec{
 	"drawable":                    {0x01010199, typeReference, parseAppResource},
 	"networkSecurityConfig":       {0x01010527, typeReference, parseResourceID},
 	"usesCleartextTraffic":        {0x010104ec, typeBool, parseBool},
+	"allowBackup":                 {0x01010280, typeBool, parseBool},
+	"dataExtractionRules":         {0x0101063e, typeReference, parseResourceID},
 	"enabled":                     {0x0101000e, typeBool, parseBool},
 	"shortcutId":                  {0x01010528, typeString, nil},
 	"shortcutShortLabel":          {0x01010529, typeReference, parseResourceID},
@@ -419,6 +423,12 @@ func appManifest(template []byte, m Manifest) (*node, error) {
 	if m.networkPolicy() {
 		setAttr(app, androidNS, "networkSecurityConfig", fmt.Sprintf("@0x%08x", xmlResourceID(m)))
 	}
+	if m.NoBackup {
+		setAttr(app, androidNS, "allowBackup", "false")
+	}
+	if m.dataExtractionRules() {
+		setAttr(app, androidNS, "dataExtractionRules", fmt.Sprintf("@0x%08x", m.dataExtractionResourceID()))
+	}
 	if m.Game {
 		setAttr(app, androidNS, "appCategory", "game")
 		setAttr(app, androidNS, "isGame", "true")
@@ -439,14 +449,16 @@ func appManifest(template []byte, m Manifest) (*node, error) {
 			root.kids = slices.Insert(root.kids, slices.Index(root.kids, app), use)
 		}
 	}
+	launcher := xml.Attr{Name: xml.Name{Space: androidNS, Local: "name"}, Value: "dev.oneo.nsgo.NsgoActivity"}
+	if activity := child(app, "activity"); activity != nil && slices.Contains(activity.attrs, launcher) {
+		// Standalone apps keep a single NsgoActivity task so relaunches, links, shortcuts and shares never stack a second engine.
+		setAttr(activity, androidNS, "launchMode", "singleTask")
+	}
 	if len(m.URLSchemes) > 0 || len(m.AppLinks) > 0 || len(m.ShareTypes) > 0 || len(m.Shortcuts) > 0 {
-		launcher := xml.Attr{Name: xml.Name{Space: androidNS, Local: "name"}, Value: "dev.oneo.nsgo.NsgoActivity"}
 		activity := child(app, "activity")
 		if activity == nil || !slices.Contains(activity.attrs, launcher) {
 			return nil, errors.New("manifest: no NsgoActivity for URL schemes, App Links, shortcuts or incoming shares")
 		}
-		// Reuse the running app's task when a link, shortcut or share comes from another app.
-		setAttr(activity, androidNS, "launchMode", "singleTask")
 		for _, scheme := range m.URLSchemes {
 			activity.kids = append(activity.kids, openLinkFilter(scheme))
 		}

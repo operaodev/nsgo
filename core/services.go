@@ -37,7 +37,7 @@ func alertDismissLabel(lang string) string {
 	return driver.AlertDismissLabel(lang)
 }
 
-// ShowAlert is the core's part of base.ShowAlertDialog, which apps use: it shows a native alert and calls done with the index of the button chosen, or -1 when it was dismissed without one. When a.Actions is empty, ShowAlert supplies one localized dismissal button in the app's language, sets Cancelable, and calls done with -1 whether that button is pressed or the alert is dismissed. done runs even when the owner that showed the alert is gone, such as a closed menu. A confined owner shows one only as Scope.Confine allows, else done gets -1 at once.
+// ShowAlert is the core's part of base.ShowAlertDialog, which apps use: it shows a native alert and calls done with the index of the button chosen, or -1 when it was dismissed without one. With a.Input, it sets a.Input.Value to the text the user left in the field before done, and leaves it as it was where the platform shows no field; an action sheet with a field panics. When a.Actions is empty, ShowAlert supplies one localized dismissal button in the app's language, sets Cancelable, and calls done with -1 whether that button is pressed or the alert is dismissed. done runs even when the owner that showed the alert is gone, such as a closed menu. A confined owner shows one only as Scope.Confine allows, else done gets -1 at once.
 func (cx *Scope) ShowAlert(a AlertConfig, done func(index int)) {
 	t := cx.tree()
 	if t == nil {
@@ -49,6 +49,9 @@ func (cx *Scope) ShowAlert(a AlertConfig, done func(index int)) {
 		}
 		return
 	}
+	if a.Input != nil && a.Sheet {
+		panic("core: ShowAlert: an action sheet has no text field")
+	}
 	synthetic := len(a.Actions) == 0
 	if synthetic {
 		a.Actions = []AlertAction{{Label: alertDismissLabel(t.shownLanguage()), Role: AlertDefault}}
@@ -59,7 +62,12 @@ func (cx *Scope) ShowAlert(a AlertConfig, done func(index int)) {
 	if t.alerts == nil {
 		t.alerts = map[uint32]alertWait{}
 	}
-	t.alerts[a.ID] = alertWait{owner: cx.current(), done: done, synthetic: synthetic}
+	// The platform gets a copy of the field, and the app's gets its text.
+	input := a.Input
+	if input != nil {
+		a.Input = new(*input)
+	}
+	t.alerts[a.ID] = alertWait{owner: cx.current(), done: done, synthetic: synthetic, input: input}
 	enableService(t, driver.AlertEnabler.EnableAlerts)
 	t.commands = append(t.commands, driver.MountItem{Kind: driver.ItemAlert, Payload: &a})
 	t.changed = true
@@ -69,9 +77,11 @@ type alertWait struct {
 	owner     *Scope
 	done      func(int)
 	synthetic bool
+	input     *AlertInput
 }
 
-func (t *Tree) answerAlert(id uint32, index int) {
+// answerAlert answers alert id with the action at index, or -1, and the text its field held when the platform showed the field (shown).
+func (t *Tree) answerAlert(id uint32, index int, text string, shown bool) {
 	w, ok := t.alerts[id]
 	if !ok {
 		return
@@ -79,6 +89,9 @@ func (t *Tree) answerAlert(id uint32, index int) {
 	delete(t.alerts, id)
 	if w.synthetic {
 		index = -1
+	}
+	if w.input != nil && shown {
+		w.input.Value = text
 	}
 	owner := w.owner
 	if owner.Disposed() {
@@ -178,28 +191,74 @@ type ClipboardOptions struct {
 	Sensitive bool
 	// Expire, when positive, empties the clipboard that long after the write if it still holds the text, so whatever was copied since stays, and the app's next clipboard write, of the same text too, cancels it. The engine does it while the app runs, whichever of its windows copied; on Android, which lets an app check the clipboard only while one of its windows has the input focus, an expiry that falls while the app is in the background empties it once the app returns to the foreground. No platform but iOS expires an item itself; on iOS the item also carries the expiration (UIPasteboard's expiration date), which holds if the app is suspended or ends.
 	Expire time.Duration
+	// Done, when set, is called once with what became of the write, under the scope that called SetClipboard. The clipboard is never read back to check it.
+	Done func(ClipboardWrite)
+}
+
+// ClipboardWrite is what became of a SetClipboard, as ClipboardOptions.Done hears it.
+type ClipboardWrite uint8
+
+const (
+	// ClipboardRequested means the text went to a platform that does not say whether its clipboard took it: iOS, Android, Linux, HarmonyOS, mini programs and the terminal.
+	ClipboardRequested ClipboardWrite = iota
+	// ClipboardWritten means the system's clipboard took the text: macOS, Windows and the web say so.
+	ClipboardWritten
+	// ClipboardFailed means the text did not reach the clipboard: the system refused it, the device has none (tvOS and watchOS), Access refused the clipboard, or the scope has no window to write through.
+	ClipboardFailed
+)
+
+// String names w as NSH does: requested, written or failed.
+func (w ClipboardWrite) String() string {
+	switch w {
+	case ClipboardWritten:
+		return "written"
+	case ClipboardFailed:
+		return "failed"
+	default:
+		return "requested"
+	}
 }
 
 // SetClipboard puts text on the system clipboard, replacing what it
 // holds, as opts, at most one, say.
 func (cx *Scope) SetClipboard(text string, opts ...ClipboardOptions) {
-	t := cx.tree()
-	if t == nil || cx.denied(serviceClipboard, "") {
-		return
-	}
 	var o ClipboardOptions
 	if len(opts) > 0 {
 		o = opts[0]
+	}
+	t := cx.tree()
+	if t == nil || cx.denied(serviceClipboard, "") {
+		if o.Done != nil {
+			o.Done(ClipboardFailed)
+		}
+		return
 	}
 	expire := max(o.Expire, 0)
 	if text == "" {
 		expire = 0
 	}
-	t.commands = append(t.commands, driver.MountItem{Kind: driver.ItemSetClipboard, Value: text, On: o.Sensitive, Time: expire})
-	t.changed = true
+	item := driver.MountItem{Kind: driver.ItemSetClipboard, Value: text, On: o.Sensitive, Time: expire}
+	// A platform that does not answer the write hears it as a command, and Done hears it requested at once, so no write is left waiting.
+	answered := o.Done != nil && cx.Env().clipboardWriteResult.Get()
+	if answered {
+		done := o.Done
+		t.request(cx, item, func(ev driver.Event) {
+			if result, _ := ev.Data.(driver.ClipboardResult); result.Err != nil {
+				done(ClipboardFailed)
+				return
+			}
+			done(ClipboardWritten)
+		})
+	} else {
+		t.commands = append(t.commands, item)
+		t.changed = true
+	}
 	t.rt.clipboardWritten()
 	if expire > 0 {
 		t.rt.expireClipboard(t, text, expire)
+	}
+	if o.Done != nil && !answered {
+		o.Done(ClipboardRequested)
 	}
 }
 

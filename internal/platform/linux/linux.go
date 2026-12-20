@@ -320,7 +320,9 @@ type window struct {
 	heldMouse            bool                                // the app follows every mouse button going down and up (driver.MountItem.HeldMouseButtons)
 	mouseHeld            map[driver.MouseButton]heldMouseBtn // mouse buttons reported going down and not yet up
 	mouseClicks          map[driver.MouseButton]buttonClicks
-	lastPointerDevice    uintptr // last GdkDevice seen on pointer press/motion (for gdk_drag_begin)
+	lastPointerDevice    uintptr                // last GdkDevice seen on pointer press/motion (for gdk_drag_begin)
+	device               driver.PointerState    // the pen behind the pointer event being handled, zero for the mouse (pen.go)
+	deviceSamples        []driver.PointerSample // the samples GDK merged into the motion being handled
 	keyLayoutGroup       int32
 	animating            []*view
 	ticking              bool
@@ -397,8 +399,9 @@ type window struct {
 	bars         []*view  // the scroll views under the pointer, which show their bars
 	barDrag      *barDrag // the bar the pointer drags
 	pinching     *twoFinger
-	// wheelTaker is the view with OnWheel a touchpad scroll goes to.
+	// wheelTaker is the view with OnWheel a touchpad scroll goes to, and wheelDeclined says every view with OnWheel declined the scroll's first event, which leaves the rest to the scroll views.
 	wheelTaker         *view
+	wheelDeclined      bool
 	rotating           *twoFinger
 	closing            atomic.Bool
 	watchingTimeZone   bool
@@ -2194,6 +2197,8 @@ func (w *window) apply(b *driver.MountBatch) {
 				selections = make(map[*view]bool)
 			}
 			selections[v] = true
+		case driver.ItemCommitComposition:
+			w.commitComposition(v)
 		case driver.ItemEditCommand:
 			w.editCommand(v, driver.EditAction(it.Count))
 			if selections == nil {

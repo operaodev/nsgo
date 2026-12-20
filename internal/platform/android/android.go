@@ -172,7 +172,7 @@ const (
 	msgVoiceReport = 53
 	// msgVideoFrameReply answers extVideoFrame: its request ID, an error ("" for none), the video's display size and length in milliseconds, then the frame as PNG (videoframe.go).
 	msgVideoFrameReply = 54
-	// msgAssetPacks lists the asset packs Play's Asset Delivery SDK has placed in the app's storage, each a name and its assets directory, after extAssetPacks asks to watch them and whenever one completes (assetpacks_play.go, AssetPacks.java).
+	// msgAssetPacks lists the asset packs Play's Asset Delivery SDK has placed in the app's storage, each a name and its assets directory, after extAssetPacks asks to watch them, whenever one completes and, naming the pack, whenever Play fails or cancels a download (assetpacks_play.go, AssetPacks.java).
 	msgAssetPacks = 55
 )
 
@@ -340,6 +340,8 @@ type surface struct {
 	activeDescendantCap atomic.Bool
 	imageStillCap       atomic.Bool
 	imageFileCap        atomic.Bool
+	// alertInputCap is set once the runtime's environment says it reads an alert's text field (capAlertInput).
+	alertInputCap       atomic.Bool
 	deviceCredentialCap atomic.Bool
 	headerSearchCap     atomic.Bool
 	purchasesCap        atomic.Bool
@@ -405,11 +407,20 @@ type Options struct {
 	Perf bool
 	// Updates is how the app updates (updates.go).
 	Updates updates.Config
+	// StrictSingleInstance claims an exclusive lock in NSGO_DATA_DIR before starting the app and refuses to start if another process holds it or the lock cannot be taken (nsgo.yaml's single_instance: strict).
+	StrictSingleInstance bool
 }
 
 // Run serves app to the Java runtime over standard input and output until
 // the runtime closes them. Call it from main.
 func Run(app engine.App, opts Options) {
+	if opts.StrictSingleInstance {
+		lock, ok := claimStrictInstance(os.Getenv("NSGO_DATA_DIR"))
+		if !ok {
+			return
+		}
+		defer lock.Close()
+	}
 	updateConfig = opts.Updates
 	s := connect(opts)
 	setLiveSurface(s)
@@ -730,7 +741,7 @@ func (s *surface) serve(app engine.App, opts Options, test *testOpen) {
 				break
 			}
 			if ev.Kind == driver.EventTouch {
-				ev.Touches, ev.TouchGeometry = readTouchEvent(data)
+				ev.Touches, ev.TouchGeometry = readTouchEvent(data, ev.Phase)
 			}
 			switch ev.Kind {
 			case driver.EventOpenLinks:
@@ -848,6 +859,7 @@ func (s *surface) serve(app engine.App, opts Options, test *testOpen) {
 			s.activeDescendantCap.Store(seventh&capActiveDescendant != 0)
 			s.imageStillCap.Store(sixth&capImageStill != 0)
 			s.imageFileCap.Store(seventh&capImageFile != 0)
+			s.alertInputCap.Store(seventh&capAlertInput != 0)
 			s.deviceCredentialCap.Store(sixth&capDeviceCredential != 0)
 			s.headerSearchCap.Store(sixth&capHeaderSearch != 0)
 			env.WideColor = sixth&capWideColor != 0
@@ -2099,6 +2111,8 @@ func (s *surface) mount(v *treeView, b *driver.MountBatch) error {
 	notifyImgExt := notifyImgEnabled && s.notificationImageCap.Load()
 	insertTextCap := s.protocolFeatures.Load()&featInsertText != 0
 	editCommandCap := s.protocolFeatures.Load()&featEditCommand != 0
+	popupMenuCap := s.protocolFeatures.Load()&featPopupMenu != 0
+	commitCompositionCap := s.protocolFeatures.Load()&featCommitComposition != 0
 	outsideBatch := func(it driver.MountItem) bool {
 		return it.Kind == driver.ItemRevealFile || it.Kind == driver.ItemTrashFile ||
 			it.Kind == driver.ItemOpenDirectory || it.Kind == driver.ItemReleaseDirectory ||
@@ -2109,6 +2123,8 @@ func (s *surface) mount(v *treeView, b *driver.MountBatch) error {
 			it.Kind == driver.ItemClearTextSelection ||
 			it.Kind == driver.ItemInsertText && !insertTextCap ||
 			it.Kind == driver.ItemEditCommand && !editCommandCap ||
+			it.Kind == driver.ItemPopupMenu && !popupMenuCap ||
+			it.Kind == driver.ItemCommitComposition && !commitCompositionCap ||
 			it.Kind == driver.ItemImageInfo || it.Kind == driver.ItemImageCacheLimit ||
 			it.Kind == driver.ItemClearClipboard || it.Kind == driver.ItemSetClipboard && clipboardExt ||
 			it.Kind == driver.ItemShowNotification && notifyImgExt && hasNotificationImages(it.Notification()) ||
@@ -2129,6 +2145,11 @@ func (s *surface) mount(v *treeView, b *driver.MountBatch) error {
 				}
 			case driver.ItemRenderDrawing:
 				s.dispatchTo(v.id, driver.Event{Kind: driver.EventFiles, Count: it.Count, Text: driver.NoDrawingRenderer})
+			case driver.ItemPopupMenu:
+				if !popupMenuCap {
+					// A runtime built before Android's popup menus shows none.
+					s.dispatchTo(v.id, driver.Event{Kind: driver.EventMenuClosed, Count: it.Count})
+				}
 			case driver.ItemDiskSpace:
 				if fn, ok := andDiskSpaces.Get(); ok {
 					fn(s, v.id, it.Count, it.Value)
@@ -2228,9 +2249,13 @@ func (s *surface) mount(v *treeView, b *driver.MountBatch) error {
 		if sh := shaders.Load(); sh != nil {
 			shaderItems, pending = sh.track(s, v, batch)
 		}
+		sent := batch
+		if !s.alertInputCap.Load() {
+			sent = withoutAlertInputs(batch)
+		}
 		err := s.sendBatch(frames, func(w *writer) {
 			w.u32(v.id)
-			encodeBatchFull(w, batch, first, s.scrollTargetCap.Load(), s.panScrollHandoffCap.Load(), s.activeDescendantCap.Load(), s.nativeCheckpointCap.Load(), s.imageStillCap.Load(), s.deviceCredentialCap.Load(), s.headerSearchCap.Load(), s.eventIDs.Load(), v.language, requests, nativeItems, shaderItems, canvasesMap)
+			encodeBatchFull(w, sent, first, s.scrollTargetCap.Load(), s.panScrollHandoffCap.Load(), s.activeDescendantCap.Load(), s.nativeCheckpointCap.Load(), s.imageStillCap.Load(), s.deviceCredentialCap.Load(), s.headerSearchCap.Load(), s.eventIDs.Load(), v.language, requests, nativeItems, shaderItems, canvasesMap)
 		})
 		if err != nil {
 			sendErr = err
@@ -2798,7 +2823,7 @@ func defaultsWith(sendScrollTarget, sendPanScrollHandoff, sendActiveDescendant b
 	return defaultsVal[idx]
 }
 
-// encode writes a batch in the format NsgoView.mount reads, after the surface's ID mount writes: each item is its kind, its ID and the fields of that kind; requests numbers its ItemImage items in order, and natives says what its ItemNative items send. Kinds it does not know, ItemBackUnhandled and the desktop-only ItemMenu, which Java ignores, have no fields, and ItemWindow only an overlay's (writeWindow). The batch's layout animation comes before its items, and the first batch's defaults after it.
+// encode writes a batch in the format NsgoView.mount reads, after the surface's ID mount writes: each item is its kind, its ID and the fields of that kind; requests numbers its ItemImage items in order, and natives says what its ItemNative items send. Kinds it does not know, ItemBackUnhandled, the desktop-only ItemMenu and the iOS-only ItemViewMenu, which Java ignores, have no fields, and ItemWindow only an overlay's (writeWindow). The batch's layout animation comes before its items, and the first batch's defaults after it.
 func encode(w *writer, b *driver.MountBatch, first bool, requests []uint32, nativeItems []nativeItem, shaderItems []shaderItem, canvasesMap map[int][]string) {
 	encodeWith(w, b, first, false, false, false, false, false, requests, nativeItems, shaderItems, canvasesMap)
 }
@@ -2888,6 +2913,11 @@ func encodeBatchFull(w *writer, b *driver.MountBatch, first, sendScrollTarget, s
 		case driver.ItemEditMenu:
 			w.bounds(it.Frame)
 			w.u32(it.Count)
+		case driver.ItemPopupMenu:
+			w.u32(it.Count)
+			w.points(it.Point.X)
+			w.points(it.Point.Y)
+			writeMenuEntries(w, it.Menu())
 		case driver.ItemScrollBy:
 			w.points(it.Point.X)
 			w.points(it.Point.Y)
@@ -3439,6 +3469,17 @@ func writeDecor(w *writer, v *driver.ViewStyle) {
 		w.points(sh.Offset.Y)
 		w.points(sh.Blur)
 		w.u32(uint32(sh.Color))
+	}
+	// The clip path: its edges' insets and fractions, then its radii.
+	if c := e.ClipPath; c != nil {
+		w.byte(1)
+		for _, p := range [...]driver.Points{c.Insets.Top, c.Insets.Right, c.Insets.Bottom, c.Insets.Left,
+			c.Fractions.Top, c.Fractions.Right, c.Fractions.Bottom, c.Fractions.Left,
+			c.Radii.TopLeft, c.Radii.TopRight, c.Radii.BottomRight, c.Radii.BottomLeft} {
+			w.points(p)
+		}
+	} else {
+		w.byte(0)
 	}
 	writeKeyframes(w, v.Animation)
 }

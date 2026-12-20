@@ -353,9 +353,14 @@ final class Protocol {
     static final long FEAT_EDIT_COMMAND = 1L << 11;
     /** Reads EXT_ASSET_PACKS and reports Play's downloaded asset packs in ASSET_PACKS (featAssetPacks in handshake.go). */
     static final long FEAT_ASSET_PACKS = 1L << 12;
+    /** Reads ITEM_POPUP_MENU's fields, shows the popup menu and reports EVENT_MENU and EVENT_MENU_CLOSED (featPopupMenu in handshake.go). */
+    static final long FEAT_POPUP_MENU = 1L << 13;
+    /** Reads ITEM_COMMIT_COMPOSITION in mount batches (featCommitComposition in handshake.go). */
+    static final long FEAT_COMMIT_COMPOSITION = 1L << 14;
     static final long SUPPORTED_FEATURES = FEAT_EXTENDED_MESSAGES | FEAT_BULK_TRANSFER | FEAT_MULTI_SURFACE
             | FEAT_GENERATION_FENCING | FEAT_PROCESS_CHANNEL | FEAT_NATIVE_CHECKPOINT | FEAT_TEXT_BATCH | FEAT_CLIPBOARD
-            | FEAT_APP_SHORTCUTS | FEAT_VIDEO_FRAMES | FEAT_INSERT_TEXT | FEAT_EDIT_COMMAND | FEAT_ASSET_PACKS;
+            | FEAT_APP_SHORTCUTS | FEAT_VIDEO_FRAMES | FEAT_INSERT_TEXT | FEAT_EDIT_COMMAND | FEAT_ASSET_PACKS
+            | FEAT_POPUP_MENU | FEAT_COMMIT_COMPOSITION;
 
     /** Decoded Go reply to ENGINE_HANDSHAKE (EXT_ENGINE_HANDSHAKE payload after the sub-kind byte). */
     static final class HandshakeReply {
@@ -494,6 +499,8 @@ final class Protocol {
     static final int CAP_ACTIVE_DESCENDANT = 8;
     /** The environment's seventh capability byte's bit for a runtime that reads a local file's path or an APK asset's name in place of an image's bytes, marked by IMAGE_FROM_FILE or IMAGE_FROM_ASSET on IMAGE's part byte and CANVAS_IMAGE's flags, and decodes it itself (capImageFile in protocol.go). */
     static final int CAP_IMAGE_FILE = 16;
+    /** The environment's seventh capability byte's bit for a runtime that reads bit 1 of ITEM_ALERT's last flags byte and the text field that follows: its value, its placeholder and a flags byte (bit 0 select all, bit 1 required); its EVENT_ALERT carries the field's text (capAlertInput in protocol.go). */
+    static final int CAP_ALERT_INPUT = 32;
     /** What follows the seventh capability byte, ending the environment: no dynamic colors, Material 3's roles in light and dark (Android 14 and later), or the five tonal palettes they come from (Android 12 and 13), as DynamicColors writes them (dynamicColors* in protocol.go). */
     static final int DYNAMIC_COLORS_NONE = 0;
     static final int DYNAMIC_COLORS_ROLES = 1;
@@ -627,7 +634,7 @@ final class Protocol {
     static final int VOICE_REPORT = 53;
     /** Answers EXT_VIDEO_FRAME: request ID, error ("" for none), display width and height, length in milliseconds, then the frame's PNG (VideoFrame, videoframe.go). */
     static final int VIDEO_FRAME_REPLY = 54;
-    /** Lists Play's downloaded asset packs: a count, then each pack's name and assets directory (AssetPacks, assetpacks_play.go). */
+    /** Lists Play's downloaded asset packs: a count, then each pack's name and assets directory, then the name of the pack whose download Play failed or canceled, or an empty string (AssetPacks, assetpacks_play.go). */
     static final int ASSET_PACKS = 55;
 
     // MemoryPressure levels, matching driver.MemoryPressure.
@@ -923,6 +930,7 @@ final class Protocol {
     static final int ITEM_SAVE_PHOTO = 136;
     static final int ITEM_INSERT_TEXT = 144;
     static final int ITEM_EDIT_COMMAND = 147;
+    static final int ITEM_COMMIT_COMPOSITION = 150;
 
     // Bitmask carried in ITEM_EDIT_MENU, EVENT_EDIT_ACTION, ITEM_EDIT_COMMAND and an input's EVENT_CONTEXT_MENU, as driver.EditAction.
     static final int EDIT_CUT = 1;
@@ -1049,6 +1057,7 @@ final class Protocol {
     static final int EVENT_SCREEN_INSETS = 78;
     static final int EVENT_OPEN_URL = 79;
     static final int EVENT_PICK = 80;
+    static final int EVENT_MENU_CLOSED = 81;
     static final int EVENT_FILES = 82;
     static final int EVENT_SPEECH = 90;
     static final int EVENT_INPUT_MODALITY = 92;
@@ -1243,7 +1252,8 @@ final class Protocol {
     static final int MODAL_SLIDE = 0;
     static final int MODAL_FADE = 1;
 
-    // Alert action roles, as in core/services.go; Default is 0.
+    // Alert action roles, as in core/services.go.
+    static final int ALERT_DEFAULT = 0;
     static final int ALERT_CANCEL = 1;
     static final int ALERT_DESTRUCTIVE = 2;
 
@@ -1253,6 +1263,8 @@ final class Protocol {
     static final int TRANSITION_TRANSFORM = 4;
     static final int TRANSITION_BORDER = 8;
     static final int TRANSITION_SHADOW = 16;
+    static final int TRANSITION_FILTER = 64;
+    static final int TRANSITION_CLIP_PATH = 128;
 
     // Status bar styles, as in core/statusbar.go; Auto is 1.
     static final int STATUS_BAR_DARK = 2;

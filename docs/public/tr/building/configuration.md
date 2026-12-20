@@ -27,6 +27,7 @@ Yalın bir sistem adı tüm mimarileri demektir: `windows`, `windows_arm64` ve `
 
 - `build.tags`: her derleme, test ve denetim için Go derleme etiketleri.
 - `build.release_tags`: `nsgo build -release` ve mağaza derlemeleri için ek etiketler.
+- `build.cgo`: bir C kitaplığı ya da bağlaması gerektirdiğinde cgo'yu (`CGO_ENABLED=1`) açar. `true` cgo'yu destekleyen tüm yerel hedeflerde açar (`web` gibi WebAssembly hedeflerine dokunmaz), `false` (varsayılan) `CGO_ENABLED=0` olarak bırakır; `[macos]` ya da `[macos_arm64, linux_x64]` gibi bir yerel hedef ve grup listesi de verilebilir. cgo ile macOS Xcode'un `clang`'ını, `android_arm64` Android NDK'yı (`ANDROID_NDK_HOME`), Windows ve Linux ise ana makinenin ya da ayarlanan `CC`/`CXX`/`CGO_*` araç zincirini kullanır.
 - `build.ldflags`: `-X main.releaseDate=2026-11-17` gibi bağlayıcı bayraklarınız. Komut satırındaki `-ldflags` onlara eklenir.
 
 `-h` her komut satırı bayrağını listeler. Her derleme NSGo'nun [çalışma zamanı bayraklarını](../debugging.md#her-derlemenin-bayrakları) da alır.
@@ -107,6 +108,7 @@ build:
   output: dist
   tags: []              # Go build tags every build, test and check of the app takes, such as timetzdata
   release_tags: [release]  # additional Go build tags for release builds
+  # cgo: false          # true for all native targets, or a list of native targets/groups such as [macos, linux_x64]
   # allow_resources: [resources/.well-known/]  # exact exceptions to the bundled asset checks
   ldflags: []           # the app's own linker flags, such as -X main.releaseDate=2026-11-17
   open: false           # true opens the output directory after building
@@ -128,6 +130,7 @@ build:
 # android: { data_sync: true }  # generic dataSync foreground service for mobile.StartDataSync
 # android: { background_motion: true }  # explicit finite motion shortService; streams also need a notification title
 # android: { loopback_cleartext: true }  # allow plain HTTP to loopback in the APK and App Bundle
+# android: { allow_backup: false }  # keep the app's data out of Android's backups and device-to-device transfers (android:allowBackup="false" and data extraction rules)
 # commands: [{ name: hello-cli, package: ./cmd/hello-cli }]  # command-line programs the desktop packages ship beside the app: see Commands
 # windows: { command_line: true }  # add <name>.com, a console companion that forwards arguments and streams to <name>.exe; not in store builds
 # windows: { path: true }  # the installer puts the app's folder on the user's Path, so consoles find its commands

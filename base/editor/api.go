@@ -269,15 +269,15 @@ type InlineCompletionRequest struct {
 // hides the others.
 type FoldRange struct{ StartLine, EndLine int }
 
-// CompletionItem is an item of the completion list: Label shown, after
-// Kind and before Detail; InsertText (Label when empty) replaces Range
-// (from the query's start to the caret when nil); FilterText and SortText
-// filter and order it; Documentation shows beside the list.
+// CompletionItem is an item of the completion list: Label shown, after Kind and before Detail; InsertText (Label when empty) replaces Range (from the query's start to the caret when nil); FilterText and SortText filter and order it; Documentation shows beside the list.
+//
+// Snippet says InsertText is an LSP snippet ($1, ${2:default}, $0...), as the protocol's insertTextFormat 2 does, whatever the item's Kind: accepting it at the primary caret fills in the defaults and selects the first placeholder. Tab and Shift+Tab walk them; reaching the last, Escape, the focus or the caret leaving the snippet, or an edit in it outside them ends the walk, and edits before or after it carry it along.
 type CompletionItem struct {
 	Label                string
 	Kind                 CompletionKind
 	Detail               string
 	InsertText           string
+	Snippet              bool
 	FilterText, SortText string
 	Documentation        string
 	Range                *Range
@@ -550,6 +550,15 @@ type Editor struct {
 	// ScrollBeyondLastLine is the rows the text scrolls on past its last
 	// line: a screen when 0, none when negative.
 	ScrollBeyondLastLine int
+	// ScrollbarInset keeps the scroll bars this far from each edge of the
+	// editor, as a scroll view's core.ScrollBehavior.ScrollbarInset: clear
+	// of a rounded container's corners or of bars floating over the
+	// editor, the text still scrolling under them. The vertical bar and
+	// the overview ruler keep within its top, bottom and right; the
+	// horizontal one, without SoftWrap, within its left, right and bottom.
+	// ScrollbarInsetFunc replaces it and follows what it reads.
+	ScrollbarInset     core.Edges
+	ScrollbarInsetFunc func() core.Edges
 	// CursorSurroundingLines is the rows kept in view around the caret as
 	// it moves: 1 when 0.
 	CursorSurroundingLines int
@@ -584,6 +593,12 @@ type Editor struct {
 	// OnLayout and Tooltip are its view's, as a core.View's.
 	OnLayout func(core.Bounds)
 	Tooltip  core.Node
+	// OnScroll reports the text's scrolling as a core.Scroll's OnScroll
+	// does, once laid out and whenever the offset, the content's size or
+	// the viewport's changes: for a separator or a fade at an edge the
+	// text scrolls under. The content's width is the viewport's plus how
+	// far the lines outgrow it, none while they wrap.
+	OnScroll func(core.ScrollEvent)
 
 	OnSelectionChange   func([]Selection)
 	OnSearchChange      func(SearchResult)

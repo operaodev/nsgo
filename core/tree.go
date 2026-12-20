@@ -18,6 +18,7 @@ import (
 	"github.com/nsgo-dev/nsgo/internal/devtools"
 	"github.com/nsgo-dev/nsgo/internal/driver"
 	"github.com/nsgo-dev/nsgo/internal/layout"
+	"github.com/nsgo-dev/nsgo/internal/logging"
 )
 
 // The shadow tree has one node per native view and one per region. A
@@ -189,12 +190,14 @@ type Tree struct {
 	historyAgain bool
 	alertID      uint32
 	menuActions  map[uint32]menuAction
-	menu         []driver.MenuEntry // the application menu set, nil for the platform's default (menuHasKey)
-	menuShown    []driver.MenuEntry // the application menu last sent to the platform, which keeps its IDs (keepShownMenu)
-	popup        popupMenu
-	menuID       uint32
-	menuGen      uint32
-	rtl          bool // the layout direction the nodes were mapped for
+	// viewMenuActions are the items of the views' own menus (IOSViewProps.Menu), by ID.
+	viewMenuActions map[uint32]menuAction
+	menu            []driver.MenuEntry // the application menu set, nil for the platform's default (menuHasKey)
+	menuShown       []driver.MenuEntry // the application menu last sent to the platform, which keeps its IDs (keepShownMenu)
+	popup           popupMenu
+	menuID          uint32
+	menuGen         uint32
+	rtl             bool // the layout direction the nodes were mapped for
 	// directionSent records that the platform has the direction and
 	// language, the language it was told last and whether the app forced it.
 	directionSent bool
@@ -262,7 +265,12 @@ type Tree struct {
 	peerStyled      bool
 	peerParents     map[*node]struct{}
 	refreshingPeers bool
-	peerScan        *peerWalk
+	// containers are the @container views, with the width their readers
+	// were resolved at (containers.go); containerReaders the views whose
+	// container queries resolve again before the next layout.
+	containers       map[*node]*classContainer
+	containerReaders map[*node]struct{}
+	peerScan         *peerWalk
 	// Relational classes coalesce updates within their source's scope.
 	relationSources     map[*node]*node
 	relationRoots       map[*node]struct{}
@@ -391,9 +399,10 @@ type nodeExtra struct {
 
 	responder    *Responder // a view's part in the touch responder
 	drop         *viewDrop
-	follow       *following // what its frame follows (View.Follow)
-	scrollTarget *Ref       // scroll view this view hands scrolls to (View.ScrollTarget)
-	match        string     // View.MatchID
+	follow       *following  // what its frame follows (View.Follow)
+	scrollTarget *Ref        // scroll view this view hands scrolls to (View.ScrollTarget)
+	match        string      // View.MatchID
+	keyContext   *keyContext // View.KeyContext
 	// tip is the tooltip's: what shows it as the pointer comes onto the
 	// view or the keyboard's focus into it, and hides it.
 	tip *tooltipHooks
@@ -402,6 +411,8 @@ type nodeExtra struct {
 	tooltipDescription string
 
 	labels *labelRelations
+	// viewMenu is the system's menu a tap on the view opens (IOSViewProps.Menu).
+	viewMenu *viewMenu
 	// cellRecycle counts how many times a core.List cell wrapper has been spared or recycled,
 	// so active-descendant references never linger onto a cell reused for another row.
 	cellRecycle uint64
@@ -642,7 +653,7 @@ type handlers struct {
 	loadError                            func(error)
 	pan                                  func(PanEvent)
 	pinch, rotation                      func(GestureEvent)
-	wheel                                func(WheelEvent)
+	wheel                                func(WheelEvent) bool
 	fileEnter, fileLeave                 func()
 	fileDrop                             func([]string)
 	dragFilesEnd                         func(DragOperation)
@@ -686,18 +697,19 @@ type textFitState struct {
 
 type textNode struct {
 	// fonts is the tree's fonts it was prepared with.
-	fonts     uint32
+	fonts uint32
+	// minScale is the least fit shrinks the text to.
+	minScale  float32
 	content   string
 	maxLines  int
 	ellipsize EllipsizeMode
 	// noScale and maxScale limit the user's text size setting.
-	noScale  bool
-	maxScale float32
+	noScale bool
 	// fit shrinks the text into its box, down to minScale.
 	fit      bool
-	minScale float32
-	lines    func([]TextLine) // OnTextLayout
 	alignV   TextAlignVertical
+	maxScale float32
+	lines    func([]TextLine) // OnTextLayout
 	spans    []spanNode
 	text     driver.AttributedText // what was prepared
 	prepared driver.PreparedText
@@ -777,11 +789,18 @@ func (tn *textNode) minContent() Points {
 		}
 	}
 	base := driver.AttributedText{Style: tn.text.Style}
+	// Words are measured without the indent, which the first word of each
+	// paragraph adds.
+	indent := tn.text.Style.Indent
+	base.Style.Indent = 0
 	var seenPlain map[string]struct{}
 	var seenStyled map[uint64]struct{}
 	var seed maphash.Seed
 	spanIdx, attIdx := 0, 0
+	prevEnd := -1
 	for _, r := range breakWords(tn.text.Text) {
+		first := indent > 0 && (prevEnd < 0 || strings.Contains(tn.text.Text[prevEnd:r.start], "\n"))
+		prevEnd = r.end
 		// Measure the word as it lies in the text: its spans and
 		// attachments decide its width, not the base style alone.
 		// MaxLines, Ellipsize and Shadow do not affect a single
@@ -815,8 +834,11 @@ func (tn *textNode) minContent() Points {
 		} else {
 			at = tn.text.Slice(r.start, r.end)
 			at.MaxLines, at.Ellipsize, at.Shadow, at.Origin = 0, 0, driver.TextShadow{}, nil
+			at.Style.Indent = 0
 		}
-		if len(at.Spans) == 0 && len(at.Attachments) == 0 {
+		// A paragraph's first word is measured each time, as its indent
+		// sets it apart from the same word elsewhere.
+		if !first && len(at.Spans) == 0 && len(at.Attachments) == 0 {
 			if seenPlain == nil {
 				seenPlain = map[string]struct{}{}
 			}
@@ -824,7 +846,7 @@ func (tn *textNode) minContent() Points {
 				continue
 			}
 			seenPlain[at.Text] = struct{}{}
-		} else if tn.measures == nil {
+		} else if !first && tn.measures == nil {
 			if seenStyled == nil {
 				seed = maphash.MakeSeed()
 				seenStyled = map[uint64]struct{}{}
@@ -842,6 +864,9 @@ func (tn *textNode) minContent() Points {
 			p := tn.engine.Prepare(&at)
 			w = p.Measure(Auto).Width
 			p.Release()
+		}
+		if first {
+			w += indent
 		}
 		if w > 0 {
 			tn.minWidth = max(tn.minWidth, ceil(w, tn.ratio))
@@ -1026,7 +1051,7 @@ type scrollNode struct {
 	hideIndicator bool
 	barHost       *node
 	bar           *Signal[ScrollbarMaker]
-	barSize       *Signal[Size]
+	barBox        *Signal[Bounds]
 	// sent and sentContent are the config and content size last sent.
 	sent        driver.ScrollConfig
 	sentContent Size
@@ -1741,6 +1766,8 @@ func (t *Tree) discard(n *node) {
 	delete(t.devScrolls, n)
 	delete(t.classParents, n)
 	delete(t.peerParents, n)
+	delete(t.containerReaders, n)
+	delete(t.containers, n)
 	delete(t.relationRoots, n)
 	t.clearNodeFontDeps(n)
 	if _, ok := t.relationSources[n]; ok {
@@ -2660,6 +2687,9 @@ func (t *Tree) mountView(cx *Scope, parent *node, v View) {
 	if v.Tooltip != nil {
 		t.mountTooltip(cx, n, v.Tooltip)
 	}
+	if menu := v.IOS.Menu; menu != nil {
+		t.bindViewMenu(cx, n, menu)
+	}
 }
 
 // liveRegion is the live region of a view or text with role and live: a status is a polite one unless it says otherwise, as ARIA's status is.
@@ -2700,13 +2730,22 @@ func (t *Tree) setViewParts(n *node, v View) {
 	if v.MatchID != "" || n.nodeExtra != &zeroExtra {
 		n.ownExtra().match = v.MatchID
 	}
+	if v.KeyContext != "" {
+		if c, err := parseKeyContext(v.KeyContext); err != nil {
+			logging.Warnf("%v", err)
+		} else {
+			n.ownExtra().keyContext = c
+		}
+	} else if n.nodeExtra != &zeroExtra {
+		n.ownExtra().keyContext = nil
+	}
 	var dropValueTypes *[]string
 	if v.Desktop.OnValueDrop != nil && len(v.Desktop.DropValueTypes) > 0 {
 		types := slices.Clone(v.Desktop.DropValueTypes)
 		dropValueTypes = &types
 	}
 	n.setProps(driver.ViewProps{Role: v.Role, Label: v.Label, Hint: v.Hint, Description: v.AccessibilityDescription,
-		LiveRegion: liveRegion(v.Role, v.LiveRegion), TestID: v.TestID, MultiSelectable: v.MultiSelectable, WindowDrag: v.Desktop.WindowDrag, SelectionArea: v.Selectable, PointerEvents: v.PointerEvents, HitSlop: v.HitSlop,
+		LiveRegion: liveRegion(v.Role, v.LiveRegion), Orientation: v.AccessibilityOrientation, TestID: v.TestID, MultiSelectable: v.MultiSelectable, WindowDrag: v.Desktop.WindowDrag, SelectionArea: v.Selectable, PointerEvents: v.PointerEvents, HitSlop: v.HitSlop,
 		DelayLongPress: v.DelayLongPress, NoFocus: v.NoFocus, FocusScope: v.FocusScope, Ripple: v.Android.Ripple,
 		PanActivation: v.PanActivation, PanScrollHandoff: v.PanScrollHandoff, WheelNotchesOnly: v.WheelNotchesOnly, DragFilesMove: v.Desktop.DragFilesMove,
 		AcceptsValueDrop: v.Desktop.OnValueDrop != nil, DropValueActions: driver.DragActions(v.Desktop.DropValueActions), DropValueTypes: dropValueTypes})
@@ -3348,7 +3387,7 @@ func (t *Tree) Dispatch(ev driver.Event) {
 		}
 		return
 	case driver.EventAlert:
-		t.answerAlert(ev.Count, ev.Index)
+		t.answerAlert(ev.Count, ev.Index, ev.Text, ev.Finished)
 		return
 	case driver.EventUpdate:
 		if state, ok := ev.Data.(*driver.UpdaterState); ok && state != nil {
@@ -3712,7 +3751,7 @@ func (t *Tree) Dispatch(ev driver.Event) {
 				t.setState(n, statePressed, false) // the pan took the press
 			}
 			t.within(n.owner, func() {
-				h.pan(PanEvent{Phase: ev.Phase, Translation: ev.Point, Velocity: ev.Velocity, Position: ev.Position, PagePosition: ev.PagePosition, ScreenPosition: ev.ScreenPosition, Values: ev.Values, Pointer: ev.PointerKind})
+				h.pan(PanEvent{Phase: ev.Phase, Translation: ev.Point, Velocity: ev.Velocity, Position: ev.Position, PagePosition: ev.PagePosition, ScreenPosition: ev.ScreenPosition, Values: ev.Values, Pointer: ev.Pointer})
 			})
 		}
 		if ev.Phase == GestureEnded || ev.Phase == GestureCancelled {
@@ -3732,12 +3771,7 @@ func (t *Tree) Dispatch(ev driver.Event) {
 			})
 		}
 	case driver.EventWheel:
-		if h.wheel != nil {
-			t.within(n.owner, func() {
-				h.wheel(WheelEvent{Position: ev.Point, Delta: ev.Delta, Modifiers: ev.Modifiers, Touchpad: ev.Precise,
-					Phase: ev.Phase, Velocity: ev.Velocity})
-			})
-		}
+		t.wheel(n, ev)
 	case driver.EventContextMenu:
 		if in := n.input; in != nil {
 			in.edits = EditAction(ev.Count)
@@ -4036,6 +4070,30 @@ func (t *Tree) KeyDown(ev driver.Event) bool {
 	return t.keyDown(ev)
 }
 
+// Wheel runs OnWheel of view ev.ID for EventWheel ev, as Dispatch does, and reports whether it used the event, for a platform that passes a declined one on to the scroll views around the view (engine.Engine.DispatchWheel). A view gone or without OnWheel declines it.
+func (t *Tree) Wheel(ev driver.Event) bool {
+	if devtools.Available {
+		if f := t.follower; f != nil {
+			f.Event(ev)
+		}
+	}
+	n := t.node(ev.ID)
+	if n == nil {
+		return false
+	}
+	return t.wheel(n, ev)
+}
+
+// wheel runs n's OnWheel for EventWheel ev and reports whether it used it.
+func (t *Tree) wheel(n *node, ev driver.Event) bool {
+	fn := n.h.wheel
+	if fn == nil {
+		return false
+	}
+	e := WheelEvent{Position: ev.Point, Delta: ev.Delta, Modifiers: ev.Modifiers, Touchpad: ev.Precise, Phase: ev.Phase, Velocity: ev.Velocity}
+	return t.within2(n, func() bool { return fn(e) })
+}
+
 func (t *Tree) keyDown(ev driver.Event) bool {
 	if !ev.Repeat {
 		t.holdKey(ev.Text, ev.KeyCode, 1)
@@ -4133,7 +4191,7 @@ func hitWith(n *node, p Point, ok func(*node) bool) (NodeID, Point) {
 	if !mapped {
 		return 0, Point{}
 	}
-	self, inside := driver.ReachView(n.frame.Size, n.props, n.sent.overflow, n.sent.transformed, local)
+	self, inside := driver.ReachView(n.frame.Size, n.props, n.sent.overflow, n.sent.transformed, n.sent.viewStyle.ClipPath(), local)
 	if n.style.Display == DisplayNone || n.style.Visibility == VisibilityHidden || n.hidden || !self && !inside ||
 		(n.attach != nil && n.attach.cut) {
 		return 0, Point{}
@@ -4168,6 +4226,58 @@ func outOfFlow(n *node) {
 	if p := n.nativeParent(); p != nil {
 		p.invalidateFlat()
 	}
+}
+
+// verticalFlowParent reports whether n's layout parent lays flow children out top to bottom in a single column, where height-estimated placeholder rows match the positions real rows take.
+func (n *node) verticalFlowParent() bool {
+	p := n.nativeParent()
+	if p == nil || p.style == nil {
+		return false
+	}
+	if p.scroll != nil && p.scroll.config.Horizontal {
+		return false
+	}
+	s := p.style
+	if s.Display == DisplayGrid {
+		return false
+	}
+	if s.Display == DisplayBlock {
+		return true
+	}
+	if s.Wrap == Wrap || s.Wrap == WrapReverse {
+		return false
+	}
+	d := s.Direction
+	if d == 0 && s.RowByDefault {
+		return false
+	}
+	return d == 0 || d == Column
+}
+
+// rowOutOfFlow reports whether a built row places any direct native child out of normal flow, where vertical in-flow placeholder height estimates cannot match the row's real position.
+func (n *node) rowOutOfFlow() bool {
+	if n == nil || n.deleted {
+		return false
+	}
+	if n.kind != 0 {
+		return n.style != nil && (n.style.Position == Absolute || n.style.Position == Fixed)
+	}
+	for _, k := range n.flatChildren() {
+		if !k.deleted && k.kind != 0 && k.style != nil && (k.style.Position == Absolute || k.style.Position == Fixed) {
+			return true
+		}
+	}
+	return false
+}
+
+// hasOutOfFlowRow reports whether any built row in region n places direct native children out of normal flow.
+func (n *node) hasOutOfFlowRow() bool {
+	for _, c := range n.children {
+		if !c.deleted && c.placeholderRow() == nil && c.rowOutOfFlow() {
+			return true
+		}
+	}
+	return false
 }
 
 // flatChildren returns the views laid out as n's children: its children

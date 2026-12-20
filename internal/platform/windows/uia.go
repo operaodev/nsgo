@@ -104,6 +104,7 @@ const (
 	propIsControlElement      = 30016
 	propIsContentElement      = 30017
 	propIsOffscreen           = 30022
+	propOrientation           = 30023
 	propItemStatus            = 30026
 	propIsPassword            = 30019
 	propLabeledBy             = 30018
@@ -399,6 +400,7 @@ type uiaSpec struct {
 	toggle                                          int32 // ToggleState, -1 for none
 	min, max, now, step                             float32
 	live                                            driver.LiveRegion
+	orientation                                     int32 // OrientationType: none 0, horizontal 1, vertical 2
 	level                                           int
 	posInSet, setSize                               int
 	heading, dialog, password                       bool
@@ -516,7 +518,8 @@ func (e *uiaElement) spec(v *view) uiaSpec {
 		return s
 	}
 	p := v.viewProps()
-	s := uiaSpec{name: p.Label, help: p.Hint, description: p.Description, invalid: p.Invalid, automationID: p.TestID, enabled: !p.Disabled, toggle: -1, live: p.LiveRegion}
+	s := uiaSpec{name: p.Label, help: p.Hint, description: p.Description, invalid: p.Invalid, automationID: p.TestID, enabled: !p.Disabled, toggle: -1, live: p.LiveRegion,
+		orientation: [...]int32{driver.AccessibilityHorizontal: 1, driver.AccessibilityVertical: 2}[p.Orientation]}
 	if p.Role == driver.RoleSearchField {
 		// UIA has no search control type: an edit says what it is, as browsers name ARIA's searchbox, in the language the app shows. A status bar's own type is the system's, in its language.
 		s.localizedType = locales.In(e.language()).RoleSearchBox()
@@ -819,6 +822,8 @@ func uiaGetPropertyValue(i *uiaIface, id uintptr, out *variant) uintptr {
 		out.setBool(s.password)
 	case propLiveSetting:
 		out.setInt(int32(s.live))
+	case propOrientation:
+		out.setInt(s.orientation)
 	case propLevel:
 		if s.level > 0 {
 			out.setInt(int32(s.level))
@@ -1377,7 +1382,7 @@ func (w *window) uiaHeld(v *view) []uiaShown {
 	return held
 }
 
-// uiaChanged raises a property-changed event for each property clients hear change that changed on the elements held: the name, the description, the toggle state, the range's value, the expanded state and whether it is selected.
+// uiaChanged raises a property-changed event for each property clients hear change that changed on the elements held: the name, the description, the toggle state, the range's value, the expanded state, whether it is selected and the orientation.
 func (w *window) uiaChanged(held []uiaShown) {
 	for _, h := range held {
 		v, ok := h.e.alive()
@@ -1436,6 +1441,12 @@ func (w *window) uiaChanged(held []uiaShown) {
 				b.setInt(int32(now.level))
 			}
 			h.e.raise(propLevel, &a, &b)
+		}
+		if was.orientation != now.orientation {
+			var a, b variant
+			a.setInt(was.orientation)
+			b.setInt(now.orientation)
+			h.e.raise(propOrientation, &a, &b)
 		}
 		for _, c := range [...]struct {
 			prop     int32

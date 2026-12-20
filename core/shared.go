@@ -44,6 +44,10 @@ type (
 	// cancelable, and calls done with -1 when that button is pressed or the
 	// alert is dismissed.
 	AlertConfig = driver.AlertConfig
+	// AlertInput is the text field of an alert (AlertConfig.Input), whose
+	// Value Scope.ShowAlert sets to the text the user left in it before it
+	// calls done.
+	AlertInput = driver.AlertInput
 	// AlertRole says what an alert's button does.
 	AlertRole = driver.AlertRole
 	// Animation is a description of how values move: Timing, Spring and Decay
@@ -202,8 +206,15 @@ type (
 	Idiom = driver.Idiom
 	// Pointer is the precision of the primary pointing device, matching CSS's pointer media feature: Env.Pointer.
 	Pointer = driver.Pointer
-	// PointerKind is the kind of pointing device that started a gesture.
+	// PointerKind is the kind of pointing device behind an event.
 	PointerKind = driver.PointerKind
+	// PointerState is what a pointing device reports beside where it is:
+	// its kind, how hard it presses, a pen's tilt, eraser end and barrel
+	// button, as the DOM's PointerEvent does.
+	PointerState = driver.PointerState
+	// PointerSample is one sample a platform merged into a later move
+	// (Touch.Coalesced, MouseEvent.Coalesced).
+	PointerSample = driver.PointerSample
 	// Lifecycle is whether the app is in use: Env.Lifecycle.
 	Lifecycle = driver.Lifecycle
 	// ThermalState is the thermal pressure the system reports.
@@ -278,6 +289,9 @@ type (
 	LineCap = driver.LineCap
 	// LineJoin joins stroke segments.
 	LineJoin = driver.LineJoin
+	// AccessibilityOrientation is the axis an element runs along for screen
+	// readers (aria-orientation), as a slider's track.
+	AccessibilityOrientation = driver.AccessibilityOrientation
 	// LiveRegion says how screen readers announce changes of a view's label and
 	// text (accessibilityLiveRegion).
 	LiveRegion = driver.LiveRegion
@@ -462,8 +476,7 @@ type (
 	// WindowConstraints limit a window's size and what the user may do
 	// to it.
 	WindowConstraints = driver.WindowConstraints
-	// WindowControls is how a hidden title bar shows the system's window
-	// controls: hidden, or macOS's traffic lights moved.
+	// WindowControls is how a hidden title bar shows the system's window controls: hidden, or macOS's traffic lights or Windows' caption buttons moved.
 	WindowControls = driver.WindowControls
 	// WindowControlsStyle chooses the appearance of the caption buttons NSGo draws on Windows and Linux.
 	WindowControlsStyle = driver.WindowControlsStyle
@@ -959,6 +972,12 @@ const (
 )
 
 const (
+	AccessibilityOrientationNone = driver.AccessibilityOrientationNone
+	AccessibilityHorizontal      = driver.AccessibilityHorizontal
+	AccessibilityVertical        = driver.AccessibilityVertical
+)
+
+const (
 	LiveRegionNone      = driver.LiveRegionNone
 	LiveRegionPolite    = driver.LiveRegionPolite
 	LiveRegionAssertive = driver.LiveRegionAssertive
@@ -1155,6 +1174,8 @@ const (
 	TransitionBorder     = driver.TransitionBorder
 	TransitionShadow     = driver.TransitionShadow
 	TransitionLayout     = driver.TransitionLayout
+	TransitionFilter     = driver.TransitionFilter
+	TransitionClipPath   = driver.TransitionClipPath
 )
 
 const (

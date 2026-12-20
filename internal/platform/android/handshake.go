@@ -41,6 +41,10 @@ const (
 	featEditCommand uint64 = 1 << 11
 	// featAssetPacks marks a runtime that reads extAssetPacks and reports the packs Play's Asset Delivery SDK downloaded in msgAssetPacks.
 	featAssetPacks uint64 = 1 << 12
+	// featPopupMenu marks a runtime that reads ITEM_POPUP_MENU's fields, shows Android's popup menu and reports EVENT_MENU and EVENT_MENU_CLOSED; without it Go answers the menu closed at once.
+	featPopupMenu uint64 = 1 << 13
+	// featCommitComposition marks a runtime that reads ITEM_COMMIT_COMPOSITION in mount batches (InputField.commitComposition).
+	featCommitComposition uint64 = 1 << 14
 
 	supportedProtocolFeatures uint64 = featExtendedMessages |
 		featBulkTransfer |
@@ -54,7 +58,9 @@ const (
 		featVideoFrames |
 		featInsertText |
 		featEditCommand |
-		featAssetPacks
+		featAssetPacks |
+		featPopupMenu |
+		featCommitComposition
 )
 
 // errIncompatibleProtocol wraps protocol version negotiation failures so callers
@@ -181,8 +187,8 @@ func negotiateHandshake(localVersion, localMinVersion uint32, localFeatures uint
 	negotiated := min(localVersion, req.ProtocolVersion)
 	features := localFeatures & req.Features
 	if negotiated < 2 {
-		// Legacy v1 protocol does not negotiate v2 multi-surface, checkpoint, text batch, clipboard, app shortcuts, video frame, insert-text, edit-command or asset-pack extensions.
-		features &^= featMultiSurface | featGenerationFencing | featProcessChannel | featNativeCheckpoint | featTextBatch | featClipboard | featAppShortcuts | featVideoFrames | featInsertText | featEditCommand | featAssetPacks
+		// Legacy v1 protocol does not negotiate v2 multi-surface, checkpoint, text batch, clipboard, app shortcuts, video frame, insert-text, edit-command, asset-pack, popup-menu or commit-composition extensions.
+		features &^= featMultiSurface | featGenerationFencing | featProcessChannel | featNativeCheckpoint | featTextBatch | featClipboard | featAppShortcuts | featVideoFrames | featInsertText | featEditCommand | featAssetPacks | featPopupMenu | featCommitComposition
 	}
 	reply.Status = handshakeAccepted
 	reply.NegotiatedVersion = negotiated

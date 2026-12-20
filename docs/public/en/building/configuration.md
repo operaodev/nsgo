@@ -27,6 +27,7 @@ A bare system name means all its architectures: `windows` is `windows_arm64` and
 
 - `build.tags`: Go build tags for every build, test and check.
 - `build.release_tags`: extra tags for `nsgo build -release` and store builds.
+- `build.cgo`: opt in to cgo (`CGO_ENABLED=1`) when a C library or binding requires it. Set `true` for all cgo-capable native targets (leaving WebAssembly targets such as `web` untouched), `false` (default) to keep `CGO_ENABLED=0`, or a list of native targets and groups such as `[macos]` or `[macos_arm64, linux_x64]`. macOS cgo builds use Xcode's `clang`, `android_arm64` uses the Android NDK (`ANDROID_NDK_HOME`), and Windows/Linux use the host or configured `CC`/`CXX`/`CGO_*` toolchain.
 - `build.ldflags`: your linker flags, such as `-X main.releaseDate=2026-11-17`. `-ldflags` on the command line adds to them.
 
 `-h` lists every command-line flag. Every build also takes NSGo's [runtime flags](../debugging.md#flags-of-every-build).
@@ -150,6 +151,7 @@ build:
   output: dist
   tags: []              # Go build tags every build, test and check of the app takes, such as timetzdata
   release_tags: [release]  # additional Go build tags for release builds
+  # cgo: false          # true for all native targets, or a list of native targets/groups such as [macos, linux_x64]
   # allow_resources: [resources/.well-known/]  # exact exceptions to the bundled asset checks
   ldflags: []           # the app's own linker flags, such as -X main.releaseDate=2026-11-17
   open: false           # true opens the output directory after building
@@ -178,6 +180,7 @@ build:
 # android: { media_playback: true }  # mediaPlayback foreground service for cx.SetNowPlaying and background playback
 # android: { background_motion: true }  # explicit finite motion shortService; streams also need a notification title
 # android: { loopback_cleartext: true }  # allow plain HTTP to loopback in the APK and App Bundle
+# android: { allow_backup: false }  # keep the app's data out of Android's backups and device-to-device transfers (android:allowBackup="false" and data extraction rules)
 # android: { play_integrity_project: 123456789012 }  # Google Cloud project number for attest.IntegrityToken (Play Integrity Standard API)
 # android: { play_games: { server_client_id: 1234567890-abc.apps.googleusercontent.com } }  # OAuth 2.0 web client ID for gameservices.IdentityProof on Android
 # android: { channels: { appgallery: { app_id: "100123456" }, xiaomi: { min_sdk: 29, exclude_resources: [play-only/] }, oppo: {}, vivo: {}, taptap: {} } }  # per-store Android APK channels for -android-channel and mobile.InstallChannel

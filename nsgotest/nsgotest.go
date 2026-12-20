@@ -1129,6 +1129,7 @@ func start(t testing.TB, view func(cx *core.Scope) core.Node, fn func(app *core.
 	a.env = &env
 	env.ClipboardItems = true
 	env.ClipboardFiles = true
+	env.ClipboardWriteResult = true
 	a.tree.SetEnvironment(env)
 	if desktop {
 		// The app's own surface runs the app's function, as on a desktop; a root view is one showing it as the main view, as nsgo.Run makes it.
@@ -1872,6 +1873,7 @@ func (a *App) hasImmediateVirtualWork() bool {
 func (a *App) surfaceEnv(surface *core.Tree, env driver.Environment) driver.Environment {
 	env.ClipboardItems = true
 	env.ClipboardFiles = true
+	env.ClipboardWriteResult = true
 	env.WindowTransparent = a.clear[surface.ID()]
 	if a.maximized[surface.ID()] {
 		env.Maximized = true
@@ -2026,6 +2028,7 @@ func (a *App) SetEnvironment(env driver.Environment) {
 	env.AudioPlaybackControls = env.Audio
 	env.ClipboardItems = true
 	env.ClipboardFiles = true
+	env.ClipboardWriteResult = true
 	if a.cloud != nil {
 		a.cloud.setAvailable(env.CloudStorage)
 	}
@@ -2392,6 +2395,25 @@ func (a *App) Answer(index int) {
 	a.done()
 }
 
+// AnswerInput replaces the text in the oldest alert's field
+// (AlertConfig.Input) with text, then chooses the button at index (-1:
+// dismiss) as Answer does.
+func (a *App) AnswerInput(text string, index int) {
+	a.t.Helper()
+	if len(a.alerts) == 0 {
+		a.t.Fatal("nsgotest: no alert to answer")
+	}
+	if a.alerts[0].Input == nil {
+		a.t.Fatalf("nsgotest: the alert %q has no text field", a.alerts[0].Title)
+	}
+	if a.target == nil && !a.showsAlertFields() {
+		a.t.Fatalf("nsgotest: the alert %q shows no text field in this environment", a.alerts[0].Title)
+	}
+	a.stepName = fmt.Sprintf("answerInput(%q, %d)", text, index)
+	a.answerTextAt(0, index, &text)
+	a.done()
+}
+
 // alertCount counts the alerts every app showed, numbering each as it shows.
 var alertCount atomic.Uint64
 
@@ -2426,8 +2448,11 @@ func (a *App) removeSurfaceAlerts(surface uint32) {
 	}
 }
 
-// answerAt chooses the button at index of the alert at i in Alerts on the surface that showed it, as each numbers its alerts itself.
-func (a *App) answerAt(i, index int) {
+// answerAt chooses the button at index of the alert at i in Alerts on the surface that showed it, as each numbers its alerts itself, leaving the text in its field.
+func (a *App) answerAt(i, index int) { a.answerTextAt(i, index, nil) }
+
+// answerTextAt is answerAt with text typed into the alert's field first, unless it is nil.
+func (a *App) answerTextAt(i, index int, text *string) {
 	alert := a.alerts[i]
 	var surface uint32
 	var tree *core.Tree
@@ -2438,10 +2463,26 @@ func (a *App) answerAt(i, index int) {
 	}
 	a.removeAlert(i)
 	if a.target != nil {
-		a.target.answer(surface, alert, index)
+		a.target.answer(surface, alert, index, text)
 		return
 	}
-	a.dispatchOn(tree, driver.Event{Kind: driver.EventAlert, Count: alert.ID, Index: index})
+	var left string
+	switch {
+	case text != nil:
+		left = *text
+	case alert.Input != nil:
+		left = alert.Input.Value
+	}
+	shown := alert.Input != nil && a.showsAlertFields()
+	a.dispatchOn(tree, driver.Event{Kind: driver.EventAlert, Count: alert.ID, Index: index, Text: left, Finished: shown})
+}
+
+// showsAlertFields reports whether the headless environment's platform shows an alert's text field, as every one but Windows, Linux and watchOS does.
+func (a *App) showsAlertFields() bool {
+	if a.env == nil {
+		return true
+	}
+	return a.env.OS != driver.OSWindows && a.env.OS != driver.OSLinux && a.env.Idiom != driver.IdiomWatch
 }
 
 // PictureInPictureSupport configures the headless system's PiP support

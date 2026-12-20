@@ -45,6 +45,7 @@ type TextStyleKey struct {
 	LetterSpacing       Points
 	BaselineShift       Points
 	Align               TextAlign
+	Indent              Points
 	RTL                 bool
 	Decoration          TextDecoration
 	DecorationStyle     TextDecorationStyle
@@ -52,6 +53,7 @@ type TextStyleKey struct {
 	DecorationThickness Points
 	UnderlineOffset     Length
 	Transform           uint8
+	Antialiased         bool
 }
 
 // ValidFontTag reports whether tag is a valid four-character ASCII OpenType tag.
@@ -373,6 +375,7 @@ func TextStyleKeyOf(s TextStyle) TextStyleKey {
 		LetterSpacing:       s.LetterSpacing,
 		BaselineShift:       s.BaselineShift,
 		Align:               s.Align,
+		Indent:              s.Indent,
 		RTL:                 s.RTL,
 		Decoration:          s.Decoration,
 		DecorationStyle:     s.DecorationStyle,
@@ -380,14 +383,15 @@ func TextStyleKeyOf(s TextStyle) TextStyleKey {
 		DecorationThickness: s.DecorationThickness,
 		UnderlineOffset:     s.UnderlineOffset,
 		Transform:           s.Transform,
+		Antialiased:         s.Antialiased,
 	}
 }
 
 // Equal reports whether a and b are identical resolved text styles.
 func (a TextStyle) Equal(b TextStyle) bool {
 	return a.Font.Equal(b.Font) && a.Color == b.Color && a.LineHeight == b.LineHeight &&
-		a.LetterSpacing == b.LetterSpacing && a.BaselineShift == b.BaselineShift && a.Align == b.Align && a.RTL == b.RTL &&
+		a.LetterSpacing == b.LetterSpacing && a.BaselineShift == b.BaselineShift && a.Align == b.Align && a.Indent == b.Indent && a.RTL == b.RTL &&
 		a.Decoration == b.Decoration && a.DecorationStyle == b.DecorationStyle &&
 		a.DecorationColor == b.DecorationColor && a.DecorationThickness == b.DecorationThickness &&
-		a.UnderlineOffset == b.UnderlineOffset && a.Transform == b.Transform
+		a.UnderlineOffset == b.UnderlineOffset && a.Transform == b.Transform && a.Antialiased == b.Antialiased
 }

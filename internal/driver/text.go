@@ -438,6 +438,11 @@ type TextStyle struct {
 	LetterSpacing Points
 	// BaselineShift in points raises a span from its line's baseline.
 	BaselineShift Points
+	// Indent starts the first line of every paragraph, the text's first
+	// line and each line after a newline, this far in from its leading
+	// edge, and that line breaks at the width left; 0 or less is none.
+	// Engines read the text's own Style's, not its spans'.
+	Indent Points
 	// Align places lines; TextAlignStart is the left, or the right when
 	// RTL.
 	Align TextAlign
@@ -458,6 +463,11 @@ type TextStyle struct {
 	// Transform is the core's TextTransform, which it applied to the
 	// text already: platforms draw the text as given, tests read it.
 	Transform uint8
+	// Antialiased draws the glyphs with grayscale antialiasing, without
+	// the font smoothing that darkens their stems, as CSS's
+	// -webkit-font-smoothing: antialiased; platforms without such
+	// smoothing draw them as they do.
+	Antialiased bool
 }
 
 // EllipsizeMode is where a text cut by its line limit loses the rest.

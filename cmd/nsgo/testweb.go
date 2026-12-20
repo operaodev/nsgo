@@ -77,6 +77,11 @@ fetch("app.wasm")
 </html>
 `
 
+// webTestWorkers is how many BrowserContexts of one headless browser run tests at once by default: two keep a multi-core runner busy without starving the browser's shared audio and SwiftShader threads or a container's /dev/shm; -- -parallel=N overrides it.
+func webTestWorkers() int {
+	return min(max(1, runtime.NumCPU()/2), 2)
+}
+
 // webTestRunner serves the test build on this machine and runs each test
 // in a page of a headless browser, in a browser context of its own.
 func webTestRunner(ctx context.Context, p *project, dir string) (targetRunner, error) {
@@ -106,6 +111,7 @@ func webTestRunner(ctx context.Context, p *project, dir string) (targetRunner, e
 			browser.close()
 			srv.Close()
 		},
+		parallel: webTestWorkers(),
 	}, nil
 }
 
@@ -163,10 +169,9 @@ func openWebPage(b *cdp, opts webPageOptions) (*webPage, func(), error) {
 	if err := json.Unmarshal(raw, &bctx); err != nil {
 		return nil, nil, err
 	}
+	var session string
 	cleanup := sync.OnceFunc(func() {
-		b.mu.Lock()
-		b.on = nil
-		b.mu.Unlock()
+		b.offSession(session)
 		b.call("", "Target.disposeBrowserContext", map[string]any{"browserContextId": bctx.BrowserContextID})
 	})
 	raw, err = b.call("", "Target.createTarget", map[string]any{"url": "about:blank", "browserContextId": bctx.BrowserContextID})
@@ -189,7 +194,7 @@ func openWebPage(b *cdp, opts webPageOptions) (*webPage, func(), error) {
 		cleanup()
 		return nil, nil, err
 	}
-	session := attached.SessionID
+	session = attached.SessionID
 	page := &webPage{b: b, session: session}
 
 	var outMu sync.Mutex
@@ -201,11 +206,7 @@ func openWebPage(b *cdp, opts webPageOptions) (*webPage, func(), error) {
 		io.WriteString(opts.out, s)
 		outMu.Unlock()
 	}
-	b.mu.Lock()
-	b.on = func(m cdpMessage) {
-		if m.SessionID != session {
-			return
-		}
+	b.onSession(session, func(m cdpMessage) {
 		switch m.Method {
 		case "Runtime.consoleAPICalled":
 			write(formatConsoleEvent(m.Params))
@@ -236,8 +237,7 @@ func openWebPage(b *cdp, opts webPageOptions) (*webPage, func(), error) {
 			// Off the reading goroutine: an op calls the browser itself.
 			go page.answer(op)
 		}
-	}
-	b.mu.Unlock()
+	})
 	for _, call := range []struct {
 		method string
 		params any
@@ -246,6 +246,8 @@ func openWebPage(b *cdp, opts webPageOptions) (*webPage, func(), error) {
 		{"Page.enable", nil},
 		{"Runtime.addBinding", map[string]any{"name": "nsgoTest"}},
 		{"Emulation.setDeviceMetricsOverride", map[string]any{"width": opts.width, "height": opts.height, "deviceScaleFactor": webTestScale, "mobile": false}},
+		// Each page keeps focus while other contexts' pages open beside it, so its lifecycle stays active and its held keys and buttons stay down.
+		{"Emulation.setFocusEmulationEnabled", map[string]any{"enabled": true}},
 	} {
 		if _, err := b.call(session, call.method, call.params); err != nil {
 			cleanup()
@@ -335,6 +337,8 @@ func runWebTest(ctx context.Context, b *cdp, base string, args, env []string, ou
 	select {
 	case code := <-exited:
 		return code, nil
+	case <-b.done:
+		return -1, &targetDeviceLostError{fmt.Errorf("the browser exited: %v", b.exitErr)}
 	case <-ctx.Done():
 		return -1, ctx.Err()
 	}
