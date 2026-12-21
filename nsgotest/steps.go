@@ -1,6 +1,7 @@
 package nsgotest
 
 import (
+	"math"
 	"slices"
 	"strings"
 	"time"
@@ -246,7 +247,7 @@ func (a *App) pressAt(v *View, at driver.Point, index int, mods driver.Modifiers
 	if a.openViewMenu(v) {
 		return
 	}
-	a.countClick(v)
+	a.countClick(v, at)
 	a.inputBy(driver.ModalityPointer)
 	a.keyMatcher.Reset()
 	a.touchAt(driver.GestureBegan, at, 0)
@@ -278,20 +279,30 @@ func (a *App) pressEvent(v *View, at driver.Point) driver.Event {
 	return driver.Event{ID: v.ID, Point: v.localPoint(at), Page: at, Count: 1}
 }
 
-// clickInterval is how soon a press follows the last one to count up.
-const clickInterval = 500 * time.Millisecond
+// clickInterval is how soon a press follows the last one to count up,
+// and clickDistance how near it lands along each axis, as Linux and
+// Windows count double clicks by default.
+const (
+	clickInterval = 500 * time.Millisecond
+	clickDistance = 4
+)
 
-// countClick counts a press of v: a press of the view pressed last,
-// within clickInterval of the clock, counts up, as platforms count double
-// clicks.
-func (a *App) countClick(v *View) {
+// nearClick reports whether a press at at lands near enough to the last one, at last, to count up.
+func nearClick(at, last driver.Point) bool {
+	return math.Abs(float64(at.X-last.X)) <= clickDistance && math.Abs(float64(at.Y-last.Y)) <= clickDistance
+}
+
+// countClick counts a press of v at the surface point at: a press of the
+// view pressed last, within clickInterval of the clock and clickDistance
+// of where it was pressed, counts up, as platforms count double clicks.
+func (a *App) countClick(v *View, at driver.Point) {
 	now := a.Clock.Now()
-	if v.ID == a.lastPress && now.Sub(a.lastPressAt) <= clickInterval {
+	if v.ID == a.lastPress && now.Sub(a.lastPressAt) <= clickInterval && nearClick(at, a.lastPressPage) {
 		a.clicks++
 	} else {
 		a.clicks = 1
 	}
-	a.lastPress, a.lastPressAt = v.ID, now
+	a.lastPress, a.lastPressAt, a.lastPressPage = v.ID, now, at
 }
 
 // pressOutside reports a press at at to the overlays that listen and do
@@ -373,7 +384,7 @@ func (a *App) viewAt(p driver.Point, ok func(*View) bool) *View {
 		if s.Hidden || v.Node != nil {
 			return nil
 		}
-		local, mapped := driver.IntoView(v.Frame, v.pointerMatrix(), at)
+		local, mapped := driver.IntoView(v.placed(), v.pointerMatrix(), at)
 		if !mapped {
 			return nil
 		}
@@ -413,8 +424,24 @@ func (a *App) half(selector string, kind driver.EventKind) {
 	a.t.Helper()
 	a.step("%s(%s)", map[driver.EventKind]string{driver.EventPressDown: "pressDown", driver.EventPressUp: "pressUp",
 		driver.EventContextMenu: "rightClick"}[kind], selector)
+	var match *View
+	var index int
 	v := a.pick(selector, "view hearing it", func(m *View) (*View, bool) {
-		t := m.upTo(func(v *View) bool { return v.Events.Has(kind) })
+		match = m
+		index = 0
+		t := m.upTo(func(v *View) bool {
+			if !v.Events.Has(kind) {
+				return false
+			}
+			if kind == driver.EventContextMenu && v == m && v.Kind == KindText && len(v.Spans) > 0 {
+				i := a.charsAt(selector, v)
+				if !driver.ContextMenuAt(v.Spans, i) {
+					return false
+				}
+				index = i
+			}
+			return true
+		})
 		return t, t != nil && (kind == driver.EventContextMenu || !m.disabled(t))
 	})
 	_, at := v.center()
@@ -423,9 +450,14 @@ func (a *App) half(selector string, kind driver.EventKind) {
 	ev.Kind = kind
 	if kind == driver.EventContextMenu {
 		ev.Count = 0
+		if v == match && v.Kind == KindText {
+			ev.Index = index
+		}
 		if v.Kind == KindInput {
 			ev.Count = uint32(a.inputEdits(v))
 		}
+		// A secondary press outside an open overlay closes it, as the desktops and the browser report it, and goes on to the view under it.
+		a.pressOutside(v, at)
 	}
 	a.send(v, ev)
 	a.done()
@@ -559,9 +591,22 @@ func (a *App) RightClick(selector string) {
 func (a *App) RightClickAt(selector string, at driver.Point) {
 	a.t.Helper()
 	a.step("rightClickAt(%s, %v, %v)", selector, at.X, at.Y)
-	hears := func(v *View) bool { return v.Events.Has(driver.EventContextMenu) }
 	m := a.pick(selector, "view", func(m *View) (*View, bool) { return m, true })
 	page := m.pagePoint(at)
+	idx := 0
+	hears := func(v *View) bool {
+		if !v.Events.Has(driver.EventContextMenu) {
+			return false
+		}
+		if v.Kind == KindText && len(v.Spans) > 0 {
+			i := v.textIndexAt(page)
+			if !driver.ContextMenuAt(v.Spans, i) {
+				return false
+			}
+			idx = i
+		}
+		return true
+	}
 	v := a.viewAt(page, hears)
 	if v == nil {
 		v = m.upTo(hears)
@@ -575,9 +620,13 @@ func (a *App) RightClickAt(selector string, at driver.Point) {
 		return
 	}
 	a.inputBy(driver.ModalityPointer)
+	a.pressOutside(v, page)
 	ev := a.pressEvent(v, page)
 	ev.Kind = driver.EventContextMenu
 	ev.Count = 0
+	if v.Kind == KindText && len(v.Spans) > 0 {
+		ev.Index = idx
+	}
 	if v.Kind == KindInput {
 		ev.Count = uint32(a.inputEdits(v))
 	}
@@ -1302,6 +1351,17 @@ func (a *App) press(key, code string) {
 		default:
 			if len(keyMods) == 0 && len(keyName) == 1 {
 				a.typeKey(sf, keyName)
+				return
+			}
+		}
+	}
+	// Shift+F10 opens the focused field's context menu at its bottom-start corner, on Windows and Linux, when the field asks for its menus.
+	if k == "shift+f10" && a.env != nil && (a.env.OS == driver.OSWindows || a.env.OS == driver.OSLinux) {
+		for _, v := range a.views {
+			if v.Focused && v.Kind == KindInput && !v.Input.Disabled && v.Events.Has(driver.EventContextMenu) {
+				local := driver.Point{Y: v.Frame.Size.Height}
+				a.send(v, driver.Event{Kind: driver.EventContextMenu, Point: local, Page: v.pagePoint(local),
+					Modifiers: a.keyModifiers(keyMods), Count: uint32(a.inputEdits(v))})
 				return
 			}
 		}

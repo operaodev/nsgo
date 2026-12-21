@@ -97,8 +97,14 @@ func parseText(s string, whole bool, source string) (textMatch, error) {
 
 func parseSelector(s string) (*selector, error) {
 	sel := &selector{source: s}
+	if strings.TrimSpace(s) == "" {
+		return nil, fmt.Errorf("%q: an empty selector", s)
+	}
 	for piece := range strings.SplitSeq(s, " >> ") {
 		piece = strings.TrimSpace(piece)
+		if piece == "" {
+			return nil, fmt.Errorf("%q: an empty selector part", s)
+		}
 		if n, ok := strings.CutPrefix(piece, "nth="); ok {
 			at, err := strconv.Atoi(n)
 			if err != nil || at < 0 {
@@ -159,9 +165,6 @@ func parseSelector(s string) (*selector, error) {
 		}
 		sel.parts = append(sel.parts, p)
 	}
-	if len(sel.parts) == 0 {
-		return nil, fmt.Errorf("%q: an empty selector", s)
-	}
 	return sel, nil
 }
 
@@ -194,7 +197,7 @@ func (c clip) within(b driver.Bounds) clip {
 // shown returns the views a user sees, in tree order, as Playwright
 // decides visibility: those with an area that nothing around them hides
 // or clips away (Style.Clip, a scroll view the user cannot scroll, the
-// window). A scroll view the user can scroll shows all of its content
+// window, but not for an overlay a desktop shows past it). A scroll view the user can scroll shows all of its content
 // after its start, which scrolling brings in; a modal shows over the
 // window wherever it is in the tree. Header views and the bar above the
 // keyboard show where the platform puts them. Opacity and transforms do
@@ -217,7 +220,11 @@ func (a *App) shownWith(unsized bool) []*View {
 		if v.Kind == KindModal {
 			origin, scale, c, placed = driver.Point{}, 1, window, true
 		}
-		b := v.Frame
+		if v.Props.BeyondWindow {
+			// Shown past the window in a popup window of its own, which the window does not clip.
+			c = clip{all: true}
+		}
+		b := v.placed()
 		b.Origin.X = b.Origin.X*scale + origin.X
 		b.Origin.Y = b.Origin.Y*scale + origin.Y
 		b.Size.Width *= scale
@@ -513,6 +520,8 @@ func (v *View) matchesState(want string) bool {
 		return false
 	case "busy":
 		return v.Props.Busy
+	case "current":
+		return v.Props.Current != driver.AccessibilityCurrentNone
 	}
 	return false
 }
@@ -549,11 +558,14 @@ func (v *View) textWithin() string {
 	var b strings.Builder
 	var walk func(*View)
 	walk = func(v *View) {
+		// Blank texts, such as a counter showing nothing, add nothing to the name, not a space.
 		if v.Kind == KindText {
-			if b.Len() > 0 {
-				b.WriteByte(' ')
+			if text := strings.TrimSpace(driver.VisibleText(v.Text, v.Spans)); text != "" {
+				if b.Len() > 0 {
+					b.WriteByte(' ')
+				}
+				b.WriteString(text)
 			}
-			b.WriteString(strings.TrimSpace(driver.VisibleText(v.Text, v.Spans)))
 		}
 		for _, c := range v.Children {
 			walk(c)

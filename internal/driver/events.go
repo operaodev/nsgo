@@ -567,6 +567,8 @@ type Event struct {
 
 	// Repeat is whether EventKeyDown's key is a held key's auto-repeat.
 	Repeat bool
+	// Composing is whether an input method is actively composing during an EventKeyDown or EventKeyUp.
+	Composing bool
 	// KeyCode is the physical position of an EventKeyDown or EventKeyUp, named as KeyboardEvent.code. It is empty when the position is unknown.
 	KeyCode string
 	// Forced is whether EventQuitRequest was issued by the system to end its session.
@@ -867,6 +869,19 @@ func DefaultPressure(down bool) float32 {
 		return 0.5
 	}
 	return 0
+}
+
+// SensedPressure is a pressure a platform reports from 0 to 1, clamped,
+// where 0 or less while down means the device senses none and reports
+// DefaultPressure; 0 once up.
+func SensedPressure(pressure float64, down bool) float32 {
+	if !down {
+		return 0
+	}
+	if !(pressure > 0) {
+		return DefaultPressure(true)
+	}
+	return float32(min(pressure, 1))
 }
 
 // Sample is s at page point page and time t; the core places its

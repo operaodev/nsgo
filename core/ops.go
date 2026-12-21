@@ -374,6 +374,9 @@ func (t *Tree) setView(n *node, v View) {
 	if v.AccessibilityLevel != nil {
 		p.Level = v.AccessibilityLevel()
 	}
+	if v.AccessibilityCurrent != nil {
+		p.Current = v.AccessibilityCurrent()
+	}
 	if v.AccessibilityPosition != nil {
 		p.Position = v.AccessibilityPosition()
 	}
@@ -467,6 +470,7 @@ func (t *Tree) clearTextSpans(n *node, tn *textNode) {
 }
 
 func (t *Tree) setTextSpans(cx *Scope, n *node, tn *textNode, spans []Span) {
+	hadCtx := tn.hasSpanContextMenu()
 	t.clearTextSpans(n, tn)
 	for _, sp := range spans {
 		style := sp.Style
@@ -485,7 +489,7 @@ func (t *Tree) setTextSpans(cx *Scope, n *node, tn *textNode, spans []Span) {
 			if sp.ContentFunc != nil {
 				copied = sp.ContentFunc()
 			}
-			tn.spans = append(tn.spans, spanNode{content: copied, copyItem: driver.CloneClipboardItem(sp.CopyItem), attach: w})
+			tn.spans = append(tn.spans, spanNode{content: copied, copyItem: driver.CloneClipboardItem(sp.CopyItem), testID: sp.TestID, attach: w})
 			tn.attachments++
 			t.hasAttachments = true
 			continue
@@ -497,6 +501,9 @@ func (t *Tree) setTextSpans(cx *Scope, n *node, tn *textNode, spans []Span) {
 		style, cls := t.spanStyle(n, sp.Class, style)
 		tn.spans = append(tn.spans, textSpan(sp, s, style, cls))
 		t.listenForSpan(cx, n, &tn.spans[len(tn.spans)-1])
+	}
+	if n.created && hadCtx != tn.hasSpanContextMenu() {
+		t.mark(n)
 	}
 }
 
@@ -586,7 +593,7 @@ func (t *Tree) setInput(n *node, v Input) {
 		p.Value = v.AccessibilityValue()
 	}
 	if v.AccessibilityDocument != nil && !v.Masked {
-		doc := v.AccessibilityDocument()
+		doc := v.AccessibilityDocument().native()
 		p.Document = &doc
 	}
 	if v.Expanded != nil {
@@ -712,7 +719,7 @@ func (t *Tree) followEnvTerms(n *node) {
 		t.readEnv(n.owner, n, n.base)
 		return
 	}
-	if sa, kb := n.base.envUses(); !sa && !kb {
+	if sa, _, kb := n.base.envUses(); !sa && !kb {
 		if n.nodeExtra != &zeroExtra {
 			n.nodeExtra.env = nil
 		}

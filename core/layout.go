@@ -111,6 +111,9 @@ func (n *node) Measure(known layout.Size[layout.Opt], available layout.Size[layo
 		case n.text.noWrap:
 		case available.Width.Kind == layout.SpaceDefinite:
 			width = Points(available.Width.Value)
+			if available.Width.Fit && !known.Width.Valid {
+				width = n.text.fitContent(width, available.Width.Max)
+			}
 		case known.Width.Valid:
 			width = Points(known.Width.Value)
 		case available.Width.Kind == layout.SpaceMinContent:
@@ -344,7 +347,9 @@ func (n *node) layoutStyle() layout.Style {
 	case WrapReverse:
 		l.FlexWrap = layout.WrapReverse
 	}
-	l.FlexGrow = s.FlexGrow
+	if s.FlexGrow > 0 && isFinite32(s.FlexGrow) {
+		l.FlexGrow = s.FlexGrow
+	}
 	l.FlexShrink = layout.Some(n.defaultFlexShrink())
 	l.FlexBasis = sizeLayout(s.FlexBasis)
 
@@ -352,7 +357,7 @@ func (n *node) layoutStyle() layout.Style {
 	// Yoga has no automatic minimum size: an unset minimum is 0.
 	l.MinSize = layout.Size[layout.Length]{Width: lengthMinLayout(s.MinWidth), Height: lengthMinLayout(s.MinHeight)}
 	l.MaxSize = layout.Size[layout.Length]{Width: sizeLayout(s.MaxWidth), Height: sizeLayout(s.MaxHeight)}
-	if s.AspectRatio > 0 {
+	if s.AspectRatio > 0 && isFinite32(s.AspectRatio) {
 		l.AspectRatio = layout.Some(s.AspectRatio)
 	}
 	if s.BoxSizing == ContentBox {
@@ -518,7 +523,9 @@ func lengthLayout(l Length) layout.Length {
 	return layout.Auto
 }
 
-// sizeLayout maps a size, which may be intrinsic.
+// sizeLayout maps a size (width, height, min/max sizes, flex-basis), which
+// may be intrinsic. Negative or non-finite values are dropped as unset, as
+// CSS drops them.
 func sizeLayout(l Length) layout.Length {
 	switch l {
 	case MinContent:
@@ -528,16 +535,34 @@ func sizeLayout(l Length) layout.Length {
 	case FitContent:
 		return layout.FitContent
 	}
-	return lengthLayout(l)
+	if p, ok := l.Points(); ok {
+		if p < 0 || !isFinite32(float32(p)) {
+			return layout.Auto
+		}
+		return layout.Px(float32(p))
+	}
+	if pct, ok := l.Percent(); ok {
+		if pct < 0 || !isFinite32(pct) {
+			return layout.Auto
+		}
+		return layout.Percent(pct / 100)
+	}
+	return layout.Auto
 }
 
-// lengthMinLayout maps a minimum size: unset is 0, as in Yoga, and
-// AutoMinimum CSS's automatic minimum.
+// lengthMinLayout maps a minimum size: unset (and invalid negative/non-finite
+// values) is 0, as in Yoga, and AutoMinimum is CSS's automatic minimum.
 func lengthMinLayout(l Length) layout.Length {
 	if l.IsAuto() {
 		return layout.Px(0)
 	}
-	return sizeLayout(l)
+	if l == AutoMinimum {
+		return layout.Auto
+	}
+	if res := sizeLayout(l); res != layout.Auto {
+		return res
+	}
+	return layout.Px(0)
 }
 
 func edgesLayout(e Edges, percent Sides) layout.Rect[layout.Length] {
@@ -689,12 +714,26 @@ func (t *Tree) layoutRoot(root *node, space Size, fill bool) {
 		root.invalidateLayout()
 	}
 	syncScrollAxes(root)
-	t.batchMeasureTexts(root, space, fill)
+	if space.Width != maxContentWidth {
+		t.batchMeasureTexts(root, space, fill)
+	}
 	layout.Compute(root, layout.Size[layout.AvailableSpace]{
-		Width:  layout.Definite(float32(space.Width)),
+		Width:  rootWidth(space.Width),
 		Height: layout.Definite(float32(space.Height)),
 	})
 	layout.Round(root, t.ratio)
+}
+
+// maxContentWidth lays a root out at its max-content width, as nothing
+// gives it one: its percentages are then of nothing.
+const maxContentWidth Points = -1
+
+// rootWidth is the width a root is laid out in.
+func rootWidth(p Points) layout.AvailableSpace {
+	if p == maxContentWidth {
+		return layout.MaxContentSpace
+	}
+	return layout.Definite(float32(p))
 }
 
 // syncFrames sets the frames of n's children from their layouts, and
@@ -787,6 +826,9 @@ func (t *Tree) syncContent(n *node) bool {
 	switch {
 	case n.text != nil:
 		if b := contentBox(l); b != n.text.box {
+			if n.text.attachments > 0 && b.Size.Width != n.text.box.Size.Width {
+				t.attachRefit = append(t.attachRefit, n)
+			}
 			n.text.box = b
 			n.text.dropTextLayout()
 			t.mark(n)
@@ -984,7 +1026,7 @@ func syncScrollAxes(n *node) uint8 {
 // else defaults to 0.
 func (n *node) defaultFlexShrink() float32 {
 	s := n.style
-	if s.FlexShrink.set {
+	if s.FlexShrink.set && isFinite32(s.FlexShrink.value) && s.FlexShrink.value >= 0 {
 		return s.FlexShrink.value
 	}
 	p := n.nativeParent()
@@ -993,7 +1035,7 @@ func (n *node) defaultFlexShrink() float32 {
 			return 0
 		}
 	}
-	if s.FlexGrow > 0 {
+	if s.FlexGrow > 0 && isFinite32(s.FlexGrow) {
 		return 1
 	}
 	if p == nil {

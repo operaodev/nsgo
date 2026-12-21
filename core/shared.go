@@ -29,8 +29,6 @@ type (
 	// AccessibilityValue is a range's or a textual element's value
 	// (accessibilityValue).
 	AccessibilityValue = driver.AccessibilityValue
-	// AccessibilityDocument is a custom editor's text, UTF-16 selection and selection bounds relative to the input's parent.
-	AccessibilityDocument = driver.AccessibilityDocument
 	// AccessibilityPosition is where a view is among the rows or items
 	// around it, rendered or not (View.AccessibilityPosition).
 	AccessibilityPosition = driver.AccessibilityPosition
@@ -292,6 +290,8 @@ type (
 	// AccessibilityOrientation is the axis an element runs along for screen
 	// readers (aria-orientation), as a slider's track.
 	AccessibilityOrientation = driver.AccessibilityOrientation
+	// AccessibilityCurrent marks the current item of a set for screen readers (ARIA's aria-current): a pagination's page, a wizard's step.
+	AccessibilityCurrent = driver.AccessibilityCurrent
 	// LiveRegion says how screen readers announce changes of a view's label and
 	// text (accessibilityLiveRegion).
 	LiveRegion = driver.LiveRegion
@@ -611,9 +611,10 @@ const (
 )
 
 const (
-	WindowLevelNormal   = driver.WindowLevelNormal
-	WindowLevelFloating = driver.WindowLevelFloating
-	WindowLevelDesktop  = driver.WindowLevelDesktop
+	WindowLevelNormal      = driver.WindowLevelNormal
+	WindowLevelFloating    = driver.WindowLevelFloating
+	WindowLevelDesktop     = driver.WindowLevelDesktop
+	WindowLevelScreenSaver = driver.WindowLevelScreenSaver
 )
 
 const (
@@ -975,6 +976,16 @@ const (
 	AccessibilityOrientationNone = driver.AccessibilityOrientationNone
 	AccessibilityHorizontal      = driver.AccessibilityHorizontal
 	AccessibilityVertical        = driver.AccessibilityVertical
+)
+
+const (
+	AccessibilityCurrentNone     = driver.AccessibilityCurrentNone
+	AccessibilityCurrentTrue     = driver.AccessibilityCurrentTrue
+	AccessibilityCurrentPage     = driver.AccessibilityCurrentPage
+	AccessibilityCurrentStep     = driver.AccessibilityCurrentStep
+	AccessibilityCurrentLocation = driver.AccessibilityCurrentLocation
+	AccessibilityCurrentDate     = driver.AccessibilityCurrentDate
+	AccessibilityCurrentTime     = driver.AccessibilityCurrentTime
 )
 
 const (

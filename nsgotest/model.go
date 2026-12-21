@@ -30,8 +30,10 @@ type View struct {
 	Text       string // a text view's text or a field's value
 	// TextStyle and Spans are a text view's resolved style and its
 	// spans', which SpanStyle reads.
-	TextStyle driver.TextStyle
-	Spans     []driver.TextSpan
+	TextStyle  driver.TextStyle
+	Spans      []driver.TextSpan
+	textLayout driver.TextLayout
+	textBox    driver.Bounds
 	// TextShadow is drawn behind a text's glyphs; MaxLines and Ellipsize
 	// cut its lines.
 	TextShadow driver.TextShadow
@@ -139,6 +141,19 @@ func (v *View) clamp(p driver.Point) driver.Point {
 	p.X = min(max(p.X, -in.Left), max(v.Content.Width*v.contentScale()-v.Frame.Size.Width, 0)+in.Right)
 	p.Y = min(max(p.Y, -in.Top), max(v.Content.Height*v.contentScale()-v.Frame.Size.Height, 0)+in.Bottom)
 	return p
+}
+
+// placed is v's frame where it shows: its layout frame, moved along its scroll view's main axis while it is a sticky cell pinned there, as the platforms move it.
+func (v *View) placed() driver.Bounds {
+	b := v.Frame
+	if p := v.Parent; p != nil && p.Kind == KindScroll && len(p.Sticky) > 0 {
+		if shift := p.StickyShift(v.ID); p.Scroll.Horizontal {
+			b.Origin.X += shift
+		} else {
+			b.Origin.Y += shift
+		}
+	}
+	return b
 }
 
 // StickyShift is how far the sticky cell id of scroll view v moves from
@@ -795,6 +810,7 @@ func (a *App) apply(b *driver.MountBatch) {
 		case driver.ItemText:
 			v.Text, v.TextStyle, v.Spans, v.TextShadow = it.Text.Text, it.Text.Style, it.Text.Spans, it.Text.Shadow
 			v.MaxLines, v.Ellipsize = it.Text.MaxLines, it.Text.Ellipsize
+			v.textLayout, v.textBox = it.Text.Layout, it.Text.Content
 		case driver.ItemInput:
 			next := inputConfig(*it.Input())
 			if a.target == nil && v.Focused && v.Composing != "" && !v.Input.Disabled && !v.Input.Readonly && (next.Disabled || next.Readonly) {
@@ -2456,6 +2472,53 @@ func (v *View) detach() {
 	}
 }
 
+// LayoutNode is a view of App.LayoutTree: the view, where it is and whether a user sees it.
+type LayoutNode struct {
+	View *View
+	// Frame is the view's frame in surface points, as Bounds gives it: where its ancestors and their scroll offsets place it, with a sticky cell pinned, before transforms.
+	Frame core.Bounds
+	// Hidden says the view or a view around it is hidden (Style.Hidden).
+	Hidden bool
+	// Clipped says a view around it that clips its content, with Style.Clip or as a scroll view does, cuts part or all of it off.
+	Clipped bool
+	// Children are its children, in the order the view holds them.
+	Children []*LayoutNode
+}
+
+// LayoutTree returns the views of the surface as a tree from its root, with their frames and whether they are hidden or clipped: what a test reads to check a layout as a whole, as XCUITest's snapshots and Flutter's render tree dumps are read. Styles stay with Find and SpanStyle. A modal shows over the window wherever it is in the tree, so no view around it clips it.
+func (a *App) LayoutTree() *LayoutNode {
+	a.t.Helper()
+	root := a.views[a.rootID]
+	if root == nil {
+		return nil
+	}
+	var build func(v *View, hidden bool, clipped *driver.Bounds) *LayoutNode
+	build = func(v *View, hidden bool, clipped *driver.Bounds) *LayoutNode {
+		if v.Kind == KindModal {
+			clipped = nil
+		}
+		f := v.surfaceFrame()
+		n := &LayoutNode{View: v, Frame: f, Hidden: hidden || v.Style.Hidden}
+		if clipped != nil {
+			in := clip{area: *clipped}.within(f).area
+			n.Clipped = in.Size != f.Size
+		}
+		inner := clipped
+		if v != root && (v.Style.Clip || v.Kind == KindScroll) {
+			c := f
+			if clipped != nil {
+				c = clip{area: *clipped}.within(f).area
+			}
+			inner = &c
+		}
+		for _, k := range v.Children {
+			n.Children = append(n.Children, build(k, n.Hidden, inner))
+		}
+		return n
+	}
+	return build(root, false, nil)
+}
+
 // Dump returns the visible views as an indented outline, for failure
 // messages and golden files.
 func (a *App) Dump() string {
@@ -2501,7 +2564,8 @@ func (v *View) pointerMatrix() driver.Matrix3D {
 	if p := v.Parent; p != nil {
 		ps := p.Animated.Apply(p.Style)
 		z := p.contentScale()
-		at := driver.Point{X: v.Frame.Origin.X*z - p.Offset.X, Y: v.Frame.Origin.Y*z - p.Offset.Y}
+		o := v.placed().Origin
+		at := driver.Point{X: o.X*z - p.Offset.X, Y: o.Y*z - p.Offset.Y}
 		perspective := driver.ChildPerspective(ps.ChildPerspective, p.Frame.Size, at)
 		if z != 1 && ps.ChildPerspective > 0 {
 			// Parent perspective is in viewport points, after content zoom.
@@ -2525,11 +2589,36 @@ func (v *View) localPoint(p driver.Point) driver.Point {
 		p = parent.localPoint(p)
 		p = parent.intoContent(p)
 	}
-	local, ok := driver.IntoView(v.Frame, v.pointerMatrix(), p)
+	local, ok := driver.IntoView(v.placed(), v.pointerMatrix(), p)
 	if !ok {
 		return driver.Point{X: driver.Points(math.Inf(1)), Y: driver.Points(math.Inf(1))}
 	}
 	return local
+}
+
+// textIndexAt returns the UTF-8 byte offset of the visible span at surface
+// point page in text view v, or -1 outside its spans.
+func (v *View) textIndexAt(page driver.Point) int {
+	if v.textLayout == nil {
+		return -1
+	}
+	local := v.localPoint(page)
+	p := driver.Point{X: local.X - v.textBox.Origin.X, Y: local.Y - v.textBox.Origin.Y}
+	at := driver.UTF16Offset(v.Text, driver.HitTest(v.textLayout, p).Offset)
+	for _, sp := range v.Spans {
+		if sp.Hidden || at < sp.Start || at > sp.End {
+			continue
+		}
+		for _, b := range driver.RangeRects(v.textLayout, driver.UTF16Units(v.Text, sp.Start), driver.UTF16Units(v.Text, sp.End), nil) {
+			if b.Contains(p) {
+				if at == sp.End && sp.End > sp.Start {
+					return sp.End - 1
+				}
+				return at
+			}
+		}
+	}
+	return -1
 }
 
 // TabBadge returns the badge of a tab in a native tab bar, by index. An absent tab or badge returns the zero value.
@@ -2586,10 +2675,11 @@ func (v *View) localBoundsIn(ancestor *View) driver.Bounds {
 // surfaceFrame is v's frame in surface points, as its ancestors and their
 // scroll offsets place it; a modal's views are placed over the window.
 func (v *View) surfaceFrame() driver.Bounds {
-	b := v.Frame
+	b := v.placed()
 	for p := v.Parent; p != nil; p = p.Parent {
-		b.Origin.X += p.Frame.Origin.X - p.Offset.X
-		b.Origin.Y += p.Frame.Origin.Y - p.Offset.Y
+		o := p.placed().Origin
+		b.Origin.X += o.X - p.Offset.X
+		b.Origin.Y += o.Y - p.Offset.Y
 	}
 	return b
 }
@@ -2626,11 +2716,12 @@ func (v *View) contentMatrix() driver.Matrix3D {
 
 // zoomedFrame is the viewport geometry for revealing a view, including ancestor content zoom while leaving style transforms aside. Bounds keeps the layout geometry Ref.Bounds reports.
 func (v *View) zoomedFrame() driver.Bounds {
-	b := v.Frame
+	b := v.placed()
 	for p := v.Parent; p != nil; p = p.Parent {
 		z := p.contentScale()
-		b.Origin.X = b.Origin.X*z + p.Frame.Origin.X - p.Offset.X
-		b.Origin.Y = b.Origin.Y*z + p.Frame.Origin.Y - p.Offset.Y
+		o := p.placed().Origin
+		b.Origin.X = b.Origin.X*z + o.X - p.Offset.X
+		b.Origin.Y = b.Origin.Y*z + o.Y - p.Offset.Y
 		b.Size.Width *= z
 		b.Size.Height *= z
 	}
@@ -2638,7 +2729,8 @@ func (v *View) zoomedFrame() driver.Bounds {
 }
 
 func (v *View) pageMatrix() driver.Matrix3D {
-	m := driver.Translate3D(float64(v.Frame.Origin.X), float64(v.Frame.Origin.Y), 0).Mul(v.pointerMatrix())
+	o := v.placed().Origin
+	m := driver.Translate3D(float64(o.X), float64(o.Y), 0).Mul(v.pointerMatrix())
 	if parent := v.Parent; parent != nil {
 		m = parent.pageMatrix().Mul(parent.contentMatrix()).Mul(m)
 	}

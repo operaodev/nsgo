@@ -308,6 +308,8 @@ type View struct {
 	LiveRegion LiveRegion
 	// AccessibilityOrientation is the axis the element runs along for screen readers, as a vertical slider's: AXOrientation on macOS, UI Automation's Orientation on Windows, GTK's orientation property on Linux and aria-orientation on the web and mini programs. iOS, Android and HarmonyOS have none to report.
 	AccessibilityOrientation AccessibilityOrientation
+	// AccessibilityCurrent marks the view the current item of a set while it returns one, as a pagination's page or a wizard's step: aria-current on the web; the other backends do not report it yet.
+	AccessibilityCurrent func() AccessibilityCurrent
 	// Tooltip shows above the view, 4 points away, once the pointer has
 	// rested on it for half a second on desktops, until the pointer leaves
 	// or presses; it never takes the pointer. The keyboard moving the
@@ -353,7 +355,7 @@ func (v View) Render(*Scope) Node { return v }
 
 func (v View) mountIn(t *Tree, cx *Scope, parent *node) { t.mountView(cx, parent, v) }
 
-// PartStates are the states a part of a control is styled in: its Style's Checked, Indeterminate, Selected, Disabled and Invalid merge in while they hold.
+// PartStates are the states a part of a control is styled in: its Style's Checked, Indeterminate, Selected, Disabled, Invalid, Focused and Hover merge in while they hold.
 type PartStates struct {
 	Checked, Indeterminate, Selected, Disabled bool
 	// Invalid applies aria-invalid styles without reporting a separate accessible state.
@@ -361,6 +363,9 @@ type PartStates struct {
 	// Focused styles the part as focused while the keyboard is on the
 	// control around it: a tree's row, a code input's cell.
 	Focused bool
+	// Hovered styles the part as hovered while the pointer is over the
+	// control around it: a switch's track and thumb.
+	Hovered bool
 	// Data are the data-* attributes the part shows, without their
 	// prefix, as a calendar's day shows range-start: its data-*: classes
 	// and data styles read them, and those of views inside it when it is
@@ -408,7 +413,10 @@ type Text struct {
 	// OnLongPress runs when the text is held, after DelayLongPress's
 	// 500 ms.
 	OnLongPress func(PressEvent)
-	OnLayout    func(Bounds)
+	// OnContextMenu receives a secondary click in the text, when no span under
+	// the pointer handles it itself.
+	OnContextMenu func(ContextMenuEvent)
+	OnLayout      func(Bounds)
 	// OnTextLayout receives the text's lines each time it is laid out
 	// anew, after the commit.
 	OnTextLayout func(lines []TextLine)
@@ -448,6 +456,9 @@ type Span struct {
 	// over the Text's.
 	OnPress     func(PressEvent)
 	OnLongPress func(PressEvent)
+	// OnContextMenu receives a secondary click on the span's characters, over
+	// the Text's and enclosing views'.
+	OnContextMenu func(ContextMenuEvent)
 	// OnMouseEnter and OnMouseLeave follow the mouse onto the span's
 	// characters and off them, as one run across its lines.
 	OnMouseEnter, OnMouseLeave func(MouseEvent)
@@ -460,6 +471,8 @@ type Span struct {
 	Attachment Node
 	// CopyItem supplies extra clipboard representations (such as application/mathml+xml and text/x-tex) when a selection copies this single attachment; Content still supplies its plain text.
 	CopyItem *ClipboardItem
+	// TestID names the span's characters for tests, as a View's names the view: nsgotest's App.Span finds them by it before it looks for text.
+	TestID string
 }
 
 // Input is the platform's text field, a single line unless Multiline:
@@ -607,7 +620,7 @@ type Input struct {
 	// AccessibilityValue, AccessibilityActions and OnAccessibilityAction
 	// are as a View's, for a field that is a spin button.
 	AccessibilityValue func() AccessibilityValue
-	// AccessibilityDocument reports a custom editor's displayed text and selection to macOS and Windows screen readers. Masked inputs ignore it.
+	// AccessibilityDocument reports a custom editor's displayed text, selection and where its text shows to macOS, iOS and Windows screen readers. Masked inputs ignore it.
 	AccessibilityDocument    func() AccessibilityDocument
 	AccessibilityActions     []AccessibilityAction
 	AccessibilityActionsFunc func() []AccessibilityAction
@@ -1144,6 +1157,15 @@ func (r *Ref) Blur() {
 	}
 }
 
+// CancelPress ends an in-progress press on the element, inside it, or
+// enclosing it without its release: no OnPressUp, OnPress or OnLongPress
+// follow until the next press begins, and active styles reset at once.
+func (r *Ref) CancelPress() {
+	if r.placed() {
+		r.t.cancelPress(r.n)
+	}
+}
+
 // Image shows a picture the platform loads, decodes and caches. Layout
 // knows only the size Source declares: one dimension derives the other,
 // and an image without one is 0 by 0 until its style sizes it.
@@ -1251,6 +1273,10 @@ type Overlay struct {
 	// OnCancel receives Escape or back while it is the topmost overlay
 	// that listens.
 	OnCancel func()
+	// Closing, while it returns true (as an overlay stays mounted during its
+	// exit animation), passes presses outside, Escape and Android back through
+	// to what is under the overlay as if it were gone.
+	Closing func() bool
 	// OnMouseEnter and OnMouseLeave are View's.
 	OnMouseEnter, OnMouseLeave func(MouseEvent)
 	// Focusable, OnFocus, OnBlur, OnFocusIn, OnFocusOut and OnKeyDown are View's, for a popup that takes the focus itself.

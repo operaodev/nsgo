@@ -60,6 +60,7 @@ func (t *Tree) commit(shared bool) *driver.MountBatch {
 		t.shrinkItems(t.lastItems)
 	}
 	t.items = t.items[:0]
+	clear(t.attachFitted)
 	firstFull := t.commits == 0 && t.full
 	prevNodes := len(t.nodes)
 	t.layoutRuns = 0
@@ -446,6 +447,16 @@ func (t *Tree) commitRound() {
 		t.timeLayout()
 		t.layoutContainers(lang)
 	}
+	// Attachments take their texts' new widths: a text whose attachments
+	// change size is built and laid out again before it is sent.
+	for range 2 {
+		if len(t.attachRefit) == 0 || !t.fitAttachments() {
+			break
+		}
+		t.resolve(t.view, textFields{Language: lang}, false)
+		t.timeLayout()
+		t.layoutContainers(lang)
+	}
 	if t.updateListsFn != nil && t.updateLabels() {
 		t.tooltipsDirty = true
 		t.resolve(t.view, textFields{Language: lang}, false)
@@ -549,6 +560,7 @@ func (t *Tree) commitRound() {
 	t.sizeBars()
 	t.reportFit()
 	t.reportWatches()
+	t.reportBoundsWatches()
 	reports := t.reports
 	t.reports = nil
 	for _, r := range reports {
@@ -857,7 +869,7 @@ func (t *Tree) resolveNode(n *node, inherited textFields, inheritedPS *Scope, fo
 								copyItem = &item
 							}
 						}
-						at.Spans = append(at.Spans, driver.TextSpan{Start: start, End: b.Len(), Style: ts, Cursor: sp.style.Cursor, Copy: sp.content, CopyItem: copyItem})
+						at.Spans = append(at.Spans, driver.TextSpan{Start: start, End: b.Len(), Style: ts, Cursor: sp.style.Cursor, Copy: sp.content, CopyItem: copyItem, TestID: sp.testID})
 						continue
 					}
 					if sp.style.Hover != nil && tn.mouse != nil && k == tn.mouse.hovered-1 {
@@ -886,7 +898,7 @@ func (t *Tree) resolveNode(n *node, inherited textFields, inheritedPS *Scope, fo
 					spanStyle.BaselineShift = spanBaselineShift(sp.style, ts.Font.Size, spanStyle)
 					spanStyle.RTL = ts.RTL
 					spanStyle.Align = sidedAlign(spanStyle.Align, ts.RTL)
-					span := driver.TextSpan{Start: start, End: b.Len(), Style: spanStyle, Padded: b.Len()-start > len(text), Cursor: sp.style.Cursor, Link: sp.press != nil,
+					span := driver.TextSpan{Start: start, End: b.Len(), Style: spanStyle, Padded: b.Len()-start > len(text), Cursor: sp.style.Cursor, Link: sp.press != nil, ContextMenu: n.h.contextMenu == nil && sp.contextMenu != nil, TestID: sp.testID,
 						Background: driver.TextBackground{
 							Color: sp.style.resolveBackground(spanStyle.Color), Radius: sp.style.CornerRadius,
 							Top: sp.style.BackgroundInsetTop, Bottom: sp.style.BackgroundInsetBottom,
@@ -896,7 +908,7 @@ func (t *Tree) resolveNode(n *node, inherited textFields, inheritedPS *Scope, fo
 					}
 					if sp.style.Visibility == VisibilityHidden {
 						// In place: laid out, skipped as the engine draws, no link.
-						span.Hidden, span.Link, span.Background = true, false, driver.TextBackground{}
+						span.Hidden, span.Link, span.ContextMenu, span.Background = true, false, false, driver.TextBackground{}
 					}
 					at.Spans = append(at.Spans, span)
 				}
@@ -1004,11 +1016,66 @@ func (n *node) textRTL(inherited textFields, content string) bool {
 	return n.rtl
 }
 
-// attachmentSpace is the space attachments are laid out in: they take
-// their content size.
+// attachmentSpace is the space attachments are laid out in on an axis
+// their text gives them no size on: they take their content's.
 const attachmentSpace = 1 << 20
 
-// sizeAttachments resolves and lays out the attachments of text n, each a layout root at its content size, with scale the user's text size setting as far as the text takes it, and reports whether a size or where one sits in its line changed.
+// fitAttachments lays the attachments of the texts whose content width
+// changed out again in it, and reports whether one of them changed size:
+// those texts are then resolved again, with their attachments' new sizes,
+// for the caller to lay out again before they are sent. A text fitted
+// once in a commit that takes another width from them (sized by its
+// content, they by its width, a cyclic percentage) keeps them at their
+// size, so later layouts at that width do not fit and widen it again.
+func (t *Tree) fitAttachments() bool {
+	resized := false
+	for _, n := range t.attachRefit {
+		tn := n.text
+		if n.deleted || tn == nil || tn.attachments == 0 || n.hidden {
+			continue
+		}
+		width := tn.box.Size.Width
+		if _, fitted := t.attachFitted[n]; fitted {
+			tn.settledWidth = width
+			continue
+		}
+		if tn.attachLaid && (tn.attachWidth == width || tn.settledWidth == width) {
+			continue
+		}
+		tn.attachWidth, tn.settledWidth, tn.attachLaid = width, -1, true
+		if t.attachFitted == nil {
+			t.attachFitted = make(map[*node]struct{})
+		}
+		t.attachFitted[n] = struct{}{}
+		changed := false
+		for _, sp := range tn.spans {
+			w := sp.attach
+			if w == nil {
+				continue
+			}
+			t.layoutRoot(w, tn.attachmentSpace(), false)
+			t.syncFrames(w)
+			l := w.roundedLayout()
+			if size := (Size{Width: Points(l.Size.Width), Height: Points(l.Size.Height)}); size != w.attach.size {
+				w.attach.size = size
+				changed = true
+			}
+		}
+		if changed {
+			if tn.fitState != nil {
+				tn.fitState.fitStale = true
+			}
+			tn.stale = true
+			t.markResolve(n)
+			resized = true
+		}
+	}
+	clear(t.attachRefit)
+	t.attachRefit = t.attachRefit[:0]
+	return resized
+}
+
+// sizeAttachments resolves and lays out the attachments of text n, each a layout root in the text's width (attachmentSpace), with scale the user's text size setting as far as the text takes it, and reports whether a size or where one sits in its line changed.
 func (t *Tree) sizeAttachments(n *node, inherited textFields, scale float32, force bool) bool {
 	changed := false
 	inherited.attachScale = scale
@@ -1026,7 +1093,7 @@ func (t *Tree) sizeAttachments(n *node, inherited textFields, scale float32, for
 			if n.text.fitState != nil {
 				n.text.fitState.fitStale = true
 			}
-			t.layoutRoot(w, Size{Width: attachmentSpace, Height: attachmentSpace}, false)
+			t.layoutRoot(w, n.text.attachmentSpace(), false)
 			t.syncFrames(w)
 			l := w.roundedLayout()
 			if size := (Size{Width: Points(l.Size.Width), Height: Points(l.Size.Height)}); size != w.attach.size {
@@ -1867,19 +1934,41 @@ func (n *node) viewStyle() driver.ViewStyle {
 	return vs
 }
 
+// matchGone is a deleted view with a MatchID and the layout root it was in.
+type matchGone struct{ n, root *node }
+
+// matchRoot is the layout root n is in: the nearest overlay or modal, which
+// its platform or the core places apart, or nil for the window's root view.
+// A page is not one, as its stack lays pages out where they show.
+func matchRoot(n *node) *node {
+	for p := n.parent; p != nil; p = p.parent {
+		if p.hoist != nil {
+			return p
+		}
+	}
+	return nil
+}
+
 // emitMatches sends ItemMatch for each view the round creates with the
-// MatchID of one it deletes, after the inserts, so the backend has both
-// in place, and before the deletes. Only a layout animation's Update
+// MatchID of one it deletes in the same layout root (matchRoot), after
+// the inserts, so the backend has both in place, and before the deletes.
+// Frames in different roots are not in the same space, so a view in a
+// dialog never pairs with one under it. Only a layout animation's Update
 // moves it; otherwise the views come and go as any.
 func (t *Tree) emitMatches() {
 	if a := t.layoutAnim; a != nil && a.Update != nil && len(t.matchGone) > 0 && len(t.matchNew) > 0 {
-		gone := make(map[string]*node, len(t.matchGone))
-		for _, n := range t.matchGone {
-			gone[n.match] = n
+		type key struct {
+			match string
+			root  *node
+		}
+		gone := make(map[key]*node, len(t.matchGone))
+		for _, g := range t.matchGone {
+			gone[key{g.n.match, g.root}] = g.n
 		}
 		for _, n := range t.matchNew {
-			if g := gone[n.match]; g != nil && !n.deleted {
-				delete(gone, n.match)
+			k := key{n.match, matchRoot(n)}
+			if g := gone[k]; g != nil && !n.deleted {
+				delete(gone, k)
 				t.items = append(t.items, driver.MountItem{Kind: driver.ItemMatch, ID: n.id, Before: g.id})
 			}
 		}

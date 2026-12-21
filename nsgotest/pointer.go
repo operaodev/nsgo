@@ -71,6 +71,23 @@ func (a *App) Drag(selector string, path ...driver.Point) {
 	a.drag(v, start, path)
 }
 
+// LongPressDrag drags as Drag does after the finger rests on the middle
+// of what selector names for a long press (700 ms), as a person starts a
+// platform's own drag and drop. In the browser this starts its drag of a
+// view with a DragValue; the iOS and Android targets' touches stay in the
+// app, which the system's drag does not follow, so the source's responder
+// takes them. Desktop targets have no held drag and fail the test.
+func (a *App) LongPressDrag(selector string, path ...driver.Point) {
+	a.t.Helper()
+	a.step("longPressDrag(%s, %v)", selector, path)
+	v := a.pick(selector, "view", func(m *View) (*View, bool) { return m, true })
+	_, start := v.center()
+	if a.target != nil {
+		start = a.target.reveal(v)
+	}
+	a.dragAfter(v, start, path, defaultLongPress+200*time.Millisecond)
+}
+
 // DragTo drags the middle of source onto the middle of target, using the same
 // touch sequence as Drag. Both views must fit in the visible window; the step
 // does not synthesize a drop callback or scroll while the drag is held.
@@ -106,12 +123,22 @@ func (a *App) DragAt(selector string, at driver.Point, path ...driver.Point) {
 // through path, offsets from start.
 func (a *App) drag(v *View, start driver.Point, path []driver.Point) {
 	a.t.Helper()
+	a.dragAfter(v, start, path, landing)
+}
+
+// dragAfter drags as drag does, the finger resting hold before it moves.
+func (a *App) dragAfter(v *View, start driver.Point, path []driver.Point, hold time.Duration) {
+	a.t.Helper()
 	points := make([]driver.Point, len(path))
 	for i, d := range path {
 		points[i] = driver.Point{X: start.X + d.X, Y: start.Y + d.Y}
 	}
 	if a.target != nil {
-		a.target.drag(start, points)
+		if hold == landing {
+			a.target.drag(start, points)
+		} else {
+			a.target.heldDrag(start, points, hold)
+		}
 		a.done()
 		return
 	}
@@ -137,7 +164,7 @@ func (a *App) drag(v *View, start driver.Point, path []driver.Point) {
 			a.pressIn(f)
 		}
 	}
-	for f.elapsed+a.frameInterval() <= landing {
+	for f.elapsed+a.frameInterval() <= hold {
 		a.frame(f)
 	}
 	a.pressIn(f)
@@ -621,7 +648,7 @@ func (a *App) fingerLifted(f *finger) {
 		}
 		// A finger that lifts where it landed taps, and taps count up as
 		// presses do.
-		a.countClick(f.press)
+		a.countClick(f.press, f.start)
 		ev := a.pressEvent(f.press, f.start)
 		ev.Kind, ev.Count = driver.EventPressUp, a.clicks
 		a.send(f.press, ev)
@@ -689,6 +716,7 @@ type heldMouseButton struct {
 type mouseClickState struct {
 	view  driver.NodeID
 	at    time.Time
+	page  driver.Point
 	count uint32
 }
 
@@ -817,7 +845,7 @@ func (a *App) mouseButton(selector string, local *driver.Point, button driver.Mo
 		if target != nil {
 			targetID = target.ID
 		}
-		clicks := a.countMouseClick(button, targetID)
+		clicks := a.countMouseClick(button, targetID, at)
 		entry := heldMouseButton{clicks: clicks}
 		switch {
 		case target != nil:
@@ -861,20 +889,20 @@ func (a *App) mouseButton(selector string, local *driver.Point, button driver.Mo
 	a.done()
 }
 
-// countMouseClick counts consecutive clicks of button on targetID within 500 ms.
-func (a *App) countMouseClick(button driver.MouseButton, targetID driver.NodeID) uint32 {
+// countMouseClick counts consecutive clicks of button on targetID, each within clickInterval and clickDistance of the last, at the surface point at.
+func (a *App) countMouseClick(button driver.MouseButton, targetID driver.NodeID, at driver.Point) uint32 {
 	now := a.Clock.Now()
 	if a.mouseClicks == nil {
 		a.mouseClicks = map[driver.MouseButton]mouseClickState{}
 	}
 	st := a.mouseClicks[button]
-	if st.view == targetID && !st.at.IsZero() && now.Sub(st.at) <= 500*time.Millisecond {
+	if st.view == targetID && !st.at.IsZero() && now.Sub(st.at) <= clickInterval && nearClick(at, st.page) {
 		st.count++
 	} else {
 		st.view = targetID
 		st.count = 1
 	}
-	st.at = now
+	st.at, st.page = now, at
 	a.mouseClicks[button] = st
 	return st.count
 }

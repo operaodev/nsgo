@@ -48,6 +48,9 @@ type hoistNode struct {
 	// beyond is set while an overlay shows past the window
 	// (ViewProps.BeyondWindow).
 	beyond *beyondState
+	// closing is true while Overlay.Closing returns true: presses outside,
+	// Escape and Android back pass through to what is under the overlay.
+	closing bool
 }
 
 // overlayAnchorSample holds the native animated translations sampled for an
@@ -259,6 +262,90 @@ func (t *Tree) hostOf(n *node) *node {
 	return t.view
 }
 
+// overlayHostFor returns the host an Overlay built inside view n would mount
+// onto: the nearest modal at or above n, or for a confined owner its frame if
+// nearer, else the root view.
+func (t *Tree) overlayHostFor(n *node) *node {
+	c := confinement(n.owner)
+	if c == nil {
+		return t.modalHost(n)
+	}
+	for p := n; p != nil; p = p.parent {
+		if p.kind == driver.KindModal || p.kind != 0 && !owns(c, p.owner) {
+			return p
+		}
+	}
+	return t.view
+}
+
+// BoundsEvent is what Scope.WatchBounds reports of a view after layout:
+// Frame is its bounds in its overlay host (the root view, the nearest Modal,
+// or a Scope.Confine frame), Host is that host's size, and InModal reports
+// whether the view lives inside a Modal.
+type BoundsEvent struct {
+	Frame   Bounds
+	Host    Size
+	InModal bool
+}
+
+type boundsWatch struct {
+	owner  *Scope
+	target func() *Ref
+	fn     func(BoundsEvent)
+	last   BoundsEvent
+	said   bool
+}
+
+// WatchBounds has fn hear where the view target returns lies in its overlay
+// host whenever that box, its host's size or its modal nesting changes, from
+// the first time it is laid out, as long as cx lives. target is read in each
+// commit, so a ref bound later in the same render is found once it is mounted.
+// Changes fn makes go into the same commit batch.
+func (cx *Scope) WatchBounds(target func() *Ref, fn func(BoundsEvent)) {
+	t := cx.tree()
+	if t == nil || target == nil || fn == nil {
+		return
+	}
+	w := &boundsWatch{owner: cx, target: target, fn: fn}
+	t.boundsWatches = append(t.boundsWatches, w)
+	t.changed = true
+	cx.Cleanup(func() {
+		t.boundsWatches = slices.DeleteFunc(t.boundsWatches, func(o *boundsWatch) bool { return o == w })
+	})
+}
+
+// reportBoundsWatches runs the bounds watches whose view moved or resized in
+// its overlay host, or whose host resized.
+func (t *Tree) reportBoundsWatches() {
+	if len(t.boundsWatches) == 0 {
+		return
+	}
+	for _, w := range slices.Clone(t.boundsWatches) {
+		r := Untracked(w.owner, w.target)
+		if r == nil || r.n == nil || r.n.deleted || t.detached(r.n) {
+			continue
+		}
+		n := r.n
+		host := t.overlayHostFor(n)
+		frame := t.surfaceBounds(n)
+		if host != t.view {
+			hb := t.surfaceBounds(host)
+			frame.Origin.X -= hb.Origin.X
+			frame.Origin.Y -= hb.Origin.Y
+		}
+		ev := BoundsEvent{
+			Frame:   frame,
+			Host:    host.frame.Size,
+			InModal: t.modalHost(n) != t.view,
+		}
+		if w.said && ev == w.last {
+			continue
+		}
+		w.said, w.last = true, ev
+		t.within(w.owner, func() { w.fn(ev) })
+	}
+}
+
 // confines reports whether n holds a view, or hosts an overlay, of an owner Confine confined that does not own n, whose frame it is then. A modal is the platform's to present and no frame's to clip.
 func confines(n *node) bool {
 	for _, k := range n.nativeChildren() {
@@ -396,6 +483,15 @@ func (t *Tree) mountOverlay(cx *Scope, parent *node, o Overlay) {
 	n.setHandlers(handlers{pressOutside: o.OnPressOutside, cancel: o.OnCancel, transitionEnd: o.OnTransitionEnd,
 		mouseEnter: o.OnMouseEnter, mouseLeave: o.OnMouseLeave, focus: o.OnFocus, blur: o.OnBlur,
 		focusIn: o.OnFocusIn, focusOut: o.OnFocusOut, keyDown: o.OnKeyDown})
+	if closingFn := o.Closing; closingFn != nil {
+		cx.renderEffect(func() {
+			if closing := closingFn(); closing != h.closing {
+				h.closing = closing
+				t.pointerStyled, t.pointersMoved = true, true
+				t.mark(n)
+			}
+		})
+	}
 	n.setProps(driver.ViewProps{Role: o.Role, Label: o.Label, Description: o.AccessibilityDescription, TestID: o.TestID, PointerEvents: o.PointerEvents})
 	t.setDescribedBy(n, o.DescribedBy)
 	t.bindAccessibility(cx, n, a11y{labelFunc: o.LabelFunc, descriptionFunc: o.AccessibilityDescriptionFunc, hidden: o.AccessibilityElementsHidden})
@@ -445,13 +541,18 @@ func (t *Tree) mountModal(cx *Scope, parent *node, m Modal) {
 		cx.Cleanup(func() { t.navShader(host, ts, true) })
 	}
 	// What a modal's content keeps clear of is the surface's safe area, or
-	// what the platform reported of a modal it sized.
+	// what the platform reported of a modal it sized, less any software
+	// keyboard covering the bottom edge.
 	inner := cx.Child()
+	env := cx.Env()
 	insets := func() Edges {
+		var in Edges
 		if r := n.hoist.reported.Get(); r != nil {
-			return r.insets
+			in = r.insets
+		} else {
+			in = t.modalArea(n, env.SafeArea(), env.OS()).insets
 		}
-		return t.modalArea(n, cx.Env().SafeArea(), cx.Env().OS()).insets
+		return subtractKeyboard(in, env.KeyboardHeight())
 	}
 	// Provided while inner runs, so it is inner's own.
 	t.within(inner, func() {
@@ -1495,14 +1596,16 @@ func (t *Tree) shownIn(n *node) *node {
 	return nil
 }
 
-// listensForCancel reports whether overlay n hears back: it is shown and listens, and the focus is within its owner if Confine confined it.
+// listensForCancel reports whether overlay n hears back: it is shown, not
+// closing, and listens, and the focus is within its owner if Confine confined it.
 func (t *Tree) listensForCancel(n *node) bool {
-	return !n.deleted && n.h.cancel != nil && !hiddenIn(n) && t.focusWithin(confinement(n.owner))
+	return !n.deleted && n.h.cancel != nil && !hiddenIn(n) && (n.hoist == nil || !n.hoist.closing) && t.focusWithin(confinement(n.owner))
 }
 
-// pressOutside reports a press outside overlay n unless it landed on its anchor or on what takes presses in an overlay above it.
+// pressOutside reports a press outside overlay n unless it is closing, or the
+// press landed on its anchor or on what takes presses in a non-closing overlay above it.
 func (t *Tree) pressOutside(n *node, at Point) {
-	if n.h.pressOutside == nil || hiddenIn(n) {
+	if n.h.pressOutside == nil || hiddenIn(n) || n.hoist.closing {
 		return
 	}
 	// Its anchor's whole box, what a press on it reaches.
@@ -1517,7 +1620,7 @@ func (t *Tree) pressOutside(n *node, at Point) {
 				above = true
 				continue
 			}
-			if above && !o.deleted && !o.hidden && t.takes(o, at) {
+			if above && !o.deleted && !o.hidden && !o.hoist.closing && t.takes(o, at) {
 				return
 			}
 		}

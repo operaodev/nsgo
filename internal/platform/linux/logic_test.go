@@ -9,6 +9,7 @@ import (
 	"image/color"
 	"image/gif"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -33,11 +34,11 @@ func TestKeyNamesMatchOnKeys(t *testing.T) {
 		{'a', false, "a"}, {'A', false, "a"}, {'Z', false, "z"}, {'0', false, "0"}, {'9', false, "9"},
 		{gdkF1, false, "f1"}, {gdkF1 + 23, false, "f24"},
 		{gdkEscape, false, "escape"}, {gdkReturn, false, "enter"}, {gdkSpace, false, "space"},
-		{gdkPageUp, false, "pageup"}, {gdkDown, false, "down"},
+		{gdkPageUp, false, "pageup"}, {gdkDown, false, "down"}, {gdkPrint, false, "printscreen"},
 		{'?', true, "/"}, {'+', true, "="}, {'_', true, "-"},
 		{0, false, ""},
-		// Modifiers, Caps Lock, Print and Menu: keyvals that are no characters.
-		{0xffe1, false, ""}, {0xffe5, false, ""}, {0xff61, false, ""}, {0xff67, false, ""},
+		// Modifiers, Caps Lock and Menu: keyvals that are no characters.
+		{0xffe1, false, ""}, {0xffe5, false, ""}, {0xff67, false, ""},
 	} {
 		if got := keyName(c.keyval, c.shift); got != c.want {
 			t.Errorf("keyName(0x%X, %v) = %q, want %q", c.keyval, c.shift, got, c.want)
@@ -58,6 +59,7 @@ func TestPortalTriggersUseXDGNames(t *testing.T) {
 		{"shift++", "SHIFT+plus", true},
 		{"ctrl+", "", false},
 		{"pageup", "Page_Up", true},
+		{"ctrl+shift+printscreen", "CTRL+SHIFT+Print", true},
 		{"unknown+a", "", false},
 		{"shift", "", false},
 	} {
@@ -119,6 +121,26 @@ func TestUnshiftedFindsTheTypingKey(t *testing.T) {
 	}
 	if got := unshifted('A'); got != 'A' {
 		t.Fatalf("a letter stayed %q", got)
+	}
+}
+
+func TestWindowIsComposingFollowsFocusedPreedit(t *testing.T) {
+	w := &window{}
+	if w.isComposing() {
+		t.Fatal("window without focused field reported composing")
+	}
+	v := &view{kind: driver.KindInput}
+	w.focus = v
+	if w.isComposing() {
+		t.Fatal("focused field without preedit reported composing")
+	}
+	v.preedit.Changed("ni", true)
+	if !w.isComposing() {
+		t.Fatal("focused field with active preedit did not report composing")
+	}
+	v.preedit.Reset()
+	if w.isComposing() {
+		t.Fatal("cleared preedit still reported composing")
 	}
 }
 
@@ -2967,5 +2989,202 @@ func TestAccessibilityOrientation(t *testing.T) {
 	w.updateAccess(v)
 	if got, want := strings.Join(ops, " "), "1 0 reset"; got != want {
 		t.Fatalf("orientation ops = %q, want %q", got, want)
+	}
+}
+
+func TestBulkDetachPreservesOrderSplitAndBlending(t *testing.T) {
+	w := &window{
+		root:     1,
+		animator: driver.NewAnimator(func(driver.Event) {}),
+	}
+	makeView := func(id driver.NodeID, kind driver.ViewKind, blend driver.BlendMode) *view {
+		s := driver.DefaultViewStyle
+		s.BlendMode = blend
+		v := &view{
+			win:   w,
+			id:    id,
+			kind:  kind,
+			style: &s,
+			props: &driver.ZeroViewProps,
+		}
+		for len(w.views) <= int(id) {
+			w.views = append(w.views, nil)
+		}
+		w.views[id] = v
+		return v
+	}
+
+	// Build a KindScroll root with scrollContent != 0, 8 children, scrollContentSplit = 5:
+	//   indices 0..4 (before split): IDs 2, 3(blend), 4, 5(blend), 6
+	//   indices 5..7 (at/after split): IDs 7(blend), 8, 9(blend)
+	// Plus an extra unattached view (ID 10) inserted after the bulk removals,
+	// and a subtree (parent ID 11 with children 12, 13) deleted child-before-parent.
+	root := makeView(1, driver.KindScroll, driver.BlendNormal)
+	root.scrollContent = 1 // non-zero sentinel to exercise scrollContentSplit tracking
+	root.scrollContentSplit = 5
+
+	blends := map[driver.NodeID]driver.BlendMode{
+		3: driver.BlendMultiply,
+		5: driver.BlendScreen,
+		7: driver.BlendMultiply,
+		9: driver.BlendOverlay,
+	}
+	for id := driver.NodeID(2); id <= 9; id++ {
+		bm := blends[id]
+		if bm == 0 {
+			bm = driver.BlendNormal
+		}
+		c := makeView(id, driver.KindView, bm)
+		c.parent = root
+		root.children = append(root.children, c)
+		if bm != driver.BlendNormal {
+			root.blendingChildren++
+		}
+	}
+	extra := makeView(10, driver.KindView, driver.BlendNormal)
+
+	// Subtree where children are deleted before their parent in the same batch.
+	subParent := makeView(11, driver.KindView, driver.BlendNormal)
+	subParent.parent = root
+	root.children = append(root.children, subParent)
+	subChild1 := makeView(12, driver.KindView, driver.BlendMultiply)
+	subChild1.parent = subParent
+	subChild2 := makeView(13, driver.KindView, driver.BlendNormal)
+	subChild2.parent = subParent
+	subParent.children = []*view{subChild1, subChild2}
+	subParent.blendingChildren = 1
+
+	// Bulk remove/delete:
+	// - before split: remove 2, delete 3(blend), delete 5(blend) -> surviving before split: 4, 6 (split = 2)
+	// - after split: delete 7(blend), remove 8 -> surviving after split: 9(blend)
+	// - child-before-parent delete: delete 12, delete 13, delete 11
+	// - then insert 10 before 9 (must flush detaches first so sibling order is compacted)
+	w.apply(&driver.MountBatch{
+		Root: 1,
+		Items: []driver.MountItem{
+			{Kind: driver.ItemRemove, ID: 2},
+			{Kind: driver.ItemDelete, ID: 3},
+			{Kind: driver.ItemDelete, ID: 5},
+			{Kind: driver.ItemDelete, ID: 7},
+			{Kind: driver.ItemRemove, ID: 8},
+			{Kind: driver.ItemDelete, ID: 12},
+			{Kind: driver.ItemDelete, ID: 13},
+			{Kind: driver.ItemDelete, ID: 11},
+			{Kind: driver.ItemInsert, ID: 10, Parent: 1, Before: 9},
+		},
+	})
+
+	wantIDs := []driver.NodeID{4, 6, 10, 9}
+	gotIDs := make([]driver.NodeID, len(root.children))
+	for i, c := range root.children {
+		gotIDs[i] = c.id
+		if c.parent != root {
+			t.Errorf("child %d parent = %v, want root", c.id, c.parent)
+		}
+	}
+	if !slices.Equal(gotIDs, wantIDs) {
+		t.Fatalf("root.children = %v, want %v", gotIDs, wantIDs)
+	}
+	if root.scrollContentSplit != 2 {
+		t.Fatalf("root.scrollContentSplit = %d, want 2", root.scrollContentSplit)
+	}
+	if root.blendingChildren != 1 {
+		t.Fatalf("root.blendingChildren = %d, want 1", root.blendingChildren)
+	}
+	for _, id := range []driver.NodeID{2, 8} {
+		v := w.view(id)
+		if v == nil || v.parent != nil || v.deleted {
+			t.Errorf("removed view %d: v=%v parent=%v deleted=%v", id, v, v.parent, v.deleted)
+		}
+	}
+	for _, id := range []driver.NodeID{3, 5, 7, 11, 12, 13} {
+		if w.view(id) != nil {
+			t.Errorf("deleted view %d still in w.views", id)
+		}
+	}
+	if !subParent.deleted || !subChild1.deleted || !subChild2.deleted || extra.parent != root {
+		t.Fatalf("unexpected state: subDeleted=(%v,%v,%v) extraParent=%v", subParent.deleted, subChild1.deleted, subChild2.deleted, extra.parent)
+	}
+
+	// Bulk delete all remaining children at the end of a batch (trailing flush).
+	w.apply(&driver.MountBatch{
+		Root: 1,
+		Items: []driver.MountItem{
+			{Kind: driver.ItemDelete, ID: 4},
+			{Kind: driver.ItemDelete, ID: 6},
+			{Kind: driver.ItemDelete, ID: 10},
+			{Kind: driver.ItemDelete, ID: 9},
+		},
+	})
+	if len(root.children) != 0 || root.scrollContentSplit != 0 || root.blendingChildren != 0 {
+		t.Fatalf("after clearing root: children=%d split=%d blending=%d, want 0/0/0", len(root.children), root.scrollContentSplit, root.blendingChildren)
+	}
+}
+
+func TestCanReleasePressGuardsDisabledHiddenNonInteractiveAndDetached(t *testing.T) {
+	var events []driver.EventKind
+	e := engine.Start(portalTestPlatform{}, func(*core.Scope) core.Node { return core.View{} }, engine.Options{
+		CheckCommits: true,
+		Event:        func(_ uint32, ev driver.Event) { events = append(events, ev.Kind) },
+	})
+	t.Cleanup(e.Close)
+
+	w := &window{root: 1, engine: e}
+	visible := func() *driver.ViewStyle { return &driver.ViewStyle{Opacity: 1} }
+	root := &view{id: 1, win: w, style: visible(), frame: driver.Bounds{Size: driver.Size{Width: 200, Height: 200}}}
+	parent := &view{id: 2, win: w, parent: root, style: visible(), props: &driver.ViewProps{}, frame: driver.Bounds{Size: driver.Size{Width: 200, Height: 200}}}
+	btn := &view{id: 3, win: w, parent: parent, style: visible(), props: &driver.ViewProps{}, frame: driver.Bounds{Size: driver.Size{Width: 100, Height: 40}},
+		events: 1<<driver.EventPress | 1<<driver.EventPressDown | 1<<driver.EventPressUp}
+	parent.children = []*view{btn}
+	root.children = []*view{parent}
+	w.views = []*view{nil, root, parent, btn}
+
+	if !w.canReleasePress(btn) {
+		t.Fatal("eligible view was rejected")
+	}
+
+	// PointerEventsBoxNone on the pressed view itself stays eligible for bubbled presses.
+	btn.props.PointerEvents = driver.PointerEventsBoxNone
+	if !w.canReleasePress(btn) {
+		t.Fatal("PointerEventsBoxNone on pressed view itself was rejected")
+	}
+	btn.props.PointerEvents = driver.PointerEventsAuto
+
+	at := driver.Point{X: 20, Y: 20}
+	checkSuppressed := func(name string, mutate, restore func()) {
+		t.Helper()
+		events = nil
+		w.pointerDown(at, 1, 0, 0, 1)
+		mutate()
+		w.pointerUp(at)
+		restore()
+		if !slices.Contains(events, driver.EventPressUp) {
+			t.Fatalf("%s: expected EventPressUp to pair with EventPressDown, got %v", name, events)
+		}
+		if slices.Contains(events, driver.EventPress) {
+			t.Fatalf("%s: EventPress fired after target became ineligible, got %v", name, events)
+		}
+	}
+
+	checkSuppressed("disabled self", func() { btn.props.Disabled = true }, func() { btn.props.Disabled = false })
+	checkSuppressed("disabled ancestor", func() { parent.props.Disabled = true }, func() { parent.props.Disabled = false })
+	checkSuppressed("hidden self", func() { btn.style.Hidden = true }, func() { btn.style.Hidden = false })
+	checkSuppressed("hidden ancestor", func() { parent.style.Hidden = true }, func() { parent.style.Hidden = false })
+	checkSuppressed("pointer-events none self", func() { btn.props.PointerEvents = driver.PointerEventsNone }, func() { btn.props.PointerEvents = driver.PointerEventsAuto })
+	checkSuppressed("pointer-events box-only ancestor", func() { parent.props.PointerEvents = driver.PointerEventsBoxOnly }, func() { parent.props.PointerEvents = driver.PointerEventsAuto })
+	checkSuppressed("detached", func() { btn.parent = nil; parent.children = nil }, func() { btn.parent = parent; parent.children = []*view{btn} })
+
+	// Covered by a modal while inside-modal stays eligible.
+	modal := &view{id: 4, kind: driver.KindModal, win: w, parent: root, style: visible(), props: &driver.ViewProps{}}
+	modalBtn := &view{id: 5, win: w, parent: modal, style: visible(), props: &driver.ViewProps{}}
+	modal.children = []*view{modalBtn}
+	root.children = append(root.children, modal)
+	w.views = append(w.views, modal, modalBtn)
+	w.invalidateFocusScope()
+	if w.canReleasePress(btn) {
+		t.Fatal("view covered by a modal was allowed to complete press")
+	}
+	if !w.canReleasePress(modalBtn) {
+		t.Fatal("view inside active modal was rejected")
 	}
 }

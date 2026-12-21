@@ -99,7 +99,7 @@ func TestKeyNamesMatchOnKeys(t *testing.T) {
 	}{
 		{'A', "a"}, {'Z', "z"}, {'0', "0"}, {'9', "9"},
 		{0x60, "0"}, {0x69, "9"}, {0x70, "f1"}, {0x87, "f24"},
-		{0x1B, "escape"}, {0x0D, "enter"}, {0x20, "space"},
+		{0x1B, "escape"}, {0x0D, "enter"}, {0x20, "space"}, {0x2C, "printscreen"},
 		{0x10, ""}, {0x11, ""}, {0x12, ""},
 	} {
 		if got := keyName(c.vk); got != c.want {
@@ -111,6 +111,25 @@ func TestKeyNamesMatchOnKeys(t *testing.T) {
 func TestKeyMessageAltUsesSystemKeyContext(t *testing.T) {
 	if !keyMessageAlt(1 << 29) {
 		t.Fatal("a system-key message with Alt context did not report Alt")
+	}
+}
+
+func TestIsComposingKey(t *testing.T) {
+	w := &window{}
+	if w.isComposingKey('A') {
+		t.Fatal("plain key without focus reported composing")
+	}
+	if !w.isComposingKey(0xe5) {
+		t.Fatal("VK_PROCESSKEY did not report composing")
+	}
+	in := &textInput{}
+	w.focus = in
+	if w.isComposingKey('A') {
+		t.Fatal("focused field without preedit reported composing")
+	}
+	in.model.composition = &imeText{text: "ni"}
+	if !w.isComposingKey('A') {
+		t.Fatal("focused field with active preedit did not report composing")
 	}
 }
 
@@ -127,6 +146,7 @@ func TestGlobalHotKey(t *testing.T) {
 		{"shift++", modShift, 0x6B, true},
 		{"ctrl+", 0, 0, false},
 		{"pageup", 0, 0x21, true},
+		{"ctrl+shift+printscreen", modControl | modShift, 0x2C, true},
 		{"unknown+a", 0, 0, false},
 		{"shift", 0, 0, false},
 	} {
@@ -148,6 +168,7 @@ func TestShortcutLabelsUseWindowsNames(t *testing.T) {
 		{"a", "A"},
 		{"mod++", "Ctrl++"},
 		{"+", "+"},
+		{"ctrl+shift+printscreen", "Ctrl+Shift+PrtSc"},
 	} {
 		if got := shortcutLabel(c.key); got != c.want {
 			t.Errorf("shortcutLabel(%q) = %q, want %q", c.key, got, c.want)
@@ -1860,14 +1881,16 @@ func TestTextInkBoundsAndDamageExtent(t *testing.T) {
 		t.Fatalf("shadow inkBounds = %+v, want right >= 82 and bottom >= 40", sg)
 	}
 
-	// EllipsizeClip bounds the drawn ink to l.clip.
+	// EllipsizeClip bounds the glyphs' ink to l.clip, and the shown lines
+	// keep their decorations whole.
 	clipped := &textLayout{
 		lines:       []lineBox{{top: 0, height: 18}},
 		decorations: []decoration{{r: rectF{0, 26, 60, 29}, color: driver.RGB(0xff0000), style: driver.DecorationSolid}},
+		shadow:      driver.TextShadow{Color: driver.RGB(0x00ff00), Offset: driver.Point{Y: 10}, Radius: 4},
 		clip:        rectF{0, 0, 60, 18},
 	}
-	if cg := clipped.inkBounds(box); cg.bottom > 4+18 {
-		t.Fatalf("clipped inkBounds = %+v, want bottom <= 22", cg)
+	if cg := clipped.inkBounds(box); cg.bottom != 4+29 {
+		t.Fatalf("clipped inkBounds = %+v, want bottom 33, the underline's and not the shadow's", cg)
 	}
 
 	// viewExtent includes text ink only when the view does not clip, and
@@ -3274,5 +3297,163 @@ func TestAccessibilityOrientation(t *testing.T) {
 		if out.vt != vtI4 || int32(out.val) != want {
 			t.Errorf("node %d Orientation = %+v, want %d", id, out, want)
 		}
+	}
+}
+
+func TestApplyCoalescesInvalidateRect(t *testing.T) {
+	origInvalidate := invalidateRectFn
+	t.Cleanup(func() { invalidateRectFn = origInvalidate })
+
+	var invalidations int
+	invalidateRectFn = func(hwnd uintptr) {
+		if hwnd == 0 {
+			t.Error("invalidateRectFn called with zero hwnd")
+		}
+		invalidations++
+	}
+
+	w := &window{
+		hwnd:     0x1234,
+		animator: driver.NewAnimator(func(driver.Event) {}),
+	}
+
+	// Build a multi-item batch creating, inserting, framing, and styling 20 children.
+	items := []driver.MountItem{
+		{Kind: driver.ItemCreate, ID: 1, View: driver.KindView},
+		{Kind: driver.ItemFrame, ID: 1, Frame: driver.Bounds{Size: driver.Size{Width: 400, Height: 400}}},
+	}
+	for id := driver.NodeID(2); id <= 21; id++ {
+		style := driver.DefaultViewStyle
+		style.Background = 0x112233ff
+		items = append(items,
+			driver.MountItem{Kind: driver.ItemCreate, ID: id, View: driver.KindView},
+			driver.MountItem{Kind: driver.ItemInsert, ID: id, Parent: 1},
+			driver.MountItem{Kind: driver.ItemFrame, ID: id, Frame: driver.Bounds{
+				Origin: driver.Point{Y: driver.Points((id - 2) * 20)},
+				Size:   driver.Size{Width: 400, Height: 20},
+			}},
+			driver.MountItem{Kind: driver.ItemViewStyle, ID: id, ViewStyle: &style},
+		)
+	}
+	w.apply(&driver.MountBatch{Root: 1, Items: items})
+	if invalidations != 1 {
+		t.Fatalf("multi-item apply invoked invalidateRectFn %d times, want 1", invalidations)
+	}
+	if w.damage.deferRedraws != 0 || w.damage.redrawDeferred {
+		t.Fatalf("batch redraw state leaked after apply: defer=%d pending=%v", w.damage.deferRedraws, w.damage.redrawDeferred)
+	}
+
+	// An empty batch with the same root does not request a redraw.
+	w.apply(&driver.MountBatch{Root: 1})
+	if invalidations != 1 {
+		t.Fatalf("no-op apply invoked invalidateRectFn (%d total, want 1)", invalidations)
+	}
+
+	// Direct redrawView outside apply invokes invalidateRectFn immediately.
+	w.damage.whole = false
+	w.redrawView(w.view(2))
+	if invalidations != 2 {
+		t.Fatalf("direct redrawView outside apply invoked invalidateRectFn %d times total, want 2", invalidations)
+	}
+
+	// Bulk deleting all 20 children in one batch coalesces to a single invalidation.
+	deletes := make([]driver.MountItem, 0, 20)
+	for id := driver.NodeID(2); id <= 21; id++ {
+		deletes = append(deletes, driver.MountItem{Kind: driver.ItemDelete, ID: id})
+	}
+	w.apply(&driver.MountBatch{Root: 1, Items: deletes})
+	if invalidations != 3 {
+		t.Fatalf("bulk-delete apply invoked invalidateRectFn %d times total, want 3", invalidations)
+	}
+	if len(w.view(1).children) != 0 {
+		t.Fatalf("root still has %d children after bulk delete", len(w.view(1).children))
+	}
+}
+
+func TestCanReleasePressGuardsDisabledHiddenNonInteractiveAndDetached(t *testing.T) {
+	w := &window{root: 1}
+	visible := func() *driver.ViewStyle { return &driver.ViewStyle{Opacity: 1} }
+	root := &view{id: 1, window: w, style: visible(), frame: driver.Bounds{Size: driver.Size{Width: 200, Height: 200}}}
+	parent := &view{id: 2, window: w, parent: root, style: visible(), props: &driver.ViewProps{}, frame: driver.Bounds{Size: driver.Size{Width: 200, Height: 200}}}
+	btn := &view{id: 3, window: w, parent: parent, style: visible(), props: &driver.ViewProps{}, frame: driver.Bounds{Size: driver.Size{Width: 100, Height: 40}},
+		events: 1<<driver.EventPress | 1<<driver.EventPressDown | 1<<driver.EventPressUp}
+	parent.children = []*view{btn}
+	root.children = []*view{parent}
+	w.views = []*view{nil, root, parent, btn}
+
+	if !w.canReleasePress(btn) {
+		t.Fatal("eligible view was rejected")
+	}
+
+	// PointerEventsBoxNone on the pressed view itself stays eligible for bubbled presses.
+	btn.props.PointerEvents = driver.PointerEventsBoxNone
+	if !w.canReleasePress(btn) {
+		t.Fatal("PointerEventsBoxNone on pressed view itself was rejected")
+	}
+	btn.props.PointerEvents = driver.PointerEventsAuto
+
+	// Disabled on self and ancestor.
+	btn.props.Disabled = true
+	if w.canReleasePress(btn) {
+		t.Fatal("disabled view was allowed to complete press")
+	}
+	btn.props.Disabled = false
+	parent.props.Disabled = true
+	if w.canReleasePress(btn) {
+		t.Fatal("view inside disabled ancestor was allowed to complete press")
+	}
+	parent.props.Disabled = false
+
+	// Hidden and zero opacity on self and ancestor.
+	btn.style.Hidden = true
+	if w.canReleasePress(btn) {
+		t.Fatal("hidden view was allowed to complete press")
+	}
+	btn.style.Hidden = false
+	parent.style.Opacity = 0
+	if w.canReleasePress(btn) {
+		t.Fatal("view inside transparent ancestor was allowed to complete press")
+	}
+	parent.style.Opacity = 1
+
+	// PointerEventsNone on self/ancestor, PointerEventsBoxOnly on ancestor.
+	btn.props.PointerEvents = driver.PointerEventsNone
+	if w.canReleasePress(btn) {
+		t.Fatal("PointerEventsNone view was allowed to complete press")
+	}
+	btn.props.PointerEvents = driver.PointerEventsAuto
+	parent.props.PointerEvents = driver.PointerEventsNone
+	if w.canReleasePress(btn) {
+		t.Fatal("view inside PointerEventsNone ancestor was allowed to complete press")
+	}
+	parent.props.PointerEvents = driver.PointerEventsBoxOnly
+	if w.canReleasePress(btn) {
+		t.Fatal("view inside PointerEventsBoxOnly ancestor was allowed to complete press")
+	}
+	parent.props.PointerEvents = driver.PointerEventsAuto
+
+	// Modal covers btn while a view inside the modal stays eligible.
+	modal := &view{id: 4, kind: driver.KindModal, window: w, parent: root, style: visible(), props: &driver.ViewProps{}}
+	modalBtn := &view{id: 5, window: w, parent: modal, style: visible(), props: &driver.ViewProps{}}
+	modal.children = []*view{modalBtn}
+	root.children = append(root.children, modal)
+	w.views = append(w.views, modal, modalBtn)
+	if w.canReleasePress(btn) {
+		t.Fatal("view covered by a modal was allowed to complete press")
+	}
+	if !w.canReleasePress(modalBtn) {
+		t.Fatal("view inside active modal was rejected")
+	}
+	root.children = []*view{parent}
+
+	// Detached or deleted view.
+	btn.parent = nil
+	if w.canReleasePress(btn) {
+		t.Fatal("detached view was allowed to complete press")
+	}
+	btn.parent = parent
+	btn.deleted = true
+	if w.canReleasePress(btn) {
+		t.Fatal("deleted view was allowed to complete press")
 	}
 }

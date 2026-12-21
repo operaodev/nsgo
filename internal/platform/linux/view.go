@@ -305,6 +305,41 @@ func (v *view) detach() {
 	}
 }
 
+// compactDetached drops detached children (c.parent != p) in one pass,
+// keeping scrollContentSplit, blendingChildren and p's keyframe state accurate.
+func (p *view) compactDetached() {
+	if p.deleted {
+		return
+	}
+	oldLen := len(p.children)
+	oldSplit := p.scrollContentSplit
+	newSplit := 0
+	blending := 0
+	n := 0
+	for i, c := range p.children {
+		if c.parent != p {
+			continue
+		}
+		if p.scrollContent != 0 && i < oldSplit {
+			newSplit++
+		}
+		if c.viewStyle().BlendMode != driver.BlendNormal {
+			blending++
+		}
+		p.children[n] = c
+		n++
+	}
+	clear(p.children[n:])
+	p.children = p.children[:n]
+	if p.scrollContent != 0 {
+		p.scrollContentSplit = newSplit
+	}
+	p.blendingChildren = blending
+	if n != oldLen && p.win != nil {
+		p.win.keyframeChanged(p)
+	}
+}
+
 // chrome is the desktop window's title bar and application menu.
 type chrome struct {
 	titleBar driver.TitleBarStyle
@@ -776,6 +811,17 @@ func (w *window) pressOutside(at driver.Point) {
 	}
 }
 
+// contextIndexAt returns the UTF-8 byte offset of the glyph under surface
+// point at in text view v, or -1 outside its glyphs.
+func (v *view) contextIndexAt(at driver.Point) int {
+	l, ok := v.text.(*textLayout)
+	if !ok || l == nil {
+		return -1
+	}
+	local := v.surfacePoint(at)
+	return l.glyphAt(local.X-v.content.Origin.X, local.Y-v.content.Origin.Y)
+}
+
 // contextMenu reports a secondary click at p to the view under it that
 // asks for it, at p in the view's coordinates.
 func (w *window) contextMenu(at driver.Point) {
@@ -783,9 +829,27 @@ func (w *window) contextMenu(at driver.Point) {
 	if root == nil || w.inputMenuAt(at, w.down.Modifiers) {
 		return
 	}
-	if v := viewAt(root, at, func(v *view) bool { return v.events.Has(driver.EventContextMenu) }); v != nil {
-		w.engine.Dispatch(driver.Event{Kind: driver.EventContextMenu, ID: v.id,
-			Point: v.surfacePoint(at), Page: at, Modifiers: w.down.Modifiers})
+	idx := 0
+	v := viewAt(root, at, func(v *view) bool {
+		if !v.events.Has(driver.EventContextMenu) {
+			return false
+		}
+		if v.kind == driver.KindText {
+			i := v.contextIndexAt(at)
+			if !driver.ContextMenuAt(v.spans, i) {
+				return false
+			}
+			idx = i
+		}
+		return true
+	})
+	if v != nil {
+		ev := driver.Event{Kind: driver.EventContextMenu, ID: v.id,
+			Point: v.surfacePoint(at), Page: at, Modifiers: w.down.Modifiers}
+		if v.kind == driver.KindText {
+			ev.Index = idx
+		}
+		w.engine.Dispatch(ev)
 	}
 }
 

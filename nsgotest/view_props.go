@@ -8,6 +8,15 @@ import (
 	"github.com/nsgo-dev/nsgo/internal/driver"
 )
 
+// AccessibilityDocument is what a custom editor's field reports to screen readers (ViewProps.Document): its text, its selection, and runs placing parts of the text on the views that show them, which Pieces finds for a range.
+type AccessibilityDocument = driver.AccessibilityDocument
+
+// AccessibilityRun is a part of an AccessibilityDocument's text on the view that shows it.
+type AccessibilityRun = driver.AccessibilityRun
+
+// AccessibilityPiece is where a part of an AccessibilityDocument's range shows: a range of a text view's text, or a whole view.
+type AccessibilityPiece = driver.AccessibilityPiece
+
 // ViewProps records a mounted view's identity, accessibility and interaction settings.
 type ViewProps struct {
 	Role core.Role
@@ -52,10 +61,14 @@ type ViewProps struct {
 	Invalid    bool
 	Expandable bool
 	Expanded   bool
+	// Current marks the current item of a set (aria-current), which "state:current" finds.
+	Current core.AccessibilityCurrent
 	// Position is where the view is among the rows or items around it.
 	Position core.AccessibilityPosition
 	// Value is a range's or a textual element's value.
 	Value core.AccessibilityValue
+	// Document is the displayed document a custom editor's field reports (core.Input.AccessibilityDocument), with its runs on the views that show it, nil for none. The model owns a copy.
+	Document *AccessibilityDocument
 	// Accessible makes the view one element, or none.
 	Accessible core.Accessible
 	// ElementsHidden hides the view and its subtree from assistive
@@ -98,6 +111,8 @@ type ViewProps struct {
 	TabAfter core.NodeID
 	// Topmost marks a Topmost overlay hoisted above modals on its host.
 	Topmost bool
+	// BeyondWindow marks an anchored overlay a desktop shows past the window, in a popup window of its own: it shows wherever the work area lets it, the window's edges aside.
+	BeyondWindow bool
 	// Appearance is the one its subtree forces (core.Scope.SetSubtreeAppearance),
 	// for the platform's views in it; AppearanceSystem follows the window.
 	Appearance core.Appearance
@@ -164,6 +179,12 @@ func viewProps(p driver.ViewProps) ViewProps {
 		files := slices.Clone(*p.DragFiles)
 		dragFiles = &files
 	}
+	var document *AccessibilityDocument
+	if p.Document != nil {
+		d := *p.Document
+		d.Runs = slices.Clone(d.Runs)
+		document = &d
+	}
 	var dropValueTypes *[]string
 	if p.DropValueTypes != nil {
 		types := slices.Clone(*p.DropValueTypes)
@@ -192,8 +213,10 @@ func viewProps(p driver.ViewProps) ViewProps {
 		Invalid:          p.Invalid,
 		Expandable:       p.Expandable,
 		Expanded:         p.Expanded,
+		Current:          p.Current,
 		Position:         p.Position,
 		Value:            p.Value,
+		Document:         document,
 		Accessible:       p.Accessible,
 		ElementsHidden:   p.ElementsHidden,
 		LiveRegion:       p.LiveRegion,
@@ -213,6 +236,7 @@ func viewProps(p driver.ViewProps) ViewProps {
 		FocusScope:       p.FocusScope,
 		TabAfter:         p.TabAfter,
 		Topmost:          p.Topmost,
+		BeyondWindow:     p.BeyondWindow,
 		Appearance:       p.Appearance,
 		PointerEvents:    p.PointerEvents,
 		HitSlop:          p.HitSlop,
@@ -250,8 +274,10 @@ func (p ViewProps) driverProps() driver.ViewProps {
 		Invalid:          p.Invalid,
 		Expandable:       p.Expandable,
 		Expanded:         p.Expanded,
+		Current:          p.Current,
 		Position:         p.Position,
 		Value:            p.Value,
+		Document:         p.Document,
 		Accessible:       p.Accessible,
 		ElementsHidden:   p.ElementsHidden,
 		LiveRegion:       p.LiveRegion,
@@ -271,6 +297,7 @@ func (p ViewProps) driverProps() driver.ViewProps {
 		FocusScope:       p.FocusScope,
 		TabAfter:         p.TabAfter,
 		Topmost:          p.Topmost,
+		BeyondWindow:     p.BeyondWindow,
 		Appearance:       p.Appearance,
 		PointerEvents:    p.PointerEvents,
 		HitSlop:          p.HitSlop,

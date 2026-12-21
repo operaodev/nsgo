@@ -717,6 +717,11 @@ func (e *uiaElement) screenBounds() uiaRect {
 		size := w.point(r.Right-r.Left, r.Bottom-r.Top)
 		b.Size = driver.Size{Width: size.X, Height: size.Y}
 	}
+	return w.screenRect(b)
+}
+
+// screenRect is b, in the surface's points, in screen pixels.
+func (w *window) screenRect(b driver.Bounds) uiaRect {
 	origin := point{}
 	clientToScreen.Call(w.hwnd, uintptr(unsafe.Pointer(&origin)))
 	s := w.scale
@@ -936,6 +941,10 @@ func uiaBoundingRectangle(i *uiaIface, out *uiaRect) uintptr {
 		return uiaElementGone
 	} else if v == nil {
 		return sOK // the host provider's
+	} else if v.field != nil && v.parent != nil && i.el.part == 0 && v.viewProps().Document != nil && !v.field.masked() {
+		// A custom editor's field is as large as the editor it types into.
+		*out = i.el.w.element(v.parent.id, 0).screenBounds()
+		return sOK
 	}
 	*out = i.el.screenBounds()
 	return sOK

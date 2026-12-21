@@ -319,6 +319,12 @@ func (w *window) fullScreenKey(vk, lParam uintptr) bool {
 	return true
 }
 
+// isComposingKey reports whether an input method is actively composing on the
+// focused field or this message is VK_PROCESSKEY (0xE5).
+func (w *window) isComposingKey(vk uintptr) bool {
+	return vk == 0xe5 || (w.focus != nil && w.focus.isComposing())
+}
+
 // keyDown offers a key going down to the focused view that hears keys (View.OnKeyDown), before the keymap and the view's own keys, and reports whether it consumed the key. A modifier alone is reported but never consumed: no binding takes one, and the window follows the modifiers through its messages. Where no view that hears keys has the focus and the surface asked for held keys, the down is reported asynchronously with ID 0 and consumes nothing. Either way the window records the key with the view and the name it reported, the first time the key is seen going down, even as an auto-repeat (a key held as the window got the keyboard), so its up reaches the same view (keyUp); a recorded key going down again without repeating lost its up, which it reports first. Keys typed while a text field or a page has the focus are neither reported nor recorded; an input method composing sends VK_PROCESSKEY, which has no name.
 func (w *window) keyDown(vk, lParam uintptr) bool {
 	if w.escapePointer(vk) || w.fullScreenKey(vk, lParam) {
@@ -341,7 +347,8 @@ func (w *window) keyDown(vk, lParam uintptr) bool {
 	if !hears && !w.heldKeys {
 		return false
 	}
-	ev := driver.Event{Kind: driver.EventKeyDown, Text: name, KeyCode: position, Modifiers: keyMessageModifiers(lParam), Repeat: repeated(lParam)}
+	composing := w.isComposingKey(vk)
+	ev := driver.Event{Kind: driver.EventKeyDown, Text: name, KeyCode: position, Modifiers: keyMessageModifiers(lParam), Repeat: repeated(lParam), Composing: composing}
 	if hears {
 		ev.ID = v.id
 	}
@@ -349,7 +356,7 @@ func (w *window) keyDown(vk, lParam uintptr) bool {
 	if held, recorded := w.keysHeld[code]; !recorded || !ev.Repeat {
 		if recorded {
 			// A key that goes down again without repeating lost its up, which is reported first, so the view hears one up for each down.
-			w.engine.Dispatch(driver.Event{Kind: driver.EventKeyUp, ID: held.id, Text: held.name, KeyCode: held.code, Modifiers: ev.Modifiers})
+			w.engine.Dispatch(driver.Event{Kind: driver.EventKeyUp, ID: held.id, Text: held.name, KeyCode: held.code, Modifiers: ev.Modifiers, Composing: composing})
 		}
 		if w.keysHeld == nil {
 			w.keysHeld = map[uint32]heldKey{}
@@ -388,7 +395,7 @@ func (w *window) keyUp(vk, lParam uintptr) {
 		return
 	}
 	delete(w.keysHeld, code)
-	w.engine.Dispatch(driver.Event{Kind: driver.EventKeyUp, ID: k.id, Text: k.name, KeyCode: k.code, Modifiers: modifiers()})
+	w.engine.Dispatch(driver.Event{Kind: driver.EventKeyUp, ID: k.id, Text: k.name, KeyCode: k.code, Modifiers: modifiers(), Composing: w.isComposingKey(vk)})
 }
 
 // releaseShifts reports each Shift the window holds whose side GetKeyState shows up. With both Shifts down, Windows sends no WM_KEYUP for the first one released, so the window checks on every key message.
@@ -405,7 +412,7 @@ func (w *window) releaseShifts() {
 		}
 		if !keyDown(side) {
 			delete(w.keysHeld, code)
-			w.engine.Dispatch(driver.Event{Kind: driver.EventKeyUp, ID: k.id, Text: k.name, KeyCode: k.code, Modifiers: modifiers()})
+			w.engine.Dispatch(driver.Event{Kind: driver.EventKeyUp, ID: k.id, Text: k.name, KeyCode: k.code, Modifiers: modifiers(), Composing: w.isComposingKey(0)})
 		}
 	}
 }
@@ -491,7 +498,7 @@ func modifiers() driver.Modifiers {
 var keyNames = map[uintptr]string{
 	0x08: "backspace", 0x09: "tab", 0x0D: "enter", 0x1B: "escape", 0x20: "space",
 	0x21: "pageup", 0x22: "pagedown", 0x23: "end", 0x24: "home",
-	0x25: "left", 0x26: "up", 0x27: "right", 0x28: "down", 0x2E: "delete",
+	0x25: "left", 0x26: "up", 0x27: "right", 0x28: "down", 0x2C: "printscreen", 0x2E: "delete",
 	vkAdd: "+",
 }
 
@@ -599,6 +606,17 @@ func textOf(v *view) (*textLayout, bool) {
 	return l, ok
 }
 
+// contextIndexAt returns the UTF-8 byte offset of the glyph under surface
+// point at in text view v, or -1 outside its glyphs.
+func (v *view) contextIndexAt(at driver.Point) int {
+	l, ok := textOf(v)
+	if !ok || l == nil {
+		return -1
+	}
+	local := v.surfacePoint(at)
+	return l.indexAt(float32(local.X-v.content.Origin.X), float32(local.Y-v.content.Origin.Y))
+}
+
 // contextMenu reports a secondary click at p to the view under it that
 // asks for it, at p in the view's coordinates.
 func (w *window) contextMenu(at driver.Point) {
@@ -606,8 +624,26 @@ func (w *window) contextMenu(at driver.Point) {
 	if root == nil {
 		return
 	}
-	if v := viewAt(root, at, func(v *view) bool { return v.events.Has(driver.EventContextMenu) }); v != nil {
-		w.engine.Dispatch(driver.Event{Kind: driver.EventContextMenu, ID: v.id,
-			Point: v.surfacePoint(at), Page: at, Modifiers: modifiers()})
+	idx := 0
+	v := viewAt(root, at, func(v *view) bool {
+		if !v.events.Has(driver.EventContextMenu) {
+			return false
+		}
+		if v.kind == driver.KindText {
+			i := v.contextIndexAt(at)
+			if !driver.ContextMenuAt(v.spans, i) {
+				return false
+			}
+			idx = i
+		}
+		return true
+	})
+	if v != nil {
+		ev := driver.Event{Kind: driver.EventContextMenu, ID: v.id,
+			Point: v.surfacePoint(at), Page: at, Modifiers: modifiers()}
+		if v.kind == driver.KindText {
+			ev.Index = idx
+		}
+		w.engine.Dispatch(ev)
 	}
 }
