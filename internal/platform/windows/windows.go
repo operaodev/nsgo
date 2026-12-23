@@ -508,6 +508,9 @@ type window struct {
 	rtl bool
 	// damage is what the next frame draws again (damage.go).
 	damage damage
+	// swapRetry tracks per-window bounded backoff retries for recoverable
+	// transient swap-chain setup, resize, draw, and present failures.
+	swapRetry swapRetryState
 	// hud is the performance panel, when the app shows one (perf.go).
 	hud *hud
 	// embedded is set for a host's child window (NewView): the host owns
@@ -591,7 +594,10 @@ type window struct {
 	popupChoice *uint32
 	// popupShown are the items of the context menu tracking.
 	popupShown []driver.MenuEntry
-	trays      map[uint32]*trayIcon
+	// trayOpen tracks the tray popup menu currently inside TrackPopupMenuEx so
+	// live ItemTrayMenu updates refresh its labels, states, and command IDs in place.
+	trayOpen *openTrayMenu
+	trays    map[uint32]*trayIcon
 	// trayID links a hidden drawn-icon surface to its root's notification icon.
 	trayID          uint32
 	trayDrawPending bool
@@ -610,7 +616,10 @@ type window struct {
 	keyMatcher       driver.KeyMatcher
 	hotKeys          map[uint32]struct{} // the registered global shortcuts
 	animating        []*view
+	hiddenKeyframes  map[*view]bool
 	ticking          bool
+	animDeadlineOn   bool
+	animDeadlineAt   time.Duration
 	clock            *frameClock // made as it first ticks
 	// The engine goroutine sets frameWanted when the app needs a display
 	// frame. A clock already at fullRate serves it without a window message.
@@ -732,6 +741,10 @@ type window struct {
 	nextReTimer                  uintptr
 	imeState                     imeContextTracker
 	controlFocus, restoreControl *view
+	// nativeFocus is the native view whose component was asked to take the focus, focusDir the direction Tab moves the focus to a view in now, and adoptingFocus set while a component's window took it by itself (nativefocus.go).
+	nativeFocus   *view
+	focusDir      driver.NativeFocusDirection
+	adoptingFocus bool
 	// textSelection is the selection of an area, and selected the texts
 	// that highlight a part of it (selection.go).
 	textSelection       *textselect.Selection
@@ -741,6 +754,8 @@ type window struct {
 	touching *touchScroll
 	// blockNative is set while the touch responder keeps the scroll views from the touches (ItemBlockNative).
 	blockNative bool
+	// treeOrders are the children's ids in the tree's order of the views whose children a ZIndex stacks in another (driver.ItemTreeOrder), kept off view, which most never need.
+	treeOrders map[*view][]driver.NodeID
 	// uia are the UI Automation elements made for the views (uia.go).
 	uia                map[uint64]*uiaElement
 	uiaChildren        map[*uiaElement]uiaChildList
@@ -775,8 +790,10 @@ type window struct {
 	keyLayout uintptr
 	keysHeld  map[uint32]heldKey
 	// heldMouse is ItemKeymap's ask for every mouse button's down and up (driver.MountItem.HeldMouseButtons); mouseHeld the buttons reported going down and not yet up.
-	heldMouse   bool
-	mouseHeld   map[driver.MouseButton]heldMouseButton
+	heldMouse bool
+	mouseHeld map[driver.MouseButton]heldMouseButton
+	// aux follows the presses of buttons other than the left one toward an aux click.
+	aux         driver.AuxClicks
 	mouseClicks map[driver.MouseButton]buttonClicks
 }
 
@@ -1101,7 +1118,7 @@ func serveMessage(m *msg, own func(t *window) bool) {
 		if t.ignoreTestInput(m.Message) {
 			return
 		}
-		t.reportModality(m.Message, m.WParam)
+		t.reportModality(m.Message, m.WParam, m.LParam)
 		if m.Message == wmKeyDown && t.escapeFullscreenVideo(m.WParam, m.LParam) {
 			return
 		}
@@ -1787,6 +1804,15 @@ func (w *window) point(x, y int32) driver.Point {
 	return driver.Point{X: driver.Points(float64(x) / w.scale), Y: driver.Points(float64(y) / w.scale)}
 }
 
+// treeChildren returns v's children in the tree's order, which Tab and
+// UI Automation follow where a ZIndex stacks them in another.
+func (v *view) treeChildren() []*view {
+	if v.window == nil || len(v.window.treeOrders) == 0 {
+		return v.children
+	}
+	return driver.InTreeOrder(v.children, v.window.treeOrders[v], func(c *view) driver.NodeID { return c.id })
+}
+
 func (w *window) view(id driver.NodeID) *view {
 	if int(id) < len(w.views) {
 		return w.views[id]
@@ -1821,6 +1847,17 @@ func (w *window) apply(b *driver.MountBatch) {
 	var detached driver.DetachBatch[view]
 	compact := func(p *view) {
 		p.children = slices.DeleteFunc(p.children, func(c *view) bool { return c.parent != p })
+	}
+	wasSuppressed := w.animator.Running() && !w.animatorWantsFrames()
+	preStepped := false
+	if wasSuppressed {
+		for i := range b.Items {
+			if b.Items[i].Kind == driver.ItemAnimation {
+				w.animator.Step(w.clockAt(time.Now()))
+				preStepped = true
+				break
+			}
+		}
 	}
 	for i := range b.Items {
 		it := &b.Items[i]
@@ -2042,7 +2079,8 @@ func (w *window) apply(b *driver.MountBatch) {
 			continue
 		case driver.ItemTrayMenu:
 			if fn, ok := winTrayMenu.Get(); ok {
-				fn(w, it.Tray().ID, it.Menu(), it.Count)
+				tm := it.TrayMenu()
+				fn(w, it.Tray().ID, it.Menu(), it.Count, tm != nil && tm.Update)
 			}
 			continue
 		case driver.ItemCursorPoint:
@@ -2229,10 +2267,21 @@ func (w *window) apply(b *driver.MountBatch) {
 					lb.inserted = append(lb.inserted, v)
 				}
 			}
+		case driver.ItemTreeOrder:
+			if order := it.TreeOrder(); len(order) > 0 {
+				if w.treeOrders == nil {
+					w.treeOrders = map[*view][]driver.NodeID{}
+				}
+				w.treeOrders[v] = order
+			} else {
+				delete(w.treeOrders, v)
+			}
+			structure = true
 		case driver.ItemRemove:
 			detached.Detach(&v.parent)
 		case driver.ItemDelete:
 			w.animator.Forget(v.id)
+			delete(w.treeOrders, v)
 			w.forgetElements(v)
 			structure = true
 			isModal := v.kind == driver.KindModal
@@ -2354,12 +2403,15 @@ func (w *window) apply(b *driver.MountBatch) {
 			if v.scrollConfig().HideIndicator {
 				v.barAlpha = 0
 				w.redrawView(v)
-			} else if v.scrollConfig().VirtualTotal != oldCfg.VirtualTotal || v.scrollConfig().VirtualOrigin != oldCfg.VirtualOrigin {
+			} else if v.scrollConfig().VirtualTotal != oldCfg.VirtualTotal || v.scrollConfig().VirtualOrigin != oldCfg.VirtualOrigin ||
+				v.scrollConfig().Behavior.FadingEdge != oldCfg.Behavior.FadingEdge {
 				w.redrawView(v)
 			}
 			w.configureScrollZoom(v, oldCfg)
 			if to != v.offset {
 				w.moveOffset(v, to)
+			} else {
+				w.pinSticky(v)
 			}
 			w.refreshChanged(v)
 			rescroll = append(rescroll, v) // insets change the offsets
@@ -2454,8 +2506,8 @@ func (w *window) apply(b *driver.MountBatch) {
 			w.interruptScroll(v)
 			if it.Animated {
 				w.scrollAnimated(v, it.Point)
-			} else {
-				w.scrollTo(v, it.Point)
+			} else if w.scrollTo(v, it.Point) {
+				w.restScroll(v)
 			}
 		case driver.ItemZoomTo:
 			w.zoomTo(v, it.Zoom(), it.Animated)
@@ -2469,8 +2521,17 @@ func (w *window) apply(b *driver.MountBatch) {
 	w.root = b.Root
 	w.uiaMounting = false
 	w.appear(lb)
+	w.animator.InvalidateVisibility()
+	if wasSuppressed && w.animatorWantsFrames() {
+		if !preStepped {
+			w.animator.Step(w.clockAt(time.Now()))
+		}
+		w.animator.MarkBoundDirty()
+	}
+	w.wakeHiddenKeyframes()
 	// Bindings change with the batch's views.
 	w.animatedChanged()
+	w.updateClock()
 	w.updateDrop()
 	for _, v := range rescroll {
 		// Late commits retain the refresh room even after its animation ends.
@@ -3079,6 +3140,7 @@ func (w *window) pressBar(at driver.Point) bool {
 	w.interruptScroll(v)
 	w.scrollEvent(v, driver.EventScrollDragStart)
 	setCapture.Call(w.hwnd)
+	w.refreshCursor()
 	w.dragBar(at)
 	return true
 }
@@ -3242,9 +3304,9 @@ func (w *window) modifierKey(vk uintptr) {
 }
 
 // reportModality tells the engine what the user gives input with, a key
-// other than a modifier or a button going down, before the focus moves
-// the message causes.
-func (w *window) reportModality(message uint32, wParam uintptr) {
+// other than a modifier or a shortcut (driver.Modifiers.HoldsShortcut) or
+// a button going down, before the focus moves the message causes.
+func (w *window) reportModality(message uint32, wParam, lParam uintptr) {
 	if w.engine == nil {
 		return
 	}
@@ -3253,7 +3315,10 @@ func (w *window) reportModality(message uint32, wParam uintptr) {
 		switch wParam {
 		case vkShift, vkControl, vkMenu, vkLWin, vkRWin:
 		default:
-			w.engine.InputModality(driver.ModalityKeyboard)
+			mods := keyMessageModifiers(lParam)
+			if !mods.HoldsShortcut(mods.Control && mods.Alt && !mods.Platform && altGraphTypes(wParam, lParam)) {
+				w.engine.InputModality(driver.ModalityKeyboard)
+			}
 		}
 	case wmLButtonDown, wmRButtonDown, wmMButtonDown, wmXButtonDown, wmPointerDown:
 		w.engine.InputModality(driver.ModalityPointer)
@@ -3396,7 +3461,7 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 	if lockedPointer.owner == w && message == wmMouseMove {
 		return 0
 	}
-	w.reportModality(message, wParam)
+	w.reportModality(message, wParam, lParam)
 	w.popupMessage(message)
 	if message == wmMouseActivate && w.kind == driver.SurfacePanel && w.noActivate {
 		return maNoActivate
@@ -3528,8 +3593,15 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 		w.mouseLeft()
 		return 0
 	case wmSetCursor:
-		if lParam&0xffff == htClientArea && w.fullscreenVideo == nil && !w.captionButtonUnderCursor() && (w.hostedCursor() || w.fieldCursor() || w.viewCursor()) {
-			return 1
+		if lParam&0xffff == htClientArea && w.fullscreenVideo == nil && !w.captionButtonUnderCursor() {
+			if w.barDrag != nil {
+				arrow, _, _ := loadCursorW.Call(0, idcArrow)
+				setCursor.Call(arrow)
+				return 1
+			}
+			if w.hostedCursor() || w.fieldCursor() || w.viewCursor() {
+				return 1
+			}
 		}
 	case wmImeSetContext, wmImeStartComposition, wmImeComposition, wmImeEndComposition, wmImeChar, wmImeNotify, wmImeRequest:
 		if r, ok := w.ime(message, wParam, lParam); ok {
@@ -3659,6 +3731,15 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 		}
 		return 0
 	case wmActivate:
+		if wParam&0xffff == 0 {
+			// WA_INACTIVE: a click under way ends, and activating another
+			// window (same app or another app) dismisses this window's overlay
+			// popups unless the newly active window is one of its own popups.
+			w.aux.Cancel()
+			if !w.isOwnPopup(lParam) {
+				w.pressBeyond()
+			}
+		}
 		if w.engine != nil {
 			w.post(w.reportFrameWindow)
 		}
@@ -3667,8 +3748,10 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 			fn(w, lParam)
 		}
 	case wmActivateApp:
-		if wParam == 0 {
-			// Another app took the foreground: a press beyond the overlays.
+		if wParam == 0 && w.embedded {
+			// Top-level windows already receive WM_ACTIVATE(WA_INACTIVE) on
+			// app switch; keep WM_ACTIVATEAPP dismissal for embedded surfaces
+			// only so top-level windows never fire pressBeyond twice.
 			w.pressBeyond()
 		}
 		if wParam == 0 && lockedPointer.owner != nil {
@@ -3697,8 +3780,11 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 			w.syncEmbeddedRoot()
 		}
 	case wmShowWindow:
-		if wParam == 0 && w.visible {
-			w.cancelPanelFrame()
+		if wParam == 0 {
+			w.cancelSwapRetry()
+			if w.visible {
+				w.cancelPanelFrame()
+			}
 		}
 		if w.embedded {
 			w.syncEmbeddedRoot()
@@ -3711,6 +3797,7 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 		}
 	case wmSize:
 		if wParam == sizeMinimized {
+			w.cancelSwapRetry()
 			w.cancelPanelFrame()
 		}
 		w.post(w.syncOwnedVisibility)
@@ -3751,6 +3838,7 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 		x, y := int16(lParam&0xffff), int16(lParam>>16&0xffff)
 		at := w.point(int32(x), int32(y))
 		if message == wmRButtonDown {
+			w.pressAux(driver.MouseButtonRight, at)
 			w.mouseButtonDown(driver.MouseButtonRight, at, w.countButtonClicks(driver.MouseButtonRight, lParam))
 		}
 		if message == wmLButtonDown {
@@ -3788,15 +3876,19 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 	case wmRButtonUp:
 		w.held = wParam & 0xffff
 		x, y := int16(lParam&0xffff), int16(lParam>>16&0xffff)
-		w.mouseButtonUp(driver.MouseButtonRight, w.point(int32(x), int32(y)))
+		at := w.point(int32(x), int32(y))
+		w.mouseButtonUp(driver.MouseButtonRight, at)
+		w.releaseAux(driver.MouseButtonRight, at)
 	case wmMButtonDown, wmMButtonUp:
 		w.held = wParam & 0xffff
 		x, y := int16(lParam&0xffff), int16(lParam>>16&0xffff)
 		at := w.point(int32(x), int32(y))
 		if message == wmMButtonDown {
+			w.pressAux(driver.MouseButtonMiddle, at)
 			w.mouseButtonDown(driver.MouseButtonMiddle, at, w.countButtonClicks(driver.MouseButtonMiddle, lParam))
 		} else {
 			w.mouseButtonUp(driver.MouseButtonMiddle, at)
+			w.releaseAux(driver.MouseButtonMiddle, at)
 		}
 	case wmXButtonDown, wmXButtonUp:
 		w.held = wParam & 0xffff
@@ -3810,11 +3902,17 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 			btn = driver.MouseButtonForward
 		}
 		if message == wmXButtonDown {
+			w.pressAux(btn, at)
 			if w.mouseButtonDown(btn, at, w.countButtonClicks(btn, lParam)) {
 				return 1
 			}
+			if btn == driver.MouseButtonBack {
+				// DefWindowProc makes it WM_APPCOMMAND's back, which goes back.
+				w.aux.CancelButton(btn, 0)
+			}
 		} else {
 			w.mouseButtonUp(btn, at)
+			w.releaseAux(btn, at)
 		}
 	case wmEnterSizeMove:
 		w.cancelPanelFrame()
@@ -3827,6 +3925,7 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 		w.setHover(0) // off the caption buttons
 		x, y := int16(lParam&0xffff), int16(lParam>>16&0xffff)
 		at := w.point(int32(x), int32(y))
+		w.aux.Move(at)
 		w.touch(w.fingers.Move(at))
 		if w.barDrag != nil {
 			w.dragBar(at)
@@ -3896,6 +3995,9 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 			w.releaseBar()
 		}
 		w.captureLost(lParam)
+		if lParam != hwnd {
+			w.aux.Cancel()
+		}
 		if !hasActiveWinValueDrag() {
 			w.panLost()
 			if lParam != hwnd {
@@ -3967,6 +4069,10 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 			w.passAround()
 		case deviceLostTimer:
 			w.onDeviceLostTimer()
+		case animDeadlineTimer:
+			w.onAnimDeadline()
+		case swapRetryTimer:
+			w.onSwapRetryTimer()
 		default:
 			w.richEditTimer(wParam)
 		}
@@ -3997,6 +4103,9 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 		if wParam == vkTab && !keyDown(vkControl) && !keyDown(vkMenu) && w.tab(keyDown(vkShift)) {
 			return 0
 		}
+		if w.focusedField() == nil && w.focusedWeb() == nil && w.keyScroll(wParam, lParam) {
+			return 0
+		}
 	case wmChar:
 		if w.skipChar {
 			w.skipChar = false
@@ -4006,6 +4115,8 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 		return 0
 	case wmSetFocus, wmKillFocus:
 		if message == wmKillFocus {
+			// wParam is the window taking the focus.
+			w.componentTookFocus(wParam)
 			if fn, ok := winPointerRelease.Get(); ok {
 				fn(w, true)
 			}
@@ -4289,6 +4400,7 @@ func (w *window) onDestroy(hwnd uintptr) {
 	if hwnd != 0 {
 		delete(windows, hwnd)
 	}
+	w.cancelSwapRetry()
 	w.cancelDeviceLostTimer(hwnd)
 	w.hwnd = 0
 	if len(windows) == 0 {

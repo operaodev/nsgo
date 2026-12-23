@@ -91,6 +91,9 @@ func TestBuildEnvironmentCapabilities(t *testing.T) {
 		if env.Camera != tc.wantCamera {
 			t.Errorf("%s: Camera = %v, want %v", tc.name, env.Camera, tc.wantCamera)
 		}
+		if env.CanvasBackend != driver.CanvasBackendCanvas2D {
+			t.Errorf("%s: CanvasBackend = %q, want %q", tc.name, env.CanvasBackend, driver.CanvasBackendCanvas2D)
+		}
 		if env.Audio || env.Speak || env.Speech || env.ScanCode || env.HasWebView ||
 			env.CustomCursor || env.SignInWithApple || env.Purchases || env.ScheduledNotifications {
 			t.Errorf("%s: reported unsupported capabilities as true: %+v", tc.name, env)
@@ -110,5 +113,12 @@ func TestBuildEnvironmentSecureRandom(t *testing.T) {
 		if env.WeakRandom == secure {
 			t.Errorf("SecureRandom %v: WeakRandom %v", secure, env.WeakRandom)
 		}
+	}
+}
+
+// A mini program's host reports no system accent color, so the environment leaves it 0 and apps keep their own.
+func TestBuildEnvironmentHasNoAccent(t *testing.T) {
+	if env := buildEnvironment(driver.Environment{}, deviceInfo{OS: "ios", PixelRatio: 3}); env.AccentColor != 0 {
+		t.Fatalf("AccentColor = %#x, want 0", uint32(env.AccentColor))
 	}
 }

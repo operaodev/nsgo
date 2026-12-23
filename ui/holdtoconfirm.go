@@ -54,7 +54,6 @@ type HoldToConfirm struct {
 // Render implements core.Node.
 func (h HoldToConfirm) Render(cx *core.Scope) core.Node {
 	confirmed := func() bool { return is(h.Confirmed) }
-	colors := ColorsOf(cx)
 	icon := h.Icon
 	if icon == nil {
 		icon = lucide.Trash
@@ -63,13 +62,13 @@ func (h HoldToConfirm) Render(cx *core.Scope) core.Node {
 	width := core.NewSignal[core.Points](cx, 0)
 	still := ReduceMotion(cx)
 
-	ink, fillColor, onFill, border := colors.Text, colors.AccentFill, colors.OnAccent, colors.Border
+	ink, fillColor, onFill, border := core.ColorText, ColorAccentFill, core.ColorAccentText, core.ColorBorder
 	switch h.Variant {
 	case HoldDanger:
-		ink, fillColor, onFill = colors.Danger, colors.Danger, colors.Background
-		border = func() core.Color { return Mix(colors.Border(), colors.Danger(), 0.32) }
+		ink, fillColor, onFill = core.ColorDanger, core.ColorDanger, core.ColorBackground
+		border = Mix(core.ColorBorder, core.ColorDanger, 0.32)
 	case HoldNeutral:
-		fillColor, onFill = colors.Text, colors.Background
+		fillColor, onFill = core.ColorText, core.ColorBackground
 	}
 	text := func() string {
 		if confirmed() {
@@ -77,17 +76,18 @@ func (h HoldToConfirm) Render(cx *core.Scope) core.Node {
 		}
 		return h.Text
 	}
-	glyph := func() *core.SVG {
+	svg := func() *core.SVG {
 		if confirmed() {
 			return lucide.Check()
 		}
 		return icon()
 	}
-	face := func(c func() core.Color) core.Node {
-		t := Textf(text, 13, Regular, c)
-		t.MaxLines = 1
-		return core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter, Gap: 8,
-			Height: core.Pt(ButtonHeight - 2), Padding: core.Symmetric(0, 13)}, Children: []core.Node{IconOf(glyph, 14, c), t}}
+	face := func(c core.Color) core.Node {
+		return core.HStack(
+			core.Style{JustifyContent: core.JustifyCenter, Gap: 8, Height: core.Pt(ButtonHeight - 2), Padding: core.Symmetric(0, 13)},
+			core.Icon{SVGFunc: svg, Style: core.Style{Width: core.Pt(14), Height: core.Pt(14), Color: c}},
+			core.Text{ContentFunc: text, MaxLines: 1, Style: core.Style{FontSize: 13, Color: c}},
+		)
 	}
 	content := func(fill *core.AnimatedValue) []core.Node {
 		// A second face in the fill's colors shows through it, so the text
@@ -111,10 +111,9 @@ func (h HoldToConfirm) Render(cx *core.Scope) core.Node {
 			},
 			OnLayout: func(b core.Bounds) { width.Set(b.Size.Width) },
 			// The fill clips its face, which stays where the button's is.
-			Children: []core.Node{core.View{Style: fullSize.Merge(core.Style{Overflow: core.Hidden}), StyleFunc: func() core.Style {
-				return core.Style{Background: fillColor()}.Merge(slide(1)())
-			}, Children: []core.Node{core.View{Style: fullSize.Merge(core.Style{AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter}),
-				StyleFunc: slide(-1), Children: []core.Node{face(onFill)}}}}}}
+			Children: []core.Node{core.View{Style: fullSize.Merge(core.Style{Overflow: core.Hidden, Background: fillColor}), StyleFunc: slide(1),
+				Children: []core.Node{core.View{Style: fullSize.Merge(core.Style{AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter}),
+					StyleFunc: slide(-1), Children: []core.Node{face(onFill)}}}}}}
 
 		return []core.Node{face(ink), inverse}
 	}
@@ -193,17 +192,25 @@ func (h HoldToConfirm) Render(cx *core.Scope) core.Node {
 	})
 	// upAt is when a pointer's press last ended.
 	var upAt time.Time
-	return core.View{Role: core.RoleButton, LabelFunc: text, Hint: h.Hint, TestID: h.TestID, Disabled: h.Disabled,
-		Style: core.Style{Group: "hold", AlignSelf: core.AlignStart, CornerRadius: RadiusControl, BorderCurve: core.BorderCurveContinuous,
-			BorderWidth: 1, Transition: quick, Disabled: Dimmed(),
-			Animated: &core.AnimatedStyle{Scale: scale}},
-		StyleFunc: func() core.Style {
-			s := core.Style{Background: colors.Surface(), BorderColor: border(), FocusVisible: FocusRing(cx, 2)}
+	rootStyle := core.Style{Group: "hold", AlignSelf: core.AlignStart, CornerRadius: RadiusControl, BorderCurve: core.BorderCurveContinuous,
+		BorderWidth: 1, Transition: quick, Disabled: Dimmed(),
+		Background: core.ColorSurface, BorderColor: border, FocusVisible: FocusRing(2),
+		Animated: &core.AnimatedStyle{Scale: scale}}
+	hoverStyle := &core.Style{Background: Mix(core.ColorSurface, fillColor, 0.06)}
+	var rootStyleFunc func() core.Style
+	if h.Confirmed == nil {
+		rootStyle.Hover = hoverStyle
+	} else {
+		rootStyleFunc = func() core.Style {
 			if !confirmed() {
-				s.Hover = &core.Style{Background: Mix(colors.Surface(), fillColor(), 0.06)}
+				return core.Style{Hover: hoverStyle}
 			}
-			return s
-		},
+			return core.Style{}
+		}
+	}
+	return core.View{Role: core.RoleButton, LabelFunc: text, Hint: h.Hint, TestID: h.TestID, Disabled: h.Disabled,
+		Style:       rootStyle,
+		StyleFunc:   rootStyleFunc,
 		OnPressDown: func(core.PressEvent) { begin() },
 		OnPressUp: func(core.PressEvent) {
 			upAt = cx.Now()

@@ -45,17 +45,12 @@ type BoxShadow struct {
 	Blur   Points
 	Spread Points
 	Color  Color
-	// DeferredColor, when set, overrides Color and resolves against the
-	// view's text color during style resolution. Backends only see
-	// resolved shadows with DeferredColor unset.
-	DeferredColor DeferredColor
-	Inset         bool
+	Inset  bool
 }
 
 // Equal reports whether s and o describe the same shadow.
 func (s BoxShadow) Equal(o BoxShadow) bool {
-	return s.Offset == o.Offset && s.Blur == o.Blur && s.Spread == o.Spread &&
-		s.Color == o.Color && s.Inset == o.Inset && s.DeferredColor.Equal(o.DeferredColor)
+	return s == o
 }
 
 // WriteHash writes a structural hash of s into h.
@@ -65,7 +60,6 @@ func (s BoxShadow) WriteHash(h *maphash.Hash) {
 	maphash.WriteComparable(h, s.Spread)
 	maphash.WriteComparable(h, s.Color)
 	maphash.WriteComparable(h, s.Inset)
-	s.DeferredColor.WriteHash(h)
 }
 
 // Ring returns the shadow Tailwind's ring utilities draw: a solid line
@@ -543,6 +537,39 @@ type KeyframeAnimation struct {
 
 // Active reports whether a runs a keyframe animation.
 func (a KeyframeAnimation) Active() bool { return a.Keyframes.Active() }
+
+// TotalDuration returns the total duration of a finite keyframe animation
+// (delay plus iterations times cycle duration), or 0 when a is inactive or
+// repeats forever (Iterations <= 0).
+func (a KeyframeAnimation) TotalDuration() time.Duration {
+	if !a.Active() || a.Iterations <= 0 {
+		return 0
+	}
+	cycle, _ := a.Cycle()
+	if cycle <= 0 {
+		return 0
+	}
+	delay := max(a.Delay, 0)
+	maxSpan := time.Duration(math.MaxInt64) - delay
+	if time.Duration(a.Iterations) > maxSpan/cycle {
+		return time.Duration(math.MaxInt64)
+	}
+	return delay + time.Duration(a.Iterations)*cycle
+}
+
+// StyleSettleTime returns how long s's transitions and finite keyframe
+// animation run (delays included; endless keyframe animations count 0),
+// whichever ends last.
+func StyleSettleTime(s *ViewStyle) time.Duration {
+	if s == nil {
+		return 0
+	}
+	var trDur time.Duration
+	if tr := s.Transition; tr.Duration > 0 {
+		trDur = max(tr.Delay, 0) + tr.Duration
+	}
+	return max(trDur, s.Animation.TotalDuration())
+}
 
 // Equal reports whether a and o describe the same keyframe animation.
 func (a KeyframeAnimation) Equal(o KeyframeAnimation) bool {

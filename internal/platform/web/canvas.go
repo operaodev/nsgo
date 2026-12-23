@@ -84,6 +84,7 @@ func (s *surface) paintChange(v *view) {
 	for range p.Depth() + 1 {
 		ctx.Call("restore")
 	}
+	p.Done()
 	s.canvasImages.endPass()
 	s.svgImages.endPass()
 	s.requestGlassPaint()
@@ -242,6 +243,7 @@ func (s *surface) paint(v *view) {
 			for range p.Depth() + 1 {
 				ctx.Call("restore")
 			}
+			p.Done()
 			if shared && !waited && s.canvasRasters.Seen(key) {
 				s.keepCanvasRaster(key, v.inner)
 			}
@@ -923,7 +925,7 @@ func (s *surface) meshTexture(src driver.ImageSource, v *view) (canvasmesh.Textu
 		if !e.readTexture {
 			e.texture = canvas2d.ReadTexture(s.scratchMeshCanvas(), canvas, density)
 			e.texture.Points = off.Size
-			if src.Size.Width > 0 && src.Size.Height > 0 {
+			if driver.ValidImageSize(src.Size) {
 				e.texture.Points = src.Size
 			}
 			e.readTexture = true

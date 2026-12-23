@@ -3,10 +3,10 @@ package core
 import (
 	"maps"
 	"slices"
-	"strings"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
 	"github.com/nsgo-dev/nsgo/internal/layout"
+	"github.com/nsgo-dev/nsgo/internal/logging"
 )
 
 // A stack shows its last screen that has not been popped. Back pops the
@@ -37,10 +37,10 @@ type screenNode struct {
 	native                      bool
 	title                       string
 	headerStyle                 Style
-	headerClass                 Style  // HeaderClass's, under headerStyle
-	symbols                     string // HeaderRightSymbols's, as ScreenConfig has them
-	left, right, view           *node  // the header views
-	bar                         *node  // Header, unused under a native header
+	headerClass                 Style                 // HeaderClass's, under headerStyle
+	symbols                     []driver.HeaderSymbol // HeaderRightSymbols's, as ScreenConfig has them
+	left, right, view           *node                 // the header views
+	bar                         *node                 // Header, unused under a native header
 	titleStyle, largeTitleStyle Style
 	// HeaderSearch state, tracked reactively from Screen.Search.
 	searchActive      bool
@@ -111,10 +111,15 @@ func (t *Tree) mountScreen(cx *Scope, parent *node, s Screen) {
 		titleStyle: s.HeaderTitleStyle, largeTitleStyle: s.HeaderLargeTitleStyle,
 		native: env.headers[0] > 0 || Untracked(cx, env.mobileBars), top: NewSignal(cx, Points(0)),
 		reported: NewSignal[*Edges](cx, nil)}
-	for p := parent; p != nil; p = p.parent {
-		if p.isStack {
-			sn.stack = p
-			break
+	if p := n.nativeParent(); p != nil && p.isStack {
+		sn.stack = p
+	} else {
+		logging.Warnf("core: a `NavPage` (node %d) is rendered outside a `NavStack`: it is not managed by a stack; render it from a `NavStack`'s route, or use a `View`", n.id)
+		for p := parent; p != nil; p = p.parent {
+			if p.isStack {
+				sn.stack = p
+				break
+			}
 		}
 	}
 	n.ownExtra().screen = sn
@@ -168,11 +173,17 @@ func (t *Tree) mountScreen(cx *Scope, parent *node, s Screen) {
 	}
 	if f := s.IOS.HeaderRightSymbols; f != nil {
 		cx.renderEffect(func() {
-			var lines []string
-			for _, b := range f() {
-				lines = append(lines, b.Name+"\t"+b.Label)
+			raw := f()
+			syms := make([]driver.HeaderSymbol, len(raw))
+			for i, b := range raw {
+				sym := driver.HeaderSymbol{Name: b.Name, Label: b.Label}
+				if b.Badge != nil {
+					sym.HasBadge = true
+					sym.Badge = *b.Badge
+				}
+				syms[i] = sym
 			}
-			sn.symbols = strings.Join(lines, "\n")
+			sn.symbols = syms
 			t.touch(n)
 		})
 	}
@@ -546,11 +557,8 @@ func (t *Tree) screenConfig(n *node) driver.ScreenConfig {
 	sn := n.screen
 	s := sn.screen
 	header := sn.headerClass.Merge(sn.headerStyle)
-	hdc := header.deferred()
-	titleColor := header.Color
-	if hdc.Color.IsSet() {
-		titleColor = hdc.Color.Resolve(n.color)
-	}
+	pal := n.palette()
+	titleColor := driver.ResolveColor(header.Color, n.color, pal)
 	ink := cmpOr(titleColor, n.color)
 	c := driver.ScreenConfig{
 		Title:             sn.title,
@@ -561,9 +569,9 @@ func (t *Tree) screenConfig(n *node) driver.ScreenConfig {
 		OwnBackTitle:      s.HeaderBackTitle,
 		NoPopOnSwipe:      s.NoPopOnSwipe,
 		NoPopOnBack:       s.NoPopOnBack,
-		Background:        resolveColorPair(header.Background, hdc.Background, ink),
+		Background:        driver.ResolveColor(header.Background, ink, pal),
 		TitleColor:        titleColor,
-		TintColor:         resolveColorPair(header.TintColor, hdc.TintColor, ink),
+		TintColor:         driver.ResolveColor(header.TintColor, ink, pal),
 		Animation:         s.Animation,
 		Left:              headerID(sn.left),
 		Right:             headerID(sn.right),
@@ -588,8 +596,8 @@ func (t *Tree) screenConfig(n *node) driver.ScreenConfig {
 	}
 	if c.Right != 0 {
 		c.RightSystemItem = s.IOS.HeaderRightSystemItem
-		c.RightSymbols = sn.symbols
-		if sn.symbols == "" && s.IOS.HeaderRightSymbols != nil {
+		c.RightSymbols = slices.Clone(sn.symbols)
+		if len(sn.symbols) == 0 && s.IOS.HeaderRightSymbols != nil {
 			c.Right = 0
 		}
 	}

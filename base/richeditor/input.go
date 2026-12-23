@@ -53,8 +53,12 @@ func (v *rv) sinkView() core.Node {
 		OnSelectionChange: v.sinkMoved,
 		OnCaretDrag:       v.caretDragged,
 		OnCompositionChange: func(c core.Composition) {
+			v.resettingComposition = false
 			if c.Composing {
 				v.setComposing(c.Text)
+				return
+			}
+			if v.composing.GetUntracked() == "" {
 				return
 			}
 			v.setComposing("")
@@ -78,15 +82,23 @@ func (v *rv) sinkView() core.Node {
 		StyleFunc: func() core.Style {
 			v.rev.Get()
 			v.geo.Get()
-			r, _ := v.CoordsAtPos(v.s.State().Selection.Head())
+			v.composing.Get()
+			st := v.s.State()
+			r, ok := v.CoordsAtPos(st.Selection.Head())
+			if !ok {
+				if pos, found := nonTextHead(st.Doc, st.Selection, 1, false); found {
+					r, _ = v.CoordsAtPos(pos)
+				}
+			}
 			y := core.Points(r.Y) - v.scrollY.Get()
 			caretStyle := v.looks.Get().Caret
 			caret := caretStyle.Background
-			if (caretStyle.DeferredColors != nil && caretStyle.DeferredColors.Background.IsSet()) || caret&0xff == 0 {
+			if caret.IsDeferred() || caret&0xff == 0 {
 				caret = 0
 			}
 			return core.Style{Position: core.Absolute, Left: core.Pt(core.Points(r.X)), Top: core.Pt(max(y, 0)), Width: core.Pt(1), Height: core.Pt(core.Points(max(r.Height, 1))),
-				Color: clear, Background: clear, SelectionColor: clear, CaretColor: caret, Padding: core.Edges{}, BorderWidth: 0}
+				Overflow: core.Hidden,
+				Color:    clear, Background: clear, SelectionColor: clear, CaretColor: caret, Padding: core.Edges{}, BorderWidth: 0}
 		}}
 	if v.access != nil {
 		field.AccessibilityDocument = v.accessibleDocument
@@ -116,18 +128,73 @@ func (v *rv) pasted(p core.PasteEvent) {
 func (v *rv) setComposing(text string) {
 	starts := v.composing.GetUntracked() == "" && text != ""
 	// Composing first: the sink keeps what the input method composes in
-	// through the block a gap cursor opens.
+	// through the selection deletion or the block a gap cursor opens.
 	v.composing.Set(text)
 	if starts {
 		v.compID++
-		v.s.OpenGap()
+		v.prepareComposition()
 	}
 	if b := v.textblockAt(v.s.State().Selection.From()); b != nil {
 		v.buildText(b)
 	}
 }
 
+func (v *rv) prepareComposition() {
+	v.startingComposition = true
+	defer func() { v.startingComposition = false }()
+	if st := v.s.State(); v.s.Editable() && !st.Selection.Empty() {
+		tr := st.Tr().DeleteSelection().ScrollIntoView()
+		tr.Origin = OriginInput
+		tr.SetMeta(compositionID, v.compID)
+		v.s.Dispatch(tr)
+	}
+	v.s.OpenGap()
+}
+
+func (v *rv) endCompositionForApp() {
+	if v.composing.GetUntracked() == "" {
+		return
+	}
+	v.resettingComposition = true
+	v.composing.Set("")
+	// Record what the platform currently holds so syncSink replaces it with the new document's window even if v.typed already matched the new text.
+	v.typed = v.sink.GetUntracked()
+	v.sinkRef.CommitComposition()
+}
+
+// sameCaretText reports whether the text around the caret in newDoc/newSel
+// preserves what oldDoc/oldSel had (so an external edit elsewhere leaves an
+// active composition alone, while clearing or replacing the text at the caret
+// ends it).
+func sameCaretText(oldDoc *Node, oldSel Selection, newDoc *Node, newSel Selection) bool {
+	around := func(doc *Node, sel Selection) (before, after string, ok bool) {
+		if doc == nil || sel == nil {
+			return "", "", false
+		}
+		r := doc.Resolve(sel.Head())
+		parent := r.Parent()
+		if !parent.InlineContent() {
+			return "", "", false
+		}
+		return parent.TextBetween(0, r.ParentOffset, "", "\ufffc"),
+			parent.TextBetween(r.ParentOffset, parent.Content.Size, "", "\ufffc"),
+			true
+	}
+	oldBefore, oldAfter, ok1 := around(oldDoc, oldSel)
+	newBefore, newAfter, ok2 := around(newDoc, newSel)
+	if !ok1 || !ok2 {
+		return false
+	}
+	if oldBefore == "" && oldAfter == "" {
+		return newBefore == "" && newAfter == ""
+	}
+	return strings.HasSuffix(newBefore, oldBefore) && strings.HasPrefix(newAfter, oldAfter)
+}
+
 func (v *rv) sinkChanged(text string) {
+	if v.resettingComposition {
+		return
+	}
 	v.sink.Set(text)
 	if v.composing.GetUntracked() == "" {
 		v.flushSink(false)
@@ -154,7 +221,9 @@ func (v *rv) flushSink(composed bool) {
 	mapped := v.held && st.Doc == v.sinkDoc && held == v.sinkText
 	from, to := 0, 0
 	if mapped {
-		from, to = v.sinkPos(utf16Len(held[:start])), v.sinkPos(utf16Len(held[:len(held)-end]))
+		// An edit of an inline object's text, such as a mention's, takes
+		// the whole object.
+		from, to = v.sinkPos(utf16Len(held[:start]), false), v.sinkPos(utf16Len(held[:len(held)-end]), true)
 	}
 	switch {
 	case !mapped:
@@ -184,7 +253,7 @@ func (v *rv) flushSink(composed bool) {
 	v.typed, v.sinkSel = text, caret
 	v.edits++
 	v.flushing = false
-	if v.dirty {
+	if v.dirty || composed {
 		v.syncSink()
 	}
 	// Typing over a selection replaces the empty sink with a window of the
@@ -289,13 +358,14 @@ func sinkWindowOf(r *ResolvedPos, os core.OS) (string, []sinkBlock) {
 	}
 	var items [3]windowBlock
 	n := 0
-	if prev, pos, ok := prevTextblock(r); ok {
+	cur := r.Start(r.Depth)
+	if prev, pos, ok := prevTextblock(r); ok && !spokenBetween(r.Doc(), pos+prev.Content.Size, cur) {
 		items[n] = windowBlock{prev, pos}
 		n++
 	}
-	items[n] = windowBlock{r.Parent(), r.Start(r.Depth)}
+	items[n] = windowBlock{r.Parent(), cur}
 	n++
-	if next, pos, ok := nextTextblock(r); ok {
+	if next, pos, ok := nextTextblock(r); ok && !spokenBetween(r.Doc(), cur+r.Parent().Content.Size, pos) {
 		items[n] = windowBlock{next, pos}
 		n++
 	}
@@ -307,7 +377,7 @@ func sinkWindowOf(r *ResolvedPos, os core.OS) (string, []sinkBlock) {
 			text.WriteString(separator)
 			at++
 		}
-		t, atoms := wordText(items[i].node)
+		t, atoms := inlineText(items[i].node, spokenInline)
 		t = replacer.Replace(t)
 		blocks = append(blocks, sinkBlock{at: at, pos: items[i].pos, atoms: atoms})
 		text.WriteString(t)
@@ -316,12 +386,31 @@ func sinkWindowOf(r *ResolvedPos, os core.OS) (string, []sinkBlock) {
 	return text.String(), blocks
 }
 
+// spokenBetween reports whether a block object the spoken document reads as a
+// line of its own, such as an image with alt text, stands between positions
+// from and to, so the sink's window, whose lines must follow each other there
+// (AccessibilityDocument.Value), stops before it.
+func spokenBetween(doc *Node, from, to int) bool {
+	found := false
+	doc.NodesBetween(from, to, func(n *Node, _ int, _ *Node, _ int) bool {
+		if found || n.IsTextblock() {
+			return false
+		}
+		if n.IsLeaf() && n.IsBlock() && spokenLeaf(n) != "" {
+			found = true
+		}
+		return !found
+	}, 0)
+	return found
+}
+
 // sinkPos is the document position at UTF-16 offset at of the sink's
-// text; a line's end is its textblock's.
-func (v *rv) sinkPos(at int) int {
+// text; a line's end is its textblock's. An offset within an inline
+// object's text is the object's start, or its end when up.
+func (v *rv) sinkPos(at int, up bool) int {
 	i := sort.Search(len(v.sinkBlocks), func(i int) bool { return v.sinkBlocks[i].at > at }) - 1
 	b := v.sinkBlocks[i]
-	return b.pos + b.atoms.docOffset(at-b.at)
+	return b.pos + b.atoms.docOffsetBy(at-b.at, up)
 }
 
 // sinkAt is the UTF-16 offset in the sink's text of pos, in a textblock.
@@ -357,8 +446,15 @@ func (v *rv) sinkMoved(r core.TextRange) {
 		if r.End > utf16Len(v.typed) {
 			return
 		}
+		// A caret moved into an inline object's text goes past it the way
+		// it moved.
+		from, to := v.sinkPos(r.Start, false), v.sinkPos(r.End, true)
+		if r.Start == r.End {
+			from = v.sinkPos(r.Start, r.Start > v.sinkSel.End)
+			to = from
+		}
 		v.sinkSel = r
-		if sel := TextSelectionAt(st.Doc, v.sinkPos(r.Start), v.sinkPos(r.End)); !sel.Eq(st.Selection) {
+		if sel := TextSelectionAt(st.Doc, from, to); !sel.Eq(st.Selection) {
 			v.s.Dispatch(st.Tr().SetSelection(sel))
 		}
 	})
@@ -573,22 +669,66 @@ func (v *rv) deleteToLineStart() {
 	v.s.Run(DeleteSelection)
 }
 
+// nonTextHead resolves a non-text selection (AllSelection, block NodeSelection,
+// CellSelection, GapCursor) to the text position it moves from toward dir.
+// AllSelection's edges lie outside the text so it searches inward; other
+// selections search outward from their travel edge. Extending keeps Head.
+func nonTextHead(doc *Node, sel Selection, dir int, extend bool) (int, bool) {
+	var edge, bias int
+	switch {
+	case extend:
+		edge, bias = sel.Head(), -dir
+	case isAllSel(sel):
+		if dir < 0 {
+			edge, bias = sel.From(), 1
+		} else {
+			edge, bias = sel.To(), -1
+		}
+	case dir < 0:
+		edge, bias = sel.From(), -1
+	default:
+		edge, bias = sel.To(), 1
+	}
+	r := doc.Resolve(edge)
+	found := SelectionFindFrom(r, bias, true)
+	if found == nil {
+		found = SelectionFindFrom(r, -bias, true)
+	}
+	if found == nil {
+		return 0, false
+	}
+	return found.Head(), true
+}
+
 // moveLine goes to the line above or below at the goal x.
 func (v *rv) moveLine(dir int, extend bool) {
 	st := v.s.State()
 	sel := st.Selection
+	_, isText := sel.(*TextSelection)
 	if !extend {
 		if _, cell := sel.(*CellSelection); cell || !sel.Empty() {
 			at := sel.From()
 			if dir > 0 {
 				at = sel.To()
 			}
+			if !isText {
+				if resolved, ok := nonTextHead(st.Doc, sel, dir, false); ok {
+					at = resolved
+				}
+			}
 			v.s.setHead(at, false, dir)
 			return
 		}
 	}
 	head := sel.Head()
-	r, ok := v.CoordsAtPos(head)
+	if !isText {
+		var ok bool
+		head, ok = nonTextHead(st.Doc, sel, dir, extend)
+		if !ok {
+			return
+		}
+	}
+	r, ok := v.coordsAtPos(head, isText && head == sel.Head() && v.lineUpstream)
 	if !ok {
 		return
 	}
@@ -605,43 +745,113 @@ func (v *rv) moveLine(dir int, extend bool) {
 	if extend {
 		from = sel.AnchorPos()
 	}
-	v.s.Dispatch(st.Tr().SetSelection(TextSelectionBetween(from, to, dir)).SetMeta(keepGoal, upstream).ScrollIntoView())
+	v.s.Dispatch(st.Tr().SetSelection(TextSelectionBetween(from, to, dir)).SetMeta(keepGoal, true).SetMeta(lineSide, upstream).ScrollIntoView())
 }
 
 func (v *rv) movePage(dir int, extend bool) {
-	r, ok := v.CoordsAtPos(v.s.State().Selection.Head())
+	st := v.s.State()
+	sel := st.Selection
+	_, isText := sel.(*TextSelection)
+	collapse := !extend && !sel.Empty()
+	if !extend {
+		if _, cell := sel.(*CellSelection); cell {
+			collapse = true
+		}
+	}
+	head := sel.Head()
+	switch {
+	case !isText:
+		var ok bool
+		head, ok = nonTextHead(st.Doc, sel, dir, extend)
+		if !ok {
+			return
+		}
+	case collapse:
+		if dir < 0 {
+			head = sel.From()
+		} else {
+			head = sel.To()
+		}
+	}
+	if collapse {
+		v.hasGoal = false
+	}
+	r, ok := v.coordsAtPos(head, !collapse && isText && head == sel.Head() && v.lineUpstream)
 	if !ok {
+		if collapse {
+			v.s.setHead(head, false, dir)
+		}
 		return
 	}
 	y := r.Y + float64(dir)*float64(v.viewport.GetUntracked().Height)
 	if pos, ok := v.PosAtCoords(r.X, y); ok {
 		v.s.setHead(pos, extend, dir)
+		return
+	}
+	if collapse {
+		v.s.setHead(head, false, dir)
 	}
 }
 
-// lineEndPos returns the visual line's start or end position for the current caret.
-func (v *rv) lineEndPos(dir int) (int, bool) {
-	head := v.s.State().Selection.Head()
+// lineEndPos returns the visual line's start or end position and upstream
+// affinity for the current selection.
+func (v *rv) lineEndPos(dir int, extend bool) (int, bool, bool) {
+	st := v.s.State()
+	sel := st.Selection
+	head := sel.Head()
+	_, isText := sel.(*TextSelection)
+	if !isText {
+		var ok bool
+		head, ok = nonTextHead(st.Doc, sel, dir, extend)
+		if !ok {
+			return 0, false, false
+		}
+	}
 	b := v.textblockAt(head)
 	if b == nil {
-		return 0, false
+		return 0, false, false
 	}
-	r, ok := v.CoordsAtPos(head)
+	r, ok := v.coordsAtPos(head, isText && head == sel.Head() && v.lineUpstream)
 	if !ok {
-		return 0, false
+		return 0, false, false
 	}
-	frame, _ := v.boxOf(b)
-	x := frame.X - 1
+	frame, ok := v.boxOf(b)
+	if !ok {
+		return 0, false, false
+	}
+	localX := core.Points(-1)
 	if dir > 0 {
-		x = frame.X + frame.Width + 1
+		localX = core.Points(frame.Width + 1)
 	}
-	return v.PosAtCoords(x, r.Y+r.Height/2)
+	localY := core.Points(r.Y + r.Height/2 - frame.Y)
+	t, upstream, ok := b.ref.TextCaretAt(core.Point{X: localX, Y: localY})
+	if !ok {
+		return b.pos + 1, false, true
+	}
+	return b.pos + 1 + b.docOf(t), upstream, true
+}
+
+func (v *rv) setHeadWithSide(pos int, extend bool, dir int, upstream bool) {
+	st := v.s.State()
+	doc := st.Doc
+	var sel Selection
+	if extend {
+		sel = TextSelectionBetween(st.Selection.AnchorPos(), doc.Resolve(pos), dir)
+	} else {
+		r := doc.Resolve(pos)
+		if !r.Parent().InlineContent() {
+			sel = SelectionNear(r, dir)
+		} else {
+			sel = NewTextSelection(r, nil)
+		}
+	}
+	v.s.Dispatch(st.Tr().SetSelection(sel).SetMeta(lineSide, upstream).ScrollIntoView())
 }
 
 // lineEnd goes to the visual line's start or end.
 func (v *rv) lineEnd(dir int, extend bool) {
-	if pos, ok := v.lineEndPos(dir); ok {
-		v.s.setHead(pos, extend, dir)
+	if pos, upstream, ok := v.lineEndPos(dir, extend); ok {
+		v.setHeadWithSide(pos, extend, dir, upstream)
 	}
 }
 
@@ -694,6 +904,20 @@ func (v *rv) onRange(pt core.Point, from, to int) bool {
 	return false
 }
 
+// dispatchPointerSelection sets sel from a pointer press or tap, keeping
+// StoredMarks when a collapsed caret lands at the caret's current position.
+func (v *rv) dispatchPointerSelection(st *State, sel Selection) {
+	tr := st.Tr().SetSelection(sel)
+	if st.StoredMarks != nil {
+		cur, curOK := st.Selection.(*TextSelection)
+		next, nextOK := sel.(*TextSelection)
+		if curOK && nextOK && cur.Cursor() != nil && next.Cursor() != nil && cur.Head() == next.Head() {
+			tr.SetStoredMarks(st.StoredMarks)
+		}
+	}
+	v.s.Dispatch(tr)
+}
+
 func (v *rv) pressDown(pt core.Point, clicks int, mods core.Modifiers) {
 	// Focus is applied after layout. Queue it during the press, while
 	// the click still lets a confined editor take focus.
@@ -742,7 +966,7 @@ func (v *rv) pressDown(pt core.Point, clicks int, mods core.Modifiers) {
 	default:
 		sel = NewTextSelection(r, nil)
 	}
-	v.s.Dispatch(st.Tr().SetSelection(sel))
+	v.dispatchPointerSelection(st, sel)
 }
 
 func (v *rv) extendTo(pt core.Point) {

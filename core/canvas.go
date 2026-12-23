@@ -34,10 +34,12 @@ type Canvas struct {
 	// ActionDecrement, ActionScroll, ActionDismiss) with the node's ID.
 	OnAccessibilityAction func(CanvasActionEvent)
 	Ref                   *Ref
-	// Label names the drawing for assistive technology, which reads it as an image; LabelFunc follows what it reads, as Text's does.
+	// Label names the drawing for assistive technology, which reads it as an image; LabelFunc follows what it reads, as Text's does. A canvas with neither a label nor ElementsHidden is an unlabelled image, which audits such as axe's role-img-alt report.
 	Label     string
 	LabelFunc func() string
-	TestID    string
+	// ElementsHidden hides the canvas and its CanvasNodes from assistive technology, as Image's does: a decoration, or a scene whose meaning other views carry. On the web it is aria-hidden.
+	ElementsHidden bool
+	TestID         string
 	// Em sizes the canvas where its style sets no size, in ems of the font size it inherits, scaled by the user's text size setting as text is: Em.Width wide and Em.Ascent+Em.Descent high, so it grows with the text around it as an icon does. In a text's attachment aligned to the baseline (VerticalAlignBaseline), its baseline, Em.Descent ems above its bottom, sits on the line's, and the text's NoFontScaling and MaxFontSizeMultiplier hold it too. AdjustsFontSizeToFit shrinks its font-relative size with the text. EmFunc follows what it reads, laying the canvas out again; nsgo-rich/formula sizes its formulas so.
 	Em     EmBox
 	EmFunc func() EmBox
@@ -140,9 +142,13 @@ type canvasNode struct {
 	pool  []*Drawing
 	fresh bool
 	// paint and color are the paint properties and text color the
-	// canvas inherits, which its drawing's view paints take.
+	// canvas inherits, which its drawing's view paints and deferred
+	// CurrentColor expressions take.
 	paint driver.PaintStyle
 	color Color
+	// pal is the active palette for resolving semantic theme colors in
+	// the canvas's drawing.
+	pal *Palette
 	// paintKey is what paint was resolved from.
 	paintKey canvasPaintKey
 	// em sizes a canvas with Em or EmFunc.
@@ -204,6 +210,14 @@ func (cn *canvasNode) withFrames(d *Drawing) *Drawing {
 	return out
 }
 
+func (cn *canvasNode) painted() *Drawing {
+	return driver.PaintDrawing(cn.drawing, &cn.paint, cn.color, cn.pal.lookup())
+}
+
+func (cn *canvasNode) usesPalette() bool {
+	return driver.DrawingUsesPalette(cn.drawing)
+}
+
 // canvasPaintKey is what a canvas's view paints are resolved from.
 type canvasPaintKey struct {
 	fill, stroke Paint
@@ -213,17 +227,18 @@ type canvasPaintKey struct {
 	background   Color
 }
 
-// resolvePaint takes the paint properties canvas node n inherits, and its
-// own background, and has its drawing sent again when they change what it
-// paints.
-func (t *Tree) resolvePaint(n *node, inherited *textFields) {
+// resolvePaint takes the paint properties canvas node n inherits, its own
+// background, and its subtree palette, and has its drawing sent again when
+// they change what it paints.
+func (t *Tree) resolvePaint(n *node, inherited *textFields, palPtr *Palette) {
 	cn := n.canvas
-	bg := n.style.resolveBackground(n.color)
+	pal := palPtr.lookup()
+	bg := n.style.resolveBackground(n.color, pal)
 	grads := n.style.Gradients
 	if len(grads) > 0 {
 		var resolved []Gradient
 		for i := range grads {
-			g := currentStops(grads[i], n.color)
+			g := currentStops(grads[i], n.color, pal)
 			if resolved != nil {
 				resolved[i] = g
 			} else if !gradientEqual(g, grads[i]) {
@@ -235,18 +250,59 @@ func (t *Tree) resolvePaint(n *node, inherited *textFields) {
 			grads = resolved
 		}
 	}
-	k := canvasPaintKey{inherited.Fill, inherited.Stroke, inherited.StrokeWidth, inherited.StrokeDash, n.color, bg}
-	if k.fill.Equal(cn.paintKey.fill) && k.stroke.Equal(cn.paintKey.stroke) &&
+	fill := driver.ResolvePaintPalette(inherited.Fill, n.color, pal)
+	stroke := driver.ResolvePaintPalette(inherited.Stroke, n.color, pal)
+	k := canvasPaintKey{fill, stroke, inherited.StrokeWidth, inherited.StrokeDash, n.color, bg}
+	paintSame := k.fill.Equal(cn.paintKey.fill) && k.stroke.Equal(cn.paintKey.stroke) &&
 		k.width == cn.paintKey.width && k.dash == cn.paintKey.dash &&
 		k.color == cn.paintKey.color && k.background == cn.paintKey.background &&
-		slices.EqualFunc(grads, cn.paint.Gradients, sameGradient) {
+		slices.EqualFunc(grads, cn.paint.Gradients, sameGradient)
+	palChanged := palPtr != cn.pal
+	if paintSame && !palChanged {
 		return
 	}
-	cn.paintKey, cn.paint, cn.color = k, inherited.paint(), n.color
-	cn.paint.Background, cn.paint.Gradients = bg, grads
-	if cn.drawing != nil && len(cn.drawing.ViewPaints) > 0 {
-		cn.fresh = true
+	prevColor := cn.color
+	if !paintSame {
+		paint := inherited.paint()
+		paint.Fill, paint.Stroke = fill, stroke
+		cn.paintKey, cn.paint, cn.color = k, paint, n.color
+		cn.paint.Background, cn.paint.Gradients = bg, grads
 	}
+	cn.pal = palPtr
+	if d := cn.drawing; d != nil {
+		if (!paintSame && len(d.ViewPaints) > 0) ||
+			(palChanged && driver.DrawingUsesPalette(d)) ||
+			(n.color != prevColor && driver.DrawingUsesCurrentColor(d)) {
+			cn.fresh = true
+		}
+	}
+}
+
+// syncCanvasPalette keeps canvas node n subscribed to its subtree's palette
+// binding whenever its recording uses semantic theme colors.
+func (t *Tree) syncCanvasPalette(n *node, d *Drawing, prevUsesPal bool) {
+	usesPal := driver.DrawingUsesPalette(d)
+	if !usesPal && !prevUsesPal {
+		return
+	}
+	cn := n.canvas
+	hasInk := false
+	if n.ink != nil {
+		_, hasInk = n.ink.nodes[n]
+	}
+	if usesPal {
+		b := t.ensurePaletteBinding(t.paletteScope(n.owner))
+		if n.ink != b || !n.hasFlag(flagPaletteSub) {
+			t.setPaletteSub(n, b, hasInk, true)
+		}
+		cn.pal = b.palette
+		return
+	}
+	if n.style.usesPalette() || (n.passed != nil && n.passed.usesPalette()) {
+		return
+	}
+	t.setPaletteSub(n, n.ink, hasInk, false)
+	cn.pal = nil
 }
 
 func sameGradient(a, b Gradient) bool { return gradientEqual(a, b) }
@@ -259,7 +315,11 @@ func (t *Tree) mountCanvas(cx *Scope, parent *node, c Canvas) {
 	t.setRef(n, c.Ref)
 	n.setHandlers(handlers{press: c.OnPress, layout: c.OnLayout, canvasAction: c.OnAccessibilityAction})
 	n.setProps(driver.ViewProps{Role: RoleImage, Label: c.Label, TestID: c.TestID})
-	t.bindAccessibility(cx, n, a11y{labelFunc: c.LabelFunc})
+	a := a11y{labelFunc: c.LabelFunc}
+	if c.ElementsHidden {
+		a.important = ImportantNoHideDescendants
+	}
+	t.bindAccessibility(cx, n, a)
 	cn := &canvasNode{draw: c.Draw, size: NewSignal(cx, Size{}),
 		resolution: canvasResolution(c.ResolutionScale), sampling: c.Sampling,
 		copyItem: driver.CloneClipboardItem(c.CopyItem)}
@@ -348,7 +408,9 @@ func (t *Tree) mountCanvas(cx *Scope, parent *node, c Canvas) {
 			driver.MaybeEnableCanvasVertices(p)
 		}
 		d.Resolution, d.Upscale = cn.resolution, cn.sampling
+		prevUsesPal := driver.DrawingUsesPalette(cn.drawing)
 		cn.drawing, cn.fresh = d, true
+		t.syncCanvasPalette(n, d, prevUsesPal)
 		t.touch(n)
 	})
 }

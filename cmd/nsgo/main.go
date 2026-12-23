@@ -8,17 +8,20 @@
 //	                                                      app nsgo dev -automation runs, started if none does
 //	nsgo build [-target all|T,...] [flags] [dir]         build packages for nsgo.yaml's targets or all platforms
 //	nsgo fetch -target T,...                            list pinned packaging downloads for the targets
+//	nsgo serve [-addr host:port] [-header 'Name: value'] [-open] dir
+//	                                                      serve a web build on -addr alone, with these headers
 //	nsgo test  [-v] [-run R] [-bench R] [-failfast] [-junit F] [-trace] [-target T [-fps]] [packages... | dir | entry] [-- go test flags]
 //	                                                      run the packages' or app's tests or benchmarks, or a
 //	                                                      plugin's entry with the steps of standard input,
 //	                                                      headless or on a platform
-//	nsgo check [-target T] [-jobs N] [dir]               vet the app and run its plugins' checks
+//	nsgo check [-target T] [-jobs N] [-format human|json] [dir]
+//	                                                      vet the app, warn on unknown classes and run its plugins' checks
 //	nsgo i18n  [-source L] [dir]                         check catalogs and write their Go code
 //	nsgo licenses [-target T] [-o FILE] [-overlay DIR] [dir]
 //	                                                     write the app's third-party license notices, with -o FILE (or standard output)
 //	                                                     and/or -overlay DIR for go build -overlay, for builds without nsgo build
 //	nsgo package [-target T] -from DIR [-o FILE] [-exe NAME] [dir]
-//	                                                     package a directory built without nsgo build into the Windows setup
+//	                                                     package an existing .app into a macOS DMG or a Windows directory into a setup
 //	nsgo shader [-kind auto|kage|wgsl|gpu-wgsl|gpu-kage] [-o file] <file...>
 //	                                                      precompile Kage or WGSL shaders to binary IR (.nsgoir)
 //	nsgo add    [-dry-run] [-y] [-diff] [-dir D] [-tests=false] name|@registry/name|module[@version][#component] ...
@@ -162,6 +165,8 @@ func main() {
 		err = runBuildCommand(ctx, args)
 	case "fetch":
 		err = runFetchCommand(ctx, args)
+	case "serve":
+		err = runServeCommand(ctx, args)
 	case "test":
 		err = runTestCommand(ctx, args)
 	case "check":
@@ -204,10 +209,16 @@ func main() {
 		}
 	}
 	if err != nil && ctx.Err() == nil {
-		report(err)
-		if ec, ok := errors.AsType[*exitCodeError](err); ok && ec.code != 0 {
-			os.Exit(ec.code)
+		if ec, ok := errors.AsType[*exitCodeError](err); ok {
+			if !ec.silent {
+				report(err)
+			}
+			if ec.code != 0 {
+				os.Exit(ec.code)
+			}
+			os.Exit(1)
 		}
+		report(err)
 		os.Exit(1)
 	}
 }
@@ -344,8 +355,41 @@ func runCheckCommand(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("check", flag.ExitOnError)
 	target := fs.String("target", "", "vet for these comma-separated `targets` instead of the host (all for available Go/Xcode targets; a bare OS such as windows vets both its architectures)")
 	jobs := fs.Int("jobs", 0, "vet up to `n` targets at once, splitting the CPUs' compile workers among them (default: half the CPUs)")
+	format := fs.String("format", "human", "output format: `human` (default) or `json` (one JSON document on stdout)")
 	if err := parseCommand(fs, args, 1); err != nil {
 		return err
+	}
+	fmtMode, err := parseCheckFormat(*format)
+	if err != nil {
+		return err
+	}
+	if fmtMode == "json" {
+		col := newCheckCollector()
+		stopCapture := beginWarningCapture()
+		ctx = withCheckCollector(ctx, col)
+		dir := treeOf(fs.Arg(0))
+		if dir != "" {
+			col.setRoot(dir)
+		} else if wd, wdErr := os.Getwd(); wdErr == nil {
+			col.setRoot(wd)
+		}
+		p, loadErr := loadOrDir(dir)
+		var checkErr error
+		if loadErr != nil {
+			checkErr = loadErr
+		} else {
+			col.setRoot(p.Dir)
+			checkErr = check(ctx, p, *target, *jobs)
+		}
+		warnings := stopCapture()
+		rep, writeErr := col.writeJSON(os.Stdout, warnings, checkErr)
+		if writeErr != nil {
+			return writeErr
+		}
+		if !rep.OK {
+			return &exitCodeError{code: 1, silent: true}
+		}
+		return nil
 	}
 	p, err := loadOrDir(treeOf(fs.Arg(0)))
 	if err != nil {
@@ -565,6 +609,7 @@ func usage() {
   nsgo mcp   [dev flags] [dir]
   nsgo build [-target all|macos_arm64,windows_x64,linux_x64,ios,web,...] [-output DIR] [-open] [-fps] [-run [-device D]] [dir]
   nsgo fetch -target all|T,...
+  nsgo serve [-addr host:port] [-header 'Name: value' ...] [-open] dir
   nsgo test  [-v] [-run REGEXP] [-bench REGEXP] [-failfast] [-junit FILE] [-trace] [-target macos|windows|linux|web|ios_simulator|tvos_simulator|android [-fps]] [packages... | dir | entry < steps] [-- go test flags]
   nsgo check [-target all|macos_arm64,windows_x64,linux_x64,ios,web,...] [dir]
   nsgo i18n  [-source L] [dir]

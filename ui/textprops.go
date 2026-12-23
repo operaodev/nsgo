@@ -19,11 +19,9 @@ func textPair(text string, read func() string) (string, func() string) {
 }
 
 // textNode builds a ui text element from either text or read, preferring read.
-func textNode(text string, read func() string, size core.Points, weight core.FontWeight, c func() core.Color) core.Text {
-	if read != nil {
-		return Textf(read, size, weight, c)
-	}
-	return Text(text, size, weight, c)
+func textNode(text string, read func() string, size core.Points, weight core.FontWeight, c core.Color) core.Text {
+	txt, fn := textPair(text, read)
+	return core.Text{Content: txt, ContentFunc: fn, Style: core.Style{FontSize: size, FontWeight: weight, Color: c}}
 }
 
 // textBinding supplies the fallback when a control has no explicit name.

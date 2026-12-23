@@ -76,6 +76,7 @@ func buildAll(ctx context.Context, p *project) error {
 	if slices.ContainsFunc(buildTargets, androidTarget) {
 		warnAndroidRuntimeDrift(ctx, p)
 	}
+	warnFourthVersionNumber(ctx, p, buildTargets)
 	if p.buildAll {
 		// Say what all left out that the build does not add.
 		var out []string
@@ -900,7 +901,8 @@ func goBuildCommand(ctx context.Context, p *project, out string, env []string, e
 	}
 	needsAndroidDNS := slices.Contains(env, "GOOS=android") && !slices.Contains(tags, "nsgo_android_dns") &&
 		!slices.Contains(tags, "nsgodev") && !slices.Contains(tags, "nsgotest")
-	needsSmallJSON := !strings.Contains(curExp, "jsonv2")
+	// Only a release links the smaller encoding/json: other builds, nsgo run's, nsgo dev's and target tests', keep Go's default and share the build cache of the go command and nsgo test.
+	needsSmallJSON := p.Release && !strings.Contains(curExp, "jsonv2")
 	needsLicenses := p.packageLicenses && !p.testBinary
 	needsNatives := nativeTarget(extra.target) != ""
 
@@ -1637,97 +1639,6 @@ func androidDNSTag(ctx context.Context, p *project, env, tags []string) ([]strin
 	return tags, nil
 }
 
-type smallJSONCacheKey struct{}
-
-func withSmallJSONCache(ctx context.Context) context.Context {
-	return context.WithValue(ctx, smallJSONCacheKey{}, &sync.Map{})
-}
-
-// smallJSONCacheKeys returns the exact cache key for listArgs (ignoring -p, which does not affect dependencies) and, when every pattern in listArgs is relative to dir, the corresponding "./..." key so a negative module-wide scan satisfies subset scans under the same environment and build tags.
-func smallJSONCacheKeys(dir string, env, listArgs []string) (exact, all string) {
-	var flags, patterns []string
-	allRelative := true
-	for i := 0; i < len(listArgs); i++ {
-		arg := listArgs[i]
-		if arg == "-p" && i+1 < len(listArgs) {
-			i++
-			continue
-		}
-		if strings.HasPrefix(arg, "-p=") {
-			continue
-		}
-		if len(patterns) == 0 && strings.HasPrefix(arg, "-") {
-			flags = append(flags, arg)
-			if (arg == "-tags" || arg == "-overlay") && i+1 < len(listArgs) {
-				i++
-				flags = append(flags, listArgs[i])
-			}
-			continue
-		}
-		patterns = append(patterns, arg)
-		if arg != "." && !strings.HasPrefix(arg, "./") {
-			allRelative = false
-		}
-	}
-	prefix := dir + "\x00" + strings.Join(env, "\x1f") + "\x00" + strings.Join(flags, "\x1f") + "\x00"
-	exact = prefix + strings.Join(patterns, "\x1f")
-	if len(patterns) > 0 && allRelative {
-		all = prefix + "./..."
-	}
-	return exact, all
-}
-
-// smallJSON adds nojsonv2 to shrink the binary unless GOEXPERIMENT already names the experiment or the packages loaded by listArgs use json/v2 or jsontext.
-func smallJSON(ctx context.Context, dir string, env []string, listArgs ...string) ([]string, error) {
-	cur, err := goExperiment(ctx, dir, env)
-	if err != nil {
-		return nil, err
-	}
-	if strings.Contains(cur, "jsonv2") {
-		return env, nil
-	}
-	cache, _ := ctx.Value(smallJSONCacheKey{}).(*sync.Map)
-	cacheKey, allKey := "", ""
-	if cache != nil && !hasCustomRunner(ctx) {
-		cacheKey, allKey = smallJSONCacheKeys(dir, env, listArgs)
-		if v, ok := cache.Load(cacheKey); ok {
-			if v.(bool) {
-				return env, nil
-			}
-			return append(env, "GOEXPERIMENT="+experiments(cur, "nojsonv2")), nil
-		}
-		if allKey != "" && allKey != cacheKey {
-			if v, ok := cache.Load(allKey); ok && !v.(bool) {
-				return append(env, "GOEXPERIMENT="+experiments(cur, "nojsonv2")), nil
-			}
-		}
-	}
-	args := append([]string{"list", "-deps", "-f", `{{if not .Standard}}{{join .Imports "\n"}}{{end}}`}, listArgs...)
-	cmd := exec.CommandContext(ctx, "go", args...)
-	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), env...)
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	out, err := cmd.Output()
-	if err != nil {
-		return nil, fmt.Errorf("go list: %w\n%s", err, stderr.Bytes())
-	}
-	usesV2 := false
-	for line := range strings.SplitSeq(string(out), "\n") {
-		if line == "encoding/json/v2" || line == "encoding/json/jsontext" {
-			usesV2 = true
-			break
-		}
-	}
-	if cache != nil && cacheKey != "" {
-		cache.Store(cacheKey, usesV2)
-	}
-	if usesV2 {
-		return env, nil
-	}
-	return append(env, "GOEXPERIMENT="+experiments(cur, "nojsonv2")), nil
-}
-
 // goExperiment returns the GOEXPERIMENT the go command takes in dir under env, which counts what go env -w set, as a GOEXPERIMENT the tool adds to the environment replaces it.
 func goExperiment(ctx context.Context, dir string, env []string) (string, error) {
 	if !hasCustomRunner(ctx) {
@@ -2397,13 +2308,18 @@ func buildWeb(ctx context.Context, p *project, dir string, dev bool) error {
 	if data, err = json.Marshal(app); err != nil {
 		return err
 	}
-	// The page's own files: its style, and the module that runs the app, so
-	// a policy that runs none of its scripts inline still runs it.
+	// The page's own files: its style, and its module, which runs the app
+	// unless web.mount leaves that to the app's own script, so a policy that
+	// runs none of its scripts inline still runs it.
 	page["Exec"] = app.Exec
 	if page["Style"], err = write("page.css", pageCSS(p, launch.Style)); err != nil {
 		return err
 	}
-	if page["Module"], err = write("mount.js", mountJS(app.Loader, string(data), offline)); err != nil {
+	moduleName, module := "mount.js", mountJS(app.Loader, string(data), offline)
+	if p.Web.Mount == "manual" {
+		moduleName, module = "page.js", pageJS
+	}
+	if page["Module"], err = write(moduleName, module); err != nil {
 		return err
 	}
 	f, err := os.Create(filepath.Join(dir, "index.html"))
@@ -2504,9 +2420,7 @@ func pageCSS(p *project, launchStyle string) []byte {
 	return []byte(launchStyle + css + " }\n")
 }
 
-// mountJS is the module that runs the app, and says so when the app cannot
-// start. It keeps Safari, which ignores the viewport's user-scalable, from
-// zooming the page under a pinch.
+// mountJS is the page's module unless web.mount is manual: it runs the app, says so when the app cannot start, and holds off the page's pinch zoom (noPagePinch).
 func mountJS(loader, config string, offline bool) []byte {
 	var register string
 	if offline {
@@ -2517,8 +2431,7 @@ func mountJS(loader, config string, offline bool) []byte {
 	}
 	return []byte(`// Written by nsgo: the page runs the app.
 import { mount } from ` + strconv.Quote("./"+loader) + `;
-document.addEventListener("gesturestart", (e) => e.preventDefault());
-mount(null, null, { config: ` + config + ` })` + register + `.catch((e) => {
+` + noPagePinch + `mount(null, null, { config: ` + config + ` })` + register + `.catch((e) => {
   console.error(e);
   const message = document.createElement("pre");
   message.textContent = "The app could not be loaded: " + e.message;
@@ -2527,6 +2440,13 @@ mount(null, null, { config: ` + config + ` })` + register + `.catch((e) => {
 });
 `)
 }
+
+// noPagePinch keeps Safari, which ignores the viewport's user-scalable, from zooming the page under a pinch.
+const noPagePinch = `document.addEventListener("gesturestart", (e) => e.preventDefault());
+`
+
+// pageJS is the page's module under web.mount: manual. It mounts nothing, as a script of the app's own does that with nsgo.json, and keeps what the page does for itself.
+var pageJS = []byte("// Written by nsgo: the app's own script mounts the app (web.mount: manual).\n" + noPagePinch)
 
 // webPage returns the initial indexHTML template data for p.
 func (p *project) webPage(base string, dev bool) map[string]any {

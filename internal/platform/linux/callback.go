@@ -42,16 +42,16 @@ var (
 	cbScrollDecelerate uintptr
 	cbKeyPressed       uintptr
 	cbKeyReleased      uintptr
-	cbModifiers        uintptr
 	cbPinchTimeout     uintptr
 
-	cbCaretBlink      uintptr
-	cbEntryChanged    uintptr
-	cbEntryActivate   uintptr
-	cbEntryFocusEnter uintptr
-	cbEntryFocusLeave uintptr
-	cbControlFocus    uintptr
-	cbAlertChosen     uintptr
+	cbCaretBlink                            uintptr
+	cbEntryChanged                          uintptr
+	cbEntryActivate                         uintptr
+	cbEntryFocusEnter                       uintptr
+	cbEntryFocusLeave                       uintptr
+	cbControlFocus                          uintptr
+	cbComponentFocusIn, cbComponentFocusOut uintptr
+	cbAlertChosen                           uintptr
 
 	cbWebLoadChanged         uintptr
 	cbWebLoadFailed          uintptr
@@ -109,6 +109,7 @@ var (
 	cbMenuIconVisible       uintptr
 	cbTick                  uintptr
 	cbTickWatch             uintptr
+	cbDeadline              uintptr
 	cbYield                 uintptr
 	cbRevealLayout          uintptr
 
@@ -167,7 +168,6 @@ func init() {
 	cbScrollDecelerate = newCallback(scrollDecelerateCallback)
 	cbKeyPressed = newCallback(keyPressedCallback)
 	cbKeyReleased = newCallback(keyReleasedCallback)
-	cbModifiers = newCallback(modifiersCallback)
 	cbPinchTimeout = newCallback(pinchTimeoutCallback)
 
 	cbCaretBlink = newCallback(caretBlinkCallback)
@@ -176,6 +176,8 @@ func init() {
 	cbEntryFocusEnter = newCallback(entryFocusEnterCallback)
 	cbEntryFocusLeave = newCallback(entryFocusLeaveCallback)
 	cbControlFocus = newCallback(controlFocusCallback)
+	cbComponentFocusIn = newCallback(componentFocusInCallback)
+	cbComponentFocusOut = newCallback(componentFocusOutCallback)
 	cbAlertChosen = newCallback(alertChosenCallback)
 
 	cbShield = newCallback(shieldCallback)
@@ -198,6 +200,7 @@ func init() {
 	cbMenuActivate = newCallback(menuActivateCallback)
 	cbTick = newCallback(tickCallback)
 	cbTickWatch = newCallback(tickWatchCallback)
+	cbDeadline = newCallback(deadlineCallback)
 	cbYield = newCallback(yieldCallback)
 	cbRevealLayout = newCallback(revealLayoutCallback)
 	cbWaylandExported = newCallback(waylandExportedCallback)

@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/nsgo-dev/nsgo/cmd/nsgo/apk"
+	"github.com/nsgo-dev/nsgo/internal/fullmatrix"
 	androidruntime "github.com/nsgo-dev/nsgo/internal/platform/android/runtime"
 )
 
@@ -734,9 +735,11 @@ func TestPlayPublishUploadsNativeDebugSymbolsInSameEdit(t *testing.T) {
 }
 
 func TestReleaseAndroidBundleWritesMatchingNativeSymbols(t *testing.T) {
+	fullmatrix.Needs(t, "android/arm64")
 	if testing.Short() {
 		t.Skip("skips real Go Android cross-compilation in -short mode")
 	}
+	t.Parallel()
 	dir := t.TempDir()
 	writeFiles(t, dir, map[string]string{
 		"go.mod":    "module example.com/symtest\n\ngo 1.27.5\n",

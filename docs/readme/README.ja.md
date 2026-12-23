@@ -46,7 +46,7 @@ import (
 func Root(cx *core.Scope) core.Node {
 	count := core.NewSignal(cx, 0)
 	return core.Box("gap-3 p-6",
-		ui.TextSignal(count, "Clicks: %d", 20, ui.Semibold, ui.ColorsOf(cx).Text),
+		core.Text{Class: "text-xl font-semibold", ContentFunc: core.Format("Clicks: %d", count)},
 		ui.Button{Text: "Click me", OnPress: func() { count.Set(count.Get() + 1) }},
 	)
 }
@@ -117,6 +117,10 @@ go tool nsgo test                   # すべてのパッケージのテストを
 ## コミュニティ
 
 質問やアイデア、NSGo で作ったものは Telegram グループ [@nsgo_dev](https://t.me/nsgo_dev) で歓迎しています。バグの報告や変更の提案は [issues](https://github.com/nsgo-dev/nsgo/issues) へどうぞ。作者を [GitHub](https://github.com/oneo-me)、[ブログ](https://oneo.me)、[X](https://x.com/oneo666) でフォローするか、[GitHub Sponsors](https://github.com/sponsors/oneo-me) でスポンサーになってください。
+
+## スポンサー
+
+<a href="https://blacksmith.sh"><img src="../../.github/sponsors/blacksmith-powered-wob.png" alt="CI powered by Blacksmith" width="300"></a>
 
 ## ライセンス
 

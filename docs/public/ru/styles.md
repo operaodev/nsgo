@@ -11,16 +11,16 @@ order: 22
 
 ```go
 card := core.Style{
-	Background: core.RGB(0xffffff),
+	Background:   core.ColorSurface,
 	CornerRadius: 12,
-	Padding: core.All(16),
-	Gap: 12,
-	BorderWidth: 1,
-	BorderColor: core.RGBA(0x000000, 0.1),
+	Padding:      core.All(16),
+	Gap:          12,
+	BorderWidth:  1,
+	BorderColor:  core.ColorBorder,
 }
 ```
 
-- **Цвета**: `core.RGB`, `core.RGBA`, `core.ParseColor`; `core.Transparent` сбрасывает цвет.
+- **Цвета**: `core.RGB`, `core.RGBA`, `core.ParseColor` (включая `currentColor` и `color-mix()`), `core.CurrentColor`; `core.Transparent` сбрасывает цвет.
 - **Формы**: скругления, рамки, контуры, тени и градиенты, как в CSS. `BorderCurveContinuous` скругляет углы как iOS.
 - **Эффекты**: фильтры, маски, режимы смешивания, 3D-преобразования и переходы.
 - **Подложки**: `BackdropFilters` размывает то, что за представлением. `GlassEffect` рисует Liquid Glass на macOS и iOS 26 и его имитацию в других местах.
@@ -65,7 +65,7 @@ core.View{Class: "flex items-center gap-3 rounded-xl border border-zinc-200 bg-w
 - Варианты окружения: `dark:`, `rtl:`, `pointer-fine:`, `pointer-coarse:`.
 - Контейнерные запросы: `@container` делает представление контейнером, а `@md:`, `@max-md:` и `@[480px]:` следуют его ширине, а не ширине окна.
 - Произвольные селекторы вроде `[&_svg]:size-4` и `has-[>svg]:px-3` находят элементы NSGo.
-- Роли палитры работают как цвета: `bg-accent`, `text-text-muted/70`.
+- Роли палитры работают как цвета: `bg-surface`, `hover:bg-surface-hover`, `bg-accent`, `text-text-muted/70`.
 
 ## Темы
 
@@ -87,16 +87,27 @@ cx.SetTheme(theme)
 
 ## Цвета в компонентах
 
-Читайте цвета в `StyleFunc`, которая выполняется снова при смене темы или вида:
+Семантические цвета темы (`core.Color*`, `ui.Color*`, `core.ThemeColor`) — это значения `core.Color`, которые указываются прямо в полях `Style` (`Background`, `Color`, `BorderColor`, `Hover` и др.), поэтому представления следуют за сменой темы и оформления без `StyleFunc`:
 
 ```go
-colors := ui.ColorsOf(cx)
-core.Text{Content: "Hello", StyleFunc: func() core.Style {
-	return core.Style{Color: colors.Text(), FontSize: 15}
-}}
+row := core.Style{
+	Gap:          12,
+	Padding:      core.Symmetric(12, 16),
+	CornerRadius: 8,
+	Background:   core.ColorSurface,
+	BorderWidth:  1,
+	BorderColor:  core.ColorBorder,
+	Hover:        &core.Style{Background: core.ColorSurfaceHover},
+}
+
+core.HStack(row,
+	core.Text{Content: "Hello", Style: core.Style{FontSize: 15, Color: core.ColorText}},
+)
 ```
 
-`ui.ColorsOf(cx)` даёт цветовые роли `ui`, а `ui.TintsOf(cx)` — их полупрозрачные заливки.
+- `core.Color*` (`ColorBackground`, `ColorSurface`, `ColorText`, `ColorTextMuted`, `ColorBorder`, `ColorAccent`, `ColorDanger` и другие) и `ui.Color*` (`ColorInset`, `ColorRaised`, `ColorLine`, `ColorFaint`, `ColorCode` и другие) — значения `core.Color`, передаваемые напрямую в поля `Style`; они разрешаются из палитры области при коммите и следуют светлой, тёмной и пользовательской темам без `StyleFunc`.
+- `core.ThemeColor("card")` возвращает `core.Color` для любого токена `Palette.Colors` (включая имена shadcn/ui), а `.Faded(0.15)`, `.WithAlpha`, `.Mix` (`ui.Mix`) и `.Over` комбинируются напрямую с семантическими цветами.
+- Для цветов от сигналов или рисования на холсте разрешайте роли через `cx.ResolveColor` или читайте `ui.ColorsOf(cx)` (и `ui.TintsOf(cx)`) внутри `StyleFunc` или `Canvas.Draw`.
 
 ## Курсоры
 

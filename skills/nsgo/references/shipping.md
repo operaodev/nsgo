@@ -35,6 +35,7 @@ build:
 # single_instance: strict      # dev builds also claim the single-instance lock (quitting without handoff beside a running copy), startup refuses without the lock, and nsgo dev stops the old process before reloading
 # apple: { info: { NSCameraUsageDescription: Scans receipts. } }
 # linux: { share: packaging/share, packages: [deb, arch, appimage] }  # files installed under /usr/share and Linux package formats to build (default: all three)
+# linux: { desktop: { DBusActivatable: "true", Implements: org.freedesktop.Terminal1, X-TerminalArgExec: "-e" } }  # extra freedesktop Desktop Entry keys emitted across staged, deb, Arch, AppImage and Flatpak .desktop files
 # commands: [{ name: hello-cli, package: ./cmd/hello-cli }]  # command-line programs the desktop packages ship beside the app; windows: { path: true } puts them on Path
 # windows: { before_uninstall: [--restore] }  # the uninstaller runs <name>.exe --restore before it removes the app
 # windows: { remove_on_uninstall: [cache/pages] }  # opt in to deleting named files or subtrees under %APPDATA%\<id> on uninstall
@@ -67,6 +68,7 @@ nsgo build -release-notes notes.md -release-notes zh-Hans=notes.zh-Hans.md  # th
 nsgo licenses -o notices.txt       # the third-party notices build embeds, without building
 nsgo licenses -overlay DIR         # DIR/zz_nsgo_notices.go + overlay.json, for plain go build -overlay
                                    # nsgo-vendor.yaml in hand-copied code attributes it in the notices
+nsgo package -target macos_arm64 -from App.app  # pure-Go mountless DMG on macOS, Linux or Windows; keeps App.app and its signature untouched
 nsgo package -target windows_x64 -from DIR  # the Windows setup for an app built without nsgo build, such as by Nix; sign.* signs a copy of DIR's programs
 ```
 
@@ -84,7 +86,7 @@ Keep secrets out of `resources/` and `mobile.asset_packs`: packaging skips dotfi
 
 The Windows setup and uninstaller quit a running app through a forced quit (`q.Forced()`), so undo system changes in `OnQuit` or `Cleanup`; for an app that crashed or is not running, set `windows.before_uninstall` to the arguments the uninstaller runs it with, and handle them in `main` before `nsgo.Run` within 10 seconds. [Quit and uninstall on Windows](https://nsgo.dev/docs/building/installers.md#quit-and-uninstall-on-windows)
 
-On a headless Mac, set `build.skip_installers: [macos]` or pass `-skip-installers=macos` to keep the signed `.app` and build the other desktop installers without mounting a DMG. Set top-level `package` in `nsgo.yaml` to override `PackageSlug` (installer filenames, `.deb`/Arch package names, `/opt/<slug>` and `/usr/bin/<slug>`) when `name` has no ASCII words or collides with a `commands` entry. [Installers](https://nsgo.dev/docs/building/installers.md)
+Set `build.skip_installers: [macos]` or pass `-skip-installers=macos` to skip installers for one desktop system while keeping the built app bundle. Set top-level `package` in `nsgo.yaml` to override `PackageSlug` (installer filenames, `.deb`/Arch package names, `/opt/<slug>` and `/usr/bin/<slug>`) when `name` has no ASCII words or collides with a `commands` entry. [Installers](https://nsgo.dev/docs/building/installers.md)
 
 Use the raw Git tag prefix in `release.tag_prefix`; generated install scripts encode it for GitHub download URLs. [GitHub releases](https://nsgo.dev/docs/building/publishing.md#publish-on-github)
 
@@ -116,13 +118,17 @@ For Steam, configure `steam.app_id` and `steam.depots` (mapping concrete desktop
 
 Set `web.title` in `nsgo.yaml` for the static page and social card titles in `index.html`, without changing output names. It defaults to `name` and can be used alone. Add `web.url`, `web.description`, `web.image` or `web.locale` for more search and link preview metadata. See [Page metadata](https://nsgo.dev/docs/web.md#page-metadata).
 
-Set `web.head` in `nsgo.yaml` to insert validated `script`, `meta` or `link` tags at the start of `<head>` in release and dev builds before the loader and `web.host` run (for portal SDKs such as Poki, analytics or CSP meta tags). See [Custom head tags](https://nsgo.dev/docs/web.md#custom-head-tags).
+Set `web.head` in `nsgo.yaml` to insert validated `script`, `meta` or `link` tags at the start of `<head>` in release and dev builds before the loader and `web.host` run (for portal SDKs such as Poki, analytics or CSP meta tags). Header-only policies, such as CSP `frame-ancestors`, go in `dev.headers` for the dev server, which sends them with the page, `.wasm`, chunks, worker and resources, and in `nsgo serve`'s repeatable `-header 'Name: value'` for a finished build. See [Custom head tags](https://nsgo.dev/docs/web.md#custom-head-tags).
+
+When the page must do something before the app starts, such as a portal's checks or handing over its locale, set `web.mount: manual`: `index.html` then mounts nothing, and a module of the app's own, such as a `web.head` script with `type: module` from `public/`, fetches `nsgo.json`, imports its `loader` and calls `mount(null, url, { config, ... })`. It cannot be combined with `web.offline`. [Mount the app yourself](https://nsgo.dev/docs/web.md#mount-the-app-yourself)
 
 Put fixed-path web files such as `robots.txt` and `.well-known/security.txt` in `public/` beside `nsgo.yaml`, or set `web.public` to another project-relative directory. The web build and dev server expose them unchanged and reject collisions with generated files. [Fixed-path files](https://nsgo.dev/docs/web.md#fixed-path-files)
 
 Serve entry files (`index.html`, `nsgo.json`, `manifest.webmanifest` and `nsgo-sw.js`) and fixed-path public files with `no-cache`, and generated files with content hashes with `public, max-age=31536000, immutable`. [Caching and repeat visits](https://nsgo.dev/docs/web.md#caching-and-repeat-visits)
 
 Set `web.offline: true` in `nsgo.yaml` to precache a published web build, its packaged resources and lazy WebAssembly chunks for offline launch, or `web.offline: { precache: [resources/level1/**, chunks/editor], runtime: cache-first }` to precache only core site files and matching resources or chunks during install while caching remaining verified assets on first fetch. Serve the site over HTTPS or preview it with `nsgo build -target web -run`. See [Offline web packages](https://nsgo.dev/docs/web.md#offline-web-packages).
+
+For E2E tests and preview environments, `nsgo serve -addr host:port [-header 'Name: value'] DIR` serves a finished web build on that address alone, exiting when it is taken, with the caching above and the headers on every response, the `.wasm` and its compressed copies included. See [Build the app](https://nsgo.dev/docs/web.md#build-the-app).
 
 On same-origin web deployments, `script-src 'self' 'wasm-unsafe-eval'` runs the generated loader with batched rendering, as it needs no `'unsafe-eval'`, and modern browsers need no `'unsafe-inline'` for NSGo's styles. See [Publishing on the web](https://nsgo.dev/docs/web.md#build-the-app) for the Content Security Policy and older browser support.
 
@@ -243,6 +249,8 @@ Set `android.uses_cleartext_traffic: true` for plain HTTP to any host in an APK 
 
 Set `android.allow_backup: false` to keep an app's data, such as tokens or device-bound keys, out of Android's cloud backups, `adb backup` and device-to-device transfers; omitted, Android backs it up.
 
+Set `android.min_sdk` (28 to `target_sdk`) when the app needs a later API level, and `android.screen_orientation` (Android's manifest values, such as `landscape` or `sensorPortrait`) to hold an orientation from a cold launch; both reach the APK, the App Bundle and `nsgo dev`'s Android host. Native libraries are always extracted, so an app may run executables it ships in `lib/<abi>/` from `nativeLibraryDir`.
+
 Ask for a permission where the app uses it, through `cx`'s permission calls, and explain it in `apple.info`'s usage descriptions; on Android, `android.permissions` adds manifest permissions beyond the runtime's. An app calling `cx.SignInWithApple` sets `apple.sign_in_with_apple: true`, which signs it with the entitlement the sheet needs, one used beside other apps on an iPad sets `apple.requires_full_screen: false`, for Split View, Slide Over and Stage Manager, and lays out at whatever size `Env` reports; and one selling in-app purchases sets `apple.purchases: true`, which bundles StoreKit's library; it shows the store's `DisplayPrice`, never a price of its own, checks `t.Verified` when unlocking on the device without a server (or has its server verify `t.Signed` and `s.SignedRenewalInfo`), finishes it with `cx.FinishTransaction` (`core.PurchaseNotFound` when already finished, even if still entitled), reads `cx.SubscriptionStatus` and `t.Offer` for renewal and trial UI, and registers `cx.OnPurchaseUpdate` as it starts. Check `cx.Env()` (`CanRecognizeSpeech`, `CanSpeak`, `CanPurchase`, `CanRequestReview`, `HasWebView` and the rest) before using a service a target may lack, rather than testing the target's name. For `cx.RequestReview()`, standalone Android packages include Play Review; an embedding Gradle host supplies the [SDK and manifest entries](https://nsgo.dev/docs/accounts.md#store-reviews). Verify Apple prompts in development builds and Android prompts through Internal App Sharing.
 
 Apple bundles carry a `PrivacyInfo.xcprivacy` declaring the required-reason APIs NSGo uses; declare the app's own under `apple.privacy` (`accessed_apis`, `tracking`, `tracking_domains`, `collected_data`) or in `resources/PrivacyInfo.xcprivacy`, which is merged. A host app linking the static `-embed` library declares NSGo's in its own manifest ([Building](https://nsgo.dev/docs/building/stores.md)).
@@ -253,6 +261,6 @@ For standalone Android apps that host a custom Android View with `core.Native`, 
 
 `nsgo build -embed -target ios|tvos|android_arm64` packages an app as an XCFramework or an AAR for a host app of your own, the AAR with the app's widgets, whose taps reach the host's launcher activity, or the one its `dev.oneo.nsgo.widget.activity` meta-data names, for it to pass to `NsgoView.openLink`, `nsgo.NewView` shows one in a Go desktop program, and the web build's loader puts apps in a page. `examples/embed-*` show each host ([Embedding](https://nsgo.dev/docs/embedding.md)).
 
-The web loader shows download progress on the launch screen. Style `progress.nsgo-load-progress` or replace it with `onProgress` in the mount options or the `web.host` module. `index.html` preloads the wasm and `modulepreload`s the loader. Releases also write `.wasm.gzip` (decoded client-side with `DecompressionStream` on static hosts without `Content-Encoding` negotiation, while still handling already-decoded responses and keeping `.wasm.br`/`.wasm.gz` for negotiating hosts); set `web.compress` in `nsgo.yaml` to `gzip` (default), `brotli` or `off`.
+The web loader shows download progress on the launch screen. Style `progress.nsgo-load-progress` or replace it with `onProgress` in the mount options or the `web.host` module. `onPanic({ message, stack, code })` and `onExit(code)`, set the same ways, hear the app's Go panic and exit, such as to forward a crash to the page's error tracker. `index.html` preloads the wasm and `modulepreload`s the loader. Releases also write `.wasm.gzip` (decoded client-side with `DecompressionStream` on static hosts without `Content-Encoding` negotiation, while still handling already-decoded responses and keeping `.wasm.br`/`.wasm.gz` for negotiating hosts); set `web.compress` in `nsgo.yaml` to `gzip` (default), `brotli` or `off`.
 
 Windows setup and uninstall programs build with Go alone. Use `/S` for silent installation or removal, a final `/D=<folder>` to choose an installation directory, `/RELAUNCH` to reopen after an update, and `/LANG=<LCID>` to select dialog language for that invocation. Omit `/D` when updating to keep the registered directory. Signing applies to setup and its embedded uninstaller.

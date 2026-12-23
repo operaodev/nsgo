@@ -13,11 +13,11 @@ La animación más sencilla: una `Transition` anima el estilo de una vista cuand
 
 ```go
 core.View{Style: core.Style{
-	Background:  core.RGB(0xffffff),
+	Background:   core.ColorSurface,
 	CornerRadius: 12,
-	Transition:  core.Transition{Duration: 200 * time.Millisecond, Properties: core.TransitionBackground | core.TransitionTransform},
-	Transform:   core.Transform{Scale: 1},
-	Hover:       &core.Style{Transform: core.Transform{Scale: 1.02}, Background: core.RGB(0xf5f5f5)},
+	Transition:   core.Transition{Duration: 200 * time.Millisecond, Properties: core.TransitionBackground | core.TransitionTransform},
+	Transform:    core.Transform{Scale: 1},
+	Hover:        &core.Style{Background: core.ColorSurfaceHover, Transform: core.Transform{Scale: 1.02}},
 }}
 ```
 
@@ -72,7 +72,7 @@ Para animar un número en un texto, `cx.Tween` llama a una función con cada pas
 freed := core.NewSignal(cx, 0.0)
 cx.Tween(0, 18.7, core.TimingConfig{Duration: 600 * time.Millisecond, Easing: core.BezierEasing(core.EaseOut)}, freed.Set, nil)
 
-core.Text{ContentFunc: func() string { return fmt.Sprintf("%.1f GB can be freed", freed.Get()) }}
+core.Text{ContentFunc: core.Format("%.1f GB can be freed", freed)}
 ```
 
 `cx.RequestAnimationFrame` ejecuta una función en el siguiente fotograma, para bucles de juego; `cx.SetPreferredFrameRate` fija el ritmo.

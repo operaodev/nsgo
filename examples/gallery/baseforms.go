@@ -28,37 +28,33 @@ var bareBox = core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Just
 var bareRow = core.Style{Direction: core.Row, AlignItems: core.AlignCenter, MinHeight: core.Pt(30), Padding: core.Symmetric(0, 8), CornerRadius: 6}
 
 // bareInk is what a plain pressable shows in each of its states.
-func bareInk(cx *core.Scope) func() core.Style {
-	colors := ui.ColorsOf(cx)
-	return func() core.Style {
-		on := &core.Style{Background: colors.Pressed()}
-		return core.Style{Color: colors.Text(), BorderColor: colors.Line(), Hover: &core.Style{Background: colors.Hover()}, Active: on,
-			Selected: on, Pressed: on, Expanded: on, Focus: &core.Style{BorderColor: colors.Text()}}
-	}
+func bareInk(_ *core.Scope) func() core.Style {
+	on := core.Style{Background: core.ColorSurfacePressed}
+	hover := core.Style{Background: core.ColorSurfaceHover}
+	focus := core.Style{BorderColor: core.ColorText}
+	s := core.Style{Hover: &hover, Active: &on, Selected: &on, Pressed: &on, Expanded: &on, Focus: &focus, Color: core.ColorText, BorderColor: ui.ColorLine}
+	return func() core.Style { return s }
 }
 
 // bareRowInk is what a row shows: default, selected and focused.
-func bareRowInk(cx *core.Scope) func() core.Style {
-	colors := ui.ColorsOf(cx)
-	return func() core.Style {
-		return core.Style{Selected: &core.Style{Background: colors.Pressed()}, Focus: &core.Style{Background: colors.Hover()}}
-	}
+func bareRowInk(_ *core.Scope) func() core.Style {
+	selected := core.Style{Background: core.ColorSurfacePressed}
+	focus := core.Style{Background: core.ColorSurfaceHover}
+	s := core.Style{Selected: &selected, Focus: &focus}
+	return func() core.Style { return s }
 }
 
 // bareField is a plain text field's look.
-func bareField(cx *core.Scope) func() core.Style {
-	colors := ui.ColorsOf(cx)
-	return func() core.Style {
-		return core.Style{Color: colors.Text(), BorderColor: colors.Line(), Focus: &core.Style{BorderColor: colors.Text()}}
-	}
+func bareField(_ *core.Scope) func() core.Style {
+	focus := core.Style{BorderColor: core.ColorText}
+	s := core.Style{Focus: &focus, Color: core.ColorText, BorderColor: ui.ColorLine}
+	return func() core.Style { return s }
 }
 
 // barePopup is a plain popup's fill, over the page in both appearances.
-func barePopup(cx *core.Scope) func() core.Style {
-	colors := ui.ColorsOf(cx)
-	return func() core.Style {
-		return core.Style{Background: colors.Surface(), BorderColor: colors.Line(), Color: colors.Text()}
-	}
+func barePopup(_ *core.Scope) func() core.Style {
+	s := core.Style{Background: core.ColorSurface, BorderColor: ui.ColorLine, Color: core.ColorText}
+	return func() core.Style { return s }
 }
 
 // barePanel is a popup's shape around its content.
@@ -72,13 +68,13 @@ var bareBackdrop = core.Style{Background: ui.Black(0.45)}
 var bareIndicator = core.RGB(0x808080)
 
 // bareText is a base form's words.
-func bareText(cx *core.Scope, s string) core.Text {
-	return ui.Text(s, 13, ui.Regular, ui.ColorsOf(cx).Text)
+func bareText(_ *core.Scope, s string) core.Text {
+	return core.Text{Content: s, Style: core.Style{FontSize: 13, Color: core.ColorText}}
 }
 
 // bareTextf is a base form's words that change.
-func bareTextf(cx *core.Scope, s func() string) core.Text {
-	return ui.Textf(s, 13, ui.Regular, ui.ColorsOf(cx).Text)
+func bareTextf(_ *core.Scope, s func() string) core.Text {
+	return core.Text{ContentFunc: s, Style: core.Style{FontSize: 13, Color: core.ColorText}}
 }
 
 // bareButton is a base.Button with words, to open what a stage shows.
@@ -116,17 +112,15 @@ func baseToggleGroupForm(cx *core.Scope, bold, italic, disabled *core.Signal[boo
 
 func baseLinkForm(cx *core.Scope, disabled *core.Signal[bool]) Form {
 	tr := locales.For(cx)
-	colors := ui.ColorsOf(cx)
 	return Form{Name: "base.Link", Stage: func() core.Node {
 		return base.Link{Href: "/docs", OpenWith: base.LinkOpenApp, Disabled: disabled.Get, OnOpen: func(string) {}, Label: tr.LibReadDocs(),
 			Style:    core.Style{Disabled: &core.Style{Opacity: core.Alpha(0.4)}},
-			Children: []core.Node{ui.Text(tr.LibReadDocs(), 13, ui.Regular, colors.Text)}}
+			Children: []core.Node{core.Text{Content: tr.LibReadDocs(), Style: core.Style{FontSize: 13, Color: core.ColorText}}}}
 	}}
 }
 
 func baseToolbarForm(cx *core.Scope, axis *core.Signal[base.Axis], bold, disabled *core.Signal[bool]) Form {
 	tr := locales.For(cx)
-	colors := ui.ColorsOf(cx)
 	return Form{Name: "base.Toolbar", Stage: func() core.Node {
 		direction, rule := core.Row, core.Style{Width: core.Pt(1), Height: core.Pt(20)}
 		if axis.Get() == base.Vertical {
@@ -138,7 +132,7 @@ func baseToolbarForm(cx *core.Scope, axis *core.Signal[base.Axis], bold, disable
 					bareButton(cx, tr.LibUndo(), func() {}),
 					bareButton(cx, tr.LibRedo(), func() {}),
 				}},
-				base.ToolbarSeparator{Style: rule, StyleFunc: ui.Filled(colors.Line)},
+				base.ToolbarSeparator{Style: rule.Merge(core.Style{Background: ui.ColorLine})},
 				base.Toggle{Label: tr.LibBold(), Pressed: bold.Get, OnChange: bold.Set, Style: bareBox, StyleFunc: bareInk(cx), Children: []core.Node{bareText(cx, tr.LibBold())}},
 			}}
 	}}
@@ -180,29 +174,26 @@ func baseOtpInputForm(cx *core.Scope, last *core.Signal[string], masked, disable
 
 func baseCheckboxForm(cx *core.Scope, checked, partly, disabled *core.Signal[bool]) Form {
 	tr := locales.For(cx)
-	colors := ui.ColorsOf(cx)
+	on := core.Style{Background: core.ColorText, BorderColor: core.ColorText}
+	ind := core.Style{Background: ui.ColorLine}
 	return Form{Name: "base.Checkbox", Stage: func() core.Node {
 		return base.Checkbox{Label: tr.LibStarred(), Checked: checked.Get, Indeterminate: partly.Get, Disabled: disabled.Get, OnChange: checked.Set,
-			Style:          core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 8, Disabled: &core.Style{Opacity: core.Alpha(0.4)}},
-			IndicatorStyle: core.Style{Width: core.Pt(16), Height: core.Pt(16), AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter, CornerRadius: 4, BorderWidth: 1},
-			IndicatorStyleFunc: func() core.Style {
-				on := &core.Style{Background: colors.Text(), BorderColor: colors.Text()}
-				return core.Style{BorderColor: colors.Line(), Checked: on, Indeterminate: &core.Style{Background: colors.Line()}}
-			},
-			Indicator: ui.Text("✓", 11, ui.Semibold, colors.Background), Children: []core.Node{bareText(cx, tr.LibStarred())}}
+			Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 8, Disabled: &core.Style{Opacity: core.Alpha(0.4)}},
+			IndicatorStyle: core.Style{Width: core.Pt(16), Height: core.Pt(16), AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter,
+				CornerRadius: 4, Checked: &on, Indeterminate: &ind, BorderWidth: 1, BorderColor: ui.ColorLine},
+			Indicator: core.Text{Content: "✓", Style: core.Style{FontSize: 11, FontWeight: core.FontWeightSemibold, Color: core.ColorBackground}}, Children: []core.Node{bareText(cx, tr.LibStarred())}}
 	}}
 }
 
 func baseRadioForm(cx *core.Scope, picked *core.Signal[int], disabled *core.Signal[bool]) Form {
 	tr := locales.For(cx)
-	colors := ui.ColorsOf(cx)
+	checked := core.Style{BorderColor: core.ColorText}
 	return Form{Name: "base.RadioGroup · base.Radio", Stage: func() core.Node {
 		var radios []core.Node
 		for i, name := range []string{tr.LibApple(), tr.LibBanana(), tr.LibCherry()} {
 			radios = append(radios, base.Radio{Label: name, Disabled: disabled.Get, Checked: func() bool { return picked.Get() == i }, OnChange: func(bool) { picked.Set(i) },
-				Style: bareBox, StyleFunc: func() core.Style {
-					return bareInk(cx)().Merge(core.Style{Checked: &core.Style{BorderColor: colors.Text()}})
-				}, Children: []core.Node{bareText(cx, name)}})
+				Style: bareBox.Merge(core.Style{Checked: &checked}), StyleFunc: bareInk(cx),
+				Children: []core.Node{bareText(cx, name)}})
 		}
 		return base.RadioGroup{Label: tr.LibFruit(), Style: core.Style{Direction: core.Row, Gap: 4}, Children: radios}
 	}}
@@ -210,37 +201,30 @@ func baseRadioForm(cx *core.Scope, picked *core.Signal[int], disabled *core.Sign
 
 func baseSwitchForm(cx *core.Scope, checked, disabled *core.Signal[bool]) Form {
 	tr := locales.For(cx)
-	colors := ui.ColorsOf(cx)
+	on := core.Style{AlignItems: core.AlignEnd, Background: core.ColorText}
 	return Form{Name: "base.Switch", Stage: func() core.Node {
 		return base.Switch{Label: tr.LibStarred(), Checked: checked.Get, Disabled: disabled.Get, OnChange: checked.Set,
 			Style:      core.Style{Disabled: &core.Style{Opacity: core.Alpha(0.4)}},
-			TrackStyle: core.Style{Width: core.Pt(36), Height: core.Pt(20), Padding: core.All(2), CornerRadius: 10},
-			TrackStyleFunc: func() core.Style {
-				return core.Style{Background: colors.Line(), Checked: &core.Style{Background: colors.Text(), AlignItems: core.AlignEnd}}
-			},
-			ThumbStyle: core.Style{Width: core.Pt(16), Height: core.Pt(16), CornerRadius: 8, AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter},
-			ThumbStyleFunc: func() core.Style {
-				return core.Style{Background: colors.Surface(), Hover: &core.Style{Opacity: core.Alpha(0.85)}}
-			},
+			TrackStyle: core.Style{Width: core.Pt(36), Height: core.Pt(20), Padding: core.All(2), CornerRadius: 10, Checked: &on, Background: ui.ColorLine},
+			ThumbStyle: core.Style{Width: core.Pt(16), Height: core.Pt(16), CornerRadius: 8, AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter, Hover: &core.Style{Opacity: core.Alpha(0.85)}, Background: core.ColorSurface},
 			Thumb: core.Show{When: checked.Get, Then: func(*core.Scope) core.Node {
-				return ui.Text("✓", 10, ui.Semibold, colors.Text)
+				return core.Text{Content: "✓", Style: core.Style{FontSize: 10, FontWeight: ui.Semibold, Color: core.ColorText}}
 			}}}
 	}}
 }
 
 func baseRatingForm(cx *core.Scope, value *core.Signal[int], most *core.Signal[float64], readonly, disabled *core.Signal[bool]) Form {
 	tr := locales.For(cx)
-	colors := ui.ColorsOf(cx)
 	return Form{Name: "base.Rating", Stage: func() core.Node {
 		return base.Rating{Label: tr.KitRating(), Value: func() float64 { return float64(value.Get()) }, OnChange: func(v float64) { value.Set(int(v)) },
 			Max: int(most.Get()), Readonly: readonly.Get(), Disabled: disabled.Get,
 			Style: core.Style{Gap: 2, Disabled: &core.Style{Opacity: core.Alpha(0.4)}},
 			Star: func(_ int, fill func() float64) core.Node {
-				return core.Text{Content: "★", Style: core.Style{FontSize: 18}, StyleFunc: func() core.Style {
+				return core.Text{Content: "★", Style: core.Style{FontSize: 18, Color: ui.ColorLine}, StyleFunc: func() core.Style {
 					if fill() > 0 {
-						return core.Style{Color: colors.Text()}
+						return core.Style{Color: core.ColorText}
 					}
-					return core.Style{Color: colors.Line()}
+					return core.Style{}
 				}}
 			}}
 	}}
@@ -248,7 +232,6 @@ func baseRatingForm(cx *core.Scope, value *core.Signal[int], most *core.Signal[f
 
 func baseSliderForm(cx *core.Scope, start, end, step *core.Signal[float64], ranged, disabled *core.Signal[bool], axis *core.Signal[base.Axis], inverted *core.Signal[bool]) Form {
 	tr := locales.For(cx)
-	colors := ui.ColorsOf(cx)
 	return Form{Name: "base.Slider", Fill: true, Stage: func() core.Node {
 		return alongAxis(axis.Get(), func(style core.Style) core.Node {
 			box := core.Style{Height: core.Pt(20)}
@@ -275,19 +258,18 @@ func baseSliderForm(cx *core.Scope, start, end, step *core.Signal[float64], rang
 				},
 				Style:          box.Merge(style).Merge(core.Style{Disabled: &core.Style{Opacity: core.Alpha(0.4)}}),
 				TrackStyle:     track,
-				IndicatorStyle: rail, IndicatorStyleFunc: ui.Filled(colors.Line),
-				RangeStyle: core.Style{CornerRadius: 2}, RangeStyleFunc: ui.Filled(colors.Text),
-				ThumbStyle: core.Style{Width: core.Pt(14), Height: core.Pt(14), CornerRadius: 7}, ThumbStyleFunc: ui.Filled(colors.Text)}
+				IndicatorStyle: rail.Merge(core.Style{Background: ui.ColorLine}),
+				RangeStyle:     core.Style{CornerRadius: 2, Background: core.ColorText},
+				ThumbStyle:     core.Style{Width: core.Pt(14), Height: core.Pt(14), CornerRadius: 7, Background: core.ColorText}}
 		})
 	}}
 }
 
 func baseAvatarForm(cx *core.Scope, picture *core.Signal[bool]) Form {
-	colors := ui.ColorsOf(cx)
 	return Form{Name: "base.Avatar", Stage: func() core.Node {
-		a := base.Avatar{Name: demoPeople[0], Style: core.Style{Width: core.Pt(48), Height: core.Pt(48), CornerRadius: 24, Overflow: core.Hidden},
-			FallbackStyle: core.Style{AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter}, StyleFunc: ui.Filled(colors.Pressed),
-			ImageStyle: core.Style{Width: core.Pt(48), Height: core.Pt(48)}, Fallback: bareText(cx, "AL")}
+		a := base.Avatar{Name: demoPeople[0], Style: core.Style{Width: core.Pt(48), Height: core.Pt(48), CornerRadius: 24, Overflow: core.Hidden, Background: core.ColorSurfacePressed},
+			FallbackStyle: core.Style{AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter},
+			ImageStyle:    core.Style{Width: core.Pt(48), Height: core.Pt(48)}, Fallback: bareText(cx, "AL")}
 		if picture.Get() {
 			a.Src = demoImage()
 		}
@@ -297,12 +279,11 @@ func baseAvatarForm(cx *core.Scope, picture *core.Signal[bool]) Form {
 
 func baseAvatarGroupForm(cx *core.Scope, limit *core.Signal[float64]) Form {
 	tr := locales.For(cx)
-	colors := ui.ColorsOf(cx)
 	shape := core.Style{Width: core.Pt(36), Height: core.Pt(36), CornerRadius: 18, AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter, Overflow: core.Hidden}
 	return Form{Name: "base.AvatarGroup", Stage: func() core.Node {
 		var avatars []core.Node
 		for _, name := range demoPeople {
-			avatars = append(avatars, base.Avatar{Name: name, Style: shape, StyleFunc: ui.Filled(colors.Pressed), Fallback: bareText(cx, name[:1]),
+			avatars = append(avatars, base.Avatar{Name: name, Style: shape.Merge(core.Style{Background: core.ColorSurfacePressed}), Fallback: bareText(cx, name[:1]),
 				FallbackStyle: core.Style{AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter}})
 		}
 		return base.AvatarGroup{Label: tr.ControlsMembers(), Limit: int(limit.Get()), Style: core.Style{Direction: core.Row, Gap: 4},
@@ -321,10 +302,11 @@ func baseCarouselForm(cx *core.Scope, count *core.Signal[float64], looping *core
 		return base.Carousel{Label: tr.DemoImage(), Looping: looping.Get(), Style: core.Style{Gap: 8},
 			Children: []core.Node{
 				base.CarouselContent{Style: core.Style{AlignItems: core.AlignStretch}, Children: slides},
-				core.View{Style: core.Style{Direction: core.Row, JustifyContent: core.JustifyCenter, Gap: 4}, Children: []core.Node{
+				core.HStack(
+					core.Style{AlignItems: core.AlignStretch, JustifyContent: core.JustifyCenter, Gap: 4},
 					base.CarouselPrevious{Label: tr.LibBack(), Style: bareBox, StyleFunc: bareInk(cx), Children: []core.Node{bareText(cx, "‹")}},
 					base.CarouselNext{Label: tr.LibNext(), Style: bareBox, StyleFunc: bareInk(cx), Children: []core.Node{bareText(cx, "›")}},
-				}},
+				),
 			}}
 	}}
 }
@@ -360,10 +342,10 @@ func baseSwipeActionsForm(cx *core.Scope, last *core.Signal[string]) Form {
 				Trailing: []base.SwipeAction{
 					{Label: tr.MenusDelete(), Role: base.SwipeActionDestructive, OnPress: func() { last.Set("base.SwipeActions: " + tr.MenusDelete() + " " + person) }},
 				},
-				Child: core.View{Style: bareRow, Children: []core.Node{bareText(cx, person)}},
+				Child: core.VStack(bareRow, bareText(cx, person)),
 			})
 		}
-		return core.View{Style: core.Style{Gap: 4}, Children: rows}
+		return core.VStack(core.Style{Gap: 4}, rows...)
 	}}
 }
 
@@ -380,8 +362,11 @@ func baseCommitGraphForm(cx *core.Scope, last *core.Signal[string]) Form {
 				OnActivate: func(i int) { last.Set(commits[history.At(i).Index].Subject) },
 				Row: func(cx *core.Scope, row core.ListRow) core.Node {
 					item := func() commitgraph.Item { return history.At(row.Index()) }
-					return core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter}, Children: []core.Node{commitgraph.Graph{History: history, Item: item},
-						bareTextf(cx, func() string { return commits[max(item().Index, 0)].Subject })}}
+					return core.HStack(
+						core.Style{},
+						commitgraph.Graph{History: history, Item: item},
+						bareTextf(cx, func() string { return commits[max(item().Index, 0)].Subject }),
+					)
 				},
 				Style: core.Style{Height: core.Pt(180)}, ItemStyle: bareRow.Merge(core.Style{MinHeight: core.Pt(commitgraph.RowHeight), Height: core.Pt(commitgraph.RowHeight), CornerRadius: 0}), ItemStyleFunc: bareRowInk(cx)}
 		})
@@ -400,14 +385,13 @@ func baseTreeForm(cx *core.Scope, last *core.Signal[string]) Form {
 			OnAction: func(id string) { last.Set("base.Tree: " + id) }, Style: core.Style{Height: core.Pt(180), MinHeight: core.Pt(0)}, ListStyle: core.Style{FlexGrow: 1, MinHeight: core.Pt(0)},
 			ItemStyle: bareRow, ItemStyleFunc: bareRowInk(cx),
 			RenderItem: func(e base.TreeEntry) core.Node {
-				return core.View{Style: core.Style{Padding: core.Edges{Left: core.Points(e.Depth) * 14}}, Children: []core.Node{bareText(cx, e.Label)}}
+				return core.VStack(core.Style{Padding: core.Edges{Left: core.Points(e.Depth) * 14}}, bareText(cx, e.Label))
 			}}
 	}}
 }
 
 func baseProgressForm(cx *core.Scope, value *core.Signal[float64], indeterminate *core.Signal[bool], axis *core.Signal[base.Axis], inverted *core.Signal[bool]) Form {
 	tr := locales.For(cx)
-	colors := ui.ColorsOf(cx)
 	return Form{Name: "base.Progress", Fill: true, Stage: func() core.Node {
 		return alongAxis(axis.Get(), func(style core.Style) core.Node {
 			track, fill := core.Style{Height: core.Pt(6)}, core.Style{Height: core.Pct(100)}
@@ -416,8 +400,8 @@ func baseProgressForm(cx *core.Scope, value *core.Signal[float64], indeterminate
 			}
 			return base.Progress{Label: tr.LibProgress(), Value: func() float32 { return float32(value.Get()) }, Indeterminate: indeterminate.Get,
 				Axis: axis.Get(), Inverted: inverted.Get(), Style: style,
-				TrackStyle: track.Merge(core.Style{CornerRadius: 3, Overflow: core.Hidden}), TrackStyleFunc: ui.Filled(colors.Line),
-				IndicatorStyle: fill, IndicatorStyleFunc: ui.Filled(colors.Text)}
+				TrackStyle:     track.Merge(core.Style{CornerRadius: 3, Overflow: core.Hidden, Background: ui.ColorLine}),
+				IndicatorStyle: fill.Merge(core.Style{Background: core.ColorText})}
 		})
 	}}
 }
@@ -427,13 +411,14 @@ func baseToastForm(cx *core.Scope, last *core.Signal[string], swipe *core.Signal
 	shown := core.NewSignal(cx, false)
 	return Form{Name: "toast.Toast", Stage: func() core.Node {
 		direction := swipe.Get()
-		return core.View{Style: core.Style{Gap: 8, AlignItems: core.AlignCenter}, Children: []core.Node{
+		return core.VStack(
+			core.Style{Gap: 8, AlignItems: core.AlignCenter},
 			bareButton(cx, tr.KitShow(), func() { shown.Set(true) }),
 			core.Show{When: shown.Get, Then: func(cx *core.Scope) core.Node {
 				return toast.Toast{Label: tr.LibChangesSaved(), SwipeDirection: direction, RoleFunc: role.Get, OnDismissRequest: func() { shown.Set(false); last.Set(tr.OverlayToastGone()) },
 					Style: barePanel, StyleFunc: barePopup(cx), Children: []core.Node{bareText(cx, tr.LibChangesSaved())}}
 			}},
-		}}
+		)
 	}}
 }
 
@@ -461,14 +446,16 @@ func baseAlertDialogForm(cx *core.Scope) Form {
 
 func baseSheetForm(cx *core.Scope, side *core.Signal[core.Placement], swipe *core.Signal[bool]) Form {
 	tr := locales.For(cx)
-	colors := ui.ColorsOf(cx)
 	open := core.NewSignal(cx, false)
 	return Form{Name: "base.Sheet", Stage: func() core.Node {
 		return core.Group{bareButton(cx, tr.OverlayShowTheSheet(), func() { open.Set(true) }),
 			base.Sheet{Open: open.Get, Side: side.Get(), CloseOnSwipe: swipe.Get(), Label: tr.OverlaySheet(),
 				OnOpenChange:  func(next bool, _ base.Reason) { open.Set(next) },
-				BackdropStyle: bareBackdrop, PopupStyle: core.Style{Padding: core.All(16), Gap: 12}, PopupStyleFunc: ui.Filled(colors.Surface),
-				Children: []core.Node{bareText(cx, tr.OverlayTheBackdropEscapeAndBack()), bareButton(cx, tr.OverlayDone(), func() { open.Set(false) })}}}
+				BackdropStyle: bareBackdrop, PopupStyle: core.Style{Padding: core.All(16), Gap: 12, Background: core.ColorSurface},
+				Children: []core.Node{
+					bareText(cx, tr.OverlayTheBackdropEscapeAndBack()),
+					bareButton(cx, tr.OverlayDone(), func() { open.Set(false) }),
+				}}}
 	}}
 }
 
@@ -497,11 +484,13 @@ func bareMenuItems(cx *core.Scope, last *core.Signal[string]) []core.Node {
 		return base.MenuItem{Label: text, OnSelect: func() { last.Set("base.Menu: " + text) }, Style: bareRow, StyleFunc: bareInk(cx),
 			Children: []core.Node{bareText(cx, text)}}
 	}
-	colors := ui.ColorsOf(cx)
-	return []core.Node{item(tr.TerminalCopy()), item(tr.TerminalPaste()),
-		base.MenuSeparator{Style: core.Style{Height: core.Pt(1), Margin: core.Symmetric(4, 0)}, StyleFunc: ui.Filled(colors.Line)},
+	return []core.Node{
+		item(tr.TerminalCopy()),
+		item(tr.TerminalPaste()),
+		base.MenuSeparator{Style: core.Style{Height: core.Pt(1), Margin: core.Symmetric(4, 0), Background: ui.ColorLine}},
 		base.Submenu{Label: tr.KitMore(), Trigger: bareText(cx, tr.KitMore()), Back: bareText(cx, tr.LibBack()), Style: bareRow, StyleFunc: bareInk(cx),
-			PopupStyle: bareMenuPanel, PopupStyleFunc: barePopup(cx), Children: []core.Node{item(tr.LibApple()), item(tr.LibBanana())}}}
+			PopupStyle: bareMenuPanel, PopupStyleFunc: barePopup(cx), Children: []core.Node{item(tr.LibApple()), item(tr.LibBanana())}},
+	}
 }
 
 // bareMenuPanel is a menu's popup: its rows reach its edges.
@@ -519,8 +508,10 @@ func baseContextMenuForm(cx *core.Scope, last *core.Signal[string], off *core.Si
 	tr := locales.For(cx)
 	return Form{Name: "base.ContextMenu", Fill: true, Stage: func() core.Node {
 		return base.ContextMenu{Disabled: off.Get(), PopupStyle: bareMenuPanel, PopupStyleFunc: barePopup(cx), BackdropStyle: bareBackdrop, Children: bareMenuItems(cx, last),
-			Trigger: core.View{Style: core.Style{Height: core.Pt(64), AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter},
-				Children: []core.Node{bareText(cx, Hint(cx, tr.KitLongPressHere(), tr.KitRightClickHere()))}}}
+			Trigger: core.VStack(
+				core.Style{Height: core.Pt(64), AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter},
+				bareText(cx, Hint(cx, tr.KitLongPressHere(), tr.KitRightClickHere())),
+			)}
 	}}
 }
 
@@ -571,8 +562,10 @@ func baseAccordionForm(cx *core.Scope, multiple, disabled *core.Signal[bool]) Fo
 	open := core.NewSignalFunc(cx, []string{"overview"}, slices.Equal)
 	item := func(value, title, body string) core.Node {
 		return base.AccordionItem{Value: value, Style: core.Style{Gap: 4}, Children: []core.Node{
-			base.AccordionHeader{Children: []core.Node{base.AccordionTrigger{Label: title, Style: bareBox.Merge(core.Style{JustifyContent: core.JustifyStart}), StyleFunc: bareInk(cx),
-				Children: []core.Node{bareText(cx, title)}}}},
+			base.AccordionHeader{Children: []core.Node{
+				base.AccordionTrigger{Label: title, Style: bareBox.Merge(core.Style{JustifyContent: core.JustifyStart}), StyleFunc: bareInk(cx),
+					Children: []core.Node{bareText(cx, title)}},
+			}},
 			base.AccordionPanel{Style: core.Style{Padding: core.Symmetric(4, 12)}, Children: []core.Node{bareText(cx, body)}},
 		}}
 	}
@@ -587,8 +580,11 @@ func baseAccordionForm(cx *core.Scope, multiple, disabled *core.Signal[bool]) Fo
 func baseCollapsibleForm(cx *core.Scope, open, disabled *core.Signal[bool]) Form {
 	tr := locales.For(cx)
 	return Form{Name: "base.Collapsible", Fill: true, Stage: func() core.Node {
-		return base.Collapsible{Open: open.Get, Style: core.Style{Gap: 4}, Content: core.View{Style: core.Style{Padding: core.Symmetric(4, 12)}, Children: []core.Node{bareText(cx, tr.ControlsDeployedToProduction())}},
-			Children: []core.Node{base.Button{Label: tr.ControlsActivity(), Expanded: open.Get, Disabled: disabled.Get, OnPress: func(core.PressEvent) { toggled(open) }, Style: bareBox, StyleFunc: bareInk(cx),
-				Children: []core.Node{bareText(cx, tr.ControlsActivity())}}}}
+		return base.Collapsible{Open: open.Get, Style: core.Style{Gap: 4},
+			Content: core.VStack(core.Style{Padding: core.Symmetric(4, 12)}, bareText(cx, tr.ControlsDeployedToProduction())),
+			Children: []core.Node{
+				base.Button{Label: tr.ControlsActivity(), Expanded: open.Get, Disabled: disabled.Get, OnPress: func(core.PressEvent) { toggled(open) }, Style: bareBox, StyleFunc: bareInk(cx),
+					Children: []core.Node{bareText(cx, tr.ControlsActivity())}},
+			}}
 	}}
 }

@@ -14,6 +14,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/nsgo-dev/nsgo/internal/fullmatrix"
 )
 
 func checkFixture(t *testing.T) *project {
@@ -31,6 +33,7 @@ func checkFixture(t *testing.T) *project {
 }
 
 func TestCheckTargetCompilesTheRepositoryTestHosts(t *testing.T) {
+	fullmatrix.Needs(t, "js/wasm")
 	p := checkFixture(t)
 	writeFiles(t, p.Dir, map[string]string{
 		"go.mod": "module " + nsgoModule + "\n\ngo 1.26\n",
@@ -61,6 +64,7 @@ var _ surface = (*testSurface)(nil)
 }
 
 func TestCheckTargetGuardsRepositoryWithGoFix(t *testing.T) {
+	fullmatrix.Needs(t, "linux/amd64")
 	if testing.Short() {
 		t.Skip("cross-checks with go fix")
 	}
@@ -101,6 +105,7 @@ var AnyValue any
 
 // A check of one directory of the repository, as a contributor runs it for the package they changed, still fails on what CI's check of the root does, including a test file only that target builds.
 func TestCheckTargetGuardsRepositorySubdirectoryWithGoFix(t *testing.T) {
+	fullmatrix.Needs(t, "linux/amd64")
 	if testing.Short() {
 		t.Skip("cross-checks with go fix")
 	}
@@ -202,6 +207,7 @@ func checkXcrun(t *testing.T, body string) {
 }
 
 func TestCheckAllWithMissingWatchSDK(t *testing.T) {
+	fullmatrix.Needs(t, "windows/amd64", "windows/arm64", "linux/amd64", "linux/arm64", "darwin/amd64", "darwin/arm64", "android/arm64", "ios/arm64", "js/wasm")
 	if testing.Short() || runtime.GOOS != "darwin" {
 		t.Skip("cross-vets with real iOS and tvOS SDKs")
 	}
@@ -228,6 +234,7 @@ func TestCheckAllWithMissingWatchSDK(t *testing.T) {
 }
 
 func TestCheckAllWithoutXcode(t *testing.T) {
+	fullmatrix.Needs(t, "windows/amd64", "windows/arm64", "linux/amd64", "linux/arm64", "darwin/amd64", "darwin/arm64", "android/arm64", "ios/arm64", "js/wasm")
 	if testing.Short() {
 		t.Skip("cross-vets a real package")
 	}
@@ -260,6 +267,9 @@ func TestCheckExplicitAppleWithoutXcode(t *testing.T) {
 	p := checkFixture(t)
 	for _, target := range []string{"ios", "ios_simulator", "tvos", "tvos_simulator", "watchos", "watchos_simulator", "ios,tvos", "all,ios", "ios,all"} {
 		t.Run(target, func(t *testing.T) {
+			if strings.Contains(target, "all") {
+				fullmatrix.Needs(t, "windows/amd64", "windows/arm64", "linux/amd64", "linux/arm64", "darwin/amd64", "darwin/arm64", "android/arm64", "ios/arm64", "js/wasm")
+			}
 			var err error
 			out := captureStderr(t, func() { err = check(t.Context(), p, target, 0) })
 			if err == nil || !strings.Contains(err.Error(), "Xcode") {
@@ -285,6 +295,7 @@ func TestCheckTargetsCancellation(t *testing.T) {
 }
 
 func TestCheckTargetFailuresContinue(t *testing.T) {
+	fullmatrix.Needs(t, "windows/arm64", "js/wasm")
 	if testing.Short() {
 		t.Skip("cross-vets a real package")
 	}
@@ -306,9 +317,6 @@ func TestCheckTargetFailuresContinue(t *testing.T) {
 }
 
 func TestCheckTargetEmptyPackageSets(t *testing.T) {
-	// Use the runner for vet; the JSON policy needs no package scan when
-	// the user already picked an experiment.
-	t.Setenv("GOEXPERIMENT", "nojsonv2")
 	const noPackages = "go: warning: \"./...\" matched no packages\nno packages to vet\n"
 	tests := []struct {
 		name, targets        string
@@ -396,6 +404,7 @@ func TestCheckTargetEmptyPackageSets(t *testing.T) {
 }
 
 func TestCheckTargetSkipsRealBuildConstraints(t *testing.T) {
+	fullmatrix.Needs(t, "linux/arm64", "linux/amd64", "js/wasm")
 	if testing.Short() {
 		t.Skip("cross-vets a real package")
 	}
@@ -412,6 +421,7 @@ func TestCheckTargetSkipsRealBuildConstraints(t *testing.T) {
 
 // A bare OS name vets that OS, as nsgo test -target spells it (#589).
 func TestCheckBareOSTarget(t *testing.T) {
+	fullmatrix.Needs(t, "windows/amd64", "windows/arm64", "linux/amd64", "linux/arm64")
 	if testing.Short() {
 		t.Skip("cross-vets a real package")
 	}
@@ -432,6 +442,7 @@ func TestCheckBareOSTarget(t *testing.T) {
 
 // An explicit target vets that target alone: the host's vet, here failing, is the plain check's (#652).
 func TestCheckTargetSkipsTheHostVet(t *testing.T) {
+	fullmatrix.Needs(t, "js/wasm")
 	if testing.Short() {
 		t.Skip("vets a real package")
 	}
@@ -535,7 +546,6 @@ func TestCheckTargetsJobs(t *testing.T) {
 }
 
 func TestCheckTargetsDedupsGoFixAndCoversHostDev(t *testing.T) {
-	t.Setenv("GOEXPERIMENT", "nojsonv2")
 	p := checkFixture(t)
 	writeFiles(t, p.Dir, map[string]string{
 		"go.mod":                                "module " + nsgoModule + "\n\ngo 1.27\n",
@@ -694,6 +704,7 @@ func TestCheckLockOutlivesItsHolder(t *testing.T) {
 
 // nsgo check -target android_arm64 warns about a linked module whose nsgo-module.yaml targets lacks that target, and says nothing about a module without the file or when the target is listed (#2462).
 func TestCheckTargetWarnsOnUnsupportedLinkedModule(t *testing.T) {
+	fullmatrix.Needs(t, "android/arm64")
 	if testing.Short() {
 		t.Skip("cross-vets a real package")
 	}
@@ -761,5 +772,92 @@ func Run() {
 	}
 	if strings.Contains(out, "warn") {
 		t.Errorf("check -target macos_arm64 emitted an unexpected warning:\n%s", out)
+	}
+}
+
+func TestCheckTargetOrderDispatchesBaseTargetsFirst(t *testing.T) {
+	t.Parallel()
+	names := []string{"macos_arm64", "tui_macos_arm64", "windows_x64", "harmonyos", "linux_x64", "web", "tui_linux_x64", "android_arm64"}
+	order := checkTargetOrder(names, names)
+	got := make([]string, len(order))
+	for i, idx := range order {
+		got[i] = names[idx]
+	}
+	want := []string{"macos_arm64", "windows_x64", "linux_x64", "web", "android_arm64", "tui_macos_arm64", "harmonyos", "tui_linux_x64"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("checkTargetOrder = %v, want %v", got, want)
+	}
+}
+
+func TestHasLinkedModuleManifests(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	plainDir := filepath.Join(root, "plain")
+	kitDir := filepath.Join(root, "kit")
+	appDir := filepath.Join(root, "app")
+	writeFiles(t, plainDir, map[string]string{
+		"go.mod":   "module example.com/plain\n\ngo 1.26\n",
+		"plain.go": "package plain\n",
+	})
+	writeFiles(t, kitDir, map[string]string{
+		"go.mod":           "module example.com/kit\n\ngo 1.26\n",
+		"nsgo-module.yaml": "version: 1\ntargets: [linux_x64]\n",
+		"kit.go":           "package kit\n",
+	})
+	writeFiles(t, appDir, map[string]string{
+		"go.mod":  "module example.com/app\n\ngo 1.26\n\nrequire example.com/plain v0.0.0\n\nreplace example.com/plain => " + filepath.ToSlash(plainDir) + "\n",
+		"main.go": "package app\n\nimport _ \"example.com/plain\"\n",
+	})
+	if hasLinkedModuleManifests(t.Context(), appDir, []string{"GOWORK=off"}) {
+		t.Fatal("reported linked module manifests for a module with none")
+	}
+	t.Run("escaping manifest symlink", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("symlinks need extra privileges on Windows")
+		}
+		link := filepath.Join(plainDir, moduleManifestName)
+		if err := os.Symlink(filepath.Join(root, "missing"), link); err != nil {
+			t.Fatal(err)
+		}
+		defer os.Remove(link)
+		p := &project{}
+		p.Dir = appDir
+		warnings := checkLinkedModuleTargets(t.Context(), p, "linux_x64", []string{"GOWORK=off"}, nil)
+		if len(warnings) != 1 || !strings.Contains(warnings[0], "example.com/plain: nsgo-module.yaml") {
+			t.Fatalf("expected a warning for a manifest outside the module root, got %v", warnings)
+		}
+	})
+	writeFiles(t, appDir, map[string]string{
+		"go.mod":  "module example.com/app\n\ngo 1.26\n\nrequire (\n\texample.com/plain v0.0.0\n\texample.com/kit v0.0.0\n)\n\nreplace (\n\texample.com/plain => " + filepath.ToSlash(plainDir) + "\n\texample.com/kit => " + filepath.ToSlash(kitDir) + "\n)\n",
+		"main.go": "package app\n\nimport (\n\t_ \"example.com/plain\"\n\t_ \"example.com/kit\"\n)\n",
+	})
+	if !hasLinkedModuleManifests(t.Context(), appDir, []string{"GOWORK=off"}) {
+		t.Fatal("missed linked module with nsgo-module.yaml")
+	}
+}
+
+// nsgo check vets the dev client for this machine's system alone unless NSGO_FULL_MATRIX names more.
+func TestDevClientVetsFollowTheFullMatrix(t *testing.T) {
+	systems := func(vets []devClientVet) []string {
+		var out []string
+		for _, v := range vets {
+			out = append(out, v.goos+"/"+v.automation)
+		}
+		return out
+	}
+	for _, tc := range []struct {
+		host string
+		all  bool
+		want []string
+	}{
+		{"darwin", false, []string{"darwin/", "darwin/macos"}},
+		{"darwin", true, []string{"darwin/", "darwin/macos", "android/android", "windows/windows", "js/web"}},
+		{"linux", false, []string{"linux/", "linux/linux"}},
+		{"linux", true, []string{"linux/", "darwin/macos", "android/android", "windows/windows", "js/web", "linux/linux"}},
+		{"windows", false, []string{"windows/", "windows/windows"}},
+	} {
+		if got := systems(devClientVets(tc.host, tc.all)); !slices.Equal(got, tc.want) {
+			t.Errorf("devClientVets(%q, %t) = %q, want %q", tc.host, tc.all, got, tc.want)
+		}
 	}
 }

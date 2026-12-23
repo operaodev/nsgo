@@ -243,13 +243,17 @@ type surface struct {
 	// pointerCSS is whether pointerCSS was added to the page.
 	pointerCSS bool
 
-	animator      *driver.Animator
-	batch         uint64
-	transitions   map[*view]bool
-	layoutMotions map[*view]bool
-	frame         js.Func // the animation frame callback
-	frameID       js.Value
-	ticking       bool
+	animator       *driver.Animator
+	batch          uint64
+	transitions    map[*view]bool
+	layoutMotions  map[*view]bool
+	frame          js.Func // the animation frame callback
+	frameID        js.Value
+	deadlineFn     js.Func
+	deadlineID     js.Value
+	deadlineAt     time.Duration
+	sharedBackdrop js.Value
+	ticking        bool
 	// perfOnly is set while the pending animation frame is the performance monitor's alone (perfFrame).
 	perfOnly       bool
 	closed         bool
@@ -287,12 +291,15 @@ type surface struct {
 	keyCodeNames map[string]string
 	heldMouse    bool
 	mouseHeld    map[driver.MouseButton]heldMouseBtn
+	// aux follows the presses of buttons other than the left one toward an aux click.
+	aux driver.AuxClicks
 }
 
 // view is the element of one NodeID.
 type view struct {
 	accessPrefix string
 	id           driver.NodeID
+	parent       *view
 	kind         driver.ViewKind
 	el           js.Value // framed and styled by the view's items
 	content      js.Value // where children go: el, or a scroll view's content
@@ -404,11 +411,12 @@ type view struct {
 
 	// frame is the view's frame; a sticky cell's track holds it in its
 	// list, stickyIn, along sticky's range.
-	frame     driver.Bounds
-	track     js.Value
-	trackPage bool // in a list in its scroll view's viewport
-	stickyIn  *view
-	sticky    driver.StickyCell
+	frame       driver.Bounds
+	track       js.Value
+	trackPage   bool // in a list in its scroll view's viewport
+	pinnedTrack bool // pinned built-in bar mounted in scroll spacer outside v.content
+	stickyIn    *view
+	sticky      driver.StickyCell
 }
 
 func (v *view) viewStyle() *driver.ViewStyle {
@@ -784,7 +792,18 @@ func whiteSpace(oneLine bool) string {
 }
 
 // fontStyle is the CSS of a resolved text style.
+// fontStyle returns the CSS of t, including SVG zigzag background layers when
+// t uses DecorationZigzag.
 func fontStyle(t driver.TextStyle) map[string]string {
+	css := fontStyleBase(t)
+	webstyle.ApplyZigzagDecoration(css, t)
+	return css
+}
+
+// fontStyleBase returns the CSS of t without applying DecorationZigzag's
+// repeating SVG background layers, so callers can compose them after
+// spanBackground or move paragraph-level zigzags onto inline wrapper spans.
+func fontStyleBase(t driver.TextStyle) map[string]string {
 	family := cssFamily(t.Font.Family)
 	italic := "normal"
 	if t.Font.Italic {
@@ -811,7 +830,7 @@ func fontStyle(t driver.TextStyle) map[string]string {
 		lines = append(lines, "line-through")
 	}
 	decoration := "none"
-	if len(lines) > 0 {
+	if len(lines) > 0 && !webstyle.HasZigzagDecoration(t) {
 		decoration = strings.Join(lines, " ")
 	}
 	decorationColor := "currentcolor"
@@ -919,6 +938,10 @@ type span struct {
 	cursor      driver.Cursor
 	// hidden marks a hidden span's element with data-hidden, which copySelection leaves out as the browser's copy does.
 	hidden bool
+	// synthetic marks an inline wrapper span created solely to repeat
+	// paragraph-level DecorationZigzag across wrapped lines without
+	// participating in app span hit-testing.
+	synthetic bool
 }
 
 // preparedText is text styled for the browser to lay out.
@@ -1079,6 +1102,11 @@ func (l *textLayout) Attachment(i int) (driver.Bounds, bool) {
 func (s *surface) Prepare(t *driver.AttributedText) driver.PreparedText {
 	ps := s.paragraphStyle(t)
 	style, drawn := ps.style, ps.drawn
+	var paraZigzag map[string]string
+	if webstyle.HasZigzagDecoration(t.Style) {
+		paraZigzag = map[string]string{}
+		webstyle.ApplyZigzagDecoration(paraZigzag, t.Style)
+	}
 	var spans []span
 	at := 0
 	for _, sp := range t.Spans {
@@ -1086,13 +1114,17 @@ func (s *surface) Prepare(t *driver.AttributedText) driver.PreparedText {
 		if start >= end {
 			continue
 		}
+		if paraZigzag != nil && start > at {
+			spans = append(spans, span{start: at, end: start, style: paraZigzag, language: t.Style.Font.Language, synthetic: true})
+		}
 		// Alignment is the paragraph's.
-		css := fontStyle(sp.Style)
+		css := fontStyleBase(sp.Style)
 		delete(css, "text-align")
 		delete(css, "text-indent")
 		if sp.Background.Color != 0 {
 			spanBackground(css, sp.Background)
 		}
+		webstyle.ApplyZigzagDecoration(css, sp.Style)
 		if sp.Hidden {
 			// In place, as the browser hides an inline box: out of copies
 			// and screen readers too.
@@ -1100,6 +1132,9 @@ func (s *surface) Prepare(t *driver.AttributedText) driver.PreparedText {
 		}
 		spans = append(spans, span{start: start, end: end, style: css, language: sp.Style.Font.Language, link: sp.Link, contextMenu: sp.ContextMenu, cursor: sp.Cursor, hidden: sp.Hidden})
 		at = end
+	}
+	if paraZigzag != nil && at < len(t.Text) {
+		spans = append(spans, span{start: at, end: len(t.Text), style: paraZigzag, language: t.Style.Font.Language, synthetic: true})
 	}
 	var copies []string
 	var copyItems []*driver.ClipboardItem
@@ -1204,7 +1239,7 @@ func (s *surface) paragraphStyle(t *driver.AttributedText) *paragraphStyle {
 	if ps, ok := s.paragraphs[key]; ok {
 		return ps
 	}
-	style := fontStyle(t.Style)
+	style := fontStyleBase(t.Style)
 	// Every property is set, so the measuring element keeps none of the
 	// last text's.
 	style["display"], style["-webkit-box-orient"], style["-webkit-line-clamp"], style["overflow"] =
@@ -1385,7 +1420,9 @@ func (r *richText) fill(s *surface, el js.Value, interactive bool, held *spanCla
 			e.Call("setAttribute", "lang", sp.language)
 		}
 		r.appendText(doc, e, sp.start, sp.end)
-		e.Call("setAttribute", "data-start", sp.start)
+		if !sp.synthetic {
+			e.Call("setAttribute", "data-start", sp.start)
+		}
 		if sp.hidden {
 			e.Call("setAttribute", "data-hidden", "")
 		}
@@ -1758,6 +1795,17 @@ func (s *surface) mount(b *driver.MountBatch) {
 	if b.LayoutAnimation != nil && !s.motionReduced() {
 		lb = &layoutBatch{anim: b.LayoutAnimation, created: map[driver.NodeID]bool{}}
 	}
+	wasSuppressed := s.animator.Running() && !s.animatorWantsFrames()
+	preStepped := false
+	if wasSuppressed {
+		for i := range b.Items {
+			if b.Items[i].Kind == driver.ItemAnimation {
+				s.animator.Step(s.clock())
+				preStepped = true
+				break
+			}
+		}
+	}
 	var scrolls []scrollTo
 	for i := range b.Items {
 		it := &b.Items[i]
@@ -2002,6 +2050,7 @@ func (s *surface) mount(b *driver.MountBatch) {
 			if parent == nil {
 				continue
 			}
+			v.parent = parent
 			ref := js.Null()
 			if before := s.view(it.Before); before != nil && before.outer().Get("parentNode").Equal(parent.content) {
 				ref = before.outer()
@@ -2039,6 +2088,7 @@ func (s *surface) mount(b *driver.MountBatch) {
 			}
 			s.markGlassDirty()
 		case driver.ItemRemove:
+			v.parent = nil
 			if el := v.outer(); canMove() && el.Get("isConnected").Bool() {
 				// Parked, not taken out of the page, so its scroll offsets and
 				// an iframe's page are there when it is inserted again.
@@ -2049,6 +2099,7 @@ func (s *surface) mount(b *driver.MountBatch) {
 			s.markGlassDirty()
 		case driver.ItemDelete:
 			// Forgotten first, so events its removal fires are not sent.
+			v.parent = nil
 			s.views[it.ID] = nil
 			s.removeGlassView(v)
 			if v.sc != nil {
@@ -2323,6 +2374,7 @@ func (s *surface) mount(b *driver.MountBatch) {
 			s.setPointer(v, it.ViewProps)
 			if v.input != nil {
 				v.input.props = it.ViewProps
+				s.setFieldDocument(v, it.ViewProps.Document)
 			}
 			s.setSelection(v, it.ViewProps)
 			if v.panActivation != it.ViewProps.PanActivation {
@@ -2367,6 +2419,13 @@ func (s *surface) mount(b *driver.MountBatch) {
 			s.scrollTo(sc.v, sc.to, sc.animated)
 		}
 	}
+	s.animator.InvalidateVisibility()
+	if wasSuppressed && s.animatorWantsFrames() {
+		if !preStepped {
+			s.animator.Step(s.clock())
+		}
+		s.animator.MarkBoundDirty()
+	}
 	s.applyAnimated()
 	if sh := shaders.Load(); sh != nil {
 		sh.changedShaders(s)
@@ -2381,9 +2440,10 @@ func (s *surface) mount(b *driver.MountBatch) {
 	if g := gpus.Load(); g != nil {
 		g.initPending(s)
 	}
-	if s.animator.Running() || len(s.shading) > 0 || len(s.transitions) > 0 {
+	if s.animatorWantsFrames() || len(s.shading) > 0 || len(s.transitions) > 0 {
 		s.startTicking()
 	}
+	s.syncDeadline()
 }
 
 // RequestFrame implements engine.Platform: the app waits for the next
@@ -2590,12 +2650,7 @@ func (s *surface) setFeel(v *view) {
 	s.css = c
 }
 
-// feelCSS appends to c what v's events and props make of the pointer:
-// its cursor only from Style.Cursor or Style.CursorImage, so pressable views
-// keep the arrow as on the desktops; the browser's touch scrolling and zooming
-// kept out of its gestures; pressable views and views with gestures keep the
-// page's own text selection, callout and tap highlight out, and a selection
-// area selects text.
+// feelCSS appends to c what v's events and props make of the pointer: its cursor only from Style.Cursor or Style.CursorImage, so pressable views keep the arrow as on the desktops; the browser's touch scrolling and zooming kept out of its gestures and raw touches; pressable views, views with gestures and views that follow raw touches keep the page's own text selection and callout out, pressable views its tap highlight too, and a selection area selects text, also when it hears touches, which tooltips and observers such as ContextMenu's ask for without claiming them.
 func (v *view) feelCSS(c cssText) cssText {
 	return v.feelCSSWith(c, nil)
 }
@@ -2618,7 +2673,7 @@ func (v *view) feelCSSWith(c cssText, s *surface) cssText {
 	if v.kind != driver.KindInput {
 		c.add("touch-action", v.touchAction())
 		switch {
-		case v.pressable() || v.hasGestures():
+		case v.pressable() || v.hasGestures() || !v.area && v.events.Has(driver.EventTouch):
 			c.add("user-select", "none")
 			c.add("-webkit-user-select", "none")
 			c.add("-webkit-touch-callout", "none")
@@ -2704,10 +2759,13 @@ func (s *surface) present(v *view) {
 	v.presentAnim = wa
 	v.cancelAnim = func() {
 		a := v.presentAnim
-		release()
 		if a.Truthy() {
+			// The browser dispatches cancel, and a finish it has already queued, after this returns: detach the handlers so neither calls a released func.
+			a.Set("onfinish", js.Null())
+			a.Set("oncancel", js.Null())
 			a.Call("cancel")
 		}
+		release()
 	}
 }
 
@@ -3104,8 +3162,12 @@ func (s *surface) listenModifiers(ls *listeners) {
 		if e.Get("pointerType").String() == "mouse" {
 			s.mouse = driver.Point{X: driver.Points(e.Get("clientX").Float()), Y: driver.Points(e.Get("clientY").Float())}
 			s.mouseIn = true
+			if s.aux.Active() {
+				s.aux.Move(s.hostPagePoint(e.Get("clientX").Float(), e.Get("clientY").Float()))
+			}
 		}
 	})
+	ls.on(s.host, "pointercancel", func(js.Value) { s.aux.Cancel() })
 	ls.on(s.host, "pointerleave", func(e js.Value) {
 		if e.Get("pointerType").String() == "mouse" {
 			s.mouseIn = false
@@ -3130,8 +3192,14 @@ func (s *surface) listenModifiers(ls *listeners) {
 	ls.on(s.doc, "keydown", changed)
 	ls.on(s.doc, "keyup", changed)
 	ls.on(s.doc, "selectionchange", func(js.Value) { s.selectionChanged() })
-	ls.on(s.host, "mousedown", func(e js.Value) { s.mouseButtonDown(e) })
-	ls.on(js.Global(), "mouseup", func(e js.Value) { s.mouseButtonUp(e) })
+	ls.on(s.host, "mousedown", func(e js.Value) {
+		s.mouseButtonDown(e)
+		s.pressAux(e)
+	})
+	ls.on(js.Global(), "mouseup", func(e js.Value) {
+		s.mouseButtonUp(e)
+		s.releaseAux(e)
+	})
 }
 
 // heldMouseBtn is a mouse button whose down was reported: the view it went to (nil/0 for none).
@@ -3166,6 +3234,75 @@ func (s *surface) mouseViewFor(target js.Value) *view {
 		}
 	}
 	return nil
+}
+
+// auxButton is the button of DOM button number b an aux click reports,
+// and the number for a MouseButtonOther.
+func auxButton(b int) (driver.MouseButton, uint32) {
+	if b >= 5 {
+		return driver.MouseButtonOther, uint32(b)
+	}
+	return domMouseButton(b), 0
+}
+
+// auxViewFor returns the innermost view from target up to s.host and
+// whether a view around it hears aux clicks, the press of btn on it given
+// way to the context menu of a view or a field, or to the browser's back
+// and forward when no view hears the button.
+func (s *surface) auxViewFor(target js.Value, btn driver.MouseButton) (hit *view, hears bool) {
+	mouse := false
+	for el := target; el.Truthy() && !el.Equal(s.host); el = el.Get("parentElement") {
+		v := s.viewOf(el)
+		if v == nil || !v.el.Equal(el) {
+			continue
+		}
+		if hit == nil {
+			hit = v
+		}
+		if btn == driver.MouseButtonRight && (v.kind == driver.KindInput || v.events.Has(driver.EventContextMenu)) {
+			return hit, false
+		}
+		hears = hears || v.events.Has(driver.EventAuxClick)
+		mouse = mouse || v.events.Has(driver.EventMouseDown)
+	}
+	if (btn == driver.MouseButtonBack || btn == driver.MouseButtonForward) && !mouse {
+		return hit, false
+	}
+	return hit, hears
+}
+
+// pressAux follows mousedown e toward an aux click.
+func (s *surface) pressAux(e js.Value) {
+	btn, number := auxButton(e.Get("button").Int())
+	if btn == driver.MouseButtonNone || btn == driver.MouseButtonLeft || s.engine == nil {
+		return
+	}
+	hit, hears := s.auxViewFor(e.Get("target"), btn)
+	if !hears {
+		s.aux.CancelButton(btn, number)
+		return
+	}
+	s.aux.Press(btn, number, s.hostPagePoint(e.Get("clientX").Float(), e.Get("clientY").Float()), hit.id)
+}
+
+// releaseAux reports mouseup e as an aux click, after its mouse up, when
+// its press is still followed.
+func (s *surface) releaseAux(e js.Value) {
+	if !s.aux.Active() || s.engine == nil {
+		return
+	}
+	btn, number := auxButton(e.Get("button").Int())
+	x, y := e.Get("clientX").Float(), e.Get("clientY").Float()
+	hit, _ := s.auxViewFor(e.Get("target"), driver.MouseButtonNone)
+	if hit == nil {
+		s.aux.CancelButton(btn, number)
+		return
+	}
+	if ev, ok := s.aux.Release(btn, number, s.hostPagePoint(x, y), hit.id, keyModifiers(e)); ok {
+		// The event is in the root view the release is in.
+		ev.Page = s.pointerAt(hit, driver.EventAuxClick, x, y, e).Page
+		s.engine.Dispatch(ev)
+	}
 }
 
 // hostPagePoint converts client coordinates (x, y) into s.host's points.
@@ -3238,9 +3375,10 @@ func (s *surface) mouseButtonUp(e js.Value) {
 	if h, ok := s.mouseHeld[btn]; ok {
 		delete(s.mouseHeld, btn)
 		if h.v != nil && s.views[h.id] == h.v {
+			// Dispatched as it is: EventMouseUp is in no view's mask, which send checks.
 			ev := s.pointerAt(h.v, driver.EventMouseUp, x, y, e)
-			ev.Button, ev.Count = btn, clicks
-			s.send(h.v, ev)
+			ev.ID, ev.Button, ev.Count = h.v.id, btn, clicks
+			s.engine.Dispatch(ev)
 			return
 		}
 		s.engine.Dispatch(driver.Event{
@@ -3255,8 +3393,8 @@ func (s *surface) mouseButtonUp(e js.Value) {
 	}
 	if v := s.mouseViewFor(e.Get("target")); v != nil {
 		ev := s.pointerAt(v, driver.EventMouseUp, x, y, e)
-		ev.Button, ev.Count = btn, clicks
-		s.send(v, ev)
+		ev.ID, ev.Button, ev.Count = v.id, btn, clicks
+		s.engine.Dispatch(ev)
 	}
 }
 
@@ -3459,6 +3597,12 @@ func (s *surface) closeResources() {
 		s.frame.Release()
 		s.frame = js.Func{}
 	}
+	s.stopDeadline()
+	if !s.deadlineFn.IsUndefined() {
+		s.deadlineFn.Release()
+		s.deadlineFn = js.Func{}
+	}
+	s.sharedBackdrop = js.Undefined()
 	s.stopLongPress()
 	if !s.longPress.IsUndefined() {
 		s.longPress.Release()
@@ -3747,13 +3891,14 @@ func (s *surface) listen() {
 		}
 		if s.owns() {
 			s.handleAudioGesture(e)
-			if !modifierKey(e.Get("key").String()) {
+			if !modifierKey(e.Get("key").String()) && !keyModifiers(e).HoldsShortcut(altGraph(e)) {
 				s.engine.InputModality(driver.ModalityKeyboard)
 			}
 			if s.focusKeyDown(e) {
 				s.keyMatcher.Reset()
 			} else {
 				s.shortcut(e)
+				s.notifyKeyScroll(e)
 			}
 		}
 	})

@@ -14,7 +14,8 @@ Before writing platform code, check NSGo's [platform services](services.md) and 
 | Linux | purego | A `.so` in `nsgo-natives.yaml` | A `GtkWidget` |
 | Android | Through a Java class | Java in [`android.classes`](building/configuration.md#android-native-classes) | A `View` class |
 | Web | `syscall/js`; the page's host module | JavaScript the host module imports | A DOM element |
-| HarmonyOS, watchOS, mini programs, terminal | Pure Go only | — | — |
+| Terminal | Pure Go | — | A `core.TerminalRenderer` |
+| HarmonyOS, watchOS, mini programs | Pure Go only | — | — |
 
 For what none of these can do, such as an unusual manifest entry, put the app in a [native project of your own](#a-native-project-around-the-app). For runtime-loaded desktop plugins in macOS, Windows, and Linux apps, see [Native extensions](native-extensions.md).
 
@@ -37,6 +38,8 @@ core.Native{
 	Style:     core.Style{Width: core.Pt(0), Height: core.Pt(0)},
 }
 ```
+
+A component whose own controls take the keyboard focus, such as a text field, implements `core.NativeFocuser`. With `Focusable` set, Tab reaches the element, and `Focus` hears `core.NativeFocusForward`, `NativeFocusBackward` or `NativeFocusProgrammatic` and reports whether it focused a control of its own. The element keeps `OnFocus` until the focus leaves the component's views, when `Blur` runs; its first and last controls hand the focus on with `NativeContext.FocusNext` and `FocusPrevious`. macOS, Windows, Linux, iOS and Android route it so far.
 
 ### A window's handle
 
@@ -151,6 +154,7 @@ func (castView) Close()              {}
 - A prop calls the matching setter: `renderer` calls `setRenderer`.
 - `ref.Command("search", []any{5.0})` calls `search`.
 - Each `setOn…Listener` delivers its callbacks to `OnEvent`.
+- With `Focusable` set, a view whose own controls take the keyboard focus implements `dev.oneo.nsgo.NsgoFocusable` in place of `NativeFocuser`: `focus(int)` hears `View.FOCUS_FORWARD`, `FOCUS_BACKWARD` or 0 and returns whether a control of its own took the focus, `blur()` runs when the focus leaves its views, and its first and last controls hand the focus on with `NsgoView.focusPrevious(this)` and `NsgoView.focusNext(this)`.
 
 Compile the class to a `.dex` or DEX JAR with D8 and list it in `nsgo.yaml`:
 
@@ -171,7 +175,23 @@ See the [Android native example](https://github.com/nsgo-dev/nsgo/tree/main/exam
 el := js.Global().Get("document").Call("createElement", "input")
 ```
 
-### HarmonyOS, watchOS, mini programs and the terminal
+### Terminal
+
+Register a terminal component with `nsgo.Component` under the `nsgotui` build tag. Implement `core.TerminalRenderer` on the component (or return one from `View`) to draw cells into `*core.TerminalGrid` with `Set` and `Write`; names under `nsgo/` are reserved.
+
+```go
+//go:build nsgotui
+
+type badge struct{ label string }
+
+func (b *badge) View() any                       { return b }
+func (b *badge) SetProp(name string, value any)  { if name == "label" { b.label, _ = value.(string) } }
+func (b *badge) Command(string, any)             {}
+func (b *badge) Close()                          {}
+func (b *badge) Render(g *core.TerminalGrid)     { g.Write(0, 0, b.label, core.TerminalCell{Bold: true}) }
+```
+
+### HarmonyOS, watchOS and mini programs
 
 Only pure Go: these targets take no native components or libraries.
 

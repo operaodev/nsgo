@@ -475,7 +475,7 @@ final class Audio {
                 float volume = in.readFloat(), rate = in.readFloat();
                 boolean loop = in.readBoolean();
                 int session = in.readUnsignedByte();
-                long interval = in.readLong(), position = in.readLong(), loopStart = in.readLong();
+                long interval = in.readLong(), position = in.readLong(), loopStart = in.readLong(), loopEnd = in.readLong();
                 if (media == null) {
                     playerThread = new HandlerThread("nsgo-audio-player");
                     playerThread.start();
@@ -483,9 +483,10 @@ final class Audio {
                 }
                 Handler handler = media;
                 AudioDeviceInfo preferred = preferredOutputDevice;
+                boolean mixDown = mono;
                 handler.post(() -> {
                     AudioPlayer p = new AudioPlayer(this, context, handler, owner, id,
-                            source, volume, rate, loop, loopStart, session, interval, position);
+                            source, volume, rate, loop, loopStart, loopEnd, session, interval, position, mixDown);
                     if (preferred != null) p.setPreferredDevice(preferred);
                     players.put(id, p);
                 });
@@ -738,6 +739,9 @@ final class Audio {
     private void setMono(boolean on) {
         if (mono == on) return;
         mono = on;
+        if (media != null) media.post(() -> {
+            for (int i = 0; i < players.size(); i++) players.valueAt(i).setMono(on);
+        });
         if (pool == null) return;
         for (Voice voice : voices) {
             pool.setVolume(voice.stream, mono ? voice.volume : voice.volume * voice.left,

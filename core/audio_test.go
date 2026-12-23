@@ -90,7 +90,7 @@ func TestSoundsLoadOnceAndPlay(t *testing.T) {
 	if p := sounds[0].Play(SoundVoice{}); !p.Ended() {
 		t.Fatal("a backend without playback controls returned an active handle")
 	}
-	sounds[1].Play(SoundVoice{Volume: 0.5, Rate: 1.2, Pan: -0.5, Loop: true})
+	sounds[1].Play(SoundVoice{Volume: 0.5, Rate: 2.52, Pan: -0.5, Loop: true})
 	sounds[2].Play(SoundVoice{Volume: 3, Rate: 9, Pan: 2})
 	sounds[2].Play(SoundVoice{Volume: -1, Rate: 0.1, Pan: -2})
 	sounds[2].Play(SoundVoice{Pan: float32(math.NaN())})
@@ -106,9 +106,9 @@ func TestSoundsLoadOnceAndPlay(t *testing.T) {
 	}
 	want := []SoundVoice{
 		{Volume: 1, Rate: 1, Pan: 0},
-		{Volume: 0.5, Rate: 1.2, Pan: -0.5, Loop: true},
-		{Volume: 1, Rate: 2, Pan: 1},
-		{Volume: 0, Rate: 0.5, Pan: -1},
+		{Volume: 0.5, Rate: 2.52, Pan: -0.5, Loop: true},
+		{Volume: 1, Rate: 4, Pan: 1},
+		{Volume: 0, Rate: 0.25, Pan: -1},
 		{Volume: 1, Rate: 1, Pan: 0},
 		{Volume: 1, Rate: 1, Pan: 0},
 		{Volume: 1, Rate: 1, Pan: -1},
@@ -283,6 +283,34 @@ func TestAudioHeldToAccess(t *testing.T) {
 	}
 	if p.State() != AudioPlayerFailed {
 		t.Fatalf("refused player is %v", p.State())
+	}
+}
+
+func TestAudioMonoOutputReportsMonoSetting(t *testing.T) {
+	var cx *Scope
+	newAudioHost(t, func(c *Scope) Node { cx = c; return View{} })
+	var nilScope *Scope
+	if nilScope.AudioMonoOutput() {
+		t.Fatal("nil scope reports mono output")
+	}
+	if cx.AudioMonoOutput() {
+		t.Fatal("mono output defaults on")
+	}
+	if cx.rt.audio != nil {
+		t.Fatal("AudioMonoOutput initialized audioState")
+	}
+	cx.SetAudioMonoOutput(true)
+	if !cx.AudioMonoOutput() {
+		t.Fatal("mono output is off after SetAudioMonoOutput(true)")
+	}
+	denied := cx.Child()
+	denied.ProvideAccess(audioAccess{})
+	if denied.AudioMonoOutput() {
+		t.Fatal("restricted scope without audio access read mono output")
+	}
+	cx.SetAudioMonoOutput(false)
+	if cx.AudioMonoOutput() {
+		t.Fatal("mono output is on after SetAudioMonoOutput(false)")
 	}
 }
 

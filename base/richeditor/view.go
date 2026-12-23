@@ -5,6 +5,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/nsgo-dev/nsgo/base"
 	"github.com/nsgo-dev/nsgo/core"
@@ -310,6 +311,11 @@ type rv struct {
 	focused         *core.Signal[bool]
 	composing, sink *core.Signal[string]
 	typed           string
+	// Ignore a pending platform commit only until the composition ends. The next ordinary edit may contain exactly the same text.
+	resettingComposition bool
+	// startingComposition suppresses endCompositionForApp during the initial
+	// selection deletion or OpenGap dispatched as an IME composition starts.
+	startingComposition bool
 	// The sink holds, while held, sinkText: the text of a local window around
 	// the active textblock (centered at sinkCenter in sinkDoc), a line each,
 	// which sinkBlocks place. It selects sinkSel there, so input methods see
@@ -375,7 +381,7 @@ func (p View) Render(cx *core.Scope) core.Node {
 		touch:     touchState{rev: core.NewSignal(cx, 0)},
 		tableDrag: core.NewSignal(cx, tableDragState{}), blockDrag: core.NewSignal(cx, blockDragState{target: -1}), hovered: core.NewSignal(cx, ""), tableList: core.NewSignalFunc(cx, []*block(nil), slices.Equal[[]*block])}
 	v.looks = core.NewMemoFunc(cx, parseStyles(p), func(a, b *Styles) bool { return false })
-	if os := core.Untracked(cx, cx.Env().OS); os == core.OSMacOS || os == core.OSWindows || os == core.OSIOS {
+	if core.Untracked(cx, cx.Env().ReadsAccessibilityDocuments) {
 		v.access = &spokenDocument{}
 	}
 	v.root = v.newBlock(s.State().Doc, nil)
@@ -620,9 +626,6 @@ func (v *rv) inlineDecosIn(lo, hi int, dst []indexedDeco) []indexedDeco {
 		if v.inlineDecos[i].To > lo {
 			dst = append(dst, v.inlineDecos[i])
 		}
-	}
-	if len(dst) > 1 {
-		slices.SortFunc(dst, func(a, b indexedDeco) int { return a.order - b.order })
 	}
 	return dst
 }
@@ -903,8 +906,13 @@ func (v *rv) sync(st *State) {
 func (v *rv) changed(st *State, trs []*Transaction) {
 	if v.flushing {
 		v.dirty = true
-	} else if st.Doc != v.lastDoc || !st.Selection.Eq(v.lastSel) {
-		v.syncSink()
+	} else {
+		if !v.startingComposition && st.Doc != v.lastDoc && v.composing.GetUntracked() != "" && !sameCaretText(v.lastDoc, v.lastSel, st.Doc, st.Selection) {
+			v.endCompositionForApp()
+		}
+		if st.Doc != v.lastDoc || !st.Selection.Eq(v.lastSel) {
+			v.syncSink()
+		}
 	}
 	scrolled := false
 	v.cx.Batch(func() {
@@ -915,8 +923,9 @@ func (v *rv) changed(st *State, trs []*Transaction) {
 				scrolled = true
 			}
 			if tr.DocChanged() || tr.SelectionSet() {
-				upstream, vertical := tr.Meta(keepGoal).(bool)
+				_, vertical := tr.Meta(keepGoal).(bool)
 				v.hasGoal = v.hasGoal && vertical
+				upstream, _ := tr.Meta(lineSide).(bool)
 				v.lineUpstream = upstream
 			}
 		}
@@ -934,7 +943,10 @@ func (v *rv) changed(st *State, trs []*Transaction) {
 	v.lastSel, v.lastDoc = st.Selection, st.Doc
 }
 
-const keepGoal metaKey = "keepGoal"
+const (
+	keepGoal metaKey = "keepGoal"
+	lineSide metaKey = "lineSide"
+)
 
 // buildText makes a textblock's pieces and runs: its children split at the
 // decorations, the composition at the caret.
@@ -966,11 +978,17 @@ func (v *rv) buildText(b *block) {
 	widgets := v.widgetsIn(start, end)
 	v.inlineScratch = v.inlineDecosIn(start, end, v.inlineScratch)
 	inlines := v.inlineScratch
+	// widgets is sorted by (From, Side, order), so Side < 0 comes before
+	// Side >= 0 at every offset and one advancing cursor visits each once.
+	wi := 0
 	widgetsAt := func(at int, before bool) {
-		for _, d := range widgets {
-			if d.From-start == at && (d.Side < 0) == before {
-				add(piece{text: "￼", widget: d, classes: []string{d.Class}}, at, 0, false)
-			}
+		for wi < len(widgets) && widgets[wi].From-start < at {
+			wi++
+		}
+		for wi < len(widgets) && widgets[wi].From-start == at && (widgets[wi].Side < 0) == before {
+			d := widgets[wi]
+			wi++
+			add(piece{text: "￼", widget: d, classes: []string{d.Class}}, at, 0, false)
 		}
 	}
 	// composed puts at a place its widgets before a cursor, the
@@ -988,39 +1006,82 @@ func (v *rv) buildText(b *block) {
 		}
 		widgetsAt(at, false)
 	}
-	cuts := func(from, to int) []int {
-		out := []int{from, to}
-		if compAt > from && compAt < to {
-			out = append(out, compAt)
+	// Pre-collect all cut points within (0, size) once in O((W+D) log(W+D)).
+	blockSize := end - start
+	var allEdges []int
+	if compAt >= 0 || len(widgets) > 0 || len(inlines) > 0 {
+		allEdges = make([]int, 0, len(widgets)+2*len(inlines)+1)
+		if compAt > 0 && compAt < blockSize {
+			allEdges = append(allEdges, compAt)
 		}
 		for _, d := range widgets {
-			if d.From-start > from && d.From-start < to {
-				out = append(out, d.From-start)
+			if p := d.From - start; p > 0 && p < blockSize {
+				allEdges = append(allEdges, p)
 			}
 		}
 		for _, d := range inlines {
-			if d.From-start > from && d.From-start < to {
-				out = append(out, d.From-start)
+			if p := d.From - start; p > 0 && p < blockSize {
+				allEdges = append(allEdges, p)
 			}
-			if d.To-start > from && d.To-start < to {
-				out = append(out, d.To-start)
+			if p := d.To - start; p > 0 && p < blockSize {
+				allEdges = append(allEdges, p)
 			}
 		}
-		slices.Sort(out)
-		return slices.Compact(out)
+		slices.Sort(allEdges)
+		allEdges = slices.Compact(allEdges)
 	}
-	classes := func(from, to int) []string {
+	// Active-interval sweep over inlines (sorted by From, order), keeping
+	// active decorations in their original plugin order.
+	di := 0
+	var active []indexedDeco
+	var activeClasses []string
+	classesAt := func(at int) []string {
 		if len(inlines) == 0 {
 			return nil
 		}
-		var out []string
-		for _, d := range inlines {
-			if d.Class != "" && d.From-start <= from && d.To-start >= to {
-				out = append(out, d.Class)
+		changed := false
+		if len(active) > 0 {
+			k := 0
+			for _, d := range active {
+				if d.To-start > at {
+					active[k] = d
+					k++
+				}
+			}
+			if k != len(active) {
+				active = active[:k]
+				changed = true
 			}
 		}
-		return out
+		for di < len(inlines) && inlines[di].From-start <= at {
+			d := inlines[di]
+			di++
+			if d.Class == "" || d.To-start <= at {
+				continue
+			}
+			pos := len(active)
+			for pos > 0 && active[pos-1].order > d.order {
+				pos--
+			}
+			active = append(active, indexedDeco{})
+			copy(active[pos+1:], active[pos:])
+			active[pos] = d
+			changed = true
+		}
+		if changed {
+			if len(active) == 0 {
+				activeClasses = nil
+			} else {
+				cls := make([]string, len(active))
+				for i, d := range active {
+					cls[i] = d.Class
+				}
+				activeClasses = cls
+			}
+		}
+		return activeClasses
 	}
+	ei := 0
 	at := 0
 	for _, c := range n.Content.Content {
 		size := c.NodeSize()
@@ -1030,11 +1091,36 @@ func (v *rv) buildText(b *block) {
 				composed(at)
 				add(piece{text: c.Text, marks: c.Marks}, at, size, false)
 			} else {
-				edges := cuts(at, at+size)
-				for i := 0; i+1 < len(edges); i++ {
-					composed(edges[i])
-					add(piece{text: cut16(c.Text, edges[i]-at, edges[i+1]-at), marks: c.Marks, classes: classes(edges[i], edges[i+1])}, edges[i], edges[i+1]-edges[i], false)
+				for ei < len(allEdges) && allEdges[ei] <= at {
+					ei++
 				}
+				cur16, curByte := 0, 0
+				ascii := len(c.Text) == size
+				sliceTo := func(target16 int) int {
+					if ascii {
+						return target16
+					}
+					if target16 <= cur16 {
+						return curByte
+					}
+					curByte += byteAt(c.Text[curByte:], target16-cur16)
+					cur16 = target16
+					return curByte
+				}
+				segFrom := at
+				for ei < len(allEdges) && allEdges[ei] < at+size {
+					segTo := allEdges[ei]
+					ei++
+					composed(segFrom)
+					aByte := sliceTo(segFrom - at)
+					bByte := sliceTo(segTo - at)
+					add(piece{text: c.Text[aByte:bByte], marks: c.Marks, classes: classesAt(segFrom)}, segFrom, segTo-segFrom, false)
+					segFrom = segTo
+				}
+				composed(segFrom)
+				aByte := sliceTo(segFrom - at)
+				bByte := sliceTo(size)
+				add(piece{text: c.Text[aByte:bByte], marks: c.Marks, classes: classesAt(segFrom)}, segFrom, at+size-segFrom, false)
 			}
 		default:
 			composed(at)
@@ -1047,7 +1133,7 @@ func (v *rv) buildText(b *block) {
 			case c.Type.Name == "inlineImage":
 				text = imageMarkdown(c)
 			}
-			add(piece{text: text, marks: c.Marks, leaf: c, classes: classes(at, at+size), attach: v.p.NodeViews[c.Type.Name] != nil}, at, size, true)
+			add(piece{text: text, marks: c.Marks, leaf: c, classes: classesAt(at), attach: v.p.NodeViews[c.Type.Name] != nil}, at, size, true)
 		}
 		at += size
 	}
@@ -1195,10 +1281,28 @@ func (v *rv) spans(b *block) []core.Span {
 		}
 		out[i] = core.Span{Content: p.text, Style: st, Class: class}
 	}
-	if last := out[len(out)-1]; last.Attachment == nil && strings.HasSuffix(last.Content, "\n") {
-		out = append(out, core.Span{Content: "\u200b"})
+	for _, p := range slices.Backward(b.pieces) {
+		if p.widget != nil {
+			continue
+		}
+		if !p.attach && endsWithMandatoryBreak(p.text) {
+			out = append(out, core.Span{Content: "\u200b"})
+		}
+		break
 	}
 	return out
+}
+
+func endsWithMandatoryBreak(s string) bool {
+	r, size := utf8.DecodeLastRuneInString(s)
+	if size == 0 {
+		return false
+	}
+	switch r {
+	case '\n', '\r', '\v', '\f', 0x85, 0x2028, 0x2029:
+		return true
+	}
+	return false
 }
 
 // inlineView is an inline node's own view in a textblock's line. It compares

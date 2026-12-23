@@ -37,7 +37,7 @@ Keeping the API in `gpu` rather than widening `core` avoids adding ~30 3D descri
 NSGo's [architecture boundaries](../../ARCHITECTURE.md#boundaries) require that the main thread never waits for the engine, the engine never touches main-thread-only UI objects, and per-frame rendering never drives a view-tree commit per frame:
 
 1. **Mount once**: Mounting `gpu.View` emits one `ItemCreate` (`driver.KindGPU`) in the initial `MountBatch`, with `ItemFrame` only when layout resizes the view and `ItemDelete` when it unmounts. Native NSGo views (HUD, pause menus, overlays) sit as siblings or `Children` of `gpu.View` and continue to use normal layout, accessibility, and input hit testing.
-2. **Record on the engine goroutine**: Inside `cx.RequestAnimationFrame(func(at time.Time) { ... })` ([frames](animation.md#frames)), the game steps simulation, updates uniform/instance buffers with `dev.WriteBuffer`, records one or more `RenderPass`es into an `Encoder`, and calls `dev.Submit(enc.Finish())`. No signal write or `MountBatch` commit occurs unless the HUD itself changed.
+2. **Record on the engine goroutine**: Inside `ViewProps.OnFrame` (continuous by default, or demand-driven with `ViewProps.OnDemand: true` woken from any goroutine via `Device.Waker().Wake()` with coalesced lock-free signaling) or `cx.RequestAnimationFrame(func(at time.Time) { ... })` ([frames](animation.md#frames)), the game steps simulation, updates uniform/instance buffers with `dev.WriteBuffer`, records one or more `RenderPass`es into an `Encoder`, registers optional GPU completion callbacks with `frame.OnDone` / `FrameFence.OnDone`, and calls `dev.Submit(enc.Finish())`. No signal write or `MountBatch` commit occurs unless the HUD itself changed.
 3. **Submit off-commit to the render thread**: `dev.Submit` hands the immutable command slice to `engine.Platform.SubmitGPU(surfaceID, viewID, generation, cmds)` without blocking the engine goroutine. Each backend queues the batch for its render thread (Apple's Metal render goroutine, Android's shared GL `HandlerThread`, Windows' D3D11 render context, Linux's `GtkGLArea` render callback, or Web's `requestAnimationFrame` pass) and coalesces or paces presentation to the display.
 
 ### Go API sketch
@@ -62,8 +62,7 @@ type View struct {
 	// resized with the view (e.g. Depth24Plus or Depth24PlusStencil8).
 	// Zero disables the default depth buffer.
 	DepthFormat TextureFormat
-	// SampleCount is 1 (default) or 4 for swapchain MSAA. When 4 is requested on a
-	// device whose Features().MSAA4x is false, the swapchain falls back to 1.
+	// SampleCount is 1 (default) or 4 for swapchain MSAA. Any other value, or 4 on a device whose Features().MSAA4x is false, gives 1. Device.SurfaceSampleCount reports the result, which pipelines drawing into the swapchain must use as their SampleCount.
 	SampleCount int
 
 	// OnReady runs on the engine goroutine when the GPU device and surface
@@ -100,6 +99,7 @@ type Device struct { /* opaque handle + owning surface */ }
 func (d *Device) Limits() Limits
 func (d *Device) Features() Features
 func (d *Device) SurfaceFormat() TextureFormat
+func (d *Device) SurfaceSampleCount() int
 func (d *Device) SurfaceSize() (width, height int)
 
 func (d *Device) CreateBuffer(cx *core.Scope, desc BufferDesc) (*Buffer, error)

@@ -38,7 +38,7 @@ core.Text{Style: core.Style{FontSize: 15}, Spans: []core.Span{
 ```
 
 - Set a span's `VerticalAlign` to `core.VerticalAlignSub` or `core.VerticalAlignSuper` (`align-sub`, `align-super`) for subscripts and superscripts. Set its font size separately. For an exact position use `BaselineShift: core.Pt(3)` to raise it three points or `core.Pct(-20)` to lower it by a fifth of its line height.
-- Horizontal `Padding` on a text span stays with its text as it wraps. Native underlines clear the descenders of each run's font in a mixed-font line unless you set `TextUnderlineOffset`, and keep the underline of a line cut by `MaxLines` with `EllipsizeClip` whole.
+- Horizontal `Padding` on a text span stays with its text as it wraps. Native underlines clear the descenders of each run's font in a mixed-font line unless you set `TextUnderlineOffset`, and keep the underline of a line cut by `MaxLines` with `EllipsizeClip` whole. Set `TextDecorationStyle: core.DecorationZigzag` (or class `decoration-zigzag`) for crisp 45° diagnostic underlines; explicit sub-1pt `TextDecorationThickness` values (such as `core.Pt(0.7)`) are preserved on HiDPI displays.
 - `SpansFunc` rebuilds spans as signals change, updating only what differs.
 - A span's `Background` and `CornerRadius` draw a box behind its words.
 - A span's `Style.Hover`, `OnMouseEnter`, `OnMouseLeave` and `Tooltip` follow the mouse on its words, as one run across the lines it wraps onto.
@@ -48,7 +48,7 @@ core.Text{Style: core.Style{FontSize: 15}, Spans: []core.Span{
 ```go
 core.Text{Style: core.Style{FontSize: 17, LineHeight: 24}, Spans: []core.Span{
 	{Content: "Search with "},
-	{Attachment: core.Icon{SVG: lucide.Search, Style: core.Style{FontSize: 17}}},
+	{Attachment: core.Icon{SVGFunc: lucide.Search, Style: core.Style{FontSize: 17}}},
 	{Content: " NSGo"},
 }}
 ```
@@ -106,7 +106,7 @@ textview.TextView{
 }
 ```
 
-`e.Modifiers` holds the keys held with the press, so a Command-click can go to the browser while a plain click stays in the app. Resting the pointer on a link shows where it goes in the `LinkHint` the view draws, which `ui.TextView` sets.
+`e.Modifiers` holds the keys held with the press, so a Command-click can go to the browser while a plain click stays in the app. Resting the pointer on a link shows where it goes in the `LinkHint` the view draws, which `ui.TextView` sets. A secondary click on a link, or on an image in one, opens the platform's menu with Open Link and Copy Link on macOS, Windows, Linux and Android; `LinkMenu` gets the link's URL and those items and returns the menu, adding the app's own items or `nil` to leave the click to the platform. A blank URL has no menu.
 
 - **Formulas and diagrams**: add [NSGo Rich](https://github.com/nsgo-dev/nsgo-rich) (`rich.Plugins()` for both, or `nsgo-rich/formula` / `nsgo-rich/diagram` individually for link isolation) to `Plugins` to draw TeX and Mermaid. Any `textview.Plugin` can draw a code language.
 - **Streaming**: `Options.Streaming` shows a document arriving in pieces, such as a chat reply, without flashing half-written Markdown, while `TextView` parses growing `MarkdownFunc` inputs incrementally (checkpointing settled blocks, fenced code and pipe tables). Apps that transform a streaming `Document` before passing it to `TextView` can use `textview.NewMarkdownStream(opts, extensions...)` and call `stream.Update(source)` on each chunk. `FadeIn` fades new characters in. Set `RenderCustomLive` to update custom blocks in place from a reactive `live func() textview.Custom` getter instead of remounting on every change (returning `nil` falls back to `RenderCustom`).
@@ -123,7 +123,7 @@ search.Open()
 
 ## Rich text editing
 
-On macOS, iOS and Windows a screen reader reads the rich editor's and the code editor's full text and selection, including mentions as displayed, and finds any range where it shows. An editor built around a hidden `core.Input` can supply its own `AccessibilityDocument`: the selection in UTF-16 units, and `Runs` placing each part of the text on the `core.Text` (by its `Ref`) that shows it. Masked inputs ignore the override.
+On macOS, iOS, Windows, Linux (GTK 4.14 and later), Android and the web a screen reader reads the rich editor's and the code editor's full text and selection, including mentions as displayed, and on all but the web finds any range where it shows. An editor built around a hidden `core.Input` can supply its own `AccessibilityDocument` where `Env.ReadsAccessibilityDocuments` says one is read: the selection in UTF-16 units, `Value`, the part of the text the input's own value stands for (one for one when as long, as a window of lines around the caret is, else replaced by it, as an empty value replaces a selection), and `Runs` placing each part of the text on the `core.Text` (by its `Ref`) that shows it. The web shows the document in the field itself, so edits outside `Value` are undone. Masked inputs ignore the override.
 
 `ui/richeditor.View` edits rich text with the theme's look; `base/richeditor` has the unstyled form. On phones, a long press selects and the system's edit menu offers Copy, Cut and Paste. On macOS, Windows and Linux a right click opens the same edit menu at the pointer, keeping a selection it falls inside; a `base.ContextMenu` around the editor opens its own menu instead. Set `AutoCapitalize` (such as `core.AutoCapitalizeNone` for literal or source text) and `NoAutoCorrect` on `View` to control the editor's hidden input; their zero values match `core.Input`.
 

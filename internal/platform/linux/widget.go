@@ -651,7 +651,9 @@ func (w *window) changed(v *view) {
 	}
 }
 
-// invalidate applies a classified invalidation to v.
+// invalidate applies a classified invalidation to v. A placement or transform
+// change re-snapshots the canvas views under v, whose cached snapshots bake in
+// their device-pixel origin from every ancestor's placement.
 func (w *window) invalidate(v *view, inv viewInvalidation) {
 	switch inv {
 	case invalidateDraw:
@@ -660,6 +662,9 @@ func (w *window) invalidate(v *view, inv viewInvalidation) {
 		w.reposition(v)
 	case invalidateBoth:
 		w.moved(v)
+	}
+	if inv == invalidateReposition || inv == invalidateBoth {
+		w.redrawCanvasesUnder(v)
 	}
 }
 
@@ -997,7 +1002,7 @@ func (w *window) snapshotSurface(snap uintptr) {
 	w.updateInputRegion()
 	root := w.view(w.root)
 	rect := grapheneRect{0, 0, float32(gtkWidgetGetWidth(w.surface)), float32(gtkWidgetGetHeight(w.surface))}
-	if (!w.transparent && w.material == driver.WindowMaterialNone) || !displayComposites() {
+	if !w.transparent || !displayComposites() {
 		bg := driver.RGB(0xffffff)
 		if root != nil {
 			bg = background(root)

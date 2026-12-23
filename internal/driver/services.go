@@ -109,6 +109,10 @@ type AlertConfig struct {
 	Input *AlertInput
 	// ID numbers the alert; the engine sets it.
 	ID uint32
+	// FontScale is the app's text size multiplier as the commit that sends
+	// the alert lays its text out (core.Env.FontScale), which the engine
+	// sets: a platform that draws the alert's text itself scales it by it.
+	FontScale float32
 }
 
 // AlertInput is the text field of an alert.
@@ -175,9 +179,7 @@ const (
 // WindowMaterial is a translucent material behind a desktop window's
 // content, where the app draws nothing opaque. macOS shows a system
 // vibrancy material; Windows 11 22H2 and later shows Mica, Acrylic or Mica
-// Alt, choosing the closest backdrop for the other names; composited Linux
-// displays show a matching translucent tier (with CSS backdrop blur on GTK
-// 4.22 or later), degrading to opaque without a compositor. Other platforms
+// Alt, choosing the closest backdrop for the other names. Other platforms
 // keep the window opaque.
 //
 // The window starts with nsgo.WindowMaterial's and changes it with

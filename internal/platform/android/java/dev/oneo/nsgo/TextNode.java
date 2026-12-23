@@ -51,6 +51,8 @@ class TextNode extends BoundedLayout {
     private final Paint tintPaint = new Paint();
     /** Whether the text selects, as driver.Selectable, and its highlight's color, 0 for the theme's. */
     int selectable;
+    /** Whether this text continues the previous text in a selection area (driver.ViewProps.ContinuesText). */
+    boolean continuesText;
     TextCopy copy = TextCopy.EMPTY;
     private int selectionColor;
     /** The UTF-16 range a selection highlights, and its outline. */
@@ -143,6 +145,37 @@ class TextNode extends BoundedLayout {
 
     StaticLayout layout() {
         return layout;
+    }
+
+    /**
+     * Puts the box of the text's UTF-16 units from to to, in this view's
+     * pixels, in out: the lines' it spans, or a caret's, a pixel wide, for an
+     * empty range. False without a layout.
+     */
+    boolean rangeBox(int from, int to, RectF out) {
+        if (layout == null) return false;
+        int length = layout.getText().length();
+        from = Math.min(Math.max(from, 0), length);
+        to = Math.min(Math.max(to, from), length);
+        int first = layout.getLineForOffset(from);
+        int last = to > from ? layout.getLineForOffset(to - 1) : first;
+        float left, right;
+        if (first == last) {
+            float a = layout.getPrimaryHorizontal(from);
+            float b = to > from ? (to < layout.getLineEnd(first) || to == length ? layout.getPrimaryHorizontal(to) : layout.getLineRight(first)) : a + 1;
+            left = Math.min(a, b);
+            right = Math.max(a, b);
+            if (right - left < 1) right = left + 1;
+        } else {
+            left = Float.MAX_VALUE;
+            right = -Float.MAX_VALUE;
+            for (int line = first; line <= last; line++) {
+                left = Math.min(left, layout.getLineLeft(line));
+                right = Math.max(right, layout.getLineRight(line));
+            }
+        }
+        out.set(left + x, layout.getLineTop(first) + y, right + x, layout.getLineBottom(last) + y);
+        return true;
     }
 
     /** Where the layout is drawn in the view, in pixels. */
@@ -419,7 +452,8 @@ class TextNode extends BoundedLayout {
             for (Text.Decoration d : spanned.getSpans(0, text.length(), Text.Decoration.class)) {
                 int start = spanned.getSpanStart(d), end = spanned.getSpanEnd(d);
                 float vpad = decorationVerticalPad(d);
-                float hpad = d.style == Protocol.DECORATION_WAVY ? d.thickness / 2 + 1 : 1;
+                float hpad = (d.style == Protocol.DECORATION_WAVY || d.style == Protocol.DECORATION_ZIGZAG)
+                        ? Math.max(d.thickness / 2, d.density) + 1 : 1;
                 for (int line = layout.getLineForOffset(start); line < lines; line++) {
                     int lineStart = layout.getLineStart(line), lineEnd = layout.getLineEnd(line);
                     if (lineStart >= end) break;
@@ -496,6 +530,11 @@ class TextNode extends BoundedLayout {
         out.set((float) Math.floor(left), (float) Math.floor(top), (float) Math.ceil(right), (float) Math.ceil(bottom));
     }
 
+    /** Half-amplitude in pixels for wavy and zigzag decorations, matching driver.DecorationWaveMetrics. */
+    private static float waveAmplitude(float t, float density) {
+        return Math.max(t, density > 0 ? density : 1f);
+    }
+
     /** Half the vertical extent of decoration d around its center, with AA margin. */
     private static float decorationVerticalPad(Text.Decoration d) {
         float t = d.thickness;
@@ -503,7 +542,10 @@ class TextNode extends BoundedLayout {
             case Protocol.DECORATION_DOUBLE:
                 return 1.5f * t + 1;
             case Protocol.DECORATION_WAVY:
-                return Math.max(t, 1) + t / 2 + 1;
+                return waveAmplitude(t, d.density) + t / 2 + 1;
+            case Protocol.DECORATION_ZIGZAG:
+                // Extra 0.71*t covers the 90° miter tip (t / sqrt(2) ≈ 0.7071*t).
+                return waveAmplitude(t, d.density) + 0.71f * t + 1;
             default:
                 return t / 2 + 1;
         }
@@ -619,8 +661,14 @@ class TextNode extends BoundedLayout {
             at = next;
         }
         if (descender <= 0) return d.under;
-        float extra = d.style == Protocol.DECORATION_WAVY || d.style == Protocol.DECORATION_DOUBLE ? d.thickness : 0;
-        return Math.max(d.under, descender + 1.5f * d.thickness + extra);
+        float density = d.density > 0 ? d.density : 1f;
+        float clearance = Math.max(d.thickness, density);
+        if (d.style == Protocol.DECORATION_DOUBLE) {
+            clearance += d.thickness;
+        } else if (d.style == Protocol.DECORATION_WAVY || d.style == Protocol.DECORATION_ZIGZAG) {
+            clearance += waveAmplitude(d.thickness, density);
+        }
+        return Math.max(d.under, descender + clearance + d.thickness / 2);
     }
 
     /** How far the ink of {@code g j p q y} in {@code tp}'s font reaches below the baseline: measured once per font. */
@@ -668,16 +716,51 @@ class TextNode extends BoundedLayout {
                 break;
             }
             case Protocol.DECORATION_WAVY: {
-                float amp = Math.max(t, 1), step = 2 * amp;
+                if (x2 <= x1) break;
+                float amp = waveAmplitude(t, d.density);
+                float step = 3 * amp;
                 wave.rewind();
                 wave.moveTo(x1, y);
                 boolean up = true;
-                for (float x = x1; x < x2; x += step) {
-                    wave.quadTo(x + step / 2, y + (up ? -2 : 2) * amp, Math.min(x + step, x2), y);
+                for (int i = 0; ; i++) {
+                    float x = x1 + i * step;
+                    if (x >= x2 || (i > 0 && x2 - x <= 1e-4f)) break;
+                    float nx = Math.min(x + step, x2);
+                    float u = (nx - x) / step;
+                    float dy = up ? -amp : amp;
+                    wave.quadTo(x + u * step / 2, y + 2 * u * dy, nx, y + 4 * u * (1 - u) * dy);
                     up = !up;
                 }
                 linePaint.setStyle(Paint.Style.STROKE);
                 linePaint.setStrokeWidth(t);
+                linePaint.setStrokeCap(Paint.Cap.BUTT);
+                linePaint.setStrokeJoin(Paint.Join.MITER);
+                canvas.drawPath(wave, linePaint);
+                break;
+            }
+            case Protocol.DECORATION_ZIGZAG: {
+                if (x2 <= x1) break;
+                float amp = waveAmplitude(t, d.density);
+                float step = 2 * amp;
+                wave.rewind();
+                wave.moveTo(x1, y);
+                float cx = x1, cy = y;
+                for (int i = 0; ; i++) {
+                    float nx = x1 + amp + i * step;
+                    float ny = (i % 2 == 0) ? y - amp : y + amp;
+                    if (nx >= x2) {
+                        float f = (x2 - cx) / (nx - cx);
+                        wave.lineTo(x2, cy + f * (ny - cy));
+                        break;
+                    }
+                    wave.lineTo(nx, ny);
+                    cx = nx;
+                    cy = ny;
+                }
+                linePaint.setStyle(Paint.Style.STROKE);
+                linePaint.setStrokeWidth(t);
+                linePaint.setStrokeCap(Paint.Cap.BUTT);
+                linePaint.setStrokeJoin(Paint.Join.MITER);
                 canvas.drawPath(wave, linePaint);
                 break;
             }

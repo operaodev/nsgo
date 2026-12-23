@@ -123,7 +123,7 @@ name: Hello
 id: dev.example.hello   # the bundle ID; without it, dev.nsgo. and the name's letters and digits
 # package: hello        # overrides the package slug used for installers, Linux packages, /opt/<slug> and /usr/bin/<slug>
 version: 0.1.0
-build_number: 1         # CFBundleVersion and Android's versionCode; else from version
+build_number: 1         # CFBundleVersion and Android's versionCode; else from version, whose fourth number versionCode leaves out
 # copyright: © 2026 Example  # the Windows executable's details and installer, and the macOS About panel
 # licenses: { unknown: error, copyleft: warn, allow: [example.org/reviewed-module], notices: [{ path: THIRD_PARTY_NOTICES.md }, { name: Fox model, license: CC-BY-4.0, author: Example Studio, source: https://example.com/fox }] }  # license checks and extra non-Go asset notices bundled into THIRD_PARTY_NOTICES.txt and core.ThirdPartyNotices()
 # appearance: dark      # light or dark whatever the system's
@@ -142,10 +142,12 @@ icon:
     background: "#1F1F1F"                 # a color or a square PNG
     monochrome: assets/IconMonochrome.png  # optional: the shape Android 13's themed icons tint
 dev:
-  target: native        # native, web, ios, ios_simulator, tvos, tvos_simulator, watchos, watchos_simulator, android, harmonyos, miniprogram_<platform> or minigame_<platform>
+  target: native        # native, tui, web, ios, ios_simulator, tvos, tvos_simulator, watchos, watchos_simulator, android, miniprogram_<platform> or minigame_<platform>
   hot_reload: true      # false builds once, watching no files
   # services: [{name: db, run: docker compose up db, ready: 127.0.0.1:5432}]  # processes dev runs beside the app (debugging.md#services)
   # env: { SERVER_URL: http://localhost:8080 }  # what the app gets in its environment under dev, built into phone and web dev builds (debugging.md#services)
+  # strict_port: true  # exit when -port is taken rather than serve on the next free one; -strict-port replaces it
+  # headers: { Content-Security-Policy: "frame-ancestors https://portal.example" }  # on the dev server's responses that serve the app, for header-only policies (web.md#custom-head-tags)
   # icon: { png: assets/Icon-dev.png }  # replaces icon's files in dev's builds; defaults to assets/*-dev.*
 build:
   output: dist
@@ -181,6 +183,8 @@ build:
 # android: { background_motion: true }  # explicit finite motion shortService; streams also need a notification title
 # android: { loopback_cleartext: true }  # allow plain HTTP to loopback in the APK and App Bundle
 # android: { allow_backup: false }  # keep the app's data out of Android's backups and device-to-device transfers (android:allowBackup="false" and data extraction rules)
+# android: { min_sdk: 30 }  # the oldest API level the APK, App Bundle and development host install on (minSdkVersion), from 28, the default, to target_sdk
+# android: { screen_orientation: landscape }  # the launcher activity's android:screenOrientation from a cold launch, one of Android's values such as portrait, sensorLandscape or fullUser
 # android: { play_integrity_project: 123456789012 }  # Google Cloud project number for attest.IntegrityToken (Play Integrity Standard API)
 # android: { play_games: { server_client_id: 1234567890-abc.apps.googleusercontent.com } }  # OAuth 2.0 web client ID for gameservices.IdentityProof on Android
 # android: { channels: { appgallery: { app_id: "100123456" }, xiaomi: { min_sdk: 29, exclude_resources: [play-only/] }, oppo: {}, vivo: {}, taptap: {} } }  # per-store Android APK channels for -android-channel and mobile.InstallChannel
@@ -194,6 +198,7 @@ build:
 # windows: { portable: true }  # also release the executable alone, which updates itself where the user put it; the package must hold nothing else
 # linux: { maintainer: "Jane Doe <jane@example.com>" }  # the Linux packages' maintainer, else the app's name
 # linux: { categories: [Office, Dictionary] }  # the freedesktop menu categories of the app's desktop entry, at least one a main category such as Office, Utility or Game, else menus file it under Other; your own start with X-
+# linux: { desktop: { DBusActivatable: "true", Implements: org.freedesktop.Terminal1, X-TerminalArgExec: "-e" } }  # extra freedesktop Desktop Entry keys emitted across staged, deb, Arch, AppImage and Flatpak .desktop files; NSGo-owned keys are refused
 # linux: { share: packaging/share }  # files the .deb and Arch package install under /usr/share and the AppImage in its usr/share, such as metainfo/<id>.metainfo.xml or bash-completion/completions/<command>
 # linux: { depends: { deb: [gstreamer1.0-plugins-good], arch: [gst-plugins-good] }, recommends: { deb: [gstreamer1.0-libav], arch: ["gst-libav: H.264 and AAC video"] } }  # packages the .deb and Arch package also depend on and recommend, after GTK 4 and WebKitGTK 6, each as dpkg or pacman writes it
 # linux: { packages: [deb, appimage] }  # the Linux installers to write: deb, arch and appimage; all when omitted
@@ -205,6 +210,7 @@ build:
 # plugins: { github.com/nsgo-dev/nsgo-tsx/cmd/nsgo-tsx: { limits: default } }  # tools go.mod declares that join build, dev, check and test, with their settings: see Plugins
 # web: { url: https://example.com/, description: One or two sentences, image: assets/share.jpg, locale: en_US }  # static index.html description, canonical link, Open Graph and Twitter card metadata
 # web: { base: /app/, storage: indexeddb, head: [{ script: { src: https://game-cdn.poki.com/scripts/v2/poki-sdk.js } }], offline: { precache: [resources/level1/**], runtime: cache-first } }  # the web target's (web.md)
+# web: { mount: manual, head: [{ script: { src: boot.js, type: module } }] }  # index.html leaves mounting the app to a module of the app's own, which reads nsgo.json (web.md#mount-the-app-yourself)
 # miniprogram: { appid: { wechat: wx0123456789abcdef, alipay: "2021000000000000" }, custom_navigation: false, subpackages: [{ name: art, resources: [art], preload: false }] }  # the mini programs'
 # minigame: { appid: { wechat: wx0123456789abcdef }, orientation: landscape, ios_high_performance: false, webgl: false, subpackages: [{ name: levels, resources: [levels], preload: false }] }  # the mini games'
 # web: { orientation: landscape, storage: indexeddb, offline: true }  # the web build's manifest orientation (any, portrait or landscape), storage and offline worker

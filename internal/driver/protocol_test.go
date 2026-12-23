@@ -158,6 +158,7 @@ func TestItemSpecsExhaustive(t *testing.T) {
 		"Alert":            {NewAlertItem(&AlertConfig{Title: "a"}), func(m MountItem) bool { return m.Alert() != nil }},
 		"Shader":           {NewShaderItem(1, &Shader{}), func(m MountItem) bool { return m.Shader() != nil }},
 		"GPU":              {NewGPUItem(1, &GPUViewConfig{}), func(m MountItem) bool { return m.GPU() != nil }},
+		"TreeOrder":        {MountItem{Kind: ItemTreeOrder, ID: 1, Payload: []NodeID{2, 1}}, func(m MountItem) bool { return len(m.TreeOrder()) == 2 }},
 		"Keys":             {NewKeymapItem([]KeyBinding{{ID: 1}}, false, false), func(m MountItem) bool { return len(m.Keys()) == 1 }},
 		"Window":           {NewWindowItem(&WindowCommand{Action: WindowDestroy}), func(m MountItem) bool { return m.Window() != nil }},
 		"Menu":             {NewMenuItem([]MenuEntry{{Label: "File"}}), func(m MountItem) bool { return len(m.Menu()) == 1 }},
@@ -198,6 +199,7 @@ func TestItemSpecsExhaustive(t *testing.T) {
 		"Share":            {NewShareItem(1, &ShareRequest{}), func(m MountItem) bool { return m.Share() != nil }},
 		"Surface":          {NewOpenSurfaceItem(&SurfaceConfig{ID: 1}), func(m MountItem) bool { return m.Surface() != nil }},
 		"Tray":             {NewTrayItem(&TrayConfig{ID: 1}), func(m MountItem) bool { return m.Tray() != nil }},
+		"TrayMenu":         {MountItem{Kind: ItemTrayMenu, Count: 1, Payload: &TrayMenu{Tray: &TrayConfig{ID: 1}, Menu: []MenuEntry{{Label: "Quit"}}}}, func(m MountItem) bool { return m.TrayMenu() != nil && m.TrayMenu().Tray.ID == 1 }},
 		"UpdatePreference": {NewUpdatePreferenceItem(&UpdatePreference{}), func(m MountItem) bool { return m.UpdatePreference() != nil }},
 		"Update":           {NewUpdateCheckItem(1, false, &UpdateRequest{}), func(m MountItem) bool { return m.Update() != nil }},
 		"RenderDrawing":    {NewRenderDrawingItem(1, &RenderDrawingRequest{}), func(m MountItem) bool { return m.RenderDrawing() != nil }},
@@ -325,6 +327,8 @@ func validSampleFor(k ItemKind) MountItem {
 		return NewZoomToItem(1, &ZoomRequest{Scale: 1}, false)
 	case payloadStickyCellsOptional:
 		return NewStickyCellsItem(1, []StickyCell{{Cell: 1}})
+	case payloadNodeIDsOptional:
+		return MountItem{Kind: k, ID: 1, Payload: []NodeID{2, 1}}
 	case payloadStatusBarConfig:
 		return NewStatusBarItem(&StatusBarConfig{})
 	case payloadScreenConfig:

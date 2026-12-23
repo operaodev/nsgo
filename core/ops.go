@@ -154,9 +154,9 @@ func NewElement(cx *Scope, props Node) *Element {
 	switch props.(type) {
 	case nil:
 		kind = ElementRegion
-	case View:
+	case View, *View:
 		kind = ElementView
-	case Text:
+	case Text, *Text:
 		kind = ElementText
 	case Scroll:
 		kind = ElementScroll
@@ -190,12 +190,23 @@ func (e *Element) Set(props Node) {
 	t.within(e.owner, func() {
 		switch v := props.(type) {
 		case View:
-			t.setView(n, v)
+			t.setView(n, &v)
 			if v.Tooltip != nil && n.tip == nil {
 				t.mountTooltip(e.owner, n, v.Tooltip)
 			}
+		case *View:
+			if v != nil {
+				t.setView(n, v)
+				if v.Tooltip != nil && n.tip == nil {
+					t.mountTooltip(e.owner, n, v.Tooltip)
+				}
+			}
 		case Text:
 			t.setText(e.owner, n, v)
+		case *Text:
+			if v != nil {
+				t.setText(e.owner, n, *v)
+			}
 		case Scroll:
 			t.setScroll(n, v)
 		case Input:
@@ -326,7 +337,7 @@ func (t *Tree) detach(n *node) {
 }
 
 // setView sets view n's parts from v, reading its functions once.
-func (t *Tree) setView(n *node, v View) {
+func (t *Tree) setView(n *node, v *View) {
 	base := v.Style
 	if v.StyleFunc != nil {
 		base = base.Merge(v.StyleFunc())
@@ -409,7 +420,7 @@ func (t *Tree) setText(cx *Scope, n *node, v Text) {
 	t.setClasses(n, v.Class)
 	n.setHandlers(handlers{press: v.OnPress, longPress: v.OnLongPress, layout: v.OnLayout})
 	p := driver.ViewProps{Role: v.Role, Label: readText(v.Label, v.LabelFunc), Hint: readText(v.Hint, v.HintFunc), LiveRegion: liveRegion(v.Role, v.LiveRegion), TestID: readText(v.TestID, v.TestIDFunc),
-		Selectable: v.Selectable, PointerEvents: v.PointerEvents}
+		Selectable: v.Selectable, ContinuesText: v.ContinuesText, PointerEvents: v.PointerEvents}
 	n.ownPointer = v.PointerEvents
 	t.pointersMoved = t.pointerStyled
 	if v.AccessibilityLevel != nil {
@@ -435,7 +446,7 @@ func (t *Tree) setText(cx *Scope, n *node, v Text) {
 		spans = v.SpansFunc()
 	}
 	t.setTextSpans(cx, n, tn, spans)
-	tn.content, tn.maxLines, tn.ellipsize = content, v.MaxLines, v.EllipsizeMode
+	tn.content, tn.maxLines, tn.ellipsize = content, int32(v.MaxLines), v.EllipsizeMode
 	tn.noScale, tn.maxScale = v.NoFontScaling, v.MaxFontSizeMultiplier
 	if scale := max(v.MinimumFontScale, 0.1); tn.fit != v.AdjustsFontSizeToFit || tn.minScale != scale {
 		tn.fit, tn.minScale = v.AdjustsFontSizeToFit, scale

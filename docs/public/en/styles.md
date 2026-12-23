@@ -11,19 +11,19 @@ order: 22
 
 ```go
 card := core.Style{
-	Background: core.RGB(0xffffff),
+	Background:   core.ColorSurface,
 	CornerRadius: 12,
-	Padding: core.All(16),
-	Gap: 12,
-	BorderWidth: 1,
-	BorderColor: core.RGBA(0x000000, 0.1),
+	Padding:      core.All(16),
+	Gap:          12,
+	BorderWidth:  1,
+	BorderColor:  core.ColorBorder,
 }
 ```
 
-- **Colors**: `core.RGB`, `core.RGBA`, `core.ParseColor` (or `core.ParseColorValue` for `currentColor` and deferred `color-mix()`); `core.Transparent` clears one, and deferred colors such as `core.CurrentColor` go in `Style.DeferredColors`.
+- **Colors**: `core.RGB`, `core.RGBA`, `core.ParseColor` (`currentColor` and `color-mix()` included), `core.CurrentColor`; `core.Transparent` clears one.
 - **Shapes**: corners, borders, outlines, shadows and gradients, as in CSS. `BorderCurveContinuous` rounds corners as iOS does.
 - **Effects**: filters, masks, blend modes, 3D transforms and transitions.
-- **Backdrops**: `BackdropFilters` blurs what is behind a view; `BackdropMaterial` picks an iOS or macOS system material (blending behind transparent windows, panels and anchored overlay panels on macOS). `GlassEffect` draws Liquid Glass on macOS and iOS 26 and a refractive shader on Android 13 or later. `GlassRegular` diffuses more of the backdrop than `GlassClear`. Set `GlassInteractive` for press feedback on macOS 27, iOS 26 and Android 13 or later. Supply a blur in `BackdropFilters` for Android 12.
+- **Backdrops**: `BackdropFilters` blurs what is behind a view; `BackdropMaterial` picks an iOS or macOS system material (blending behind transparent windows, panels and anchored overlay panels on macOS); popups shown past their window on Windows 11 draw the system's blur of what is behind them for any material but `BackdropUltraThin`, and `Env.PopupMaterials` reports where popups draw one, which `ui`'s menus and popovers follow. `GlassEffect` draws Liquid Glass on macOS and iOS 26 and a refractive shader on Android 13 or later. `GlassRegular` diffuses more of the backdrop than `GlassClear`. Set `GlassInteractive` for press feedback on macOS 27, iOS 26 and Android 13 or later. Supply a blur in `BackdropFilters` for Android 12.
 - `core.Zero` sets a length to nothing over a style that gives one.
 
 ```go
@@ -65,7 +65,7 @@ core.View{Class: "flex items-center gap-3 rounded-xl border border-zinc-200 bg-w
 - Environment variants: `dark:`, `rtl:`, `pointer-fine:`, `pointer-coarse:`.
 - Container queries: `@container` makes a view a container, and `@md:`, `@max-md:` and `@[480px]:` follow its width rather than the window's.
 - Arbitrary selectors such as `[&_svg]:size-4` and `has-[>svg]:px-3` match NSGo elements.
-- Palette roles work as colors: `bg-accent`, `text-text-muted/70`.
+- Palette roles work as colors: `bg-surface`, `hover:bg-surface-hover`, `bg-accent`, `text-text-muted/70`.
 - Theme step tokens override named scales: `radius-<step>` drives `rounded-<step>` (bare `rounded` reads `radius-sm`), `text-<step>` and `text-<step>--line-height` drive `text-<step>` (a unit sets points, a unitless value a multiple), and `font-(number:--font-weight-*)` reads numeric weight tokens.
 - Arbitrary transition property lists work: `transition-[transform,box-shadow]`, `transition-[clip-path]`, `transition-[filter]`, `transition-[none]`.
 
@@ -84,23 +84,34 @@ cx.SetTheme(theme)
 - `core.ParseTheme` reads a YAML theme file or a shadcn/ui theme's CSS variables, including `calc()`, `min()`, `max()`, `clamp()`, `font-weight-*` numbers and a `syntax` group (`comment`, `keyword`, `string`, `number`, `title`, `attribute`, `type`, `operator`) that colors `TextView` code blocks, `Editor` and `DiffView`.
 - `ui.WarmDuskTheme()` is a ready-made warm theme.
 - `core.SystemFonts()` lists the installed font families with whether each is monospace on Apple platforms, Linux and Windows; elsewhere it returns nil.
-- Without an explicit `cx.SetTheme`, `core.DefaultTheme` adopts the system accent on Linux, macOS, Windows, iOS, Android 12 and later, and browsers that expose CSS `AccentColor`. `cx.Env().AccentColor()` reports the color, or `0` when unavailable. The default theme keeps its blue in that case.
+- Without an explicit `cx.SetTheme`, `core.DefaultTheme` adopts the system accent on Linux, macOS, Windows, iOS, Android 12 and later, HarmonyOS, and browsers that expose CSS `AccentColor`. `cx.Env().AccentColor()` reports the color, or `0` when unavailable. The default theme keeps its blue in that case.
 - `theme.Dynamic = true` shows the theme in the system's dynamic colors where the device has them, Material You's on Android 12 and later, and follows a new wallpaper in place; `cx.Env().DynamicColors()` reads their Material 3 roles.
 - `theme.Mapped(s)` passes every color of a theme through a `core.ColorMap`, so colors written in one palette show in another: `core.NewAnchorScheme` maps chosen colors onto their counterparts and blends the rest, while `core.OKLCHScheme` and `core.HCTScheme` shift lightness, hue and chroma. `s.Map(c)` maps one color.
 - `cx.SetAppearance` forces light or dark; `core.AppearanceSystem` follows the system. `cx.Dark()` says which shows.
 
 ## Colors in components
 
-Read colors in a `StyleFunc`, which reruns when the theme or appearance changes:
+Semantic theme colors (`core.Color*`, `ui.Color*`, `core.ThemeColor`) are `core.Color` values placed directly in `Style` fields (`Background`, `Color`, `BorderColor`, `Hover`, etc.), so views follow theme and appearance changes without `StyleFunc`:
 
 ```go
-colors := ui.ColorsOf(cx)
-core.Text{Content: "Hello", StyleFunc: func() core.Style {
-	return core.Style{Color: colors.Text(), FontSize: 15}
-}}
+row := core.Style{
+	Gap:          12,
+	Padding:      core.Symmetric(12, 16),
+	CornerRadius: 8,
+	Background:   core.ColorSurface,
+	BorderWidth:  1,
+	BorderColor:  core.ColorBorder,
+	Hover:        &core.Style{Background: core.ColorSurfaceHover},
+}
+
+core.HStack(row,
+	core.Text{Content: "Hello", Style: core.Style{FontSize: 15, Color: core.ColorText}},
+)
 ```
 
-`ui.ColorsOf(cx)` gives `ui`'s color roles, and `ui.TintsOf(cx)` their translucent fills.
+- `core.Color*` (`ColorBackground`, `ColorSurface`, `ColorText`, `ColorTextMuted`, `ColorBorder`, `ColorAccent`, `ColorDanger` and others) and `ui.Color*` (`ColorInset`, `ColorRaised`, `ColorLine`, `ColorFaint`, `ColorCode` and others) are `core.Color` values placed directly in `Style` fields, resolving from the scope's palette at commit time across light, dark and custom themes without `StyleFunc`.
+- `core.ThemeColor("card")` returns a `core.Color` for any `Palette.Colors` token (including shadcn/ui names), and `.Faded(0.15)`, `.WithAlpha`, `.Mix` (`ui.Mix`) and `.Over` compose directly on semantic colors.
+- For signal-driven colors or canvas drawing, resolve roles with `cx.ResolveColor` or read `ui.ColorsOf(cx)` (and `ui.TintsOf(cx)`) inside `StyleFunc` or `Canvas.Draw`.
 
 ## Cursors
 

@@ -2,10 +2,12 @@ package core
 
 import (
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
+	"github.com/nsgo-dev/nsgo/internal/logging"
 )
 
 // phone is an environment with a system header and a status bar 40
@@ -576,11 +578,63 @@ func TestScreenHeaderSymbols(t *testing.T) {
 		}}
 	})
 	items := screenItems(h.commit())
-	if c := items[h.find("task").id]; c.RightSymbols != "play\tRun\nellipsis\tMore" || c.Right == 0 {
-		t.Errorf("symbols %q, right %v", c.RightSymbols, c.Right)
+	want := []driver.HeaderSymbol{{Name: "play", Label: "Run"}, {Name: "ellipsis", Label: "More"}}
+	if c := items[h.find("task").id]; !slices.Equal(c.RightSymbols, want) || c.Right == 0 {
+		t.Errorf("symbols %+v, right %v", c.RightSymbols, c.Right)
 	}
-	if c := items[h.find("empty").id]; c.RightSymbols != "" || c.Right != 0 {
-		t.Errorf("without symbols: %q, right %v", c.RightSymbols, c.Right)
+	if c := items[h.find("empty").id]; len(c.RightSymbols) != 0 || c.Right != 0 {
+		t.Errorf("without symbols: %+v, right %v", c.RightSymbols, c.Right)
+	}
+}
+
+func TestScreenHeaderSymbolBadges(t *testing.T) {
+	var setBadge func(*string)
+	right := View{OnPress: func(PressEvent) {}}
+	h := newPhone(t, phone, func(cx *Scope) Node {
+		badge := NewSignal[*string](cx, nil)
+		setBadge = badge.Set
+		return Stack{Style: Style{FlexGrow: 1}, Children: []Node{
+			Screen{Title: "Inbox", TestID: "inbox", HeaderRight: right, IOS: IOSScreenProps{HeaderRightSymbols: func() []HeaderSymbol {
+				return []HeaderSymbol{
+					{Name: "bell", Label: "Alerts", Badge: badge.Get()},
+					{Name: "envelope", Label: "Mail", Badge: new("3")},
+				}
+			}}},
+		}}
+	})
+	screenID := h.find("inbox").id
+
+	got := screenItems(h.commit())[screenID].RightSymbols
+	want := []driver.HeaderSymbol{
+		{Name: "bell", Label: "Alerts", HasBadge: false, Badge: ""},
+		{Name: "envelope", Label: "Mail", HasBadge: true, Badge: "3"},
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("initial symbols = %+v, want %+v", got, want)
+	}
+
+	// Empty text marks a dot badge (distinct from nil / no badge).
+	setBadge(new(""))
+	got = screenItems(h.commit())[screenID].RightSymbols
+	want[0] = driver.HeaderSymbol{Name: "bell", Label: "Alerts", HasBadge: true, Badge: ""}
+	if !slices.Equal(got, want) {
+		t.Fatalf("dot badge symbols = %+v, want %+v", got, want)
+	}
+
+	// Non-empty text shows the given text.
+	setBadge(new("99+"))
+	got = screenItems(h.commit())[screenID].RightSymbols
+	want[0] = driver.HeaderSymbol{Name: "bell", Label: "Alerts", HasBadge: true, Badge: "99+"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("text badge symbols = %+v, want %+v", got, want)
+	}
+
+	// Clearing back to nil removes the badge.
+	setBadge(nil)
+	got = screenItems(h.commit())[screenID].RightSymbols
+	want[0] = driver.HeaderSymbol{Name: "bell", Label: "Alerts", HasBadge: false, Badge: ""}
+	if !slices.Equal(got, want) {
+		t.Fatalf("cleared badge symbols = %+v, want %+v", got, want)
 	}
 }
 func TestAndroidLargeTitleHeader(t *testing.T) {
@@ -1015,5 +1069,43 @@ func TestCoveredScreenKeepsItsLayout(t *testing.T) {
 	if home.frame != frame || h.find("text").text.box != box || len(h.find("list").children) != rows {
 		t.Errorf("covered home: frame %v (was %v), text box %v (was %v), %d rows (was %d)",
 			home.frame, frame, h.find("text").text.box, box, len(h.find("list").children), rows)
+	}
+}
+
+func TestNavPageOutsideStackWarnsAndInsideStackDoesNot(t *testing.T) {
+	capture := func(build func(*Scope) Node) []string {
+		var warns []string
+		remove := logging.AddObserver(func(level logging.Level, msg string) {
+			if level == logging.Warn && strings.Contains(msg, "NavPage") {
+				warns = append(warns, msg)
+			}
+		})
+		defer remove()
+		h := newPhone(t, phone, build)
+		h.commit()
+		return warns
+	}
+
+	if warns := capture(func(cx *Scope) Node {
+		return Stack{Children: []Node{
+			Screen{Title: "Home"},
+			Show{When: func() bool { return true }, Then: func(*Scope) Node { return Screen{Title: "Detail"} }},
+		}}
+	}); len(warns) != 0 {
+		t.Errorf("Screen directly inside Stack (and via Show) warned: %q", warns)
+	}
+
+	if warns := capture(func(cx *Scope) Node {
+		return View{Children: []Node{Screen{Title: "Loose"}}}
+	}); len(warns) != 1 {
+		t.Errorf("Screen inside View produced %d warnings (%q), want 1", len(warns), warns)
+	}
+
+	if warns := capture(func(cx *Scope) Node {
+		return Stack{Children: []Node{
+			View{Children: []Node{Screen{Title: "Nested"}}},
+		}}
+	}); len(warns) != 1 {
+		t.Errorf("Screen inside Stack -> View produced %d warnings (%q), want 1", len(warns), warns)
 	}
 }

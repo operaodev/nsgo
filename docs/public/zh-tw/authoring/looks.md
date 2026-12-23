@@ -9,7 +9,7 @@ order: 102
 
 ## 從主題取色
 
-在 `StyleFunc` 中讀取顏色，主題或外觀變化時它會重新執行。不要寫死顏色：在深色模式下會出問題。
+直接將語義主題顏色（`core.ColorAccent`、`ui.ColorInset`、`core.ThemeColor`，可與 `ui.Alpha` 或 `ui.Mix` 組合）賦給 `core.Style`，讓檢視跟隨主題和外觀變化；僅在 signal 驅動的 `StyleFunc`、材質效果或 `Canvas.Draw` 中使用 `cx.ResolveColor`、`ui.ColorsOf(cx)` 或 `ui.FinOf(cx)`。不要寫死顏色：在深色模式下會出問題。
 
 ```go
 // Toggle is chips.Toggle in the theme's colors.
@@ -19,25 +19,24 @@ type Toggle struct {
 	Label    string
 }
 
-func (t Toggle) Render(cx *core.Scope) core.Node {
-	colors := ui.ColorsOf(cx)
+func (t Toggle) Render(*core.Scope) core.Node {
 	on := func() bool { return t.On != nil && t.On() }
 	return chips.Toggle{On: t.On, OnChange: t.OnChange, Label: t.Label,
 		Class: "flex-row items-center gap-2 rounded-full px-3 py-1",
 		StyleFunc: func() core.Style {
 			if on() {
-				return core.Style{Background: colors.Accent()}
+				return core.Style{Background: core.ColorAccent}
 			}
-			return core.Style{Background: colors.Inset()}
+			return core.Style{Background: ui.ColorInset}
 		},
 		DotClass: "size-2 rounded-full",
 		DotStyleFunc: func() core.Style {
 			if on() {
-				return core.Style{Background: colors.OnAccent()}
+				return core.Style{Background: core.ColorAccentText}
 			}
-			return core.Style{Background: colors.Faint()}
+			return core.Style{Background: ui.ColorFaint}
 		},
-		Children: []core.Node{ui.Text(t.Label, 13, ui.Medium, colors.Text)},
+		Children: []core.Node{core.Text{Content: t.Label, Style: core.Style{FontSize: 13, FontWeight: core.FontWeightMedium}}},
 	}
 }
 ```
@@ -53,7 +52,7 @@ theme.Dark.SetColor("chip", core.RGB(0x1b2a3d))
 cx.SetTheme(theme)
 ```
 
-用 `cx.Palette().Color("chip")` 讀取，它會說明主題中是否有這個顏色，沒有時可以退回某個角色。
+用 `core.ThemeColor("chip")` 以語義方式引用，或用 `cx.Palette().Color("chip")` 直接讀取，它會說明主題中是否有這個顏色，沒有時可以退回某個角色。
 
 ## 變體
 

@@ -32,6 +32,20 @@ var names = []string{
 // Names returns every target nsgo build accepts, in build order.
 func Names() []string { return slices.Clone(names) }
 
+// devNames are the targets nsgo dev accepts, in flag help order.
+var devNames = []string{
+	"native", "tui", "web",
+	"ios", "ios_simulator",
+	"tvos", "tvos_simulator",
+	"watchos", "watchos_simulator",
+	"android",
+	"miniprogram_wechat", "miniprogram_qq", "miniprogram_alipay", "miniprogram_douyin",
+	"minigame_wechat", "minigame_douyin",
+}
+
+// DevNames returns every target nsgo dev accepts, in flag help order.
+func DevNames() []string { return slices.Clone(devNames) }
+
 // GoAndXcode returns the packages a Mac with Go and Xcode can build, which is what all stands for. android_x64 is omitted: Go links android/amd64 only with cgo, so it needs an NDK; macos_universal, which joins the two macOS targets' builds; the experimental harmonyos, and the mini programs and mini games, which only some apps fit.
 func GoAndXcode() []string {
 	var out []string
@@ -86,4 +100,26 @@ func withPrefix(prefix string) []string {
 		}
 	}
 	return out
+}
+
+// MiniGamePackageLimits holds a mini game platform's code-package size limits in bytes.
+// Subpackage is 0 when ordinary subpackages have no separate limit beyond Total.
+type MiniGamePackageLimits struct {
+	Main       int64
+	Total      int64
+	Subpackage int64
+}
+
+// The limits, as the platforms documented them on 2026-12-03: WeChat's subpackage guide (https://developers.weixin.qq.com/minigame/dev/guide/base-ability/subPackage/useSubPackage.html: main package 4 MB, all packages 30 MB, an ordinary subpackage unlimited) and Douyin's development guide (https://developer.open-douyin.com/docs/resource/zh-CN/mini-game/develop/guide/dev-guide/bytedance-mini-game: main package 4 MB, a subpackage 20 MB, the whole game 20 MB).
+var miniGameLimits = map[string]MiniGamePackageLimits{
+	"wechat": {Main: 4 << 20, Total: 30 << 20},
+	"douyin": {Main: 4 << 20, Total: 20 << 20, Subpackage: 20 << 20},
+}
+
+// MiniGameLimits returns the code-package size limits nsgo build checks for a
+// mini game platform or target name (such as "wechat", "douyin",
+// "minigame_wechat", or "minigame_douyin").
+func MiniGameLimits(platform string) (MiniGamePackageLimits, bool) {
+	limits, ok := miniGameLimits[strings.TrimPrefix(platform, "minigame_")]
+	return limits, ok
 }

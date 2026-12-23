@@ -13,7 +13,7 @@ import (
 
 // gamePlayer streams a player's source through the host's InnerAudioContext (wx.createInnerAudioContext, tt.createInnerAudioContext). Its src is a package path for an asset: source (subpackages' resource roots included, through the bridge's assetPath), a file written under the user data path for Data and data: URLs, which src cannot take, and the URL or file path itself otherwise.
 //
-// The context's own loop repeats from the start; a loop that starts later seeks back to LoopStart at each end. The position is polled on a Go timer every ProgressInterval while the player plays.
+// The context's own loop repeats from the start to the end; a loop that starts later seeks back to LoopStart at each end, and one that ends earlier as the Go timer, which polls the position every ProgressInterval while the player plays, wakes at LoopEnd.
 type gamePlayer struct {
 	audio  *gameAudio
 	id     uint32
@@ -27,15 +27,19 @@ type gamePlayer struct {
 	volume, rate                               float32
 	loop                                       bool
 	session                                    driver.AudioSession
-	loopStart, interval                        time.Duration
+	loopStart, loopEnd, interval               time.Duration
 	position, duration                         time.Duration
 	seeks, laps                                uint32
 	loaded, opened, wanted, playing, buffering bool
 	ended, failed                              bool
 	// pausing says a pause the player asked of ctx is under way, so its onPause is not the system's.
 	pausing bool
+	// loopSeek says the player sought back from its loop end and the context may still report where it was.
+	loopSeek bool
 	// tick stops the progress timer.
 	tick chan struct{}
+	// wake has the progress timer wait for the loop end again from where a seek put the player.
+	wake chan struct{}
 	// held are the requests made while the subpackage holding an asset: source loads (awaitAsset), carried out in order once it has; nil when nothing is loading.
 	held []driver.AudioRequest
 }
@@ -315,7 +319,12 @@ func (p *gamePlayer) removeFile() {
 // readDuration reads the context's duration, reporting whether it knows one.
 func (p *gamePlayer) readDuration() bool {
 	if d := audioTime(p.ctx.Get("duration")); d > 0 {
+		known := p.duration == d
 		p.duration = d
+		// Whether the context's own loop serves a loop end depends on the duration.
+		if !known && p.loopEnd > 0 {
+			p.settings()
+		}
 		return true
 	}
 	return false
@@ -335,13 +344,22 @@ func (p *gamePlayer) settings() {
 	}
 	p.ctx.Set("volume", p.volume)
 	p.ctx.Set("playbackRate", p.rate)
-	// The context's loop restarts at 0, so a loop that starts later restarts from onEnded, at LoopStart once the duration is known.
-	p.ctx.Set("loop", p.loop && p.loopStart <= 0)
+	// The context's loop restarts at 0 from the end, so a loop that starts later restarts from onEnded, at LoopStart once the duration is known, and one that ends earlier from the timer.
+	p.ctx.Set("loop", p.loop && p.loopStart <= 0 && (p.loopEnd <= 0 || p.duration > 0 && p.loopEnd >= p.duration))
 }
 
 // loopFrom is where a looping player starts over: LoopStart inside a known duration, else 0.
 func (p *gamePlayer) loopFrom() time.Duration {
 	return driver.AudioLoopStart(p.loopStart, p.duration)
+}
+
+// untilLoopEnd is how long a playing loop takes at its rate to reach a loop end before the end of a known duration, from the position last read, and whether it has one.
+func (p *gamePlayer) untilLoopEnd() (time.Duration, bool) {
+	end := driver.AudioLoopEnd(p.loopFrom(), p.loopEnd, p.duration)
+	if !p.loop || !p.playing || end >= p.duration {
+		return 0, false
+	}
+	return time.Duration(float64(end-p.position) / float64(max(p.rate, 0.5))), true
 }
 
 // loopAgain starts a looping player over at its loop start after it ended, counting the lap.
@@ -409,13 +427,19 @@ func (p *gamePlayer) paused() {
 
 func (p *gamePlayer) seek(position time.Duration) {
 	p.seeks++
-	p.ended = false
+	p.ended, p.loopSeek = false, false
 	p.position = position
 	if !p.loaded {
 		return
 	}
 	p.applyPosition(position)
 	p.report(driver.AudioProgress)
+	if p.wake != nil {
+		select {
+		case p.wake <- struct{}{}:
+		default:
+		}
+	}
 }
 
 func (p *gamePlayer) applyPosition(position time.Duration) {
@@ -426,12 +450,18 @@ func (p *gamePlayer) applyPosition(position time.Duration) {
 	p.ctx.Call("seek", position.Seconds())
 }
 
-// readPosition reads where the context is; a looping one that went back counts a lap.
+// readPosition reads where the context is; a looping one that went back counts a lap. While a seek back from the loop end lands, a position from before it is not where the player is.
 func (p *gamePlayer) readPosition() {
 	if !p.loaded || !p.ctx.Truthy() {
 		return
 	}
 	position := audioTime(p.ctx.Get("currentTime"))
+	if p.loopSeek {
+		if position >= driver.AudioLoopEnd(p.loopFrom(), p.loopEnd, p.duration) {
+			return
+		}
+		p.loopSeek = false
+	}
 	if p.loop && p.playing && position < p.position {
 		p.laps++
 	}
@@ -461,23 +491,50 @@ func (p *gamePlayer) startTimer() {
 	if p.tick != nil {
 		return
 	}
-	stop := make(chan struct{})
-	p.tick = stop
+	stop, wake := make(chan struct{}), make(chan struct{}, 1)
+	p.tick, p.wake = stop, wake
 	a := p.audio
+	// The timer also wakes at a loop end before the end of the track, starting the loop over there with the short gap of a seek.
+	interval := max(16*time.Millisecond, p.interval)
+	first := interval
+	if left, ok := p.untilLoopEnd(); ok {
+		first = max(min(first, left), time.Millisecond)
+	}
 	go func() {
-		ticker := time.NewTicker(max(16*time.Millisecond, p.interval))
-		defer ticker.Stop()
+		timer := time.NewTimer(first)
+		defer timer.Stop()
+		ticked := time.Now()
 		for {
 			select {
 			case <-stop:
 				return
-			case <-ticker.C:
+			case <-wake:
+				// A seek moved the loop end; the progress reports keep their cadence.
+				next := max(interval-time.Since(ticked), time.Millisecond)
+				a.mu.Lock()
+				if left, ok := p.untilLoopEnd(); ok && p.tick == stop {
+					next = max(min(next, left), time.Millisecond)
+				}
+				a.mu.Unlock()
+				timer.Reset(next)
+			case now := <-timer.C:
+				next := interval
 				a.mu.Lock()
 				if p.tick == stop && p.playing {
 					p.readPosition()
-					p.report(driver.AudioProgress)
+					if left, ok := p.untilLoopEnd(); ok && left <= time.Millisecond {
+						p.loopSeek = true
+						p.loopAgain()
+					} else if now.Sub(ticked) >= interval-time.Millisecond {
+						ticked = now
+						p.report(driver.AudioProgress)
+					}
+					if left, ok := p.untilLoopEnd(); ok {
+						next = max(min(next, left), time.Millisecond)
+					}
 				}
 				a.mu.Unlock()
+				timer.Reset(next)
 			}
 		}
 	}()
@@ -486,7 +543,7 @@ func (p *gamePlayer) startTimer() {
 func (p *gamePlayer) stopTimer() {
 	if p.tick != nil {
 		close(p.tick)
-		p.tick = nil
+		p.tick, p.wake = nil, nil
 	}
 }
 

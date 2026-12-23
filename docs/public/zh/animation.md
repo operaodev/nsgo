@@ -13,11 +13,11 @@ order: 30
 
 ```go
 core.View{Style: core.Style{
-	Background:  core.RGB(0xffffff),
+	Background:   core.ColorSurface,
 	CornerRadius: 12,
-	Transition:  core.Transition{Duration: 200 * time.Millisecond, Properties: core.TransitionBackground | core.TransitionTransform},
-	Transform:   core.Transform{Scale: 1},
-	Hover:       &core.Style{Transform: core.Transform{Scale: 1.02}, Background: core.RGB(0xf5f5f5)},
+	Transition:   core.Transition{Duration: 200 * time.Millisecond, Properties: core.TransitionBackground | core.TransitionTransform},
+	Transform:    core.Transform{Scale: 1},
+	Hover:        &core.Style{Background: core.ColorSurfaceHover, Transform: core.Transform{Scale: 1.02}},
 }}
 ```
 
@@ -72,7 +72,7 @@ angle := core.Interpolate(scroll, core.Interpolation{
 freed := core.NewSignal(cx, 0.0)
 cx.Tween(0, 18.7, core.TimingConfig{Duration: 600 * time.Millisecond, Easing: core.BezierEasing(core.EaseOut)}, freed.Set, nil)
 
-core.Text{ContentFunc: func() string { return fmt.Sprintf("%.1f GB 可释放", freed.Get()) }}
+core.Text{ContentFunc: core.Format("%.1f GB 可释放", freed)}
 ```
 
 `cx.RequestAnimationFrame` 在下一帧运行函数，用于游戏循环；`cx.SetPreferredFrameRate` 设置帧率。

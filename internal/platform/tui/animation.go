@@ -11,9 +11,9 @@ import (
 // whole cells as it draws.
 func (t *tree) styleOf(v *view) driver.ViewStyle {
 	if vals, ok := t.animator.Values(v.id); ok {
-		return vals.Apply(v.style)
+		return vals.Apply(*v.viewStyle())
 	}
-	return v.style
+	return *v.viewStyle()
 }
 
 // textColor is the animated color of v's text, if any.
@@ -32,6 +32,11 @@ func (t *tree) step(now time.Duration) bool {
 	t.animator.ChangedCanvases(func(id driver.NodeID) {
 		if v := t.views[id]; v != nil {
 			v.dots = nil
+		}
+	})
+	t.animator.ChangedNatives(func(id driver.NodeID, b driver.NativeBinding, num float64, col driver.Color) {
+		if v := t.views[id]; v != nil && v.native != nil && v.native.comp != nil {
+			driver.SetAnimatedProp(v.native.comp, b, num, col)
 		}
 	})
 	return t.animator.Running()

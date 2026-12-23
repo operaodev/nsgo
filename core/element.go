@@ -64,6 +64,16 @@ type View struct {
 	// because the window lost focus (Clicks is 0 then). It reports where
 	// OnMouseDown does.
 	OnMouseUp func(MouseButtonEvent)
+	// OnAuxClick hears a click of a mouse button other than the primary
+	// one (right, middle, back, forward or another) on desktops and the
+	// web, as the DOM's auxclick: pressed and released within 10 points
+	// over the view or a view inside it, with no context menu, link or
+	// back navigation of the platform's taking it. It comes after
+	// OnMouseUp and bubbles from the innermost view the press and the
+	// release share out to every enabled view hearing it; moving farther,
+	// the window losing the focus or the pressed view going, even in
+	// OnMouseUp, ends the click.
+	OnAuxClick func(AuxClickEvent)
 	// OnPointerDelta hears relative movement to the right and down while
 	// the view holds a pointer lock (Ref.LockPointer).
 	OnPointerDelta func(dx, dy float64)
@@ -120,6 +130,10 @@ type View struct {
 	// OnKeyDown hears each hardware key going down while the view itself has
 	// the keyboard focus, a modifier pressed alone included. Returning true
 	// consumes the key before bindings and the view's own Return and Space.
+	// It also hears the keys a focused Input inside it passes on, nearest
+	// view first: F1 to F24, and Tab and Shift+Tab from a single-line
+	// Input, before the Input's own Tab, never while an input method
+	// composes. OnKeyUp hears those come up.
 	// Answer promptly: desktops and iOS/tvOS wait at most two seconds before
 	// continuing without the answer. Global shortcuts (desktop.RegisterHotKey)
 	// and keys the browser keeps never reach the app. On iPhone, iPad and
@@ -328,6 +342,42 @@ func Box(class string, children ...Node) View {
 	return View{Class: class, Children: children}
 }
 
+// HStack is a row View with s as its style (defaulting AlignItems to
+// AlignCenter) and children. Use a View literal when setting events or other
+// fields.
+func HStack(s Style, children ...Node) View {
+	if s.Direction == 0 {
+		s.Direction = Row
+	}
+	if s.AlignItems == 0 {
+		s.AlignItems = AlignCenter
+	}
+	return View{Style: s, Children: children}
+}
+
+// VStack is a column View with s as its style and children. Use a View
+// literal when setting events or other fields.
+func VStack(s Style, children ...Node) View {
+	if s.Direction == 0 {
+		s.Direction = Column
+	}
+	return View{Style: s, Children: children}
+}
+
+// ZStack is an overlay View that stacks children in a single cell sized to
+// its largest child, honoring alignment on s and AlignSelf on each child.
+func ZStack(s Style, children ...Node) View {
+	if s.Display == 0 {
+		s.Display = DisplayOverlay
+	}
+	return View{Style: s, Children: children}
+}
+
+// Spacer is a View that takes the free space of its enclosing flex container.
+func Spacer() View {
+	return View{Style: Style{FlexGrow: 1}}
+}
+
 // A HintTooltip is a View's Tooltip that decides itself when it shows,
 // as base.Tooltip does: Hint mounts it against the view anchor names,
 // and change tells it what the pointer and the keyboard's focus did.
@@ -353,7 +403,13 @@ const (
 // Render implements Node.
 func (v View) Render(*Scope) Node { return v }
 
-func (v View) mountIn(t *Tree, cx *Scope, parent *node) { t.mountView(cx, parent, v) }
+func (v View) mountIn(t *Tree, cx *Scope, parent *node) { t.mountView(cx, parent, &v) }
+
+func (v *View) mountPtr(t *Tree, cx *Scope, parent *node) {
+	if v != nil {
+		t.mountView(cx, parent, v)
+	}
+}
 
 // PartStates are the states a part of a control is styled in: its Style's Checked, Indeterminate, Selected, Disabled, Invalid, Focused and Hover merge in while they hold.
 type PartStates struct {
@@ -403,6 +459,12 @@ type Text struct {
 	// Selectable lets the user select and copy the text; the highlight is
 	// the style's SelectionColor.
 	Selectable Selectable
+	// ContinuesText marks a text that continues the one before it in a
+	// Selectable view, such as a soft-wrapped line's later rows: copying
+	// joins them with nothing between, triple-clicking selects every part of
+	// the line together, and dragging past a continued part's right edge
+	// includes the whitespace it wrapped at.
+	ContinuesText bool
 	// SelectionBlock and SelectionBlockFunc describe this text's semantic block and inline structure for serializing a TextSelection to Markdown and HTML; base/textview sets them on its texts.
 	SelectionBlock     *SelectionBlock
 	SelectionBlockFunc func() *SelectionBlock
@@ -441,7 +503,13 @@ type Text struct {
 // Render implements Node.
 func (t Text) Render(*Scope) Node { return t }
 
-func (x Text) mountIn(t *Tree, cx *Scope, parent *node) { t.mountText(cx, parent, x) }
+func (x Text) mountIn(t *Tree, cx *Scope, parent *node) { t.mountText(cx, parent, &x) }
+
+func (x *Text) mountPtr(t *Tree, cx *Scope, parent *node) {
+	if x != nil {
+		t.mountText(cx, parent, x)
+	}
+}
 
 // Span is a run of a Text with a style of its own.
 type Span struct {
@@ -620,7 +688,7 @@ type Input struct {
 	// AccessibilityValue, AccessibilityActions and OnAccessibilityAction
 	// are as a View's, for a field that is a spin button.
 	AccessibilityValue func() AccessibilityValue
-	// AccessibilityDocument reports a custom editor's displayed text, selection and where its text shows to macOS, iOS and Windows screen readers. Masked inputs ignore it.
+	// AccessibilityDocument reports a custom editor's displayed text, selection and where its text shows to macOS, iOS, Windows, Linux, Android and web screen readers, where Env.ReadsAccessibilityDocuments is true. Masked inputs ignore it.
 	AccessibilityDocument    func() AccessibilityDocument
 	AccessibilityActions     []AccessibilityAction
 	AccessibilityActionsFunc func() []AccessibilityAction
@@ -713,6 +781,7 @@ type Scroll struct {
 	VirtualRange    func() ScrollRange
 	OnVirtualScroll func(float64)
 	OnLayout        func(Bounds)
+	Tooltip         Node
 	Ref             *Ref
 	// Role and Label are what it is for assistive technology, as a list
 	// box's, and Busy says it is still loading.
@@ -817,7 +886,7 @@ func (n *node) layoutContentBox() Bounds {
 
 // paddingOffset maps a UTF-16 caret between the app's text and the engine's text. The two extra code units at each padded edge collapse to the same logical caret. Its affinity chooses which side of the edge it belongs to.
 func (tn *textNode) paddingOffset(offset int, toLayout, upstream bool) int {
-	if len(tn.text.Attachments) == tn.attachments {
+	if len(tn.text.Attachments) == int(tn.attachments) {
 		return offset
 	}
 	text := tn.text.Text
@@ -906,6 +975,17 @@ func (r *Ref) Frame() (Bounds, bool) {
 		return Bounds{}, false
 	}
 	return r.n.frame, true
+}
+
+// TransitionTime returns how long the element's style transitions (delay plus
+// duration) and finite keyframe animation (delay plus iterations times cycle
+// duration; endless animations count 0) run, whichever ends last, or 0 while
+// the element is not mounted.
+func (r *Ref) TransitionTime() time.Duration {
+	if r == nil || r.n == nil || r.n.deleted {
+		return 0
+	}
+	return styleSettleTime(r.n.style)
 }
 
 // Focus moves keyboard focus to a text field or, on desktops, the web, Android and iOS/tvOS, an enabled pressable or Focusable view. Plain, hidden and NoFocus views and views below a modal do not take focus. Under a confined owner it does only as Scope.Confine allows. It does nothing in unplaced Holder content, with no focus deferred until it is placed again.
@@ -1001,6 +1081,7 @@ func (r *Ref) ScrollTo(at Point, animated bool) {
 	if !r.placed() {
 		return
 	}
+	r.t.cancelKeyEdge(r.scroller())
 	r.dropScrollBy()
 	if ln := r.n.list; ln != nil {
 		r.t.listCommand(ln, listCommand{to: at, animated: animated})
@@ -1068,12 +1149,27 @@ func (r *Ref) dropScrollBy() {
 // Scroll or List, through a control drawn over it, such as
 // base.Scrollbar's thumb: its OnScrollDragStart runs, as for a finger or
 // the platform's scroll bar.
-func (r *Ref) BeginScrollDrag() { r.reportScrollDrag(driver.EventScrollDragStart) }
+func (r *Ref) BeginScrollDrag() {
+	if r.placed() {
+		if n := r.scroller(); n != nil {
+			n.scroll.appDragging = true
+			n.scroll.hasAppDragEnd = false
+		}
+	}
+	r.reportScrollDrag(driver.EventScrollDragStart)
+}
 
 // EndScrollDrag reports that the user let go of what BeginScrollDrag
 // took: OnScrollDragEnd runs, then OnScrollEnd, as for the platform's
 // scroll bar let go where nothing moves on.
 func (r *Ref) EndScrollDrag() {
+	if r.placed() {
+		if n := r.scroller(); n != nil {
+			n.scroll.appDragging = false
+			n.scroll.hasAppDragEnd = !n.scroll.Settled()
+			n.scroll.appDragEndSeq = n.scroll.Issued()
+		}
+	}
 	r.reportScrollDrag(driver.EventScrollDragEnd)
 	r.reportScrollDrag(driver.EventScrollEnd)
 }
@@ -1083,6 +1179,7 @@ func (r *Ref) reportScrollDrag(kind driver.EventKind) {
 		return
 	}
 	if n := r.scroller(); n != nil {
+		r.t.flushPendingScrollForPhase(n, kind)
 		r.t.dispatchScroll(n, driver.Event{Kind: kind, ID: n.id, Point: n.scroll.Offset})
 	}
 }
@@ -1093,18 +1190,16 @@ func (r *Ref) ScrollToEnd(animated bool) {
 	if !r.placed() {
 		return
 	}
+	r.t.cancelKeyEdge(r.scroller())
 	r.dropScrollBy()
 	if ln := r.n.list; ln != nil {
 		r.t.listCommand(ln, listCommand{pin: &listPin{end: true}, animated: animated})
 		return
 	}
-	if sc := r.n.scroll; sc != nil {
-		d := sc.config.Behavior.ContentInset
-		end := Point{X: max(sc.content.Width-r.n.frame.Size.Width+d.Right, -d.Left)}
-		if !sc.config.Horizontal {
-			end = Point{Y: max(sc.content.Height-r.n.frame.Size.Height+d.Bottom, -d.Top)}
+	if r.n.scroll != nil {
+		if end, ok := r.t.scrollEndOffset(r.n); ok {
+			r.t.scrollTo(r.n, end, animated)
 		}
-		r.t.scrollTo(r.n, end, animated)
 		return
 	}
 	if in := r.n.input; in != nil && in.config.Multiline {
@@ -1121,6 +1216,7 @@ func (r *Ref) ZoomTo(scale float32, center *Point, animated bool) {
 	if !r.placed() || r.n.scroll == nil {
 		return
 	}
+	r.t.cancelKeyEdge(r.n)
 	z := &driver.ZoomRequest{Scale: r.n.scroll.config.ClampZoom(zoomOr(scale, 1))}
 	if center != nil {
 		c := *center
@@ -1145,6 +1241,7 @@ func (r *Ref) ScrollToIndexAt(index int, viewPosition float32, viewOffset Points
 	if !r.placed() || r.n.list == nil {
 		return
 	}
+	r.t.cancelKeyEdge(r.scroller())
 	r.dropScrollBy()
 	r.t.listCommand(r.n.list, listCommand{pin: &listPin{index: max(index, 0), viewPosition: viewPosition, viewOffset: viewOffset},
 		animated: animated})

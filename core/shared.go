@@ -12,6 +12,8 @@ type (
 	CameraDevice = driver.CameraDevice
 	// CameraPreviewError is what CameraPreview's component emits as "error", which a test reports with nsgotest's App.Emit and the preview turns into the error OnError receives.
 	CameraPreviewError = driver.CameraPreviewError
+	// CanvasBackend names the 2D graphics API the platform plays canvases into, which Env.CanvasBackend reports.
+	CanvasBackend = driver.CanvasBackend
 	// FrontmostAppInfo is the application in front on the desktop, which Scope.FrontmostApp returns: the core's part of desktop.FrontmostAppInfo.
 	FrontmostAppInfo = driver.FrontmostAppInfo
 	// AndroidEventMapper is implemented by an Android component that
@@ -312,6 +314,12 @@ type (
 	MouseButton = driver.MouseButton
 	// NativeComponent is one Native element's platform view.
 	NativeComponent = driver.NativeComponent
+	// NativeFocuser is implemented by a component whose own controls take
+	// the keyboard focus.
+	NativeFocuser = driver.NativeFocuser
+	// NativeFocusDirection is how the keyboard focus came to a native
+	// component's view.
+	NativeFocusDirection = driver.NativeFocusDirection
 	// NativeComponents are the components an app registers with its platform,
 	// by name.
 	NativeComponents = driver.NativeComponents
@@ -320,6 +328,14 @@ type (
 	// NativeFactory makes a component's view for one Native element, on the
 	// platform's main thread; nil leaves the box empty.
 	NativeFactory = driver.NativeFactory
+	// TerminalCell is one cell drawn by a terminal native component
+	// (TerminalRenderer).
+	TerminalCell = driver.TerminalCell
+	// TerminalGrid is the cell area a terminal native component draws into.
+	TerminalGrid = driver.TerminalGrid
+	// TerminalRenderer is implemented by a NativeComponent (or returned by its
+	// View method) on the terminal backend (nsgotui) to draw cells.
+	TerminalRenderer = driver.TerminalRenderer
 	// NodeID identifies a view of one tree.
 	NodeID = driver.NodeID
 	// OS names the operating system the app runs on.
@@ -380,6 +396,9 @@ type (
 	// ScrollBehavior is how a scroll view scrolls, as NSH's Scrollable props
 	// (React Native's ScrollView props) say: Scroll's Behavior.
 	ScrollBehavior = driver.ScrollBehavior
+	// FadingEdge sets how far a scroll view's content fades at the start
+	// and end of its scroll axis when more content lies past each edge.
+	FadingEdge = driver.FadingEdge
 	// Selectable says whether the user can select a text.
 	Selectable = driver.Selectable
 	// SelectionAction is a custom action added to a selection area's native selection menu;
@@ -521,6 +540,12 @@ type (
 
 // The kinds of NativeHandle: the core's part of desktop.NativeHandleAppKit and the others, which apps use.
 const (
+	NativeFocusProgrammatic = driver.NativeFocusProgrammatic
+	NativeFocusForward      = driver.NativeFocusForward
+	NativeFocusBackward     = driver.NativeFocusBackward
+)
+
+const (
 	NativeHandleNone   = driver.NativeHandleNone
 	NativeHandleAppKit = driver.NativeHandleAppKit
 	NativeHandleWin32  = driver.NativeHandleWin32
@@ -534,6 +559,15 @@ const (
 	OSWindows = driver.OSWindows
 	OSLinux   = driver.OSLinux
 	OSWeb     = driver.OSWeb
+)
+
+const (
+	CanvasBackendCanvas2D     = driver.CanvasBackendCanvas2D
+	CanvasBackendCoreGraphics = driver.CanvasBackendCoreGraphics
+	CanvasBackendDirect2D     = driver.CanvasBackendDirect2D
+	CanvasBackendCairo        = driver.CanvasBackendCairo
+	CanvasBackendSkia         = driver.CanvasBackendSkia
+	CanvasBackendTerminal     = driver.CanvasBackendTerminal
 )
 
 const (
@@ -1277,6 +1311,7 @@ const (
 	DecorationDotted = driver.DecorationDotted
 	DecorationDashed = driver.DecorationDashed
 	DecorationWavy   = driver.DecorationWavy
+	DecorationZigzag = driver.DecorationZigzag
 )
 
 const (
@@ -1333,9 +1368,6 @@ var (
 // PaintColor paints with c.
 func PaintColor(c Color) Paint { return driver.PaintColor(c) }
 
-// PaintDeferred paints with d, resolved against the view's text color.
-func PaintDeferred(d DeferredColor) Paint { return driver.PaintDeferred(d) }
-
 // UTF16Len is the length of s in UTF-16 units.
 func UTF16Len(s string) int { return driver.UTF16Len(s) }
 
@@ -1360,20 +1392,18 @@ func RGB(hex uint32) Color { return driver.RGB(hex) }
 // RGBA returns a color from 0xRRGGBB and an alpha from 0 to 1.
 func RGBA(hex uint32, alpha float32) Color { return driver.RGBA(hex, alpha) }
 
-// ParseColor reads a concrete CSS color into a literal 32-bit RGBA Color,
-// as a host's Tokens give them: hex ("#e11d48", "#fff8"), rgb(), rgba(),
-// hsl(), hsla(), oklab(), oklch(), a concrete color-mix(), a color name or
-// transparent. Colors that depend on currentColor return an error; use
-// ParseColorValue to read them as a DeferredColor.
+// ParseColor reads a CSS color into a Color: hex ("#e11d48", "#fff8"), rgb(),
+// rgba(), hsl(), hsla(), oklab(), oklch(), color-mix(), a color name,
+// transparent, or currentColor. Concrete colors return !c.IsDeferred();
+// expressions referencing currentColor return c.IsDeferred().
 func ParseColor(s string) (Color, error) { return driver.ParseColor(s) }
-
-// ParseColorValue reads a CSS color, returning either a literal 32-bit
-// RGBA Color or a DeferredColor for currentColor and color-mix()
-// expressions referencing currentColor.
-func ParseColorValue(s string) (ColorValue, error) { return driver.ParseColorValue(s) }
 
 // AllColors returns edge colors of the same color on every side.
 func AllColors(c Color) EdgeColors { return driver.AllColors(c) }
+
+// FadingEdgeBoth returns a FadingEdge with length at both ends of a
+// scroll view's axis.
+func FadingEdgeBoth(length Points) FadingEdge { return driver.FadingEdgeBoth(length) }
 
 // CanvasLinear returns a canvas gradient from (x0, y0) to (x1, y1).
 func CanvasLinear(x0, y0, x1, y1 float32, stops ...GradientStop) *CanvasGradient {

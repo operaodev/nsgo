@@ -111,6 +111,7 @@ const (
 	epOnMouseMove
 	epOnMouseDown
 	epOnMouseUp
+	epOnAuxClick
 	epOnPointerDelta
 	epOnPointerUnlock
 	epOnContextMenu
@@ -419,6 +420,9 @@ func PropOnMouseDown(fn func(MouseButtonEvent)) ElementProp {
 }
 func PropOnMouseUp(fn func(MouseButtonEvent)) ElementProp {
 	return ElementProp{kind: epOnMouseUp, val: fn}
+}
+func PropOnAuxClick(fn func(AuxClickEvent)) ElementProp {
+	return ElementProp{kind: epOnAuxClick, val: fn}
 }
 func PropOnPointerDelta(fn func(dx, dy float64)) ElementProp {
 	return ElementProp{kind: epOnPointerDelta, val: fn}
@@ -1391,6 +1395,7 @@ func (t *Tree) applyElementProp(cx *Scope, n *node, prop ElementProp) elemDirty 
 			return 0
 		}
 		n.ownProps().HitSlop = e
+		t.queueParentOverflow(n)
 		return edTouch
 	case epDelayLongPress:
 		d := time.Duration(prop.num)
@@ -1641,6 +1646,9 @@ func (t *Tree) applyElementProp(cx *Scope, n *node, prop ElementProp) elemDirty 
 	case epOnMouseUp:
 		fn, _ := prop.val.(func(MouseButtonEvent))
 		return setHandler(n, fn == nil, func(h *handlers) { h.mouseUp = fn })
+	case epOnAuxClick:
+		fn, _ := prop.val.(func(AuxClickEvent))
+		return setHandler(n, fn == nil, func(h *handlers) { h.auxClick = fn })
 	case epOnPointerDelta:
 		fn, _ := prop.val.(func(dx, dy float64))
 		return setHandler(n, fn == nil, func(h *handlers) { h.pointerDelta = fn })
@@ -1772,7 +1780,7 @@ func (t *Tree) applyElementProp(cx *Scope, n *node, prop ElementProp) elemDirty 
 		if n.kind != driver.KindText {
 			return 0
 		}
-		v := int(prop.num)
+		v := int32(prop.num)
 		if n.text.maxLines == v {
 			return 0
 		}
@@ -2000,19 +2008,27 @@ func (t *Tree) applyElementProp(cx *Scope, n *node, prop ElementProp) elemDirty 
 			return 0
 		}
 		c := &n.scroll.config
+		wasZooms := c.Zooms()
 		c.MinZoomScale = zoomOr(math.Float32frombits(uint32(prop.num)), 1)
 		c.MaxZoomScale = max(c.MaxZoomScale, c.MinZoomScale)
 		c.ZoomScale = c.ClampZoom(c.ZoomScale)
 		n.scroll.zoom = c.ZoomScale
+		if c.Zooms() != wasZooms {
+			t.refreshBar(n)
+		}
 		return edTouch
 	case epMaxZoomScale:
 		if n.kind != driver.KindScroll {
 			return 0
 		}
 		c := &n.scroll.config
+		wasZooms := c.Zooms()
 		c.MaxZoomScale = max(zoomOr(math.Float32frombits(uint32(prop.num)), 1), c.MinZoomScale)
 		c.ZoomScale = c.ClampZoom(c.ZoomScale)
 		n.scroll.zoom = c.ZoomScale
+		if c.Zooms() != wasZooms {
+			t.refreshBar(n)
+		}
 		return edTouch
 	case epZoomScale:
 		if n.kind != driver.KindScroll {

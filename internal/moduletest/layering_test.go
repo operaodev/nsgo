@@ -33,6 +33,7 @@ var layers = []struct {
 	{"microphone", []string{"internal/audiosession", "internal/driver", "internal/platform/objcblock", "internal/platform/privacy"}},
 	// Screen capture reaches ScreenCaptureKit and AVFoundation on macOS through purego and objcblock, checks Screen Recording access through privacy, and binds nsgotest's per-app fake through internal/driver.
 	{"screencapture", []string{"core", "internal/driver", "internal/platform/objcblock", "internal/platform/privacy"}},
+	{"ble", []string{"core", "internal/driver"}},
 	// Camera frame streaming reaches AVFoundation on macOS/iOS through purego, objcblock and privacy, Media Foundation on Windows through syscall/COM, XDG Camera Portal and GStreamer on Linux through purego, Android's Camera2 runtime through internal/driver, navigator.mediaDevices on the web, and nsgotest's per-app fake through internal/driver.
 	{"camera", []string{"core", "internal/driver", "internal/platform/objcblock", "internal/platform/privacy"}},
 	{"internal/audiosession", nil},
@@ -63,8 +64,14 @@ var layers = []struct {
 	{"internal/keystroke", nil},
 	{"internal/logging", nil},
 	{"internal/filelock", nil},
+	// Whether a run builds every target and tag combination or only this machine's, which tests and nsgo check share, is the environment's alone.
+	// The go the guard puts on PATH is the package's.
+	{"internal/fullmatrix/goguard", []string{"internal/fullmatrix"}},
+	{"internal/fullmatrix", nil},
 	// Color space conversions are arithmetic on the standard library alone.
 	{"internal/colorspace", nil},
+	// Static Tailwind class validation shared by core and the nsgo tool without linking core.
+	{"internal/tailwind", nil},
 	{"internal/appstartup", nil},
 	{"internal/appcast", nil},
 	{"internal/processstart", nil},
@@ -100,7 +107,8 @@ var layers = []struct {
 	{"internal/platform/authscheme", []string{"internal/driver"}},
 	{"internal/platform/apple", append([]string{"internal/driver"}, platformShared...)},
 	{"internal/platform/caption", []string{"internal/driver"}},
-	{"internal/platform/canvas2d", []string{"internal/driver", "internal/platform/canvasmesh", "internal/platform/wasmhost", "internal/platform/webstyle"}},
+	{"internal/platform/canvas2d", []string{"internal/driver", "internal/platform/canvaslang", "internal/platform/canvasmesh", "internal/platform/wasmhost", "internal/platform/webstyle"}},
+	{"internal/platform/canvaslang", nil},
 	{"internal/platform/canvasmesh", []string{"internal/driver"}},
 	{"internal/platform/canvasshade", []string{"internal/driver"}},
 	{"internal/platform/canvastest", []string{"internal/driver"}},
@@ -210,7 +218,7 @@ var layers = []struct {
 	{"targets", nil},
 	// The nsgo tool links no component or runtime, so changing them does not build it again; its plugins, such as nsgo-tsx's, do what needs them.
 	{"cmd/nsgo/shareextension", []string{"internal/platform/objcblock", "internal/platform/shareinbox"}},
-	{"cmd/", []string{"cmd/", "internal/cldr", "internal/icumsg", "project", "targets", "toolplugin", "internal/automation", "internal/appcast", "internal/appstartup", "internal/colorspace", "internal/filelock", "internal/keystroke", "internal/mimeinfo", "internal/platform/android/runtime", "internal/shader", "internal/shader/wgsl", "internal/shaderir", "internal/updatemanifest", "internal/updatepatch", "updater/updatekey"}},
+	{"cmd/", []string{"cmd/", "internal/cldr", "internal/icumsg", "project", "targets", "toolplugin", "internal/automation", "internal/appcast", "internal/appstartup", "internal/colorspace", "internal/filelock", "internal/fullmatrix", "internal/keystroke", "internal/mimeinfo", "internal/platform/android/runtime", "internal/shader", "internal/shader/wgsl", "internal/shaderir", "internal/tailwind", "internal/updatemanifest", "internal/updatepatch", "updater/updatekey"}},
 	{"tools/", []string{"core"}},
 }
 
@@ -222,7 +230,7 @@ var diagnostics = "internal/logging"
 var platformShared = []string{
 	"internal/appstartup",
 	"internal/platform/authscheme",
-	"internal/audiosession", "internal/platform/apple", "internal/platform/canvas2d", "internal/platform/canvasmesh", "internal/platform/canvasshade", "internal/platform/canvastest", "internal/platform/caption", "internal/platform/codescan", "internal/platform/field", "internal/platform/finger",
+	"internal/audiosession", "internal/platform/apple", "internal/platform/canvas2d", "internal/platform/canvaslang", "internal/platform/canvasmesh", "internal/platform/canvasshade", "internal/platform/canvastest", "internal/platform/caption", "internal/platform/codescan", "internal/platform/field", "internal/platform/finger",
 	"internal/platform/appimage", "internal/platform/fontfile", "internal/platform/hover", "internal/platform/icu", "internal/platform/imagedecode", "internal/platform/svgdecode", "internal/platform/imageload", "internal/platform/knownfolder", "internal/platform/loopback", "internal/platform/menuspeech", "internal/platform/menutext", "internal/platform/objcblock", "internal/platform/perfhud", "internal/platform/picked", "internal/platform/privacy", "internal/platform/queue", "internal/platform/raster", "internal/platform/raster/gofallback", "internal/platform/scrollbar", "internal/platform/shareinbox", "internal/platform/speechd",
 	"internal/platform/ops", "internal/platform/pcmoutput", "internal/platform/textruns", "internal/platform/textselect", "internal/platform/unixinstance", "internal/platform/updatedownload", "internal/platform/updatefeed", "internal/platform/updates", "internal/platform/videoalpha", "internal/platform/videoplay", "internal/platform/viewtree", "internal/platform/vkgpu", "internal/platform/wasmhost", "internal/platform/glgpu", "internal/platform/webgl", "internal/platform/webpcm", "internal/platform/webstorage", "internal/platform/webstyle", "internal/shaderir/",
 }
@@ -235,7 +243,7 @@ var owned = map[string][]string{
 
 // portable lists the packages that build unchanged for every target: no
 // purego, syscall or unsafe.
-var portable = []string{"core", "core/internal/", "attest/appattest", "internal/automation", "internal/appcast", "internal/appstartup", "internal/brotli", "internal/colorspace", "internal/dev/locales", "internal/driver", "internal/keystroke", "internal/mimeinfo", "internal/layout", "internal/shader", "internal/shader/wgsl", "internal/shaderir/", "internal/engine",
+var portable = []string{"core", "core/internal/", "attest/appattest", "internal/automation", "internal/appcast", "internal/appstartup", "internal/brotli", "internal/colorspace", "internal/dev/locales", "internal/driver", "internal/keystroke", "internal/mimeinfo", "internal/layout", "internal/shader", "internal/shader/wgsl", "internal/shaderir/", "internal/tailwind", "internal/engine",
 	"internal/testhost", "internal/cldr", "internal/icumsg", "project", "targets", "base/", "ui/", "i18n", "keyboard", "mobile", "web", "audio", "devtools", "devtools/locales", "gameservices/verify", "gpu", "desktop", "desktop/locales", "icons/", "image/svg", "nsgotest", "updater", "updater/locales", "updater/updatekey", "internal/updatemanifest", "internal/updatepatch"}
 
 // unportable are the packages among portable's that reach the system: the

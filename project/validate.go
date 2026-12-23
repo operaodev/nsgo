@@ -9,6 +9,7 @@ import (
 	"math"
 	"mime"
 	"net"
+	"net/textproto"
 	"net/url"
 	"os"
 	"path"
@@ -22,6 +23,7 @@ import (
 
 	"github.com/nsgo-dev/nsgo/updater/updatekey"
 	"go.yaml.in/yaml/v3"
+	"golang.org/x/net/http/httpguts"
 )
 
 const (
@@ -74,6 +76,20 @@ var (
 	}
 
 	linuxReservedCategories = []string{"Screensaver", "TrayIcon", "Applet", "Shell"}
+
+	linuxDesktopKeyPattern = regexp.MustCompile(`^[A-Za-z0-9-]+(?:\[[A-Za-z0-9_@.-]+\])?$`)
+
+	linuxDesktopReservedKeys = []string{
+		"Type",
+		"Name",
+		"Exec",
+		"Icon",
+		"Terminal",
+		"MimeType",
+		"StartupWMClass",
+		"Categories",
+		"X-Flatpak",
+	}
 )
 
 // AppleVersion parses a 1-to-3-part numeric Apple OS version string.
@@ -226,6 +242,29 @@ func ValidateLinuxMaintainer(field, maintainer string) error {
 		return (unicode.IsControl(r) && r != '\t') || r == '\u2028' || r == '\u2029'
 	}) >= 0 {
 		return fmt.Errorf("%s %q contains a control character, which would add fields to the packages' metadata", field, maintainer)
+	}
+	return nil
+}
+
+// ValidateLinuxDesktop checks linux.desktop keys and values: each key must
+// match the freedesktop Desktop Entry key grammar, must not override a key
+// NSGo emits itself (including localized variants), and values must contain no
+// control characters or line breaks.
+func ValidateLinuxDesktop(entries map[string]string) error {
+	for _, key := range slices.Sorted(maps.Keys(entries)) {
+		if !linuxDesktopKeyPattern.MatchString(key) {
+			return fmt.Errorf("linux.desktop: key %q is not a valid freedesktop Desktop Entry key", key)
+		}
+		base, _, _ := strings.Cut(key, "[")
+		if slices.Contains(linuxDesktopReservedKeys, base) {
+			return fmt.Errorf("linux.desktop: key %q is managed by NSGo", key)
+		}
+		value := entries[key]
+		if strings.IndexFunc(value, func(r rune) bool {
+			return unicode.IsControl(r) || r == '\u2028' || r == '\u2029'
+		}) >= 0 {
+			return fmt.Errorf("linux.desktop.%s: value %q contains a control character or line break", key, value)
+		}
 	}
 	return nil
 }
@@ -514,6 +553,16 @@ func (c *Config) validateWeb() error {
 	}
 	if err := c.validateWebOffline(); err != nil {
 		return err
+	}
+	switch c.Web.Mount {
+	case "", "auto":
+	case "manual":
+		// The generated page registers the offline worker once it has mounted the app; a page that leaves mounting to the app's own script registers none, and that script, a fixed-path file or another site's, is not in the offline cache.
+		if c.Web.Offline.Enabled {
+			return errors.New("web.mount: manual cannot be used with web.offline, as the page then registers no offline worker")
+		}
+	default:
+		return fmt.Errorf("web.mount is %q; use auto or manual", c.Web.Mount)
 	}
 	return nil
 }
@@ -849,7 +898,7 @@ func (c *Config) validateCommands() error {
 	return nil
 }
 
-// validateDevServices checks dev.services and dev.env, and makes each service's watch paths absolute.
+// validateDevServices checks dev.services, dev.env and dev.headers, and makes each service's watch paths absolute.
 func (c *Config) validateDevServices() error {
 	for i := range c.Dev.Services {
 		s := &c.Dev.Services[i]
@@ -877,6 +926,36 @@ func (c *Config) validateDevServices() error {
 	for name := range c.Dev.Env {
 		if name == "" || strings.ContainsAny(name, "=\x00") {
 			return fmt.Errorf("dev.env: %q is not an environment variable's name", name)
+		}
+	}
+	return c.validateDevHeaders()
+}
+
+// serverHeaders are the headers nsgo's servers of an app, nsgo dev's and nsgo serve's, decide for each response themselves, which dev.headers and serve's -header may not set: an ETag would also be the validator net/http compares with If-None-Match, so every file would answer 304 after a rebuild.
+var serverHeaders = []string{"Accept-Ranges", "Cache-Control", "Connection", "Content-Encoding", "Content-Length", "Content-Range", "Content-Type", "Etag", "Last-Modified", "Transfer-Encoding"}
+
+// ServerHeader reports whether the header name, in any case, is one nsgo's servers of an app set for each response themselves, which dev.headers and nsgo serve's -header may not set.
+func ServerHeader(name string) bool {
+	return slices.Contains(serverHeaders, textproto.CanonicalMIMEHeaderKey(name))
+}
+
+// validateDevHeaders checks dev.headers: HTTP header names and values, each name once whatever its case, and none the dev server sets itself.
+func (c *Config) validateDevHeaders() error {
+	seen := map[string]string{}
+	for _, name := range slices.Sorted(maps.Keys(c.Dev.Headers)) {
+		if !httpguts.ValidHeaderFieldName(name) {
+			return fmt.Errorf("dev.headers: %q is not an HTTP header's name", name)
+		}
+		canonical := textproto.CanonicalMIMEHeaderKey(name)
+		if ServerHeader(canonical) {
+			return fmt.Errorf("dev.headers: %s is the dev server's own", canonical)
+		}
+		if other, ok := seen[canonical]; ok {
+			return fmt.Errorf("dev.headers: %s and %s name the same header", other, name)
+		}
+		seen[canonical] = name
+		if !httpguts.ValidHeaderFieldValue(c.Dev.Headers[name]) {
+			return fmt.Errorf("dev.headers: %s's value %q is not an HTTP header's value", name, c.Dev.Headers[name])
 		}
 	}
 	return nil
@@ -1475,7 +1554,7 @@ func (c *Config) resolveIconSet(set *Icons, key, suffix string) error {
 		if strings.HasPrefix(set.Android.Background, "#") {
 			rgba, err := hex.DecodeString(set.Android.Background[1:])
 			if err != nil || len(rgba) != 3 && len(rgba) != 4 {
-				return fmt.Errorf("icon.android.background: %q is not a #RRGGBB or #RRGGBBAA color", set.Android.Background)
+				return fmt.Errorf("%s.android.background: %q is not a #RRGGBB or #RRGGBBAA color", key, set.Android.Background)
 			}
 		} else {
 			resolved := c.Resolve(set.Android.Background)
@@ -1886,6 +1965,39 @@ const (
 // androidChannelName is a valid channel key in nsgo.yaml's android.channels.
 var androidChannelName = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
 
+// AndroidScreenOrientations are the values android.screen_orientation takes: Android's own for <activity android:screenOrientation>.
+var AndroidScreenOrientations = []string{
+	"unspecified", "behind", "landscape", "portrait", "reverseLandscape", "reversePortrait",
+	"sensorLandscape", "sensorPortrait", "userLandscape", "userPortrait", "sensor", "fullSensor",
+	"nosensor", "user", "fullUser", "locked",
+}
+
+// androidTargetSDK is the targetSdkVersion the app's packages declare.
+func (c *Config) androidTargetSDK() int {
+	if c.Android.TargetSDK > 0 {
+		return c.Android.TargetSDK
+	}
+	return androidDefaultTargetSDK
+}
+
+// validateAndroid checks android.min_sdk and android.screen_orientation.
+func (c *Config) validateAndroid() error {
+	a := c.Android
+	if a.TargetSDK < 0 {
+		return fmt.Errorf("android.target_sdk: must be positive")
+	}
+	if a.MinSDK < 0 || (a.MinSDK > 0 && a.MinSDK < androidRuntimeMinSDK) {
+		return fmt.Errorf("android.min_sdk: %d is below the Android runtime floor %d", a.MinSDK, androidRuntimeMinSDK)
+	}
+	if target := c.androidTargetSDK(); a.MinSDK > target {
+		return fmt.Errorf("android.min_sdk: %d exceeds target_sdk %d; set android.target_sdk to %d or higher", a.MinSDK, target, a.MinSDK)
+	}
+	if a.ScreenOrientation != "" && !slices.Contains(AndroidScreenOrientations, a.ScreenOrientation) {
+		return fmt.Errorf("android.screen_orientation: %q is not one of %s", a.ScreenOrientation, strings.Join(AndroidScreenOrientations, ", "))
+	}
+	return nil
+}
+
 // validateAndroidChannels checks android.channels names and per-channel overrides.
 func (c *Config) validateAndroidChannels() error {
 	if len(c.Android.Channels) == 0 {
@@ -1907,18 +2019,18 @@ func (c *Config) validateAndroidChannels() error {
 		if ch.MinSDK < 0 || (ch.MinSDK > 0 && ch.MinSDK < androidRuntimeMinSDK) {
 			return fmt.Errorf("android.channels.%s.min_sdk: %d is below the Android runtime floor %d", name, ch.MinSDK, androidRuntimeMinSDK)
 		}
+		if ch.MinSDK > 0 && ch.MinSDK < c.Android.MinSDK {
+			return fmt.Errorf("android.channels.%s.min_sdk: %d is below android.min_sdk %d, which a channel may only raise", name, ch.MinSDK, c.Android.MinSDK)
+		}
 		if ch.TargetSDK < 0 {
 			return fmt.Errorf("android.channels.%s.target_sdk: must be positive", name)
 		}
-		effectiveTarget := c.Android.TargetSDK
+		effectiveTarget := c.androidTargetSDK()
 		if ch.TargetSDK > 0 {
 			effectiveTarget = ch.TargetSDK
 		}
-		if effectiveTarget == 0 {
-			effectiveTarget = androidDefaultTargetSDK
-		}
-		if ch.MinSDK > effectiveTarget {
-			return fmt.Errorf("android.channels.%s.min_sdk: %d exceeds target_sdk %d", name, ch.MinSDK, effectiveTarget)
+		if floor := max(ch.MinSDK, c.Android.MinSDK); floor > effectiveTarget {
+			return fmt.Errorf("android.channels.%s: min_sdk %d exceeds target_sdk %d", name, floor, effectiveTarget)
 		}
 		for _, entry := range ch.ExcludeResources {
 			trimmed := strings.TrimSuffix(entry, "/")

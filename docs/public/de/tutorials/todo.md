@@ -44,7 +44,6 @@ func Root(cx *core.Scope) core.Node {
 	items := core.NewSignalFunc(cx, []todo{}, nil)
 	draft := core.NewSignal(cx, "")
 	nextID := core.NewSignal(cx, 1)
-	colors := ui.ColorsOf(cx)
 
 	add := func() {
 		text := strings.TrimSpace(draft.Get())
@@ -90,45 +89,40 @@ func Root(cx *core.Scope) core.Node {
 		return n
 	}
 
-	return core.View{
-		Style: core.Style{FlexGrow: 1, Padding: core.All(24), PaddingEnv: core.EnvAll(core.EnvSafeArea), Gap: 16},
-		StyleFunc: func() core.Style {
-			return core.Style{Background: colors.Background()}
-		},
-		Children: []core.Node{
-			ui.Text("Todos", 28, ui.Bold, colors.Text),
-			core.View{Style: core.Style{Direction: core.Row, Gap: 8}, Children: []core.Node{
-				ui.Input{Value: draft.Get, OnChange: draft.Set, Placeholder: "What needs doing?",
-					OnSubmit: func(string) { add() }, TestID: "draft", Style: core.Style{FlexGrow: 1}},
-				ui.Button{Text: "Add", Icon: lucide.Plus, OnPress: add, TestID: "add"},
-			}},
-			ui.Textf(func() string { return fmt.Sprintf("%d left", left()) }, 13, ui.Regular, colors.Muted),
-			core.List{
-				Count:         func() int { return len(items.Get()) },
-				Key:           func(i int) any { return items.Get()[i].id },
-				EstimatedSize: 44,
-				Style:         core.Style{FlexGrow: 1},
-				Empty:         ui.Text("Nothing yet. Add one above.", 13, ui.Regular, colors.Muted),
-				Row: func(cx *core.Scope, row core.ListRow) core.Node {
-					current := func() todo { return items.Get()[row.Index()] }
-					return core.View{
-						TestIDFunc: func() string { return fmt.Sprintf("todo-%d", current().id) },
-						Style:      core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 8, Padding: core.Symmetric(8, 0)},
-						Children: []core.Node{
-							ui.Checkbox{
-								Checked:  func() bool { return current().done },
-								OnChange: func(done bool) { setDone(current().id, done) },
-								TextFunc: func() string { return current().text },
-								Style:    core.Style{FlexGrow: 1},
-							},
-							ui.IconButton{Icon: lucide.Trash, Label: "Delete", Variant: ui.IconButtonGhost,
-								OnPress: func() { remove(current().id) }},
+	return core.VStack(
+		core.Style{FlexGrow: 1, Background: core.ColorBackground, Padding: core.All(24), PaddingEnv: core.EnvAll(core.EnvSafeArea), Gap: 16},
+		core.Text{Content: "Todos", Style: core.Style{FontSize: 28, FontWeight: core.FontWeightBold}},
+		core.HStack(core.Style{AlignItems: core.AlignStretch, Gap: 8},
+			ui.Input{Value: draft.Get, OnChange: draft.Set, Placeholder: "What needs doing?",
+				OnSubmit: func(string) { add() }, TestID: "draft", Style: core.Style{FlexGrow: 1}},
+			ui.Button{Text: "Add", Icon: lucide.Plus, OnPress: add, TestID: "add"},
+		),
+		core.Text{ContentFunc: core.Format("%d left", left), Style: core.Style{FontSize: 13, Color: core.ColorTextMuted}},
+		core.List{
+			Count:         func() int { return len(items.Get()) },
+			Key:           func(i int) any { return items.Get()[i].id },
+			EstimatedSize: 44,
+			Style:         core.Style{FlexGrow: 1},
+			Empty:         core.Text{Content: "Nothing yet. Add one above.", Style: core.Style{FontSize: 13, Color: core.ColorTextMuted}},
+			Row: func(cx *core.Scope, row core.ListRow) core.Node {
+				current := func() todo { return items.Get()[row.Index()] }
+				return core.View{
+					TestIDFunc: func() string { return fmt.Sprintf("todo-%d", current().id) },
+					Style:      core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 8, Padding: core.Symmetric(8, 0)},
+					Children: []core.Node{
+						ui.Checkbox{
+							Checked:  func() bool { return current().done },
+							OnChange: func(done bool) { setDone(current().id, done) },
+							TextFunc: func() string { return current().text },
+							Style:    core.Style{FlexGrow: 1},
 						},
-					}
-				},
+						ui.IconButton{Icon: lucide.Trash, Label: "Delete", Variant: ui.IconButtonGhost,
+							OnPress: func() { remove(current().id) }},
+					},
+				}
 			},
 		},
-	}
+	)
 }
 ```
 
@@ -141,7 +135,7 @@ Speichern, und die App startet neu. Tippe eine Aufgabe, drücke **Add** und hake
 - **Views ordnen sich per Flexbox an.** Die Wurzel-`core.View` füllt das Fenster mit `FlexGrow: 1`; die Eingabezeile setzt `Direction: core.Row`.
 - **Das Eingabefeld ist kontrolliert.** `draft.Get` ist sein Wert und `draft.Set` nimmt jede Änderung. `OnSubmit` fügt die Aufgabe mit Return hinzu.
 - `core.List` verwendet Zellen wieder. Text, Häkchen, Test-ID und Aktionen greifen über `current()` auf die aktuelle Aufgabe zu. Bei leerer Liste erscheint `Empty`.
-- **`ui` liefert das Aussehen.** Seine Steuerelemente folgen dem Theme, hell oder dunkel. `ui.ColorsOf(cx)` liefert dieselben Farben für das, was die App selbst zeichnet.
+- **`ui` liefert das Aussehen.** Seine Steuerelemente folgen dem Theme, hell oder dunkel. `core.Color*` und `ui.Color*` liefern dieselben Theme-Farben auf `core.Style` für Views, die die App selbst stylt.
 
 ## Testen
 

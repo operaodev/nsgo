@@ -92,7 +92,7 @@ func (t *tree) setImage(v *view, cfg *driver.ImageConfig) {
 				t.emit(driver.Event{Kind: driver.EventError, ID: id, Text: err.Error()})
 			} else {
 				v.pixels = &pixels{w: img.Width, h: img.Height, pix: img.Frames[0].Pix, size: img.Size}
-				if src.Size.Width > 0 && src.Size.Height > 0 {
+				if driver.ValidImageSize(src.Size) {
 					v.pixels.size = src.Size
 				}
 				t.emit(driver.Event{Kind: driver.EventLoad, ID: id, Size: driver.Size{Width: driver.Points(img.Width), Height: driver.Points(img.Height)}})
@@ -169,7 +169,7 @@ func hosted(v *view) bool {
 // alternative is the text a hosted view shows in its box in place of its
 // content: its accessibility label.
 func alternative(v *view) string {
-	return safeLine(v.props.Label)
+	return safeLine(v.viewProps().Label)
 }
 
 // drawCanvasTexts prints a canvas's texts on whole cells above its dots,
@@ -187,7 +187,7 @@ func drawCanvasTexts(g *grid, v *view, matrix driver.Matrix3D, clips []clip) {
 		}
 		clear(cx - 1)
 		x := cx
-		for _, gr := range splitGraphemes(tx.text) {
+		for _, gr := range splitGraphemes(safeLine(tx.text)) {
 			w := max(cellWidthOf(gr), 1)
 			p := driver.Point{X: (driver.Points(x) + .5) * cellWidth, Y: (driver.Points(cy) + .5) * cellHeight}
 			q, ok := matrix.Unproject(p)
@@ -209,6 +209,9 @@ func drawAlternative(g *grid, v *view, matrix driver.Matrix3D, clips []clip) {
 		return
 	}
 	cols := int(v.frame.Size.Width / cellWidth)
+	if cols <= 0 {
+		return
+	}
 	if w := cellWidthOf(text); w > cols {
 		cut := driver.AttributedText{Text: text, MaxLines: 1}
 		l := (textEngine{}).Prepare(&cut).Layout(driver.Size{Width: driver.Points(cols) * cellWidth}).(*textLayout)
@@ -227,7 +230,9 @@ func drawAlternative(g *grid, v *view, matrix driver.Matrix3D, clips []clip) {
 		p := driver.Point{X: (driver.Points(x) + .5) * cellWidth, Y: (driver.Points(cy) + .5) * cellHeight}
 		if q, ok := matrix.Unproject(p); ok && box.Contains(q) && inside(clips, p) {
 			g.put(x, cy, gr, w, driver.TextStyle{})
-			g.at(x, cy).dim = true
+			if c := g.at(x, cy); c != nil {
+				c.dim = true
+			}
 		}
 		x += w
 	}

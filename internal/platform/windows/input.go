@@ -911,8 +911,17 @@ func (in *textInput) draw(p *painter, world matrix) {
 		re.drawD2D(p, world)
 		if in.focused && in.active && in.caretOn && in.editable() && !in.config.HideCaret && (!in.model.hasSelection() || in.isComposing()) {
 			if x, y, h, ok := re.caretRect(); ok {
-				px := float32(math.Round(float64((cx+x)*p.scale))) / p.scale
-				p.fillRect(rectF{px, cy + y, px + caretWidth(), cy + y + h}, in.caretColor())
+				snap := func(v float32) float32 { return float32(math.Round(float64(v * p.scale))) }
+				px := snap(cx+x) / p.scale
+				width := caretWidth()
+				// RichEdit can put the insertion point on the single-line clip's
+				// exclusive right edge. Fit the ink inside without moving the
+				// logical caret or bringing a scrolled-out position into view.
+				if !in.multiline() && px+width > cx+in.width && x >= 0 && snap(x) <= snap(in.width) {
+					ink := float32(math.Ceil(float64(width * p.scale)))
+					px = max(cx, (snap(cx+in.width)-ink)/p.scale)
+				}
+				p.fillRect(rectF{px, cy + y, px + width, cy + y + h}, in.caretColor())
 			}
 		}
 		if in.multiline() {
@@ -1159,12 +1168,22 @@ func (w *window) tabTo(in *textInput) {
 // FocusScope when focus is inside one), and reports whether there was
 // one.
 func (w *window) tab(back bool) bool {
+	dir := driver.NativeFocusForward
+	if back {
+		dir = driver.NativeFocusBackward
+	}
+	return w.tabFrom(w.focusedView(), back, dir)
+}
+
+// tabFrom is tab from cur, a component's view handing the focus on
+// included, moving the focus in direction dir.
+func (w *window) tabFrom(cur *view, back bool, dir driver.NativeFocusDirection) bool {
 	modalScope := w.focusScope()
 	if modalScope == nil {
 		return false
 	}
 	scope := modalScope
-	if cur := w.focusedView(); cur != nil && !cur.deleted && isAncestor(modalScope, cur) {
+	if cur != nil && !cur.deleted && isAncestor(modalScope, cur) {
 		var found *view
 		for p := cur; p != nil; p = p.parent {
 			if p.deleted || p.viewStyle().Hidden {
@@ -1191,7 +1210,7 @@ func (w *window) tab(back bool) bool {
 		if w.focusableIn(v, modalScope) {
 			stops = append(stops, v)
 		}
-		for _, c := range v.children {
+		for _, c := range v.treeChildren() {
 			collect(c)
 		}
 	}
@@ -1203,7 +1222,7 @@ func (w *window) tab(back bool) bool {
 	if back {
 		next = len(stops) - 1
 	}
-	if i := slices.Index(stops, w.focusedView()); i >= 0 {
+	if i := slices.Index(stops, cur); i >= 0 {
 		if back {
 			next = (i + len(stops) - 1) % len(stops)
 		} else {
@@ -1213,7 +1232,9 @@ func (w *window) tab(back bool) bool {
 	if in := stops[next].field; in != nil {
 		w.tabTo(in)
 	} else {
+		w.focusDir = dir
 		w.focusView(stops[next])
+		w.focusDir = driver.NativeFocusProgrammatic
 	}
 	return true
 }

@@ -121,7 +121,6 @@ var (
 // arrow keys is ringed and read out over the plot, the others fading.
 func riskCard(cx *core.Scope) core.Node {
 	tr := locales.For(cx)
-	colors := ui.ColorsOf(cx)
 	period := core.NewSignal(cx, 1)
 	hover := core.NewSignal(cx, -1)
 	rows := core.NewMemoFunc(cx, func() []riskRow { return riskRows(period.Get()) }, nil)
@@ -175,12 +174,10 @@ func riskCard(cx *core.Scope) core.Node {
 	for i, s := range riskSectors {
 		sectorKeys = append(sectorKeys, dotKey(cx, sectorColor(i), s, false, 9))
 	}
-	sectorKeys = append(sectorKeys, dotKey(cx, colors.Text, "S&P 500", true, 9))
+	sectorKeys = append(sectorKeys, dotKey(cx, fixedColor(core.ColorText), "S&P 500", true, 9))
 	// On the card's color, so the grid and the index's lines pass under the
 	// words.
-	corner := func() core.Style {
-		return axisText(cx).Merge(core.Style{Padding: core.Symmetric(4, 6), Background: colors.Surface(), CornerRadius: 4})
-	}
+	corner := axisText(cx).Merge(core.Style{Padding: core.Symmetric(4, 6), Background: core.ColorSurface, CornerRadius: 4})
 	column := func(f func(riskRow) float64) func() []float64 {
 		return func() []float64 {
 			r := rows.Get()
@@ -191,7 +188,83 @@ func riskCard(cx *core.Scope) core.Node {
 			return out
 		}
 	}
-	ring := ringStyle(cx, 999)
+	ring := ringStyle(999)
+	riskWrap := core.VStack(
+		core.Style{Margin: core.Edges{Top: chartGap() + 4}},
+		core.Text{Content: tr.ChartsReturnAnnualized() + " ↑", Style: axisText(cx).Merge(core.Style{AlignSelf: core.AlignEnd, Margin: core.Edges{Bottom: 6}})},
+		plot.Plot{
+			TestID: "risk-plot",
+			Count:  func() int { return len(rows.Get()) },
+			X:      column(func(r riskRow) float64 { return r.vol }),
+			XScale: func() plot.Scale { return plot.LinearScale(volDomain[0], volDomain[1]) },
+			YScale: func() plot.Scale { return plot.LinearScale(retDomain[0], retDomain[1]) },
+			// Translucent sector fills, so a bubble under another still
+			// shows.
+			ColorScale: func() plot.ColorScale {
+				shades := make([]core.Color, len(riskSectors))
+				for i, c := range chartCategories(cx) {
+					shades[i] = ui.Alpha(c, 0.78)
+				}
+				return plot.OrdinalColors(riskSectors, shades...)
+			},
+			AppearGeneration: func() any { return 1 },
+			Motion:           chartMotion(ms(1000), ms(700), false),
+			LabelFunc: func() string {
+				return tr.ChartsRiskLabel(itoa(len(riskHoldings)), riskPeriods[period.Get()], best().ticker, itoa(ahead()))
+			},
+			AccessibilityValue: func() core.AccessibilityValue {
+				if r, ok := shown(); ok {
+					return core.AccessibilityValue{Text: tr.ChartsRiskValue(r.name, pct(r.ret, 1), fixed(r.vol, 1)+"%", fixed(sharpe(r), 2))}
+				}
+				return core.AccessibilityValue{}
+			},
+			OnHoverChange: hover.Set,
+			Style:         core.Style{Height: core.Pt(height), Margin: core.Edges{Right: chartAxisGap + 8, Bottom: chartBelow}},
+			Children: []core.Node{
+				plot.Grid{X: func() []float64 { return volTicks }, Y: func() []float64 { return retTicks }, Style: gridStyle},
+				plot.Grid{Y: func() []float64 { return []float64{0} }, Style: baselineStyle},
+				// The index's risk and return: the quadrants' edges.
+				plot.Grid{X: func() []float64 { return []float64{index().vol} }, Y: func() []float64 { return []float64{index().ret} },
+					Style: core.Style{Stroke: core.PaintColor(ui.Alpha(core.ColorText, 0.3)), StrokeDash: []core.Points{2, 4}}},
+				plot.Label{Texts: func() []plot.PlotText {
+					return []plot.PlotText{
+						{Text: tr.ChartsLessRisk(), X: volDomain[0], Y: retDomain[1], Style: corner},
+						{Text: tr.ChartsMoreRisk(), X: volDomain[1], Y: retDomain[0], Align: plot.TextRight, Class: "-translate-y-full", Style: corner},
+					}
+				}},
+				// The holdings: a bubble's area its market cap, the bigger
+				// ones under the smaller.
+				core.Dynamic(func(cx *core.Scope) core.Node {
+					// Smaller bubbles on a narrow plot, so the crowded middle stays
+					// apart.
+					radii := &plot.RadiusScale{Min: 4, Max: 20}
+					if narrow.Get() {
+						radii = &plot.RadiusScale{Min: 3, Max: 12}
+					}
+					return plot.Dot{Value: column(func(r riskRow) float64 { return r.ret }), Sizes: column(func(r riskRow) float64 { return r.cap }), RScale: radii,
+						Color: func() []string { return dirs(rows.Get(), func(r riskRow) string { return r.sector }) }, Stagger: 0.5, HoverDim: 0.78, HitRadius: 6,
+						Style:         core.Style{Stroke: core.PaintColor(core.ColorSurface), StrokeWidth: 1.5},
+						HoverDotStyle: ring}
+				}),
+				// The index: a hollow marker in the text's color over a halo
+				// in the card's, lifting it out of the bubbles it sits among.
+				plot.Dot{Value: column(func(r riskRow) float64 { return r.bench }), R: 9, HoverDim: 0.7,
+					Style: core.Style{Fill: core.PaintColor(core.ColorSurface)}, HoverDotStyle: hidden},
+				plot.Dot{Value: column(func(r riskRow) float64 { return r.bench }), R: 5, HoverDim: 0.7,
+					Style:         core.Style{Fill: core.PaintColor(core.ColorSurface), Stroke: core.PaintColor(core.ColorText), StrokeWidth: 2},
+					HoverDotStyle: ring},
+				plot.Axis{Placement: plot.AxisRight, TickValues: func() []float64 { return retTicks }, Format: func(v float64, _ int) string {
+					if v == 0 {
+						return "0"
+					}
+					return pct(v, 0)
+				}, LabelStyleFunc: gutterStyle(cx, chartAxisGap+8, true)},
+				plot.Axis{TickValues: func() []float64 { return volTicks }, Format: func(v float64, _ int) string { return fixed(v, 0) + "%" }, LabelStyleFunc: belowStyle(cx)},
+			},
+		},
+		core.Text{Content: tr.ChartsVolatility() + " →", Style: axisText(cx).Merge(core.Style{AlignSelf: core.AlignEnd, Margin: core.Edges{Right: chartAxisGap + 8, Top: 2}})},
+	)
+	riskWrap.OnLayout = func(b core.Bounds) { plotWidth.Set(b.Size.Width) }
 	return Card{TestID: "card-risk", Title: tr.ChartsRisk(), Description: tr.ChartsRiskNote(), Children: []core.Node{
 		readout(cx,
 			func() string {
@@ -224,88 +297,9 @@ func riskCard(cx *core.Scope) core.Node {
 					return tr.ChartsTheIndex()
 				}
 				return tr.ChartsSectorCap(r.sector, capOf(r.cap))
-			}, colors.Faint)),
+			}, ui.ColorFaint)),
 		keys(10, sectorKeys...),
-		core.View{Style: core.Style{Margin: core.Edges{Top: chartGap() + 4}}, OnLayout: func(b core.Bounds) { plotWidth.Set(b.Size.Width) }, Children: []core.Node{
-			// The y axis' title, over its ticks on the right.
-			core.Text{Content: tr.ChartsReturnAnnualized() + " ↑", Style: core.Style{AlignSelf: core.AlignEnd, Margin: core.Edges{Bottom: 6}}, StyleFunc: axisStyle(cx, core.Style{})},
-			plot.Plot{
-				TestID: "risk-plot",
-				Count:  func() int { return len(rows.Get()) },
-				X:      column(func(r riskRow) float64 { return r.vol }),
-				XScale: func() plot.Scale { return plot.LinearScale(volDomain[0], volDomain[1]) },
-				YScale: func() plot.Scale { return plot.LinearScale(retDomain[0], retDomain[1]) },
-				// Translucent sector fills, so a bubble under another still
-				// shows.
-				ColorScale: func() plot.ColorScale {
-					shades := make([]core.Color, len(riskSectors))
-					for i, c := range chartCategories(cx) {
-						shades[i] = ui.Alpha(c, 0.78)
-					}
-					return plot.OrdinalColors(riskSectors, shades...)
-				},
-				AppearGeneration: func() any { return 1 },
-				Motion:           chartMotion(ms(1000), ms(700), false),
-				LabelFunc: func() string {
-					return tr.ChartsRiskLabel(itoa(len(riskHoldings)), riskPeriods[period.Get()], best().ticker, itoa(ahead()))
-				},
-				AccessibilityValue: func() core.AccessibilityValue {
-					if r, ok := shown(); ok {
-						return core.AccessibilityValue{Text: tr.ChartsRiskValue(r.name, pct(r.ret, 1), fixed(r.vol, 1)+"%", fixed(sharpe(r), 2))}
-					}
-					return core.AccessibilityValue{}
-				},
-				OnHoverChange: hover.Set,
-				Style:         core.Style{Height: core.Pt(height), Margin: core.Edges{Right: chartAxisGap + 8, Bottom: chartBelow}},
-				Children: []core.Node{
-					plot.Grid{X: func() []float64 { return volTicks }, Y: func() []float64 { return retTicks }, StyleFunc: gridStyle(cx)},
-					plot.Grid{Y: func() []float64 { return []float64{0} }, StyleFunc: baselineStyle(cx)},
-					// The index's risk and return: the quadrants' edges.
-					plot.Grid{X: func() []float64 { return []float64{index().vol} }, Y: func() []float64 { return []float64{index().ret} },
-						StyleFunc: func() core.Style {
-							return core.Style{Stroke: core.PaintColor(ui.Alpha(colors.Text(), 0.3)), StrokeDash: []core.Points{2, 4}}
-						}},
-					plot.Label{Texts: func() []plot.PlotText {
-						return []plot.PlotText{
-							{Text: tr.ChartsLessRisk(), X: volDomain[0], Y: retDomain[1], Style: corner()},
-							{Text: tr.ChartsMoreRisk(), X: volDomain[1], Y: retDomain[0], Align: plot.TextRight, Class: "-translate-y-full", Style: corner()},
-						}
-					}},
-					// The holdings: a bubble's area its market cap, the bigger
-					// ones under the smaller.
-					core.Dynamic(func(cx *core.Scope) core.Node {
-						// Smaller bubbles on a narrow plot, so the crowded middle stays
-						// apart.
-						radii := &plot.RadiusScale{Min: 4, Max: 20}
-						if narrow.Get() {
-							radii = &plot.RadiusScale{Min: 3, Max: 12}
-						}
-						return plot.Dot{Value: column(func(r riskRow) float64 { return r.ret }), Sizes: column(func(r riskRow) float64 { return r.cap }), RScale: radii,
-							Color: func() []string { return dirs(rows.Get(), func(r riskRow) string { return r.sector }) }, Stagger: 0.5, HoverDim: 0.78, HitRadius: 6,
-							StyleFunc:         func() core.Style { return core.Style{Stroke: core.PaintColor(colors.Surface()), StrokeWidth: 1.5} },
-							HoverDotStyleFunc: ring}
-					}),
-					// The index: a hollow marker in the text's color over a halo
-					// in the card's, lifting it out of the bubbles it sits among.
-					plot.Dot{Value: column(func(r riskRow) float64 { return r.bench }), R: 9, HoverDim: 0.7,
-						StyleFunc: func() core.Style { return core.Style{Fill: core.PaintColor(colors.Surface())} }, HoverDotStyle: hidden},
-					plot.Dot{Value: column(func(r riskRow) float64 { return r.bench }), R: 5, HoverDim: 0.7,
-						StyleFunc: func() core.Style {
-							return core.Style{Fill: core.PaintColor(colors.Surface()), Stroke: core.PaintColor(colors.Text()), StrokeWidth: 2}
-						}, HoverDotStyleFunc: ring},
-					plot.Axis{Placement: plot.AxisRight, TickValues: func() []float64 { return retTicks }, Format: func(v float64, _ int) string {
-						if v == 0 {
-							return "0"
-						}
-						return pct(v, 0)
-					}, LabelStyleFunc: gutterStyle(cx, chartAxisGap+8, true)},
-					plot.Axis{TickValues: func() []float64 { return volTicks }, Format: func(v float64, _ int) string { return fixed(v, 0) + "%" }, LabelStyleFunc: belowStyle(cx)},
-				},
-			},
-			// The x axis' title, under its ticks' end.
-			core.Text{Content: tr.ChartsVolatility() + " →", Style: core.Style{AlignSelf: core.AlignEnd, Margin: core.Edges{Right: chartAxisGap + 8, Top: 2}},
-				StyleFunc: axisStyle(cx, core.Style{})},
-		}},
+		riskWrap,
 		chartFigures(cx, chartGap()+4,
 			chartFigure(cx, tr.ChartsBestSharpe(), func() string { return best().ticker + " " + fixed(sharpe(best()), 2) }, fixedTone(ToneUp)),
 			chartFigure(cx, "S&P 500", func() string { return pct(index().ret, 1) }, nil),
@@ -464,14 +458,15 @@ func targetsCard(cx *core.Scope) core.Node {
 					return tr.ChartsTargetRange(dollars(t.price*(1+t.lowUp/100)), dollars(t.price*(1+t.highUp/100)), pct(t.rev, 1))
 				}
 				return tr.ChartsRaised(itoa(raised()), itoa(len(rows.Get())))
-			}, colors.Faint)),
+			}, ui.ColorFaint)),
 		keys(10,
 			dotKey(cx, colors.Up, tr.ChartsMeanTarget(), false, 9),
 			dotKey(cx, colors.Muted, tr.Charts3MonthsAgo(), true, 7),
-			core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 6}, Children: []core.Node{
-				core.View{Style: core.Style{Width: core.Pt(14), Height: core.Pt(2), CornerRadius: 1}, StyleFunc: func() core.Style { return core.Style{Background: ui.Alpha(colors.Text(), 0.3)} }},
-				ui.Text(tr.ChartsLowToHigh(), 12, ui.Regular, colors.Muted),
-			}}),
+			core.HStack(
+				core.Style{Gap: 6},
+				core.View{Style: core.Style{Width: core.Pt(14), Height: core.Pt(2), CornerRadius: 1, Background: core.ColorText.Faded(0.3)}},
+				core.Text{Content: tr.ChartsLowToHigh(), Style: core.Style{FontSize: 12, Color: core.ColorTextMuted}},
+			)),
 		spaced(chartGap()+4, plot.Plot{
 			TestID: "targets-plot",
 			Count:  func() int { return len(rows.Get()) },
@@ -498,30 +493,24 @@ func targetsCard(cx *core.Scope) core.Node {
 				return core.Style{Height: core.Pt(core.Points(len(rows.Get())) * row), Margin: core.Edges{Left: 44, Bottom: chartBelow}}
 			},
 			Children: []core.Node{
-				plot.Grid{X: func() []float64 { return lines }, StyleFunc: gridStyle(cx)},
+				plot.Grid{X: func() []float64 { return lines }, Style: gridStyle},
 				// Today's price: no upside.
-				plot.Grid{X: func() []float64 { return []float64{0} }, StyleFunc: baselineStyle(cx)},
+				plot.Grid{X: func() []float64 { return []float64{0} }, Style: baselineStyle},
 				plot.Rule{Value: values(func(t target) float64 { return t.highUp }), Bases: values(func(t target) float64 { return t.lowUp }), Stagger: 0.4, HoverDim: 0.65,
-					StyleFunc: func() core.Style {
-						return core.Style{Stroke: core.PaintColor(ui.Alpha(colors.Text(), 0.3)), StrokeWidth: 2}
-					}},
+					Style: core.Style{Stroke: core.PaintColor(ui.Alpha(core.ColorText, 0.3)), StrokeWidth: 2}},
 				plot.Dot{Value: values(func(t target) float64 { return t.priorUp }), R: 3.5, Stagger: 0.4, HoverDim: 0.65, HoverDotStyle: hidden,
-					StyleFunc: func() core.Style {
-						return core.Style{Fill: core.PaintColor(colors.Surface()), Stroke: core.PaintColor(colors.Muted()), StrokeWidth: 1.5}
-					}},
+					Style: core.Style{Fill: core.PaintColor(core.ColorSurface), Stroke: core.PaintColor(core.ColorTextMuted), StrokeWidth: 1.5}},
 				// The pointer finds a stock's dot from anywhere on its row.
 				plot.Dot{Value: values(func(t target) float64 { return t.meanUp }), R: dot, Color: func() []string { return dirs(rows.Get(), func(t target) string { return t.dir }) },
 					Stagger: 0.4, HoverDim: 0.65, HitRadius: row,
-					StyleFunc:         func() core.Style { return core.Style{Stroke: core.PaintColor(colors.Surface()), StrokeWidth: 2} },
-					HoverDotStyleFunc: ringStyle(cx, 999)},
+					Style:         core.Style{Stroke: core.PaintColor(core.ColorSurface), StrokeWidth: 2},
+					HoverDotStyle: ringStyle(999)},
 				plot.Axis{Placement: plot.AxisLeft, Format: func(v float64, _ int) string {
 					if r := rows.Get(); int(v) < len(r) {
 						return r[int(v)].ticker
 					}
 					return ""
-				}, LabelStyleFunc: func() core.Style {
-					return gutterStyle(cx, 44, false)().Merge(core.Style{Padding: core.Edges{Right: 10}, Color: colors.Muted()})
-				}},
+				}, LabelStyle: gutterStyle(cx, 44, false)().Merge(core.Style{Padding: core.Edges{Right: 10}, Color: core.ColorTextMuted})},
 				plot.Axis{TickValues: func() []float64 { return ticks }, Format: func(v float64, _ int) string {
 					if v == 0 {
 						return tr.ChartsToday()

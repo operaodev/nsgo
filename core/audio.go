@@ -19,13 +19,15 @@ type AudioSource struct {
 	Data []byte
 }
 
-// SoundVoice is how a playback of a sound plays: the core's part of audio.Voice, which apps use. Volume runs from 0 to 1 and Rate from 0.5 to 2, with 0 as 1 for both, as Video's; Pan runs from -1 (full left) to 1 (full right), with 0 centered. Other values are clamped, and NaN takes the default.
+// SoundVoice is how a playback of a sound plays: the core's part of audio.Voice, which apps use. Volume runs from 0 to 1 and Rate from 0.25 to 4 (driver.MinSoundRate to driver.MaxSoundRate), with 0 as 1 for both; Pan runs from -1 (full left) to 1 (full right), with 0 centered. Other values are clamped, and NaN takes the default.
 type SoundVoice struct {
 	Volume, Rate, Pan float32
 	// StartAt schedules this playback on the clock returned by audio.Now. A zero or past time plays as soon as possible.
 	StartAt time.Time
 	// Loop repeats this playback until its Playback or the sound stops, or the sound closes.
 	Loop bool
+	// LoopStart and LoopEnd are the part of the sound a looping playback repeats, such as a looping effect up to the padding an AAC or MP3 encoder added after it: the first pass plays from the start to LoopEnd, and each after it from LoopStart. Zero repeats the whole sound; a LoopStart at or past its end loops from its start, and a LoopEnd at or before LoopStart or at or past its end loops at its end. Android's SoundPool cannot loop a part and repeats the whole sound.
+	LoopStart, LoopEnd time.Duration
 	// Muted starts the playback at zero volume, which its Playback's SetVolume can raise.
 	Muted bool
 }
@@ -115,6 +117,8 @@ func (s AudioPlayerState) String() string {
 type AudioPlayerOptions struct {
 	// LoopStart is where playback returns when looping is enabled. The first pass starts normally. Zero loops the full track.
 	LoopStart time.Duration
+	// LoopEnd is where a looping player returns to LoopStart, such as the musical end of a track that its encoder padded. Zero, or a value at or before LoopStart or at or past the track's end, loops at the track's end. A player that does not loop plays to the track's end.
+	LoopEnd time.Duration
 	// OnLoad runs once the player knows its duration, 0 for a stream without one.
 	OnLoad func(duration time.Duration)
 	// OnProgress receives the position and the duration every ProgressInterval while the player plays, and once more as it pauses or ends. The position goes back only with a seek or a loop starting over.
@@ -252,8 +256,7 @@ type audioState struct {
 	// sounds and players are what the platform may report of, by ID.
 	sounds  map[uint32]*soundBuffer
 	players map[uint32]*AudioPlayer
-	// mono mixes sounds, players and pull PCM outputs down to mono across the engine; monoTrees tracks which surfaces have been synced.
-	mono      atomic.Bool
+	// monoTrees tracks which surfaces have been synced with runtime.audioMono.
 	monoTrees map[*Tree]bool
 	// observed tracks which surfaces have been asked to report system audio events.
 	observed map[*Tree]bool
@@ -312,8 +315,8 @@ func (cx *Scope) SetAudioMonoOutput(on bool) {
 	if cx == nil || cx.rt == nil || cx.denied(serviceAudio, "") {
 		return
 	}
+	cx.rt.audioMono.Store(on)
 	st := cx.rt.audioState()
-	st.mono.Store(on)
 	if t := cx.tree(); t != nil && Untracked(cx, cx.Env().CanPlayAudio) {
 		st.sendMono(t, on)
 	}
@@ -324,11 +327,19 @@ func (cx *Scope) SetAudioMonoOutput(on bool) {
 	}
 }
 
+// AudioMonoOutput implements audio.MonoOutput: it reports whether the engine's audio output is mono.
+func (cx *Scope) AudioMonoOutput() bool {
+	if cx == nil || cx.rt == nil || cx.denied(serviceAudio, "") {
+		return false
+	}
+	return cx.rt.audioMono.Load()
+}
+
 func (st *audioState) syncMono(t *Tree) {
 	if t == nil || t.root.Disposed() {
 		return
 	}
-	on := st.mono.Load()
+	on := st.rt.audioMono.Load()
 	sent, ok := st.monoTrees[t]
 	if !ok {
 		if st.monoTrees == nil {
@@ -990,7 +1001,7 @@ func (s *Sound) Play(v SoundVoice) *Playback {
 		return p
 	}
 	b := s.buffer
-	volume, rate, pan := audioVolume(v.Volume), audioRate(v.Rate), audioPan(v.Pan)
+	volume, rate, pan := audioVolume(v.Volume), soundRate(v.Rate), audioPan(v.Pan)
 	if v.Muted {
 		volume = 0
 	}
@@ -1002,7 +1013,7 @@ func (s *Sound) Play(v SoundVoice) *Playback {
 		}
 		b.playbacks[p.id] = p
 	}
-	req := driver.AudioRequest{Command: driver.AudioPlay, Playback: p.id, Volume: volume, Rate: rate, Pan: pan, StartAt: v.StartAt, Loop: v.Loop,
+	req := driver.AudioRequest{Command: driver.AudioPlay, Playback: p.id, Volume: volume, Rate: rate, Pan: pan, StartAt: v.StartAt, Loop: v.Loop, LoopStart: v.LoopStart, LoopEnd: v.LoopEnd,
 		MaxPlaybacks: b.rt.audioState().limits.MaxPlaybacks, Restricted: b.key.restricted}
 	if b.evicted || b.reloading {
 		if b.evicted {
@@ -1070,7 +1081,15 @@ func audioVolume(v float32) float32 {
 	return min(max(v, 0), 1)
 }
 
-// audioRate is r from 0.5 to 2, 1 for 0.
+// soundRate is a sound playback's r from driver.MinSoundRate to driver.MaxSoundRate, 1 for 0 or NaN.
+func soundRate(r float32) float32 {
+	if r == 0 || r != r {
+		return 1
+	}
+	return min(max(r, driver.MinSoundRate), driver.MaxSoundRate)
+}
+
+// audioRate is a player's r from 0.5 to 2, 1 for 0 or NaN.
 func audioRate(r float32) float32 {
 	if r == 0 || r != r {
 		return 1
@@ -1169,7 +1188,7 @@ func (p *AudioPlayer) open() {
 	p.rt.audioState().syncMono(p.tree)
 	p.rt.audioState().syncOutputDevice(p.tree)
 	p.tree.sendAudio(p.id, driver.AudioRequest{Command: driver.AudioOpen, Source: audioSrc,
-		Volume: p.effectiveVolume(), Rate: p.rate, Loop: p.loop, LoopStart: max(0, p.opts.LoopStart), Session: p.opts.AudioSession, ProgressInterval: p.opts.ProgressInterval,
+		Volume: p.effectiveVolume(), Rate: p.rate, Loop: p.loop, LoopStart: max(0, p.opts.LoopStart), LoopEnd: max(0, p.opts.LoopEnd), Session: p.opts.AudioSession, ProgressInterval: p.opts.ProgressInterval,
 		Position: p.position})
 }
 
@@ -1269,7 +1288,7 @@ func (p *AudioPlayer) SetMuted(muted bool) { p.set(p.volume, p.rate, p.loop, mut
 // SetRate sets the playback speed, from 0.5 to 2; 0 is 1, as Video's, and other values are clamped.
 func (p *AudioPlayer) SetRate(r float32) { p.set(p.volume, audioRate(r), p.loop, p.muted) }
 
-// SetLoop repeats playback from the configured LoopStart at the end, with no OnEnd.
+// SetLoop repeats playback from the configured LoopStart at LoopEnd or the end, with no OnEnd.
 func (p *AudioPlayer) SetLoop(loop bool) { p.set(p.volume, p.rate, loop, p.muted) }
 
 func (p *AudioPlayer) effectiveVolume() float32 {

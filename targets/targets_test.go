@@ -43,3 +43,49 @@ func TestExpand(t *testing.T) {
 		t.Fatal("Names returned the table itself")
 	}
 }
+
+func TestDevNames(t *testing.T) {
+	names := DevNames()
+	if len(names) == 0 {
+		t.Fatal("DevNames is empty")
+	}
+	for i, name := range names {
+		if slices.Contains(names[:i], name) {
+			t.Errorf("DevNames names %q twice", name)
+		}
+	}
+	names[0] = "changed"
+	if DevNames()[0] == "changed" {
+		t.Fatal("DevNames returned the table itself")
+	}
+}
+
+func TestMiniGameLimits(t *testing.T) {
+	want := map[string]MiniGamePackageLimits{
+		"wechat":          {Main: 4 << 20, Total: 30 << 20, Subpackage: 0},
+		"minigame_wechat": {Main: 4 << 20, Total: 30 << 20, Subpackage: 0},
+		"douyin":          {Main: 4 << 20, Total: 20 << 20, Subpackage: 20 << 20},
+		"minigame_douyin": {Main: 4 << 20, Total: 20 << 20, Subpackage: 20 << 20},
+	}
+	for name, expected := range want {
+		got, ok := MiniGameLimits(name)
+		if !ok {
+			t.Fatalf("MiniGameLimits(%q) reported ok=false, want true", name)
+		}
+		if got != expected {
+			t.Errorf("MiniGameLimits(%q) = %+v, want %+v", name, got, expected)
+		}
+	}
+	if got, ok := MiniGameLimits("unknown"); ok || got != (MiniGamePackageLimits{}) {
+		t.Errorf("MiniGameLimits(%q) = %+v, %v; want zero, false", "unknown", got, ok)
+	}
+	expanded, err := Expand([]string{MiniGame})
+	if err != nil {
+		t.Fatalf("Expand(%q): %v", MiniGame, err)
+	}
+	for _, target := range expanded {
+		if _, ok := MiniGameLimits(target); !ok {
+			t.Errorf("mini game target %q has no MiniGameLimits entry", target)
+		}
+	}
+}

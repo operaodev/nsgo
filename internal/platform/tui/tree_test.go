@@ -98,7 +98,7 @@ func TestCellInputUnicodeSelectionAndStaleValues(t *testing.T) {
 	if v.value != "x" {
 		t.Fatalf("replace selection: %q", v.value)
 	}
-	v.input.MaxLength = 3
+	v.ownInput().MaxLength = 3
 	tr.replace(v, "👩‍💻")
 	if v.value != "x👩" {
 		t.Fatalf("maxLength must preserve runes within UTF16 limit: %q", v.value)
@@ -140,12 +140,12 @@ func TestCellFocusKeymapAndDisabledControls(t *testing.T) {
 	if last := (*events)[len(*events)-1]; last.Kind != driver.EventKey || last.Count != 10 {
 		t.Fatalf("KeyAlways did not win: %+v", last)
 	}
-	tr.views[3].props.Disabled = true
+	tr.views[3].ownProps().Disabled = true
 	tr.tab(false)
 	if tr.focus != tr.views[2] {
 		t.Fatal("disabled button remained in Tab order")
 	}
-	tr.views[2].input.Readonly = true
+	tr.views[2].ownInput().Readonly = true
 	tr.replace(tr.views[2], "bad")
 	if tr.views[2].value != "" {
 		t.Fatal("readonly field changed")
@@ -172,7 +172,7 @@ func TestCellPointerClipsTransformsAndScrolls(t *testing.T) {
 	if last := (*events)[len(*events)-1]; last.Kind != driver.EventPress || last.ID != 3 {
 		t.Fatalf("mouse press: %+v", last)
 	}
-	tr.views[3].style.Transform.TranslateX = 80
+	tr.views[3].ownStyle().Transform.TranslateX = 80
 	if got := tr.hit(driver.Point{X: 8, Y: 56}, func(v *view) bool { return v.id == 3 }); got != nil {
 		t.Fatal("old transformed position still hits")
 	}
@@ -183,7 +183,7 @@ func TestCellPointerClipsTransformsAndScrolls(t *testing.T) {
 	root.kind = driver.KindScroll
 	root.content = driver.Size{Width: 320, Height: 320}
 	root.frame.Size.Height = 80
-	tr.wheel(driver.Point{X: 88, Y: 56}, driver.Point{Y: 48})
+	tr.wheel(driver.Point{X: 88, Y: 56}, driver.Point{Y: 48}, driver.Modifiers{})
 	if root.offset.Y != 48 {
 		t.Fatalf("wheel offset: %+v", root.offset)
 	}
@@ -216,12 +216,12 @@ func TestCellPointerDoesNotStealEditorFocus(t *testing.T) {
 func TestCellMaskedEditorUsesOriginalUTF16AtScrolledCaret(t *testing.T) {
 	tr, _ := fixture()
 	v := tr.views[2]
-	v.input.Masked = true
-	v.input.Content.Size = driver.Size{Width: 16, Height: 16}
+	v.ownInput().Masked = true
+	v.ownInput().Content.Size = driver.Size{Width: 16, Height: 16}
 	v.value = "界👩‍💻x"
 	v.selection = driver.TextRange{Start: 7, End: 7}
 	tr.setFocus(v)
-	l := v.editLayout(v.value, v.input.Style)
+	l := v.editLayout(v.value, v.inputConfig().Style)
 	if len(l.glyphs) != 3 || l.glyphs[1].text != "•" || l.CaretLayout[0].Clusters[1].End != 6 {
 		t.Fatalf("masked grapheme geometry: %+v", l)
 	}
@@ -239,12 +239,12 @@ func TestCellPasteReportsBeforeEditingAndHonorsReportOnly(t *testing.T) {
 	tr, events := fixture()
 	v := tr.views[2]
 	v.events |= 1 << driver.EventPaste
-	v.input.PasteBehavior = driver.PasteReport
+	v.ownInput().PasteBehavior = driver.PasteReport
 	tr.pasteText(v, "literal pasted shortcut")
 	if v.value != "" || len(*events) != 1 || (*events)[0].Kind != driver.EventPaste {
 		t.Fatalf("report-only paste: value%q events%+v", v.value, *events)
 	}
-	v.input.PasteBehavior = driver.PasteInsert
+	v.ownInput().PasteBehavior = driver.PasteInsert
 	*events = nil
 	tr.pasteText(v, "hello")
 	if v.value != "hello" || len(*events) < 2 || (*events)[0].Kind != driver.EventPaste || (*events)[1].Kind != driver.EventChangeText {
@@ -256,7 +256,7 @@ func TestCellRenderWideClippingAndReordering(t *testing.T) {
 	tr, _ := fixture()
 	root := tr.views[1]
 	root.frame.Size = driver.Size{Width: 24, Height: 16}
-	root.style.Clip = true
+	root.ownStyle().Clip = true
 	text := (textEngine{}).Prepare(&driver.AttributedText{Text: "A界B", Style: driver.TextStyle{Color: 0xffffffff}}).Layout(driver.Size{Width: 80})
 	tr.apply(&driver.MountBatch{Root: 1, Items: []driver.MountItem{{Kind: driver.ItemCreate, ID: 4, View: driver.KindText}, {Kind: driver.ItemInsert, ID: 4, Parent: 1}, {Kind: driver.ItemFrame, ID: 4, Frame: driver.Bounds{Size: driver.Size{Width: 80, Height: 16}}}, {Kind: driver.ItemText, ID: 4, Text: &driver.TextContent{Layout: text}}}})
 	g := tr.render(5, 1)
@@ -353,5 +353,98 @@ func TestCellContextMenuHitsInlineLinkAndBubblesOutside(t *testing.T) {
 	}
 	if (*events)[1].Kind != driver.EventContextMenu || (*events)[1].ID != 1 {
 		t.Fatalf("plain text context menu = %+v, want bubbled to ID=1", (*events)[1])
+	}
+}
+
+func TestBareCtrlCCopiesFieldSelectionBeforeAppShortcut(t *testing.T) {
+	tr, events := fixture()
+	v := tr.views[2]
+	tr.setFocus(v)
+	tr.keys = []driver.KeyBinding{
+		{Key: "ctrl+c", ID: 42, InText: true},
+		{Key: "ctrl+shift+c", ID: 43, InText: true},
+	}
+	tr.keyMatcher.SetKeymap(tr.keys)
+	tr.key("a", "hello", driver.Modifiers{}, false)
+	*events = nil
+
+	// 1. Collapsed selection: bare Ctrl+C reaches the app shortcut.
+	if !tr.key("c", "", driver.Modifiers{Control: true}, false) {
+		t.Fatal("bare Ctrl+C with empty selection was not handled by shortcut")
+	}
+	if len(*events) != 1 || (*events)[0].Kind != driver.EventKey || (*events)[0].Count != 42 {
+		t.Fatalf("empty selection bare Ctrl+C events = %+v, want EventKey 42", *events)
+	}
+
+	// 2. Non-empty selection: bare Ctrl+C copies before app shortcut.
+	tr.key("a", "", driver.Modifiers{Control: true}, false) // select all
+	*events = nil
+	if !tr.key("c", "", driver.Modifiers{Control: true}, false) {
+		t.Fatal("bare Ctrl+C with selection was not consumed")
+	}
+	if tr.clipboard.Text != "hello" {
+		t.Fatalf("clipboard = %q, want hello", tr.clipboard.Text)
+	}
+	if len(*events) != 0 {
+		t.Fatalf("bare Ctrl+C with selection fired app shortcut: %+v", *events)
+	}
+
+	// 3. Explicit Ctrl+Shift+C still checks app shortcuts first.
+	if !tr.key("c", "", driver.Modifiers{Control: true, Shift: true}, false) {
+		t.Fatal("Ctrl+Shift+C was not handled by shortcut")
+	}
+	if len(*events) != 1 || (*events)[0].Kind != driver.EventKey || (*events)[0].Count != 43 {
+		t.Fatalf("Ctrl+Shift+C events = %+v, want EventKey 43", *events)
+	}
+
+	// 4. Masked input with selection consumes bare Ctrl+C without leaking secret or firing shortcut.
+	tr.clipboard.Text = "keep"
+	v.ownInput().Masked = true
+	*events = nil
+	if !tr.key("c", "", driver.Modifiers{Control: true}, false) {
+		t.Fatal("masked bare Ctrl+C was not consumed")
+	}
+	if tr.clipboard.Text != "keep" || len(*events) != 0 {
+		t.Fatalf("masked bare Ctrl+C leaked clipboard=%q events=%+v", tr.clipboard.Text, *events)
+	}
+
+	// 5. Without an app shortcut, empty selection bare Ctrl+C returns false and preserves clipboard.
+	v.ownInput().Masked = false
+	tr.keys = nil
+	tr.keyMatcher.SetKeymap(nil)
+	tr.selection(v, 5, 5)
+	if tr.key("c", "", driver.Modifiers{Control: true}, false) {
+		t.Fatal("unbound bare Ctrl+C with empty selection should return false to allow exit")
+	}
+	if tr.clipboard.Text != "keep" {
+		t.Fatalf("empty selection Ctrl+C clobbered clipboard: %q", tr.clipboard.Text)
+	}
+}
+
+func TestControlCharacterInInputDrawsOneBlankCellWithExactCaretAndSelection(t *testing.T) {
+	tr, _ := fixture()
+	v := tr.views[2]
+	tr.setFocus(v)
+	tr.pasteText(v, "a\x1bb")
+	if v.value != "a\x1bb" || v.selection != (driver.TextRange{Start: 3, End: 3}) {
+		t.Fatalf("pasted value=%q sel=%+v", v.value, v.selection)
+	}
+	g := tr.render(20, 4)
+	if g.at(0, 0).text != "a" || g.at(1, 0).text != " " || g.at(2, 0).text != "b" {
+		t.Fatalf("input cells = [%q, %q, %q], want [a, ' ', b]", g.at(0, 0).text, g.at(1, 0).text, g.at(2, 0).text)
+	}
+	if g.cursorX != 3 || g.cursorY != 0 {
+		t.Fatalf("cursor = (%d, %d), want (3, 0)", g.cursorX, g.cursorY)
+	}
+	// Clicking cell 2 ("b") places the caret at UTF-16 offset 2.
+	tr.mouseDown(cellPoint(2, 0), driver.Modifiers{})
+	if v.selection != (driver.TextRange{Start: 2, End: 2}) {
+		t.Fatalf("click after control char selected %+v, want 2..2", v.selection)
+	}
+	// Masked input still shows bullets for control characters.
+	v.ownInput().Masked = true
+	g = tr.render(20, 4)
+	if g.at(0, 0).text != "•" || g.at(1, 0).text != "•" || g.at(2, 0).text != "•" {
+		t.Fatalf("masked input cells = [%q, %q, %q]", g.at(0, 0).text, g.at(1, 0).text, g.at(2, 0).text)
 	}
 }

@@ -377,7 +377,7 @@ func (v *Session) Paste(text, html string) {
 		}
 	}
 	if slice == nil {
-		slice = pastedText(st.Schema, text, r)
+		slice = pastedText(st, text, r)
 	}
 	for _, p := range st.Plugins {
 		if p.TransformPasted != nil {
@@ -396,14 +396,19 @@ func (v *Session) Paste(text, html string) {
 }
 
 // pastedText reads text as Markdown when it has block or mark syntax, as the
-// markdown plugin does, keeping plain text as lines.
-func pastedText(s *Schema, text string, r *ResolvedPos) *Slice {
+// markdown plugin does, keeping plain text as lines. Plain text takes the
+// stored marks when set (including an empty set), else the marks at r.
+func pastedText(st *State, text string, r *ResolvedPos) *Slice {
 	if !r.Parent().Type.Spec.Code && looksLikeMarkdown(text) {
-		if doc, err := ParseMarkdown(s, text); err == nil {
+		if doc, err := ParseMarkdown(st.Schema, text); err == nil {
 			return MaxOpen(doc.Content, false)
 		}
 	}
-	return SliceFromText(s, text, r)
+	marks := st.StoredMarks
+	if marks == nil && r != nil {
+		marks = r.MarksHere()
+	}
+	return sliceFromTextWithMarks(st.Schema, text, r, marks)
 }
 
 var markdownHint = regexp.MustCompile("(?m)^(#{1,6} |> |[-*+] |\\d+\\. | {0,3}(```|~~~)|\\|.*\\|\\s*$)|\\*\\*[^*]+\\*\\*|`[^`]+`|\\[[^\\]]+\\]\\([^)]+\\)")
@@ -448,7 +453,11 @@ func (v *Session) charFrom(r *ResolvedPos, dir int, extend bool) int {
 		}
 	}
 	if !r.Parent().InlineContent() {
-		return r.Pos
+		pos, ok := nonTextHead(v.state.Doc, sel, dir, extend)
+		if !ok {
+			return r.Pos
+		}
+		r = v.state.Doc.Resolve(pos)
 	}
 	if dir < 0 {
 		if r.ParentOffset == 0 {
@@ -512,9 +521,14 @@ func clusterAfter(text string) int {
 
 // MoveWord moves the head a word by dir.
 func (v *Session) MoveWord(dir int, extend bool) {
-	r := v.state.Selection.HeadPos()
+	st := v.state
+	r := st.Selection.HeadPos()
 	if !r.Parent().InlineContent() {
-		return
+		pos, ok := nonTextHead(st.Doc, st.Selection, dir, extend)
+		if !ok {
+			return
+		}
+		r = st.Doc.Resolve(pos)
 	}
 	parent := r.Parent()
 	if dir < 0 && r.ParentOffset == 0 {
@@ -534,8 +548,11 @@ func (v *Session) MoveWord(dir int, extend bool) {
 	v.setHead(r.Start(r.Depth)+atoms.docOffset(next), extend, dir)
 }
 
+// wordAtom is a non-text child of a textblock in a text made of it: at
+// doc in the textblock's content, size positions there, and len UTF-16
+// units of the text from text.
 type wordAtom struct {
-	doc, text, size int
+	doc, text, size, len int
 }
 
 type wordAtoms []wordAtom
@@ -543,6 +560,11 @@ type wordAtoms []wordAtom
 // wordText gives every non-text child one word boundary, even when its
 // document node occupies more than one position.
 func wordText(parent *Node) (string, wordAtoms) {
+	return inlineText(parent, func(*Node) string { return "\ufffc" })
+}
+
+// inlineText is parent's text, each non-text child written as leaf says.
+func inlineText(parent *Node, leaf func(*Node) string) (string, wordAtoms) {
 	if parent.ChildCount() == 1 && parent.FirstChild().IsText() {
 		return parent.FirstChild().Text, nil
 	}
@@ -555,11 +577,13 @@ func wordText(parent *Node) (string, wordAtoms) {
 			text.WriteString(child.Text)
 			offset += size
 		} else {
-			if size > 1 {
-				atoms = append(atoms, wordAtom{doc: doc, text: offset, size: size})
+			t := leaf(child)
+			n := utf16Len(t)
+			if size != n {
+				atoms = append(atoms, wordAtom{doc: doc, text: offset, size: size, len: n})
 			}
-			text.WriteRune('\ufffc')
-			offset++
+			text.WriteString(t)
+			offset += n
 		}
 		doc += size
 	}
@@ -575,18 +599,28 @@ func (atoms wordAtoms) textOffset(doc int) int {
 		if doc < a.doc+a.size {
 			return a.text
 		}
-		offset -= a.size - 1
+		offset += a.len - a.size
 	}
 	return offset
 }
 
-func (atoms wordAtoms) docOffset(text int) int {
+// docOffset is the position of text's offset; one within an atom's text is
+// the atom's start, or its end when up.
+func (atoms wordAtoms) docOffset(text int) int { return atoms.docOffsetBy(text, false) }
+
+func (atoms wordAtoms) docOffsetBy(text int, up bool) int {
 	offset := text
 	for _, a := range atoms {
 		if text <= a.text {
 			break
 		}
-		offset += a.size - 1
+		if text < a.text+a.len {
+			if up {
+				return a.doc + a.size
+			}
+			return a.doc
+		}
+		offset += a.size - a.len
 	}
 	return offset
 }

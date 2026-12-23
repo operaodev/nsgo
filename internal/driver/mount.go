@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"image"
 	"maps"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -496,6 +497,11 @@ const (
 	ItemViewMenu
 	// ItemCommitComposition ends the input method's composition in text field ID as the user's commit would: what it composed stays in the text, then a value set during the composition applies, as at any composition's end. Nothing happens without a composition.
 	ItemCommitComposition
+	// ItemTreeOrder gives view ID's native children in the tree's order
+	// (TreeOrder), which Tab and screen readers follow, when a ZIndex has
+	// them stack in another, or nil once they stack in the tree's order
+	// again. Core sends it only where Environment.TreeOrder is set.
+	ItemTreeOrder
 )
 
 // EditAction is an editing action of an input's edit menus (ItemEditMenu, EventEditAction, ItemEditCommand), and a bitmask of them, such as the actions an input's EventContextMenu reports it can take.
@@ -722,6 +728,7 @@ func (m MountItem) Alert() *AlertConfig           { v, _ := m.Payload.(*AlertCon
 func (m MountItem) Shader() *Shader               { v, _ := m.Payload.(*Shader); return v }
 func (m MountItem) GPU() *GPUViewConfig           { v, _ := m.Payload.(*GPUViewConfig); return v }
 func (m MountItem) Keys() []KeyBinding            { v, _ := m.Payload.([]KeyBinding); return v }
+func (m MountItem) TreeOrder() []NodeID           { v, _ := m.Payload.([]NodeID); return v }
 func (m MountItem) Window() *WindowCommand        { v, _ := m.Payload.(*WindowCommand); return v }
 func (m MountItem) DragSession() *DragSessionConfig {
 	v, _ := m.Payload.(*DragSessionConfig)
@@ -729,10 +736,16 @@ func (m MountItem) DragSession() *DragSessionConfig {
 }
 
 // TrayMenu is ItemTrayMenu's payload: the tray icon's identity and the menu to show.
+// When Update is true, the tray menu is already open (or waiting to show) and
+// backends that support live menu updates refresh its items in place instead of
+// opening a new popup.
 type TrayMenu struct {
-	Tray *TrayConfig
-	Menu []MenuEntry
+	Tray   *TrayConfig
+	Menu   []MenuEntry
+	Update bool
 }
+
+func (m MountItem) TrayMenu() *TrayMenu { v, _ := m.Payload.(*TrayMenu); return v }
 
 func (m MountItem) Menu() []MenuEntry {
 	switch v := m.Payload.(type) {
@@ -816,7 +829,7 @@ type QuickLookRequest struct {
 	Index int
 }
 
-// StickyCell is a sticky list cell and its travel, in its scroll view's main-axis offsets: from Start it moves with the offset, as far as End (which may be infinite). End below Start pins to the viewport's end, with a negative shift back toward the content's start.
+// StickyCell is a sticky list cell and its travel, in its scroll view's main-axis offsets: from Start it moves with the offset, as far as End (which may be infinite). End below Start pins to the viewport's end, with a negative shift back toward the content's start. When Pinned is true, the cell is pinned to the viewport on both axes (used by built-in scroll bars) across all offsets, including negative overscroll and ContentInset.
 type StickyCell struct {
 	Cell       NodeID
 	Start, End Points
@@ -824,25 +837,63 @@ type StickyCell struct {
 	// viewport's start follows, in place of Inset, which Start counts.
 	Node  uint32
 	Inset Points
+	// Pinned pins the cell to the scroll view's viewport on both axes
+	// rather than clamping along its main axis: Shift returns origin
+	// unclamped. Start, End and Node are zero for a pinned cell.
+	Pinned bool
 }
 
 // StickyShift is how far a sticky cell moves from its frame along the
 // main axis at offset.
 func (c StickyCell) StickyShift(offset Points) Points {
+	if c.Pinned {
+		return offset
+	}
 	travel := c.End - c.Start
 	return min(max(offset-c.Start, min(travel, 0)), max(travel, 0))
+}
+
+// Shift returns the 2D content-space shift of cell c for a scroll view
+// whose 2D viewport origin in content coordinates is origin (contentOffset),
+// scrolling along horizontal, with optional animated inset shift extra.
+func (c StickyCell) Shift(origin Point, horizontal bool, extra Points) Point {
+	if c.Pinned {
+		return origin
+	}
+	if horizontal {
+		return Point{X: c.StickyShift(origin.X + extra)}
+	}
+	return Point{Y: c.StickyShift(origin.Y + extra)}
 }
 
 // StickyShift is c.StickyShift with the cell's inset the value its node
 // has, as backends place a cell bound to an animated node. A nil
 // animator keeps the inset c was laid out with.
 func (a *Animator) StickyShift(c StickyCell, offset Points) Points {
+	if c.Pinned {
+		return offset
+	}
 	if c.Node != 0 && a != nil {
 		if v, _, ok := a.Value(c.Node); ok {
 			offset += Points(v) - c.Inset
 		}
 	}
 	return c.StickyShift(offset)
+}
+
+// StickyShiftPoint returns the 2D shift of c at 2D scroll origin, reading
+// any animated StickyInset node from a.
+func (a *Animator) StickyShiftPoint(c StickyCell, origin Point, horizontal bool) Point {
+	if c.Pinned {
+		return origin
+	}
+	var extra Points
+	if c.Node != 0 && a != nil {
+		if v, _, ok := a.Value(c.Node); ok {
+			extra = Points(v) - c.Inset
+		}
+	}
+	return c.Shift(origin, horizontal, extra)
 }
 
 // MountBatch is one commit's changes, applied in order on the main thread.
@@ -1200,9 +1251,9 @@ type ScreenConfig struct {
 	// takes presses.
 	RightSystemItem HeaderSystemItem
 	// RightSymbols, with a Right view, are the UIKit buttons iOS shows in
-	// its place, a line each of an SF Symbol's name, a tab and its label. A
-	// press on one presses that of Right's views that take presses.
-	RightSymbols string
+	// its place. A press on one presses that of Right's views that take
+	// presses, in order.
+	RightSymbols []HeaderSymbol
 	// HeaderHeight is the area the header covers from the screen's top:
 	// the bar and the part of the status bar the screen reaches under.
 	HeaderHeight Points
@@ -1241,6 +1292,16 @@ func (a *ScreenSearchConfig) Equal(b *ScreenSearchConfig) bool {
 		slices.Equal(a.Scopes, b.Scopes)
 }
 
+// HeaderSymbol is one UIKit bar button in a screen's header
+// (ScreenConfig.RightSymbols). HasBadge distinguishes an empty-text dot badge
+// (HasBadge true, Badge "") from no badge (HasBadge false).
+type HeaderSymbol struct {
+	Name     string
+	Label    string
+	HasBadge bool
+	Badge    string
+}
+
 // Equal reports whether a and b describe the same screen header configuration.
 func (a ScreenConfig) Equal(b ScreenConfig) bool {
 	return a.Title == b.Title && a.HeaderHidden == b.HeaderHidden &&
@@ -1253,7 +1314,7 @@ func (a ScreenConfig) Equal(b ScreenConfig) bool {
 		a.TitleColor == b.TitleColor && a.TintColor == b.TintColor &&
 		a.Left == b.Left && a.Right == b.Right && a.TitleView == b.TitleView &&
 		a.TitleFills == b.TitleFills && a.Header == b.Header &&
-		a.RightSystemItem == b.RightSystemItem && a.RightSymbols == b.RightSymbols &&
+		a.RightSystemItem == b.RightSystemItem && slices.Equal(a.RightSymbols, b.RightSymbols) &&
 		a.HeaderHeight == b.HeaderHeight && a.Animation == b.Animation &&
 		a.Search.Equal(b.Search)
 }
@@ -1467,9 +1528,10 @@ type ViewProps struct {
 	// ScrollTarget, when non-zero, names the scroll view that scrolls starting
 	// on this view go to (View.ScrollTarget).
 	ScrollTarget NodeID
-	// SelectionArea is a view's, Selectable and SelectionColor a text's.
+	// SelectionArea is a view's, Selectable, ContinuesText and SelectionColor a text's.
 	SelectionArea  bool
 	Selectable     Selectable
+	ContinuesText  bool
 	SelectionColor Color
 	// SelectionActions are custom actions offered in a SelectionArea's native selection menu, reported with
 	// EventSelectionAction. The slice is shared and never mutated, keeping ViewProps comparable; read it with
@@ -1834,29 +1896,108 @@ type ImageSource struct {
 // driver.SVG on js/wasm.
 func IsSVGSource(s ImageSource) bool { return s.svgKey != "" }
 
+// ValidImageDensity reports whether d is usable as a file name's pixel density:
+// positive, finite, and not so small that dividing the largest uint32 bitmap
+// dimension by it overflows float32.
+func ValidImageDensity(d float32) bool {
+	f := float64(d)
+	if math.IsNaN(f) || math.IsInf(f, 0) || d <= 0 {
+		return false
+	}
+	return !math.IsInf(float64(float32(math.MaxUint32)/d), 0)
+}
+
+// ValidImageSize reports whether s is a usable declared image size in points:
+// both dimensions finite and positive, with a finite positive aspect ratio.
+func ValidImageSize(s Size) bool {
+	w, h := float64(s.Width), float64(s.Height)
+	if math.IsNaN(w) || math.IsInf(w, 0) || w <= 0 || math.IsNaN(h) || math.IsInf(h, 0) || h <= 0 {
+		return false
+	}
+	r := float64(s.Width / s.Height)
+	return !math.IsNaN(r) && !math.IsInf(r, 0) && r > 0
+}
+
+func isASCIIDigits(s string) bool {
+	for i := range len(s) {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func parseImageDensity(text string) (float32, bool) {
+	whole, frac, hasDot := strings.Cut(text, ".")
+	if len(whole) == 0 || !isASCIIDigits(whole) {
+		return 0, false
+	}
+	if hasDot && (len(frac) == 0 || !isASCIIDigits(frac)) {
+		return 0, false
+	}
+	d, err := strconv.ParseFloat(text, 32)
+	if err != nil {
+		return 0, false
+	}
+	f := float32(d)
+	if !ValidImageDensity(f) {
+		return 0, false
+	}
+	return f, true
+}
+
+func imageDensityOf(uri string) (float32, bool) {
+	if HasSchemePrefix(uri, "http") || HasSchemePrefix(uri, "https") {
+		if i := strings.IndexAny(uri, "?#"); i >= 0 {
+			uri = uri[:i]
+		}
+	}
+	name := uri[strings.LastIndexAny(uri, `/\:`)+1:]
+	if strings.HasSuffix(name, "x") {
+		if at := strings.LastIndexByte(name, '@'); at >= 0 {
+			if d, ok := parseImageDensity(name[at+1 : len(name)-1]); ok {
+				return d, true
+			}
+		}
+	}
+	stem := name
+	if dot := strings.LastIndexByte(name, '.'); dot >= 0 {
+		stem = name[:dot]
+	}
+	if !strings.HasSuffix(stem, "x") {
+		return 0, false
+	}
+	at := strings.LastIndexByte(stem, '@')
+	if at < 0 {
+		return 0, false
+	}
+	return parseImageDensity(stem[at+1 : len(stem)-1])
+}
+
+// ImageDensity returns the pixel density encoded in uri's "@<n>x" file name
+// suffix under the strict positive decimal rule (for example "logo@2x.png" -> 2),
+// or 1 when absent or invalid.
+func ImageDensity(uri string) float32 {
+	if d, ok := imageDensityOf(uri); ok {
+		return d
+	}
+	return 1
+}
+
+// HasImageDensity reports whether uri carries a valid "@<n>x" density suffix.
+func HasImageDensity(uri string) bool {
+	_, ok := imageDensityOf(uri)
+	return ok
+}
+
 // Density returns the pixels a point of the image s names has: an
-// offscreen canvas's backing scale, the density an "asset:" file's name
-// gives (a@2x.png is 2), else 1.
+// offscreen canvas's backing scale, the density its file name's "@<n>x"
+// suffix declares (a@2x.png is 2), else 1.
 func (s ImageSource) Density() float32 {
 	if s.Offscreen != nil {
 		return s.Offscreen.EffectiveScale()
 	}
-	if !strings.HasPrefix(s.URI, "asset:") {
-		return 1
-	}
-	name := s.URI[strings.LastIndexByte(s.URI, '/')+1:]
-	if dot := strings.LastIndexByte(name, '.'); dot > 0 {
-		name = name[:dot]
-	}
-	at := strings.LastIndexByte(name, '@')
-	if at < 0 || !strings.HasSuffix(name, "x") {
-		return 1
-	}
-	d, err := strconv.ParseFloat(name[at+1:len(name)-1], 32)
-	if err != nil || d <= 0 {
-		return 1
-	}
-	return float32(d)
+	return ImageDensity(s.URI)
 }
 
 // Key returns a string naming the image s loads, for caches: its URI, a digest of its bytes or compressed blocks, an offscreen canvas's ID and version, or where its pixels are and their version. Bytes are named by what they hold, not where: a collected buffer's address can come back in a new buffer of the same length, which must not be handed the image cached for the old one (#738).
@@ -2162,10 +2303,10 @@ func (p ObjectPosition) Place(box, content Size) Point {
 // box, which crops it. An image without a size fills the box. Every
 // backend fits images and videos with it, as NSH's ResizeMode::fit.
 func (m ResizeMode) Fit(natural, box Size, pos ObjectPosition) Bounds {
-	nw, nh := natural.Width, natural.Height
-	if nw <= 0 || nh <= 0 || m == Stretch {
+	if !ValidImageSize(natural) || m == Stretch {
 		return Bounds{Size: box}
 	}
+	nw, nh := natural.Width, natural.Height
 	contain := min(box.Width/nw, box.Height/nh)
 	var scale Points
 	switch m {

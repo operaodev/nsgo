@@ -37,6 +37,7 @@ type state struct {
 	disp                  *display
 	lastRowEdit           rowEdit
 	wrap                  int
+	wideCols              float32
 	blocks                []blockSpec
 	lineWrap              func(int) int
 	// lineInlays is each line's inlays, which soft wrap gives their columns.
@@ -62,7 +63,7 @@ func (s *state) primary() selection { return s.sels[len(s.sels)-1] }
 
 // relayout lays the text out again.
 func (s *state) relayout() {
-	s.disp = layout(s.r(), outermost(s.folded), s.blocks, s.wrap, s.tab, s.lineWrap, s.lineInlays)
+	s.disp = layoutWith(s.r(), outermost(s.folded), s.blocks, s.wrap, s.tab, s.lineWrap, s.lineInlays, s.wideCols)
 	s.lastRowEdit = rowEdit{full: true}
 }
 
@@ -437,17 +438,18 @@ func (s *state) run(p plan) []change {
 	if len(changes) == 0 {
 		return nil
 	}
+	cm := newChangeMapper(changes)
 	next := make([]selection, len(s.sels))
 	for i, sel := range s.sels {
 		e := p.edits[min(i, len(p.edits)-1)]
 		if i < len(p.keep) && p.keep[i] != [2]int{} {
-			at := mapThrough(changes, e.from, true)
+			at := cm.mapPos(e.from, true)
 			next[i] = selection{anchor: pos{at.line, at.col + p.keep[i][0]}, head: pos{at.line, at.col + p.keep[i][1]}, goal: -1}
 			continue
 		}
-		head := mapThrough(changes, sel.head, false)
+		head := cm.mapPos(sel.head, false)
 		if i < len(p.back) && p.back[i] > 0 {
-			head = advance(mapThrough(changes, e.from, true), e.text[:len(e.text)-p.back[i]])
+			head = advance(cm.mapPos(e.from, true), e.text[:len(e.text)-p.back[i]])
 		}
 		next[i] = caret(head)
 	}
@@ -489,7 +491,7 @@ func (s *state) afterEdit(changes []change) {
 		}
 	}
 	s.candOK = false
-	s.disp, s.lastRowEdit = s.disp.patch(s.r(), changes, outermost(s.folded), s.blocks, s.wrap, s.tab, s.lineWrap, s.lineInlays)
+	s.disp, s.lastRowEdit = s.disp.patchWith(s.r(), changes, outermost(s.folded), s.blocks, s.wrap, s.tab, s.lineWrap, s.lineInlays, s.wideCols)
 }
 
 // shiftBlocks shifts non-overlapping block line numbers through changes when
@@ -691,9 +693,10 @@ func (s *state) eachLine(f func(line int, text string) (edit, bool)) []change {
 	}
 	before := slices.Clone(s.sels)
 	changes := s.buf.apply(p.edits)
+	cm := newChangeMapper(changes)
 	next := make([]selection, len(s.sels))
 	for i, sel := range s.sels {
-		next[i] = selection{anchor: mapThrough(changes, sel.anchor, sel.rev()), head: mapThrough(changes, sel.head, !sel.rev()), goal: -1}
+		next[i] = selection{anchor: cm.mapPos(sel.anchor, sel.rev()), head: cm.mapPos(sel.head, !sel.rev()), goal: -1}
 		if sel.empty() {
 			next[i].anchor = next[i].head
 		}
@@ -850,10 +853,11 @@ func (s *state) duplicateLines(up bool) []change {
 	}
 	before := slices.Clone(s.sels)
 	changes := s.buf.apply(p.edits)
+	cm := newChangeMapper(changes)
 	next := make([]selection, len(s.sels))
 	for i, sel := range s.sels {
-		a := mapThrough(changes, sel.anchor, true)
-		h := mapThrough(changes, sel.head, true)
+		a := cm.mapPos(sel.anchor, true)
+		h := cm.mapPos(sel.head, true)
 		d := shift[sel.start().line]
 		next[i] = selection{anchor: pos{a.line + d, sel.anchor.col}, head: pos{h.line + d, sel.head.col}, goal: -1}
 	}
@@ -971,9 +975,10 @@ func (s *state) trimTrailing() []change {
 	}
 	before := slices.Clone(s.sels)
 	changes := s.buf.apply(edits)
+	cm := newChangeMapper(changes)
 	next := make([]selection, len(s.sels))
 	for i, sel := range s.sels {
-		next[i] = selection{anchor: mapThrough(changes, sel.anchor, false), head: mapThrough(changes, sel.head, false), goal: -1}
+		next[i] = selection{anchor: cm.mapPos(sel.anchor, false), head: cm.mapPos(sel.head, false), goal: -1}
 	}
 	s.afterEdit(changes)
 	s.setSels(next)
@@ -1016,9 +1021,10 @@ func (s *state) replaceText(text string, recorded bool) []change {
 	from, to := s.offsetPos(pre), s.offsetPos(len(old)-suf)
 	before := slices.Clone(s.sels)
 	changes := s.buf.apply([]edit{{from: from, to: to, text: text[pre : len(text)-suf]}})
+	cm := newChangeMapper(changes)
 	next := make([]selection, len(s.sels))
 	for i, sel := range s.sels {
-		next[i] = selection{anchor: mapThrough(changes, sel.anchor, false), head: mapThrough(changes, sel.head, false), goal: -1}
+		next[i] = selection{anchor: cm.mapPos(sel.anchor, false), head: cm.mapPos(sel.head, false), goal: -1}
 	}
 	s.afterEdit(changes)
 	s.setSels(next)
@@ -1288,65 +1294,133 @@ func (s *state) selectLine() {
 	s.setSels(next)
 }
 
-// matchingBracket is the bracket matching the one at or before p.
-func (s *state) matchingBracket(p pos) (pos, pos, bool) {
+// matchingBracket is the bracket at or before p and its partner.
+func (s *state) matchingBracket(p pos) (span, span, bool) {
 	l := s.line(p.line)
-	try := func(at int) (pos, pos, bool) {
-		if at < 0 || at >= len(l) {
-			return pos{}, pos{}, false
-		}
-		ch := l[at : at+1]
+	if p.col >= 0 && p.col < len(l) {
+		rest := l[p.col:]
 		for _, b := range s.lang.brackets {
-			if len(b[0]) != 1 || b[0] == b[1] {
+			if b[0] == "" || b[1] == "" || b[0] == b[1] {
 				continue
 			}
-			if ch == b[0] {
-				if m, ok := s.scanBracket(pos{p.line, at}, b, 1); ok {
-					return pos{p.line, at}, m, true
+			if strings.HasPrefix(rest, b[0]) {
+				if m, ok := s.scanBracket(pos{p.line, p.col}, b, 1); ok {
+					return span{pos{p.line, p.col}, pos{p.line, p.col + len(b[0])}},
+						span{m, pos{m.line, m.col + len(b[1])}}, true
 				}
 			}
-			if ch == b[1] {
-				if m, ok := s.scanBracket(pos{p.line, at}, b, -1); ok {
-					return pos{p.line, at}, m, true
+			if strings.HasPrefix(rest, b[1]) {
+				if m, ok := s.scanBracket(pos{p.line, p.col}, b, -1); ok {
+					return span{pos{p.line, p.col}, pos{p.line, p.col + len(b[1])}},
+						span{m, pos{m.line, m.col + len(b[0])}}, true
 				}
 			}
 		}
-		return pos{}, pos{}, false
 	}
-	if a, b, ok := try(p.col); ok {
-		return a, b, true
+	if p.col > 0 && p.col <= len(l) {
+		before := l[:p.col]
+		for _, b := range s.lang.brackets {
+			if b[0] == "" || b[1] == "" || b[0] == b[1] {
+				continue
+			}
+			if strings.HasSuffix(before, b[0]) {
+				at := p.col - len(b[0])
+				if m, ok := s.scanBracket(pos{p.line, at}, b, 1); ok {
+					return span{pos{p.line, at}, pos{p.line, p.col}},
+						span{m, pos{m.line, m.col + len(b[1])}}, true
+				}
+			}
+			if strings.HasSuffix(before, b[1]) {
+				at := p.col - len(b[1])
+				if m, ok := s.scanBracket(pos{p.line, at}, b, -1); ok {
+					return span{pos{p.line, at}, pos{p.line, p.col}},
+						span{m, pos{m.line, m.col + len(b[0])}}, true
+				}
+			}
+		}
 	}
-	return try(p.col - 1)
+	return span{}, span{}, false
 }
 
 // scanBracket finds the partner of the bracket at p, scanning in dir up to
-// 5000 lines.
+// 5000 lines without splitting UTF-8 characters.
 func (s *state) scanBracket(p pos, b [2]string, dir int) (pos, bool) {
 	depth := 0
 	n := s.r().lines()
+	ascii := len(b[0]) == 1 && len(b[1]) == 1 && b[0][0] < utf8.RuneSelf && b[1][0] < utf8.RuneSelf
 	for line, steps := p.line, 0; line >= 0 && line < n && steps < 5000; line, steps = line+dir, steps+1 {
 		l := s.line(line)
-		start, end := 0, len(l)
-		if line == p.line {
-			if dir > 0 {
-				start = p.col
-			} else {
-				end = p.col + 1
+		if ascii {
+			open, close := b[0][0], b[1][0]
+			start, end := 0, len(l)
+			if line == p.line {
+				if dir > 0 {
+					start = p.col
+				} else {
+					end = min(p.col+1, len(l))
+				}
 			}
+			for i := range end - start {
+				at := start + i
+				if dir < 0 {
+					at = end - 1 - i
+				}
+				switch l[at] {
+				case open:
+					depth += dir
+					if depth == 0 {
+						return pos{line, at}, true
+					}
+				case close:
+					depth -= dir
+					if depth == 0 {
+						return pos{line, at}, true
+					}
+				}
+			}
+			continue
 		}
-		for i := range end - start {
-			at := start + i
-			if dir < 0 {
-				at = end - 1 - i
+		if dir > 0 {
+			at := 0
+			if line == p.line {
+				at = p.col
 			}
-			switch l[at : at+1] {
-			case b[0]:
-				depth += dir
-			case b[1]:
-				depth -= dir
+			for at < len(l) {
+				switch {
+				case strings.HasPrefix(l[at:], b[0]):
+					depth++
+					at += len(b[0])
+				case strings.HasPrefix(l[at:], b[1]):
+					depth--
+					if depth == 0 {
+						return pos{line, at}, true
+					}
+					at += len(b[1])
+				default:
+					_, w := utf8.DecodeRuneInString(l[at:])
+					at += max(w, 1)
+				}
 			}
-			if depth == 0 {
-				return pos{line, at}, true
+		} else {
+			end := len(l)
+			if line == p.line {
+				end = min(p.col+len(b[1]), len(l))
+			}
+			for end > 0 {
+				switch {
+				case strings.HasSuffix(l[:end], b[1]):
+					depth++
+					end -= len(b[1])
+				case strings.HasSuffix(l[:end], b[0]):
+					depth--
+					end -= len(b[0])
+					if depth == 0 {
+						return pos{line, end}, true
+					}
+				default:
+					_, w := utf8.DecodeLastRuneInString(l[:end])
+					end -= max(w, 1)
+				}
 			}
 		}
 	}

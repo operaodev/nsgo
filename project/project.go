@@ -285,6 +285,10 @@ type DevConfig struct {
 	Services []DevService `yaml:"services"`
 	// Env is added to the environment of the apps nsgo dev starts on this machine, such as the address of a server Services start; -services=false drops it with them.
 	Env map[string]string `yaml:"env"`
+	// StrictPort makes nsgo dev exit when its -port is taken rather than serve on the next free one, for an origin another site registered; -strict-port replaces it.
+	StrictPort bool `yaml:"strict_port"`
+	// Headers, by name, go on every response of the dev server that serves the app, its page, modules, chunks, worker and resources, for policies only a header sets, such as a Content-Security-Policy with frame-ancestors; the dev server's own endpoints under /_nsgo/ keep theirs.
+	Headers map[string]string `yaml:"headers"`
 }
 
 // DevService is one of nsgo.yaml's dev.services.
@@ -340,6 +344,8 @@ type WebConfig struct {
 	Compress string `yaml:"compress"`
 	// Head lists custom tags inserted at the start of <head> in release and dev builds.
 	Head []WebHeadTag `yaml:"head"`
+	// Mount is auto (default), where the page mounts the app as it loads, or manual, where the build writes no module that mounts it and a script of the app's own, such as a web.head module from web.public, calls the loader's mount with nsgo.json.
+	Mount string `yaml:"mount"`
 }
 
 // WasmConfig is nsgo.yaml's wasm section: post-link WebAssembly splitting
@@ -719,8 +725,12 @@ func (k *Keyboard) IsASCIICapable() bool {
 
 // AndroidConfig is nsgo.yaml's android section.
 type AndroidConfig struct {
-	Permissions         []string `yaml:"permissions"`
-	TargetSDK           int      `yaml:"target_sdk"`
+	Permissions []string `yaml:"permissions"`
+	// MinSDK raises the app's minSdkVersion above the runtime's floor (28): the oldest API level its APKs, App Bundles and development host install on.
+	MinSDK    int `yaml:"min_sdk"`
+	TargetSDK int `yaml:"target_sdk"`
+	// ScreenOrientation is the launcher activity's android:screenOrientation, one of Android's manifest values such as landscape or sensorPortrait; empty leaves the attribute out.
+	ScreenOrientation   string   `yaml:"screen_orientation"`
 	Recording           bool     `yaml:"recording"`
 	BackgroundMotion    bool     `yaml:"background_motion"`
 	Classes             []string `yaml:"classes"`
@@ -755,7 +765,7 @@ type AndroidPlayGamesConfig struct {
 
 // AndroidChannel configures one per-store Android APK variant under android.channels.
 type AndroidChannel struct {
-	// MinSDK raises the channel APK's minSdkVersion above the runtime's floor (28).
+	// MinSDK raises the channel APK's minSdkVersion above android.min_sdk.
 	MinSDK int `yaml:"min_sdk"`
 	// TargetSDK overrides android.target_sdk for this channel APK when positive.
 	TargetSDK int `yaml:"target_sdk"`
@@ -841,6 +851,10 @@ type WindowsStoreConfig struct {
 // LinuxConfig is nsgo.yaml's linux section.
 type LinuxConfig struct {
 	Categories []string `yaml:"categories"`
+	// Desktop holds extra freedesktop Desktop Entry keys emitted in the app's
+	// [Desktop Entry] group across staged, deb, Arch, AppImage and Flatpak
+	// packages, excluding keys NSGo manages itself.
+	Desktop map[string]string `yaml:"desktop"`
 	// Packages are the installer formats the Linux package writes: deb,
 	// arch and appimage. Omitted, it writes all of them.
 	Packages       []string  `yaml:"packages"`
@@ -1178,6 +1192,9 @@ func (c *Config) Validate() error {
 	if c.Dev.Target == "" {
 		c.Dev.Target = "native"
 	}
+	if dev := targets.DevNames(); !slices.Contains(dev, c.Dev.Target) {
+		return fmt.Errorf("nsgo.yaml: dev.target is %q; use %s", c.Dev.Target, strings.Join(dev, ", "))
+	}
 	if c.Build.Output == "" {
 		c.Build.Output = "dist"
 	}
@@ -1252,6 +1269,9 @@ func (c *Config) Validate() error {
 	if err := c.validateAndroidPlayGames(); err != nil {
 		return fmt.Errorf("nsgo.yaml: %w", err)
 	}
+	if err := c.validateAndroid(); err != nil {
+		return fmt.Errorf("nsgo.yaml: %w", err)
+	}
 	if err := c.validateAndroidChannels(); err != nil {
 		return fmt.Errorf("nsgo.yaml: %w", err)
 	}
@@ -1303,6 +1323,9 @@ func (c *Config) Validate() error {
 		}
 	}
 	if err := c.validateLinuxCategories(); err != nil {
+		return fmt.Errorf("nsgo.yaml: %w", err)
+	}
+	if err := ValidateLinuxDesktop(c.Linux.Desktop); err != nil {
 		return fmt.Errorf("nsgo.yaml: %w", err)
 	}
 	if c.Linux.Share != "" {
@@ -1368,8 +1391,7 @@ func (c *Config) VersionCode() int {
 	return VersionCode(c.Version)
 }
 
-// VersionCode turns a version like 1.2.3 into Android's integer code, 10203. A
-// version that is not dotted numbers codes as 1.
+// VersionCode turns a version like 1.2.3 into Android's integer code, 10203. It leaves out a fourth number. A version that is not dotted numbers codes as 1.
 func VersionCode(version string) int {
 	parts := strings.Split(version, ".")
 	if len(parts) > 3 {

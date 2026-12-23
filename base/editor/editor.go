@@ -3,6 +3,7 @@ package editor
 import (
 	"cmp"
 	"github.com/nsgo-dev/nsgo/base/internal/syntax"
+	"hash/maphash"
 	"reflect"
 	"regexp"
 	"slices"
@@ -40,7 +41,63 @@ const (
 	edgeTick         = 16 * time.Millisecond
 	edgeMin, edgeMax = 12, 64
 	edgeRamp         = 80
+	// unechoedLimit is how many earlier OnChange reports a controlled editor
+	// remembers by (length, hash) so late echoes during a long typing burst
+	// are not mistaken for new external text.
+	unechoedLimit = 4096
 )
+
+// echoKey identifies a reported text by byte length and hash so unechoed
+// controlled-editor reports keep no copies of the document.
+type echoKey struct {
+	length int
+	hash   uint64
+}
+
+// echoQueue is a bounded ring buffer of unechoed controlled-editor reports.
+type echoQueue struct {
+	buf   []echoKey
+	head  int
+	count int
+}
+
+func (q *echoQueue) push(k echoKey) {
+	if q.count == unechoedLimit {
+		q.buf[q.head] = k
+		q.head = (q.head + 1) % len(q.buf)
+		return
+	}
+	if q.count == len(q.buf) {
+		next := make([]echoKey, min(max(len(q.buf)*2, 16), unechoedLimit))
+		for i := range q.count {
+			next[i] = q.buf[(q.head+i)%len(q.buf)]
+		}
+		q.buf = next
+		q.head = 0
+	}
+	q.buf[(q.head+q.count)%len(q.buf)] = k
+	q.count++
+}
+
+func (q *echoQueue) match(k echoKey) bool {
+	n := len(q.buf)
+	for i := range q.count {
+		if q.buf[(q.head+i)%n] == k {
+			q.head = (q.head + i + 1) % n
+			q.count -= i + 1
+			if q.count == 0 {
+				q.head = 0
+			}
+			return true
+		}
+	}
+	return false
+}
+
+func (q *echoQueue) clear() {
+	q.head = 0
+	q.count = 0
+}
 
 // mark is a diagnostic or decoration resolved to the text and carried
 // through edits.
@@ -76,16 +133,19 @@ type ed struct {
 	// decorations, matchRev counts search matches, and compRev counts the
 	// completion list. slotRevs invalidates only edited mounted row slots on
 	// row-local edits.
-	textRev, editRev, selRev, hlRev, marksRev, matchRev, compRev *core.Signal[int]
-	slotRevs                                                     map[int]*core.Signal[int]
-	// slotRefs are the row slots' texts, which the accessibility document places its rows on.
+	textRev, editRev, selRev, hlRev, marksRev, matchRev, compRev, geoRev *core.Signal[int]
+	slotRevs                                                             map[int]*core.Signal[int]
+	// slotRefs are the row slots' texts, which the accessibility document and
+	// non-ASCII row geometry queries read from.
 	slotRefs             map[int]*core.Ref
+	slotGeo              map[int]slotGeoState
 	winRange             *core.Memo[[2]int]
 	rowSlots             rowSlots
 	scrollX, scrollY     *core.Signal[core.Points]
 	viewport             *core.Signal[core.Size]
 	focused              *core.Signal[bool]
 	composing            *core.Signal[string]
+	resettingComposition bool
 	sink                 *core.Signal[string]
 	typed                string // the sink's text the editor has
 	link                 *core.Signal[span]
@@ -93,12 +153,22 @@ type ed struct {
 	sinkRef, vs, hs, box *core.Ref
 	win                  *window.Rows
 	font                 core.Font
-	charW, lh            float32
+	charW, wideW, lh     float32
+	preservesSpaces      bool
 	widest               int
 	widestPx             float32
-	// The last text OnChange/Value synced, to know its echo when Value != nil.
+	widestLine           int
+	widestPxLine         int
+	measuredAll          bool
+	fullMeasureCount     int
+	// The last text OnChange/Value synced, to know its echo when Value != nil,
+	// plus hashes of earlier reports still awaiting an echo during a burst.
 	reported        string
 	reportedVersion int
+	reportedPending bool
+	echoes          bool
+	echoSeed        maphash.Seed
+	unechoed        echoQueue
 	langName        string
 	// Search.
 	search         Search
@@ -182,9 +252,9 @@ func newEd(cx *core.Scope, p Editor) *ed {
 		text = core.Untracked(cx, p.Value)
 		reported = text
 	}
-	e := &ed{p: p, cx: cx, st: newState(text), reported: reported, looks: stylesMemo(cx, p.Under, p.Styles, p.StylesFunc),
+	e := &ed{p: p, cx: cx, st: newState(text), reported: reported, echoSeed: maphash.MakeSeed(), looks: stylesMemo(cx, p.Under, p.Styles, p.StylesFunc),
 		textRev: core.NewSignal(cx, 0), editRev: core.NewSignal(cx, 0), selRev: core.NewSignal(cx, 0), hlRev: core.NewSignal(cx, 0),
-		marksRev: core.NewSignal(cx, 0), matchRev: core.NewSignal(cx, 0), compRev: core.NewSignal(cx, 0),
+		marksRev: core.NewSignal(cx, 0), matchRev: core.NewSignal(cx, 0), compRev: core.NewSignal(cx, 0), geoRev: core.NewSignal(cx, 0),
 		scrollX: core.NewSignal(cx, core.Points(0)), scrollY: core.NewSignal(cx, core.Points(0)),
 		viewport: core.NewSignal(cx, core.Size{}), focused: core.NewSignal(cx, false),
 		composing: core.NewSignal(cx, ""), sink: core.NewSignal(cx, ""),
@@ -210,6 +280,9 @@ func newEd(cx *core.Scope, p Editor) *ed {
 		e.lh = 20
 	}
 	e.charW = max(cx.MeasureText("0000000000", e.font).Width/10, 1)
+	e.wideW = max(cx.MeasureText("中中中中中中中中中中", e.font).Width/10, 1)
+	e.preservesSpaces = cx.MeasureText("a   a", e.font).Width > cx.MeasureText("a a", e.font).Width+e.charW*0.5
+	e.st.wideCols = e.wideW / e.charW
 	e.st.lineInlays = e.inlaysIn
 	e.setLanguage(initialLang, false)
 	if p.Ref != nil {
@@ -259,8 +332,36 @@ func (e *ed) setLanguage(name string, notify bool) {
 	}
 }
 
+// isReadOnly reports whether the editor is read-only (tracked).
+func (e *ed) isReadOnly() bool {
+	if e.p.ReadOnlyFunc != nil {
+		return e.p.ReadOnlyFunc()
+	}
+	return e.p.ReadOnly
+}
+
+// readOnly reports whether the editor is read-only without subscribing.
+func (e *ed) readOnly() bool {
+	if e.p.ReadOnlyFunc != nil {
+		return core.Untracked(e.cx, e.p.ReadOnlyFunc)
+	}
+	return e.p.ReadOnly
+}
+
 // follow keeps the editor following its props.
 func (e *ed) follow() {
+	if e.p.ReadOnlyFunc != nil {
+		e.cx.Effect(func() {
+			ro := e.p.ReadOnlyFunc()
+			e.cx.Untrack(func() {
+				if ro {
+					e.endCompletion()
+					e.hideInline()
+					e.endSnippet()
+				}
+			})
+		})
+	}
 	if e.p.OnScroll != nil {
 		var last core.ScrollEvent
 		e.cx.Effect(func() {
@@ -303,11 +404,21 @@ func (e *ed) follow() {
 			v := e.p.Value()
 			e.cx.Untrack(func() {
 				if v == e.reported && e.st.buf.version == e.reportedVersion {
+					if e.reportedPending {
+						e.reportedPending = false
+						e.echoes = true
+						e.unechoed.clear()
+					}
+					return
+				}
+				if e.echoes && e.unechoed.count > 0 && e.unechoed.match(e.echoKey(v)) {
 					return
 				}
 				e.reported = v
+				e.reportedPending = false
+				e.unechoed.clear()
 				// The app's text is not the user's edit: undo keeps its own steps.
-				e.changed(e.st.replaceText(v, false), false)
+				e.replaceText(v, false, false)
 				e.reportedVersion = e.st.buf.version
 			})
 		})
@@ -417,9 +528,41 @@ func (e *ed) position(p pos) Position {
 
 func (e *ed) rangeOf(s span) Range { return Range{e.position(s.from), e.position(s.to)} }
 
+// echoKey hashes text for unechoed controlled-editor echo matching.
+func (e *ed) echoKey(text string) echoKey {
+	return echoKey{length: len(text), hash: maphash.String(e.echoSeed, text)}
+}
+
+// replaceText applies a programmatic full-text replacement (controlled Value, Ref.SetValue or Ref.SetValueOutsideHistory). When the text changes, it ends active input and completion sessions, empties the sink, publishes updated revisions and reports derived state.
+func (e *ed) replaceText(text string, recorded, report bool) {
+	changes := e.st.replaceText(text, recorded)
+	if len(changes) == 0 {
+		return
+	}
+	e.endCompletion()
+	e.endSnippet()
+	if e.composing.GetUntracked() != "" {
+		// The platform can still send a pending edit before acknowledging the composition's end. It belongs to the old document.
+		e.resettingComposition = true
+		e.composing.Set("")
+		e.sinkRef.CommitComposition()
+	}
+	e.clearSink()
+	if e.hoverStop != nil {
+		e.hoverStop()
+		e.hoverStop = nil
+	}
+	e.applyChanged(changes, report, true)
+	e.reportFolds()
+}
+
 // changed follows changes of the text: the highlighting, marks, matches,
 // completion and the app.
 func (e *ed) changed(changes []change, report bool) {
+	e.applyChanged(changes, report, false)
+}
+
+func (e *ed) applyChanged(changes []change, report, bumpMarks bool) {
 	if len(changes) == 0 {
 		e.selRev.Update(inc)
 		e.reportSelection()
@@ -437,6 +580,7 @@ func (e *ed) changed(changes []change, report bool) {
 	prevMarks := len(e.marks)
 	e.dropDeletedInlays(changes)
 	marksMoved := len(e.marks) != prevMarks
+	cm := newChangeMapper(changes)
 	for i := range len(e.marks) {
 		m := &e.marks[i]
 		before := true
@@ -444,7 +588,7 @@ func (e *ed) changed(changes []change, report bool) {
 			// What is typed at an inlay after its place goes before it.
 			before = false
 		}
-		nf, nt := mapThrough(changes, m.from, before), mapThrough(changes, m.to, false)
+		nf, nt := cm.mapPos(m.from, before), cm.mapPos(m.to, false)
 		if nf != m.from || nt != m.to {
 			m.from, m.to = nf, nt
 			marksMoved = true
@@ -462,7 +606,7 @@ func (e *ed) changed(changes []change, report bool) {
 	layoutChanged := e.syncLayoutAfterEdit(changes, e.hasInlays && e.p.SoftWrap)
 	if len(e.scope) > 0 {
 		for i := range e.scope {
-			e.scope[i] = span{mapThrough(changes, e.scope[i].from, true), mapThrough(changes, e.scope[i].to, false)}
+			e.scope[i] = span{cm.mapPos(e.scope[i].from, true), cm.mapPos(e.scope[i].to, false)}
 		}
 	}
 	widestChanged := e.measureChanged(changes)
@@ -484,7 +628,7 @@ func (e *ed) changed(changes []change, report bool) {
 			e.textRev.Update(inc)
 		}
 		e.selRev.Update(inc)
-		if marksMoved || len(e.marks) > 0 && !rowLocal {
+		if bumpMarks || marksMoved || len(e.marks) > 0 && !rowLocal {
 			e.marksRev.Update(inc)
 		}
 		if matchesChanged {
@@ -498,8 +642,12 @@ func (e *ed) changed(changes []change, report bool) {
 	if report && e.p.OnChange != nil {
 		text := e.st.r().text()
 		if e.p.Value != nil {
+			if e.reportedPending {
+				e.unechoed.push(e.echoKey(e.reported))
+			}
 			e.reported = text
 			e.reportedVersion = e.st.buf.version
+			e.reportedPending = true
 		}
 		e.p.OnChange(text)
 	}
@@ -545,6 +693,9 @@ func (e *ed) moved() {
 // selMoved follows a move of the selections that leaves the scrolling
 // alone, as a drag's does.
 func (e *ed) selMoved() {
+	if !e.sinkFits() {
+		e.clearSink()
+	}
 	if e.snip != nil && !e.snip.holds(e.st.primary()) {
 		// The caret left the snippet: Tab and Escape are the text's again.
 		e.endSnippet()
@@ -567,27 +718,35 @@ func (e *ed) selMoved() {
 func (e *ed) measure() {
 	r := e.st.r()
 	if r.lines() > measureAll {
+		e.measuredAll = false
+		e.widestLine, e.widestPxLine = -1, -1
 		e.widestPx = max(e.widestPx, float32(e.widest)*e.charW)
 		return
 	}
-	w := 0
+	e.fullMeasureCount++
+	e.measuredAll = true
+	w, wLine := 0, 0
 	var wpx float32
+	wpxLine := 0
 	for i := range r.lines() {
-		cols := colAt(r.line(i), len(r.line(i)), e.st.tab)
+		cw := e.lineCharW(i)
+		cols, px := lineMeasure(r.line(i), e.st.tab, cw, e.lineWideW(i))
 		if e.hasInlays {
-			cols += e.inlaySum(i)
+			in := e.inlaySum(i)
+			cols += in
+			px += float32(in) * cw
 		}
-		w = max(w, cols)
-		if e.lineMetrics != nil {
-			wpx = max(wpx, float32(cols)*e.lineCharW(i))
+		if cols > w {
+			w, wLine = cols, i
+		}
+		if px > wpx {
+			wpx, wpxLine = px, i
 		}
 	}
 	e.widest = w
-	if e.lineMetrics == nil {
-		e.widestPx = float32(w) * e.charW
-	} else {
-		e.widestPx = wpx
-	}
+	e.widestPx = wpx
+	e.widestLine = wLine
+	e.widestPxLine = wpxLine
 }
 
 func hasNonSpaceBefore(line string, col int) bool {
@@ -628,15 +787,87 @@ func (e *ed) bumpLineRowRevs(line int) {
 func (e *ed) measureChanged(changes []change) bool {
 	r := e.st.r()
 	oldW, oldPx := e.widest, e.widestPx
-	if r.lines() <= measureAll {
-		e.measure()
+	nLines := r.lines()
+	if nLines <= measureAll {
+		if !e.measuredAll {
+			e.measure()
+			return e.widest != oldW || e.widestPx != oldPx
+		}
+		// Track whether the previous widest line(s) survived untouched,
+		// shifting their indices through changes.
+		wLine, wpxLine := e.widestLine, e.widestPxLine
+		wTouched, wpxTouched := wLine < 0, wpxLine < 0
+		for _, c := range changes {
+			delta := c.newEnd.line - c.oldEnd.line
+			if !wTouched {
+				switch {
+				case wLine >= c.from.line && wLine <= c.oldEnd.line:
+					wTouched = true
+				case wLine > c.oldEnd.line:
+					wLine += delta
+				}
+			}
+			if !wpxTouched {
+				switch {
+				case wpxLine >= c.from.line && wpxLine <= c.oldEnd.line:
+					wpxTouched = true
+				case wpxLine > c.oldEnd.line:
+					wpxLine += delta
+				}
+			}
+		}
+		bestW, bestWLine := -1, -1
+		var bestPx float32 = -1
+		bestPxLine := -1
+		for _, c := range changes {
+			for l := c.from.line; l <= c.newEnd.line && l < nLines; l++ {
+				cw := e.lineCharW(l)
+				cols, px := lineMeasure(r.line(l), e.st.tab, cw, e.lineWideW(l))
+				if e.hasInlays {
+					in := e.inlaySum(l)
+					cols += in
+					px += float32(in) * cw
+				}
+				if cols > bestW {
+					bestW, bestWLine = cols, l
+				}
+				if px > bestPx {
+					bestPx, bestPxLine = px, l
+				}
+			}
+		}
+		needFull := (wTouched && bestW < oldW) || (wpxTouched && bestPx < oldPx)
+		if needFull {
+			e.measure()
+			return e.widest != oldW || e.widestPx != oldPx
+		}
+		if bestW >= oldW {
+			e.widest = bestW
+			e.widestLine = bestWLine
+		} else {
+			e.widestLine = wLine
+		}
+		if bestPx >= oldPx {
+			e.widestPx = bestPx
+			e.widestPxLine = bestPxLine
+		} else {
+			e.widestPxLine = wpxLine
+		}
 		return e.widest != oldW || e.widestPx != oldPx
 	}
+	e.measuredAll = false
+	e.widestLine, e.widestPxLine = -1, -1
 	for _, c := range changes {
-		for l := c.from.line; l <= c.newEnd.line && l < r.lines(); l++ {
-			cols := e.lineCols(l)
+		for l := c.from.line; l <= c.newEnd.line && l < nLines; l++ {
+			cw := e.lineCharW(l)
+			cols, px := lineMeasure(r.line(l), e.st.tab, cw, e.lineWideW(l))
+			if e.hasInlays {
+				in := e.inlaySum(l)
+				cols += in
+				px += float32(in) * cw
+			}
 			e.widest = max(e.widest, cols)
-			e.widestPx = max(e.widestPx, float32(cols)*e.lineCharW(l))
+			e.widestPx = max(e.widestPx, px)
 		}
 	}
 	return e.widest != oldW || e.widestPx != oldPx
@@ -644,7 +875,7 @@ func (e *ed) measureChanged(changes []change) bool {
 
 // edit runs a command that edits, unless the editor is read-only.
 func (e *ed) edit(f func() []change) {
-	if e.p.ReadOnly {
+	if e.readOnly() {
 		return
 	}
 	e.clearSink()
@@ -655,7 +886,7 @@ func (e *ed) edit(f func() []change) {
 
 // type types text from the sink or a key: brackets close, completion asks.
 func (e *ed) typeText(text string) {
-	if e.p.ReadOnly || text == "" {
+	if e.readOnly() || text == "" {
 		return
 	}
 	e.changed(e.st.insert(text, true), true)
@@ -682,9 +913,11 @@ func (e *ed) typeText(text string) {
 
 func firstRune(s string) rune { r, _ := utf8.DecodeRuneInString(s); return r }
 
-// sinkChanged takes what the sink holds now. Platforms report the text an
-// input method commits before the composition's end, which types it.
+// sinkChanged takes what the sink holds now. Platforms report the text an input method commits before the composition's end, which types it.
 func (e *ed) sinkChanged(text string) {
+	if e.resettingComposition {
+		return
+	}
 	e.sink.Set(text)
 	if e.composing.GetUntracked() == "" {
 		e.flushSink()
@@ -701,14 +934,31 @@ func (e *ed) flushSink() {
 	}
 	e.typeText(text[common:])
 	e.typed = text
-	if len(text) > 256 {
+	if len(text) > 256 || !e.sinkFits() {
 		e.typed = ""
 		e.sink.Set("")
 	}
 }
 
+// sinkFits reports whether the sink's text is what stands just before the
+// primary caret, as typing leaves it: the part of the text the sink stands
+// for (AccessibilityDocument.Value). A move elsewhere, or typing the editor
+// changed, such as an indent, empties it.
+func (e *ed) sinkFits() bool {
+	t := e.sink.GetUntracked()
+	if t == "" {
+		return true
+	}
+	s := e.st.primary()
+	if !s.empty() {
+		return false
+	}
+	h := e.st.r().clamp(s.head)
+	return strings.HasSuffix(e.st.line(h.line)[:h.col], t)
+}
+
 func (e *ed) clearSink() {
-	if e.composing.GetUntracked() == "" && e.sink.GetUntracked() != "" {
+	if e.composing.GetUntracked() == "" && (e.sink.GetUntracked() != "" || e.typed != "") {
 		e.typed = ""
 		e.sink.Set("")
 	}
@@ -765,7 +1015,7 @@ func (e *ed) run(c Command) {
 	case MoveToMatchingBracket:
 		move(false, func(p pos) pos {
 			if _, m, ok := s.matchingBracket(p); ok {
-				return m
+				return m.from
 			}
 			return p
 		})
@@ -869,7 +1119,7 @@ func (e *ed) run(c Command) {
 	case TransposeCharacters:
 		e.edit(s.transpose)
 	case Undo, Redo:
-		if e.p.ReadOnly {
+		if e.readOnly() {
 			return
 		}
 		take := s.buf.takeUndo
@@ -1128,11 +1378,14 @@ func (e *ed) xOf(p pos) float32 {
 	if e.st.disp.count() == 0 {
 		return pad
 	}
-	d := e.st.disp.row(e.st.disp.rowOf(p), e.st.r())
+	row := e.st.disp.rowOf(p)
+	r := e.st.r()
+	d := e.st.disp.row(row, r)
 	if d.block != nil {
 		return pad
 	}
-	return pad + float32(e.colAtEdge(p.line, p.col, edgeCaret)-e.colAtEdge(p.line, d.start, edgeStart))*e.lineCharW(p.line)
+	l := r.line(d.line)
+	return e.rowXAt(row, d, l, e.shapesIn(d.line), e.inlaysIn(d.line), p.col, edgeCaret)
 }
 
 // posAt is the place at pt in the rows' box.
@@ -1148,23 +1401,38 @@ func (e *ed) posAt(pt core.Point) pos {
 	if row >= n {
 		return e.st.r().end()
 	}
-	d := e.st.disp.row(row, e.st.r())
+	r := e.st.r()
+	d := e.st.disp.row(row, r)
 	if d.block != nil {
-		line := min(max(d.block.startLine, 0), e.st.r().lines()-1)
+		line := min(max(d.block.startLine, 0), r.lines()-1)
 		return pos{line, 0}
 	}
-	l := e.st.line(d.line)
-	end := d.end
+	l := r.line(d.line)
+	rowEnd := min(d.end, len(l))
+	start := min(max(d.start, 0), rowEnd)
+	end := rowEnd
 	if row+1 < n {
-		next := e.st.disp.row(row+1, e.st.r())
-		if next.block == nil && next.line == d.line && end > d.start {
+		next := e.st.disp.row(row+1, r)
+		if next.block == nil && next.line == d.line && end > start {
 			_, w := utf8.DecodeLastRuneInString(l[:end])
 			end -= w
 		}
 	}
 	cw := e.lineCharW(d.line)
-	col := e.colAtEdge(d.line, d.start, edgeStart) + int((float32(pt.X)-pad+cw/2)/cw)
-	return pos{d.line, e.byteAtShownCol(d.line, d.start, end, col)}
+	shapes := e.shapesIn(d.line)
+	if rowIsRenderedASCII(l, start, rowEnd, shapes) {
+		col := e.colAtEdge(d.line, start, edgeStart) + int((float32(pt.X)-pad+cw/2)/cw)
+		return pos{d.line, e.byteAtShownCol(d.line, start, end, col)}
+	}
+	inlays := e.inlaysIn(d.line)
+	owns := e.ownsEnd(row)
+	if ref := e.mountedRowRef(row, d, l); ref != nil {
+		rh := e.rowHeight(row)
+		if u, _, ok := ref.TextCaretAt(core.Point{X: core.Points(float32(pt.X) - pad), Y: core.Points(rh / 2)}); ok {
+			return pos{d.line, rowByteAtUTF16(l, d, end, shapes, inlays, e.st.tab, owns, u)}
+		}
+	}
+	return pos{d.line, rowByteAtXFallback(l, d, end, shapes, inlays, e.st.tab, owns, float32(pt.X)-pad, cw, e.lineWideW(d.line))}
 }
 
 func (e *ed) gutterWidth() float32 {
@@ -1527,7 +1795,7 @@ func (e *ed) replace(with string) {
 // replaceAll replaces every match as one edit.
 func (e *ed) replaceAll(with string) int {
 	e.ensureMatchesSync()
-	if len(e.matches) == 0 || e.p.ReadOnly {
+	if len(e.matches) == 0 || e.readOnly() {
 		return 0
 	}
 	edits := make([]edit, len(e.matches))
@@ -1562,9 +1830,10 @@ func (e *ed) replaceAll(with string) int {
 	e.edit(func() []change {
 		before := slices.Clone(e.st.sels)
 		changes := e.st.buf.apply(edits)
+		cm := newChangeMapper(changes)
 		next := make([]selection, len(e.st.sels))
 		for i, sel := range e.st.sels {
-			next[i] = selection{anchor: mapThrough(changes, sel.anchor, false), head: mapThrough(changes, sel.head, false), goal: -1}
+			next[i] = selection{anchor: cm.mapPos(sel.anchor, false), head: cm.mapPos(sel.head, false), goal: -1}
 		}
 		e.st.afterEdit(changes)
 		e.st.setSels(next)
@@ -1742,13 +2011,20 @@ func (e *ed) fold(line int, fold bool) {
 		return
 	}
 	var best *foldRange
-	for i, f := range s.foldCandidates() {
-		if f.start == line {
-			best = &s.foldCandidates()[i]
-			break
+	if s.appFolds == nil && !s.candOK {
+		if f, ok := indentFoldFor(s.r(), s.tab, line); ok {
+			best = &f
 		}
-		if f.start < line && line <= f.end && (best == nil || f.start > best.start) {
-			best = &s.foldCandidates()[i]
+	} else {
+		cands := s.foldCandidates()
+		for i, f := range cands {
+			if f.start == line {
+				best = &cands[i]
+				break
+			}
+			if f.start < line && line <= f.end && (best == nil || f.start > best.start) {
+				best = &cands[i]
+			}
 		}
 	}
 	if best == nil || slices.Contains(s.folded, *best) {
@@ -1771,6 +2047,10 @@ func (e *ed) foldsChanged() {
 	e.rebuildGeometry()
 	e.textRev.Update(inc)
 	e.selRev.Update(inc)
+	e.reportFolds()
+}
+
+func (e *ed) reportFolds() {
 	if e.p.OnFoldChange != nil {
 		e.p.OnFoldChange(e.folds())
 	}
@@ -1802,7 +2082,8 @@ func (e *ed) typedTrigger() string {
 
 // requestCompletion asks the app for completions at the primary caret.
 func (e *ed) requestCompletion(trigger CompletionTrigger, char string) {
-	if e.p.OnCompletionRequest == nil {
+	if e.p.OnCompletionRequest == nil || e.readOnly() {
+		e.endCompletion()
 		return
 	}
 	h := e.st.primary().head
@@ -1820,6 +2101,10 @@ func (e *ed) requestCompletion(trigger CompletionTrigger, char string) {
 // checkCompletion ends the session when the caret left its word.
 func (e *ed) checkCompletion() {
 	if e.comp.id == 0 {
+		return
+	}
+	if e.readOnly() {
+		e.endCompletion()
 		return
 	}
 	p := e.st.primary()
@@ -1981,6 +2266,11 @@ func subsequence(text, q string) ([]int, int, bool) {
 // accept puts item in place of its range, at the primary caret and every
 // caret after the same text, as one undo step.
 func (e *ed) accept(item CompletionItem) {
+	if e.readOnly() {
+		e.endCompletion()
+		e.endSnippet()
+		return
+	}
 	text := item.InsertText
 	if text == "" {
 		text = item.Label
@@ -2016,9 +2306,10 @@ func (e *ed) accept(item CompletionItem) {
 		before := slices.Clone(e.st.sels)
 		e.st.buf.open = false
 		changes := e.st.buf.apply(edits)
+		cm := newChangeMapper(changes)
 		next := make([]selection, len(e.st.sels))
 		for i, sel := range e.st.sels {
-			next[i] = caret(mapThrough(changes, sel.head, false))
+			next[i] = caret(cm.mapPos(sel.head, false))
 		}
 		e.st.afterEdit(changes)
 		e.st.setSels(next)
@@ -2036,7 +2327,8 @@ func (e *ed) accept(item CompletionItem) {
 // startSnippet walks the placeholders of s, inserted at at: the first
 // stop is selected.
 func (e *ed) startSnippet(at pos, s snippet) {
-	if e.p.ReadOnly {
+	if e.readOnly() {
+		e.endSnippet()
 		return
 	}
 	var stops [][]span
@@ -2058,6 +2350,10 @@ func (e *ed) startSnippet(at pos, s snippet) {
 // snippetTab takes the selections to the next stop, or with back the one
 // before.
 func (e *ed) snippetTab(back bool) {
+	if e.readOnly() {
+		e.endSnippet()
+		return
+	}
 	w := e.snip
 	if w == nil {
 		return
@@ -2347,7 +2643,8 @@ func itoa(n int) string {
 // waitInline asks for an inline completion once typing pauses: one wait,
 // whatever the number of keystrokes.
 func (e *ed) waitInline() {
-	if e.p.OnInlineCompletionRequest == nil || !e.p.Completion {
+	if e.p.OnInlineCompletionRequest == nil || !e.p.Completion || e.readOnly() {
+		e.hideInline()
 		return
 	}
 	if e.inlineStop != nil {
@@ -2359,7 +2656,7 @@ func (e *ed) waitInline() {
 	}
 	e.inlineStop = e.cx.AfterFunc(d, func() {
 		e.inlineStop = nil
-		if e.comp.shown && e.comp.id != 0 {
+		if e.readOnly() || e.comp.shown && e.comp.id != 0 {
 			return
 		}
 		// Inline requests count apart from the list's, as NSH's.
@@ -2387,7 +2684,7 @@ func (e *ed) hideInline() {
 func (e *ed) acceptInline() {
 	text := e.inline.GetUntracked()
 	e.hideInline()
-	if text == "" || e.p.ReadOnly {
+	if text == "" || e.readOnly() {
 		return
 	}
 	e.st.buf.open = false

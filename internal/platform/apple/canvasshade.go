@@ -139,7 +139,7 @@ func (p *player) shade(op *driver.DrawOp) bool {
 			textures[i], sizes[i] = first.tex, [2]float64{float64(first.w), float64(first.h)}
 			continue
 		}
-		if i < len(pass.Images) {
+		if pass.HasImage(i) {
 			if img := p.shadeImage(pass.Images[i]); img != nil {
 				defer img.done()
 				textures[i], sizes[i] = img.tex, [2]float64{float64(img.w), float64(img.h)}
@@ -181,7 +181,11 @@ func (s *shadeImage) done() {
 // shadeImage returns src's texture, kept with the canvas image while it
 // stays, or nil while it loads.
 func (p *player) shadeImage(src driver.ImageSource) *shadeImage {
-	if src.Offscreen != nil {
+	var im *loadedImage
+	if p.host.image != nil {
+		// Keep nested passes on the render's synchronous resolver, not the view cache.
+		im = p.host.image(src, p.host.Ratio)
+	} else if src.Offscreen != nil {
 		img, width, height, points, waited := offscreenImage(src, p.host)
 		p.waited = p.waited || waited
 		if img == 0 {
@@ -193,10 +197,6 @@ func (p *player) shadeImage(src driver.ImageSource) *shadeImage {
 			return nil
 		}
 		return &shadeImage{tex: t, w: int(width), h: int(height), points: points, owned: true}
-	}
-	var im *loadedImage
-	if p.host.image != nil {
-		im = p.host.image(src, p.host.Ratio)
 	} else if load, ok := canvasImageLoader.Get(); ok {
 		im = load(src, p.host)
 	}

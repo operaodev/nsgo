@@ -36,22 +36,23 @@ var symbolNames = []symbolPair{
 // iconInk is a color the Icon playground's text takes.
 type iconInk struct {
 	name  string
-	color func() core.Color
+	color core.Color
 }
 
 func iconPlayground(cx *core.Scope) core.Node {
-	colors := ui.ColorsOf(cx)
 	size := core.NewSignal(cx, 24.0)
-	inks := []iconInk{{"Text", colors.Text}, {"Muted", colors.Muted}, {"Accent", colors.Accent}, {"Danger", colors.Danger}}
+	inks := []iconInk{{"Text", core.ColorText}, {"Muted", core.ColorTextMuted}, {"Accent", core.ColorAccent}, {"Danger", core.ColorDanger}}
 	color := core.NewSignal(cx, 0)
 	return Playground{Title: "Icon", Stage: func() core.Node {
 		icons := make([]core.Node, len(iconSet))
 		for i, svg := range iconSet {
 			icons[i] = core.Icon{SVGFunc: svg, TestID: fmt.Sprintf("icon-%d", i)}
 		}
-		ink := inks[color.Get()].color
-		return core.View{TestID: "icons", Style: core.Style{Direction: core.Row, Wrap: core.Wrap, JustifyContent: core.JustifyCenter, AlignItems: core.AlignCenter, Gap: 16,
-			FontSize: core.Points(size.Get())}, StyleFunc: ui.Colored(ink), Children: icons}
+		return core.View{
+			TestID:   "icons",
+			Style:    core.Style{Direction: core.Row, Wrap: core.Wrap, AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter, Gap: 16, FontSize: core.Points(size.Get()), Color: inks[color.Get()].color},
+			Children: icons,
+		}
 	}, Knobs: []core.Node{
 		numberKnob("FontSize", size, 12, 64, 2),
 		choiceKnob("Color", color, options([]int{0, 1, 2, 3}, inks[0].name, inks[1].name, inks[2].name, inks[3].name)...),
@@ -82,7 +83,7 @@ func symbolPlayground(cx *core.Scope) core.Node {
 	}
 	return Playground{Title: "Symbol", Note: tr.IconSymbolNote(), Stage: func() core.Node {
 		return core.Icon{TestID: "symbol", Ref: &ref, LabelFunc: func() string { return names[name.Get()] },
-			Style: core.Style{FontSize: core.Points(size.Get())}, StyleFunc: ui.Colored(colors.Text),
+			Style:   core.Style{FontSize: core.Points(size.Get()), Color: core.ColorText},
 			SVGFunc: func() *core.SVG { return symbolNames[name.Get()].svg() },
 			SymbolFunc: func() *core.Symbol {
 				var ink []core.Color
@@ -105,9 +106,12 @@ func symbolPlayground(cx *core.Scope) core.Node {
 			core.SymbolRotate, core.SymbolBounce, core.SymbolWiggle, core.SymbolScaleUp, core.SymbolScaleDown},
 			"None", "Pulse", "VariableColor", "Breathe", "Rotate", "Bounce", "Wiggle", "ScaleUp", "ScaleDown")...),
 		numberKnob("FontSize", size, 12, 96, 4),
-		Knob{Name: "PlaySymbolEffect", Tight: true, Control: core.View{Style: core.Style{Direction: core.Row, Gap: 6}, Children: []core.Node{
-			play(core.SymbolBounce, "Bounce"), play(core.SymbolWiggle, "Wiggle"), play(core.SymbolPulse, "Pulse"),
-		}}},
+		Knob{Name: "PlaySymbolEffect", Tight: true, Control: core.HStack(
+			core.Style{AlignItems: core.AlignStretch, Gap: 6},
+			play(core.SymbolBounce, "Bounce"),
+			play(core.SymbolWiggle, "Wiggle"),
+			play(core.SymbolPulse, "Pulse"),
+		)},
 	}}
 }
 
@@ -120,12 +124,12 @@ func symbolPairsCard(cx *core.Scope) core.Node {
 		symbol.TestID = "symbol-" + note
 		symbol.Style = core.Style{FontSize: 28}
 		svg := core.Icon{SVGFunc: symbol.SVGFunc, Style: symbol.Style}
-		pair := core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 14},
-			StyleFunc: ui.Colored(colors.Text), Children: []core.Node{symbol, svg}}
+		pair := core.HStack(core.Style{Gap: 14}.Merge(core.Style{Color: core.ColorText}), symbol, svg)
 		return imageTile(cx, note, true, 0, pair)
 	}
 	return Card{Title: tr.IconSymbolPairs(), Description: tr.IconSymbolPairsNote(), Children: []core.Node{
-		core.View{Style: core.Style{Direction: core.Row, Gap: 12}, Children: []core.Node{
+		core.HStack(
+			core.Style{AlignItems: core.AlignStretch, Gap: 12},
 			tile("Palette", core.Icon{SVGFunc: lucide.Heart, SymbolFunc: func() *core.Symbol {
 				return &core.Symbol{Name: "heart.fill", Mode: core.SymbolPalette, Colors: []core.Color{colors.Danger()}}
 			}}),
@@ -133,13 +137,14 @@ func symbolPairsCard(cx *core.Scope) core.Node {
 				return &core.Symbol{Name: "bell.badge.fill", Mode: core.SymbolHierarchical, Colors: []core.Color{colors.Accent()}}
 			}}),
 			tile("Multicolor", core.Icon{SVGFunc: lucide.Sun, Symbol: &core.Symbol{Name: "sun.max.fill", Mode: core.SymbolMulticolor}}),
-		}},
-		core.View{Style: core.Style{Direction: core.Row, Gap: 12}, Children: []core.Node{
+		),
+		core.HStack(
+			core.Style{AlignItems: core.AlignStretch, Gap: 12},
 			tile("Value 0.5", core.Icon{SVGFunc: lucide.Volume2, Symbol: &core.Symbol{Name: "speaker.wave.3.fill", Variable: true, Value: 0.5}}),
 			tile("Pulse", core.Icon{SVGFunc: lucide.Star, Symbol: &core.Symbol{Name: "star.fill", Effect: core.SymbolPulse}}),
 			tile("Rotate", core.Icon{SVGFunc: lucide.RefreshCw, Symbol: &core.Symbol{Name: "arrow.clockwise", Effect: core.SymbolRotate}}),
-		}},
-		core.Text{TestID: "symbol-inline", Style: core.Style{FontSize: 17}, StyleFunc: ui.Colored(colors.Text), Spans: []core.Span{
+		),
+		core.Text{TestID: "symbol-inline", Style: core.Style{FontSize: 17, Color: core.ColorText}, Spans: []core.Span{
 			{Content: tr.IconSymbolInText() + " "},
 			{Attachment: core.Icon{SVGFunc: lucide.CircleCheck, Symbol: &core.Symbol{Name: "checkmark.circle.fill", Mode: core.SymbolHierarchical}}},
 		}},

@@ -11,16 +11,16 @@ order: 22
 
 ```go
 card := core.Style{
-	Background: core.RGB(0xffffff),
+	Background:   core.ColorSurface,
 	CornerRadius: 12,
-	Padding: core.All(16),
-	Gap: 12,
-	BorderWidth: 1,
-	BorderColor: core.RGBA(0x000000, 0.1),
+	Padding:      core.All(16),
+	Gap:          12,
+	BorderWidth:  1,
+	BorderColor:  core.ColorBorder,
 }
 ```
 
-- **Màu**: `core.RGB`, `core.RGBA`, `core.ParseColor`; `core.Transparent` xóa màu.
+- **Màu**: `core.RGB`, `core.RGBA`, `core.ParseColor` (gồm cả `currentColor` và `color-mix()`), `core.CurrentColor`; `core.Transparent` xóa màu.
 - **Hình dạng**: bo góc, viền, đường bao, đổ bóng và gradient, như CSS. `BorderCurveContinuous` bo góc như iOS.
 - **Hiệu ứng**: bộ lọc, mặt nạ, chế độ hòa trộn, biến đổi 3D và chuyển tiếp.
 - **Nền phía sau**: `BackdropFilters` làm mờ những gì sau view. `GlassEffect` vẽ Liquid Glass trên macOS và iOS 26, và bản mô phỏng ở nơi khác.
@@ -65,7 +65,7 @@ core.View{Class: "flex items-center gap-3 rounded-xl border border-zinc-200 bg-w
 - Biến thể môi trường: `dark:`, `rtl:`, `pointer-fine:`, `pointer-coarse:`.
 - Truy vấn vùng chứa: `@container` biến một view thành vùng chứa, và `@md:`, `@max-md:` và `@[480px]:` theo chiều rộng của nó thay vì của cửa sổ.
 - Selector tùy ý như `[&_svg]:size-4` và `has-[>svg]:px-3` khớp với phần tử NSGo.
-- Vai trò trong bảng màu dùng được như màu: `bg-accent`, `text-text-muted/70`.
+- Vai trò trong bảng màu dùng được như màu: `bg-surface`, `hover:bg-surface-hover`, `bg-accent`, `text-text-muted/70`.
 
 ## Chủ đề
 
@@ -87,16 +87,27 @@ cx.SetTheme(theme)
 
 ## Màu trong thành phần
 
-Đọc màu trong `StyleFunc`, hàm chạy lại khi chủ đề hoặc chế độ hiển thị đổi:
+Màu chủ đề ngữ nghĩa (`core.Color*`, `ui.Color*`, `core.ThemeColor`) là các giá trị `core.Color` gán trực tiếp vào trường của `Style` (`Background`, `Color`, `BorderColor`, `Hover`, v.v.), giúp view tự theo đổi chủ đề và giao diện mà không cần `StyleFunc`:
 
 ```go
-colors := ui.ColorsOf(cx)
-core.Text{Content: "Hello", StyleFunc: func() core.Style {
-	return core.Style{Color: colors.Text(), FontSize: 15}
-}}
+row := core.Style{
+	Gap:          12,
+	Padding:      core.Symmetric(12, 16),
+	CornerRadius: 8,
+	Background:   core.ColorSurface,
+	BorderWidth:  1,
+	BorderColor:  core.ColorBorder,
+	Hover:        &core.Style{Background: core.ColorSurfaceHover},
+}
+
+core.HStack(row,
+	core.Text{Content: "Hello", Style: core.Style{FontSize: 15, Color: core.ColorText}},
+)
 ```
 
-`ui.ColorsOf(cx)` cho các vai trò màu của `ui`, và `ui.TintsOf(cx)` cho các lớp tô bán trong suốt của chúng.
+- `core.Color*` (`ColorBackground`, `ColorSurface`, `ColorText`, `ColorTextMuted`, `ColorBorder`, `ColorAccent`, `ColorDanger` và các màu khác) cùng `ui.Color*` (`ColorInset`, `ColorRaised`, `ColorLine`, `ColorFaint`, `ColorCode` và các màu khác) là các giá trị `core.Color` gán trực tiếp vào trường của `Style`, được phân giải từ bảng màu của scope khi commit theo chủ đề sáng, tối và tùy chỉnh mà không cần `StyleFunc`.
+- `core.ThemeColor("card")` trả về `core.Color` cho mọi token trong `Palette.Colors` (gồm cả tên shadcn/ui), và `.Faded(0.15)`, `.WithAlpha`, `.Mix` (`ui.Mix`) cùng `.Over` kết hợp trực tiếp trên màu ngữ nghĩa.
+- Với màu theo tín hiệu hoặc vẽ canvas, hãy phân giải vai trò bằng `cx.ResolveColor` hoặc đọc `ui.ColorsOf(cx)` (và `ui.TintsOf(cx)`) trong `StyleFunc` hoặc `Canvas.Draw`.
 
 ## Con trỏ
 

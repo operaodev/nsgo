@@ -14,10 +14,12 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/nsgo-dev/nsgo/internal/fullmatrix"
 )
 
 func TestDevReloadMetricsAndEndpoint(t *testing.T) {
-	srv, err := startDevServer("127.0.0.1", 0)
+	srv, err := startDevServer("127.0.0.1", 0, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -297,6 +299,7 @@ func TestDesktopSessionOverlapPolicy(t *testing.T) {
 }
 
 func TestLinuxDevStageAtomicSwapAssetFastPathAndRollback(t *testing.T) {
+	fullmatrix.Needs(t, "linux/amd64")
 	dir := t.TempDir()
 	writeFiles(t, dir, map[string]string{
 		"go.mod":             "module linuxdevprobe\n\ngo 1.26\n",
@@ -430,6 +433,7 @@ func TestLinuxDevStageAtomicSwapAssetFastPathAndRollback(t *testing.T) {
 }
 
 func TestWindowsDevStageAssetAndGoFastPaths(t *testing.T) {
+	fullmatrix.Needs(t, "windows/amd64")
 	dir := t.TempDir()
 	writeFiles(t, dir, map[string]string{
 		"go.mod":             "module windevprobe\n\ngo 1.26\n",
@@ -592,6 +596,7 @@ func TestMacDevAssetOnlyFastPath(t *testing.T) {
 }
 
 func TestWebDevAssetOnlyFastPath(t *testing.T) {
+	fullmatrix.Needs(t, "js/wasm")
 	dir := t.TempDir()
 	writeFiles(t, dir, map[string]string{
 		"go.mod":              "module webassetprobe\n\ngo 1.26\n",
@@ -604,7 +609,7 @@ func TestWebDevAssetOnlyFastPath(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv, err := startDevServer("127.0.0.1", 0)
+	srv, err := startDevServer("127.0.0.1", 0, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -660,7 +665,7 @@ func TestWebDevAssetOnlyFastPath(t *testing.T) {
 }
 
 func TestDevStateRefusesAnOversizedBodyWith413(t *testing.T) {
-	srv, err := startDevServer("127.0.0.1", 0)
+	srv, err := startDevServer("127.0.0.1", 0, false)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"io/fs"
+	"math"
 	"slices"
 	"strings"
 	"sync"
@@ -39,7 +40,7 @@ api.createWebAudioContext = () => {
   ctx.decodeAudioData = (ab, ok, fail) => later(() => {
     const bytes = new Uint8Array(ab)
     if (bytes[0] === 0xee) fail({ errMsg: 'decodeAudioData:fail bad data' })
-    else ok({ duration: bytes.length / 10, length: bytes.length * 100, numberOfChannels: 2 })
+    else ok({ duration: bytes.length / 10, length: bytes.length * 100, sampleRate: 1000, numberOfChannels: 2 })
   })
   ctx.createBuffer = (channels, frames, rate) => {
     const b = { channels, frames, rate, data: [] }
@@ -466,6 +467,88 @@ func TestMiniGamePlayerLoopsFromLoopStart(t *testing.T) {
 	}
 }
 
+// TestMiniGamePlayerLoopsAtLoopEnd seeks a loop back to LoopStart as it reaches LoopEnd, before the end of the track, which the context's own loop and onEnded know nothing of.
+func TestMiniGamePlayerLoopsAtLoopEnd(t *testing.T) {
+	h := newAudioHarness(t)
+	h.do(1, driver.AudioRequest{Command: driver.AudioOpen, Source: driver.ImageSource{URI: "asset:a.mp3"}, Volume: 1, Rate: 1, Loop: true,
+		LoopEnd: 2 * time.Second, ProgressInterval: 20 * time.Millisecond})
+	h.do(1, driver.AudioRequest{Command: driver.AudioResume})
+	c := h.inner(0)
+	c.Set("duration", 3)
+	c.Call("emit", "Canplay")
+	h.wait(1, driver.AudioPlaying)
+	if c.Get("loop").Bool() {
+		t.Error("the context loops at the end of the track though the loop ends earlier")
+	}
+	// lapped is the first progress report of a lap, waiting up to within for one.
+	lapped := func(within time.Duration) (driver.AudioEvent, bool) {
+		for deadline := time.Now().Add(within); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+			h.mu.Lock()
+			for _, e := range h.events {
+				if e.id == 1 && e.Phase == driver.AudioProgress && e.Laps > 0 {
+					h.mu.Unlock()
+					return e.AudioEvent, true
+				}
+			}
+			h.mu.Unlock()
+		}
+		return driver.AudioEvent{}, false
+	}
+	h.mu.Lock()
+	c.Set("currentTime", 1.5)
+	h.mu.Unlock()
+	if e, ok := lapped(200 * time.Millisecond); ok {
+		t.Fatalf("looped before the loop end: %+v", e)
+	}
+	h.mu.Lock()
+	c.Set("currentTime", 2.0)
+	h.mu.Unlock()
+	e, ok := lapped(2 * time.Second)
+	if !ok || e.Laps != 1 || e.Position != 0 {
+		t.Fatalf("at the loop end, reported %+v", e)
+	}
+	if got := calls(c); !slices.Contains(got, "seek 0") || h.count(1, driver.AudioEnded) != 0 {
+		t.Errorf("calls %v", got)
+	}
+}
+
+// TestMiniGamePlayerLoopsAtLoopEndAfterASeek starts a loop over at LoopEnd soon after a seek or a start puts the player there, not a whole ProgressInterval later, which would play on past the loop end.
+func TestMiniGamePlayerLoopsAtLoopEndAfterASeek(t *testing.T) {
+	h := newAudioHarness(t)
+	h.do(1, driver.AudioRequest{Command: driver.AudioOpen, Source: driver.ImageSource{URI: "asset:a.mp3"}, Volume: 1, Rate: 1, Loop: true,
+		LoopEnd: 2 * time.Second, ProgressInterval: 10 * time.Second})
+	h.do(1, driver.AudioRequest{Command: driver.AudioResume})
+	c := h.inner(0)
+	c.Set("duration", 3)
+	c.Call("emit", "Canplay")
+	h.wait(1, driver.AudioPlaying)
+	// lapped says whether a progress report counts laps laps within a second.
+	lapped := func(laps uint32) bool {
+		for deadline := time.Now().Add(time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+			h.mu.Lock()
+			for _, e := range h.events {
+				if e.id == 1 && e.Phase == driver.AudioProgress && e.Laps == laps {
+					h.mu.Unlock()
+					return true
+				}
+			}
+			h.mu.Unlock()
+		}
+		return false
+	}
+	h.do(1, driver.AudioRequest{Command: driver.AudioSeek, Position: 2 * time.Second})
+	if !lapped(1) {
+		t.Fatalf("a seek to the loop end did not start the loop over; calls %v", calls(c))
+	}
+	h.do(1, driver.AudioRequest{Command: driver.AudioPause})
+	letHostAnswer()
+	h.do(1, driver.AudioRequest{Command: driver.AudioSeek, Position: 2 * time.Second})
+	h.do(1, driver.AudioRequest{Command: driver.AudioResume})
+	if !lapped(2) {
+		t.Fatalf("a start at the loop end did not start the loop over; calls %v", calls(c))
+	}
+}
+
 func TestMiniGameAudioFollowsTheLifecycle(t *testing.T) {
 	h := newAudioHarness(t)
 	h.do(1, loadData(make([]byte, 5)))
@@ -625,4 +708,35 @@ func TestMiniGamePlaybackPauseResumeAndMono(t *testing.T) {
 	if resumedStart.Length() < 2 || resumedStart.Index(1).Float() != 1.0 {
 		t.Fatalf("resumed source start args = %v, want offset 1.0", resumedStart)
 	}
+}
+
+// TestMiniGameSoundLoopsARegion loops a playback of a 3 s sound from 0.5 s to 2 s, as a looping effect does before the padding its encoder left: the buffer source repeats that region, and a pause 2.6 s in resumes 1.1 s in, 0.6 s past the region's start; a playback without a region loops the whole buffer.
+func TestMiniGameSoundLoopsARegion(t *testing.T) {
+	h := newAudioHarness(t)
+	h.do(1, loadData(make([]byte, 30))) // 3.0s
+	h.wait(1, driver.AudioLoaded)
+	ctx := h.api.Get("contexts").Index(0)
+	ctx.Set("currentTime", 10.0)
+	h.do(1, driver.AudioRequest{Command: driver.AudioPlay, Playback: 1, Volume: 1, Rate: 1, Loop: true, LoopStart: 500 * time.Millisecond, LoopEnd: 2 * time.Second})
+	region := func(what string, source js.Value, start, end float64) {
+		t.Helper()
+		from, to := source.Get("loopStart"), source.Get("loopEnd")
+		if !source.Get("loop").Bool() || from.Type() != js.TypeNumber || to.Type() != js.TypeNumber || from.Float() != start || to.Float() != end {
+			t.Fatalf("%s loops from %v to %v, want %v to %v", what, source.Get("loopStart"), source.Get("loopEnd"), start, end)
+		}
+	}
+	sources := ctx.Get("sources")
+	region("the playback", sources.Index(0), 0.5, 2)
+
+	ctx.Set("currentTime", 12.6)
+	h.do(1, driver.AudioRequest{Command: driver.AudioPlaybackPause, Playback: 1})
+	h.do(1, driver.AudioRequest{Command: driver.AudioPlaybackResume, Playback: 1})
+	resumed := sources.Index(sources.Length() - 1)
+	region("the resumed playback", resumed, 0.5, 2)
+	if started := resumed.Get("started"); started.Length() < 2 || math.Abs(started.Index(1).Float()-1.1) > 1e-9 {
+		t.Fatalf("the resumed playback started at %v, want 1.1 s, inside its region", started)
+	}
+
+	h.do(1, driver.AudioRequest{Command: driver.AudioPlay, Playback: 2, Volume: 1, Rate: 1, Loop: true})
+	region("a playback without a region", sources.Index(sources.Length()-1), 0, 3)
 }

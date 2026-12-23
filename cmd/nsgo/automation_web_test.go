@@ -18,6 +18,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/nsgo-dev/nsgo/internal/automation"
+	"github.com/nsgo-dev/nsgo/internal/fullmatrix"
 )
 
 // mockCDPServer serves a fake Chrome DevTools Protocol pipe endpoint for unit testing CDP page setup, binding dispatch, console forwarding and close.
@@ -327,7 +328,7 @@ func TestWebAutomationSessionLifecycle(t *testing.T) {
 	t.Setenv("NSGO_TEST_CDP_NAV_LOG", navLog)
 	fakeCDPBrowser(t, "ready")
 
-	srv, err := startDevServer("", 0)
+	srv, err := startDevServer("", 0, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -378,7 +379,7 @@ func TestWebAutomationSessionExplicitHost(t *testing.T) {
 	t.Setenv("NSGO_TEST_CDP_NAV_LOG", navLog)
 	fakeCDPBrowser(t, "ready")
 
-	srv, err := startDevServer("127.0.0.1", 0)
+	srv, err := startDevServer("127.0.0.1", 0, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -402,7 +403,7 @@ func TestWebAutomationSessionExplicitHost(t *testing.T) {
 
 func TestWebAutomationSessionReportsBrowserExit(t *testing.T) {
 	fakeCDPBrowser(t, "exit-after-nav")
-	srv, err := startDevServer("", 0)
+	srv, err := startDevServer("", 0, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -433,12 +434,14 @@ func TestWebAutomationSessionReportsBrowserExit(t *testing.T) {
 
 // TestWebAutomationEndToEnd builds testdata/automation as nsgo dev -target web -automation does, opens it in a real headless Chromium browser over CDP with the nsgoTest binding, and drives it end to end through the automation hub and nsgo mcp.
 func TestWebAutomationEndToEnd(t *testing.T) {
+	fullmatrix.Needs(t, "js/wasm")
 	if testing.Short() {
 		t.Skip("builds an app for the web and drives it in a browser")
 	}
 	if _, err := findBrowser(); err != nil {
 		t.Skip(err)
 	}
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
 	defer cancel()
 
@@ -452,7 +455,7 @@ func TestWebAutomationEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	srv, err := startDevServer("", 0)
+	srv, err := startDevServer("", 0, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -469,8 +472,9 @@ func TestWebAutomationEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer h.removeSession()
-	appConsole.teeTo(h.log)
-	defer appConsole.teeTo(nil)
+	var appOut console
+	appOut.teeTo(h.log)
+	defer appOut.teeTo(nil)
 
 	b, err := startBrowser(ctx)
 	if err != nil {
@@ -479,7 +483,7 @@ func TestWebAutomationEndToEnd(t *testing.T) {
 	defer b.close()
 
 	pageURL := srv.pageURL(srv.urlAt("localhost"), "/")
-	pg, cleanupPage, err := openWebAutomation(b, pageURL, &appConsole)
+	pg, cleanupPage, err := openWebAutomation(b, pageURL, &appOut)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -646,12 +650,14 @@ func TestWebAutomationEndToEnd(t *testing.T) {
 
 // TestWebMCPEndToEnd spawns the real nsgo mcp CLI with -target web, letting it start nsgo dev -automation -target web in headless Chromium, drives the app end to end over MCP stdio (including app-defined tools, input, scrolling, alerts, screenshots, logs and reload), and checks that closing MCP ends the dev session cleanly.
 func TestWebMCPEndToEnd(t *testing.T) {
+	fullmatrix.Needs(t, "js/wasm")
 	if testing.Short() {
 		t.Skip("spawns nsgo mcp -target web and drives an app in a browser")
 	}
 	if _, err := findBrowser(); err != nil {
 		t.Skip(err)
 	}
+	t.Parallel()
 	root, err := filepath.Abs(filepath.Join("..", ".."))
 	if err != nil {
 		t.Fatal(err)

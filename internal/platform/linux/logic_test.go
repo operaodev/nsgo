@@ -216,7 +216,9 @@ func TestImageDensityFromTheURI(t *testing.T) {
 		want float64
 	}{
 		{"logo.png", 1}, {"logo@2x.png", 2}, {"/images/logo@1.5x.png", 1.5},
-		{"logo@3X.png", 1}, {"logo@2.png", 1}, {"logo@x.png", 1}, {"logo@-2x.png", 1}, {"a/b@2x", 2},
+		{"logo@3X.png", 1}, {"logo@2.png", 1}, {"logo@x.png", 1}, {"logo@-2x.png", 1},
+		{"logo@0x.png", 1}, {"logo@+2x.png", 1}, {"logo@infx.png", 1}, {"logo@nanx.png", 1},
+		{"logo@1e-45x.png", 1}, {"logo@2xfoo.png", 1}, {"flag@infx@2x.png", 2}, {"a/b@2x", 2},
 	} {
 		if got := density(c.uri); got != c.want {
 			t.Errorf("density(%q) = %g, want %g", c.uri, got, c.want)
@@ -1452,16 +1454,22 @@ func TestTextDecorationAndContentBounds(t *testing.T) {
 			{x: 0, y: 28, w: 60, t: 4, style: driver.DecorationSolid},
 			{x: 0, y: 24, w: 60, t: 3, style: driver.DecorationDouble},
 			{x: 0, y: -5, w: 60, t: 3, style: driver.DecorationWavy},
+			{x: 0, y: -5, w: 60, t: 3, style: driver.DecorationZigzag},
 		},
 	}
 	dec, ok := l.decorationBounds(4, 6)
 	if !ok {
 		t.Fatal("decorationBounds reported no decorations")
 	}
-	// Wavy at y=6-5=1 with amp=max(1.5*3,2)=4.5 and AA=1 reaches top <= -5;
+	// Zigzag at y=6-5=1 with amp=3, miter=0.75 and AA=1 reaches top <= -4 (wavy reaches -3);
 	// solid at y=6+28=34 with t=4 and AA=1 reaches bottom >= 39.
-	if dec.y > -5 || dec.y+dec.h < 39 || dec.x > 2 || dec.x+dec.w < 66 {
-		t.Fatalf("decorationBounds = %+v, want top <= -5, bottom >= 39, left <= 2, right >= 66", dec)
+	if dec.y > -4 || dec.y+dec.h < 39 || dec.x > 2 || dec.x+dec.w < 66 {
+		t.Fatalf("decorationBounds = %+v, want top <= -4, bottom >= 39, left <= 2, right >= 66", dec)
+	}
+	// Sub-1pt zigzag keeps a 1pt amplitude floor plus miter and AA padding.
+	_, zy0, _, zy1 := (decorationLine{x: 0, y: 10, w: 20, t: 0.7, style: driver.DecorationZigzag}).bounds()
+	if zy0 > 8 || zy1 < 12.7 {
+		t.Fatalf("sub-1pt zigzag vertical bounds = [%v, %v], want <= 8 and >= 12.7", zy0, zy1)
 	}
 	cb := l.contentBounds(4, 6, 60, 18)
 	if cb.y > dec.y || cb.y+cb.h < dec.y+dec.h || cb.x > dec.x || cb.x+cb.w < dec.x+dec.w {
@@ -1519,6 +1527,75 @@ func placeViews(vs ...*view) []*view {
 		out[v.id] = v
 	}
 	return out
+}
+
+// TestModifierKeyUnderRestingPointerMovesHover holds a modifier key pressed
+// or released under a resting pointer to a mouse move with the modifiers
+// after the change: GDK's state at a press is before the key and at a
+// release still holds it, as the test host and GTK report it.
+func TestModifierKeyUnderRestingPointerMovesHover(t *testing.T) {
+	prevRoot := gtkWidgetGetRoot
+	gtkWidgetGetRoot = func(uintptr) uintptr { return 0 }
+	t.Cleanup(func() { gtkWidgetGetRoot = prevRoot })
+	var events []driver.Event
+	eng := engine.Start(noopPlatform{}, func(*core.Scope) core.Node { return core.View{} }, engine.Options{
+		Event: func(_ uint32, ev driver.Event) {
+			if ev.Kind == driver.EventMouseMove {
+				events = append(events, ev)
+			}
+		},
+	})
+	t.Cleanup(eng.Close)
+	visible := driver.ViewStyle{Opacity: 1}
+	root := &view{
+		id: 1, kind: driver.KindView, style: new(visible),
+		events: 1 << driver.EventMouseMove,
+		frame:  driver.Bounds{Size: driver.Size{Width: 200, Height: 100}},
+	}
+	w := &window{
+		engine:      eng,
+		root:        root.id,
+		views:       []*view{nil, root},
+		pointerIn:   true,
+		lastPointer: driver.Point{X: 50, Y: 50},
+	}
+	h := registerWindow(w)
+	w.handle = h
+	t.Cleanup(func() { windowHandles.Delete(h) })
+
+	const ctrlL, shiftL = 0xffe3, 0xffe1
+	const controlCode, shiftCode = 37, 50
+	expect := func(want driver.Modifiers) {
+		t.Helper()
+		got := events
+		events = nil
+		if len(got) != 1 || got[0].ID != root.id || got[0].Modifiers != want {
+			t.Fatalf("modifier move = %+v, want one EventMouseMove with %+v", got, want)
+		}
+	}
+	keyPressedCallback(0, ctrlL, controlCode, 0, h)
+	expect(driver.Modifiers{Control: true})
+	keyReleasedCallback(0, ctrlL, controlCode, gdkControl, h)
+	expect(driver.Modifiers{})
+
+	keyPressedCallback(0, shiftL, shiftCode, 0, h)
+	expect(driver.Modifiers{Shift: true})
+	keyPressedCallback(0, ctrlL, controlCode, gdkShift, h)
+	expect(driver.Modifiers{Control: true, Shift: true})
+	keyReleasedCallback(0, ctrlL, controlCode, gdkControl|gdkShift, h)
+	expect(driver.Modifiers{Shift: true})
+	keyReleasedCallback(0, shiftL, shiftCode, gdkShift, h)
+	expect(driver.Modifiers{})
+
+	// A modifier under a held button leaves the hover move alone.
+	keyPressedCallback(0, ctrlL, controlCode, gdkButton1, h)
+	if len(events) != 0 {
+		t.Fatalf("modifier move with a button held = %+v, want none", events)
+	}
+	keyReleasedCallback(0, ctrlL, controlCode, gdkControl|gdkButton1, h)
+	if len(events) != 0 {
+		t.Fatalf("modifier move with a button held = %+v, want none", events)
+	}
 }
 
 type noopPlatform struct{}
@@ -1996,7 +2073,8 @@ func TestBackdropPath(t *testing.T) {
 	collapsed := &view{id: 6, parent: root,
 		frame: driver.Bounds{Size: driver.Size{Width: 10, Height: 10}},
 		style: &driver.ViewStyle{Opacity: 1}}
-	collapsed.layout = &layoutAnim{fade: &driver.LayoutTransition{Property: driver.LayoutScale}, shownPart: 0}
+	fadePhase := driver.StartLayoutPhase(driver.LayoutTransition{Property: driver.LayoutScale}, 0)
+	collapsed.layout = &layoutAnim{fade: &fadePhase, shownPart: 0}
 	if _, _, ok := backdropPath(root, collapsed); !ok {
 		t.Error("backdropPath through a collapsed layout scale failed")
 	}
@@ -2272,7 +2350,7 @@ func TestWheelMovesNotchesAtOnce(t *testing.T) {
 	if got := scroll.offset.Y; got != 1000+2*step {
 		t.Fatalf("two notches moved to %v, want %v at once", got, 1000+2*step)
 	}
-	w.step(scroll, time.Now().Add(100*time.Millisecond))
+	w.step(scroll, time.Now().Add(100*time.Millisecond), false)
 	if got := scroll.offset.Y; got != 1000+2*step || scroll.scrolling != nil {
 		t.Fatalf("a later frame moved the view to %v (animation %+v), want it kept at %v", got, scroll.scrolling, 1000+2*step)
 	}

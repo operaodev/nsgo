@@ -18,13 +18,13 @@ func showcase(cx *core.Scope) core.Node {
 	sel := NewSelection(cx, false)
 	rows := []string{"One", "Two", "Three"}
 	return core.Scroll{TestID: "showcase", Style: core.Style{FlexGrow: 1}, Children: []core.Node{core.View{Style: core.Style{Gap: 12}, Children: []core.Node{
-		HStack{Gap: 8, Children: []core.Node{
+		core.HStack(core.Style{Gap: 8},
 			Button{Text: "Primary"}, Button{Text: "Secondary", Variant: ButtonSecondary}, Button{Icon: lucide.Plus, Label: "Add", Variant: ButtonOutline},
 			IconButton{Variant: IconButtonPrimary, Icon: lucide.Play, Label: "Play"}, IconButton{Icon: lucide.Search, Label: "Search", Selected: on.Get},
 			Badge{Text: "New", Variant: BadgeAccent}, Avatar{Name: "Ada Lovelace", Status: AvatarOnline},
 			AvatarGroup{Members: []AvatarGroupMember{{Name: "Ada"}, {Name: "Alan"}, {Name: "Grace"}}, Max: 2},
-		}},
-		core.View{Style: core.Style{Gap: 12, Padding: core.All(14)}, StyleFunc: func() core.Style { return CardStyle(cx) }, Children: []core.Node{
+		),
+		core.View{Style: CardStyle.Merge(core.Style{Gap: 12, Padding: core.All(14)}), Children: []core.Node{
 			Checkbox{Text: "Checked", Checked: on.Get, OnChange: on.Set},
 			RadioGroup{Children: []core.Node{Radio{Text: "Radio", Checked: on.Get}}},
 			Switch{Checked: on.Get, OnChange: on.Set, Label: "Switch"},
@@ -34,19 +34,19 @@ func showcase(cx *core.Scope) core.Node {
 			Input{Label: "Name", Placeholder: "Name"},
 			NumberInput{Label: "Count", Value: value.Get, OnChange: value.Set, LeadingText: "W"},
 			TagInput{Label: "Tags", Tags: tags.Get, OnChange: tags.Set}, Rating{Label: "Rating", Value: func() int { return 3 }},
-			HStack{Gap: 8, Children: []core.Node{
+			core.HStack(core.Style{Gap: 8},
 				ToggleButton{Text: "Bold", On: on.Get, OnChange: on.Set}, ToggleButton{Icon: lucide.Star, Label: "Star"},
 				HoldToConfirm{Text: "Hold", Variant: HoldDanger}, HoldToConfirm{Text: "Done", ConfirmedText: "Done", Confirmed: on.Get},
-			}},
+			),
 			Stepper{Current: func() int { return 1 }, OnSelect: func(int) {},
 				Steps: []StepperStep{{Label: "One"}, {Label: "Two", Description: "Now"}, {Label: "Three", Error: "Failed"}}},
 			Stepper{Current: func() int { return 1 }, Vertical: true, Steps: []StepperStep{{Label: "One"}, {Label: "Two"}}},
 			Slider{Label: "Level", Value: func() float64 { return 30 }, Step: 10},
 			Slider{Label: "Range", Value: func() float64 { return 20 }, High: func() float64 { return 70 }},
-			HStack{Gap: 8, Children: []core.Node{
+			core.HStack(core.Style{Gap: 8},
 				ProgressRing{Value: func() float32 { return 60 }}, Spinner{}, Spinner{Variant: SpinnerSpokes},
 				Select[int]{Placeholder: "Pick", Options: []Option[int]{{Value: 1, Label: "One"}}},
-			}},
+			),
 		}},
 		Accordion{Items: []AccordionItem{{Text: "Open", Content: core.Text{Content: "Body"}}, {Text: "Closed"}},
 			Open: func(i int) bool { return i == 0 }},
@@ -68,7 +68,7 @@ func showcase(cx *core.Scope) core.Node {
 				return core.Text{ContentFunc: func() string { return rows[r.Index()] }}
 			}, Style: core.Style{Height: core.Pt(120)}},
 		ListRow{Icon: lucide.Folder, Title: "Row title", SubtitleIcon: lucide.GitBranch, Subtitle: "Row subtitle",
-			Trailing: Text("2m", 11, Regular, ColorsOf(cx).Muted), SubtitleTrailing: Text("Done", 11, Regular, ColorsOf(cx).Muted),
+			Trailing: core.Text{Content: "2m", Style: core.Style{FontSize: 11, Color: core.ColorTextMuted}}, SubtitleTrailing: core.Text{Content: "Done", Style: core.Style{FontSize: 11, Color: core.ColorTextMuted}},
 			Selected: on.Get, Dimmed: func() bool { return false }, OnPress: func() {}},
 		TextView{Markdown: "# Title\n\nSome `code`, a [link](https://example.com) and\n\n> a quote.\n"},
 		ResizablePanelGroup{HandleLabel: "Resize", Style: core.Style{Height: core.Pt(60)},
@@ -110,7 +110,7 @@ func TestThemes(t *testing.T) {
 		darkDesktop := desktopEnv
 		darkDesktop.Dark = true
 		winDesktop := desktopEnv
-		winDesktop.OS = core.OSWindows
+		winDesktop.OS, winDesktop.PopupMaterials = core.OSWindows, false
 		simDesktop := desktopEnv
 		simDesktop.Simulated = true
 		start(t, desktopEnv, func(cx *core.Scope) core.Node {
@@ -146,7 +146,7 @@ func TestThemes(t *testing.T) {
 			pill.Background != theme.Light.Colors["raised"] {
 			t.Fatalf("macOS finishes %+v, %+v do not follow the theme", menu, pill)
 		}
-		for name, got := range map[string]Finish{"windows": winMenu, "simulated macOS": simMenu} {
+		for name, got := range map[string]Finish{"windows 10": winMenu, "simulated macOS": simMenu} {
 			if got.Background != theme.Light.Surface || got.Border != theme.Light.Border ||
 				got.BackdropMaterial != 0 || len(got.Backdrop) != 0 {
 				t.Fatalf("%s menu finish = %+v, want opaque Surface with no backdrop", name, got)
@@ -192,4 +192,124 @@ func TestAppearanceRestylesInPlace(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestExtendedSemanticColorRolesMatchColorsOf(t *testing.T) {
+	headless(t)
+	roles := []struct {
+		id    string
+		color core.Color
+		want  func(Colors) core.Color
+	}{
+		{"inset", ColorInset, Colors.Inset},
+		{"raised", ColorRaised, Colors.Raised},
+		{"field", ColorField, Colors.Field},
+		{"fieldBorder", ColorFieldBorder, Colors.FieldBorder},
+		{"line", ColorLine, Colors.Line},
+		{"faint", ColorFaint, Colors.Faint},
+		{"accentFill", ColorAccentFill, Colors.AccentFill},
+		{"light", ColorLight, Colors.Light},
+		{"onLight", ColorOnLight, Colors.OnLight},
+		{"track", ColorTrack, Colors.Track},
+		{"knob", ColorKnob, Colors.Knob},
+		{"code", ColorCode, Colors.Code},
+		{"info", ColorInfo, Colors.Info},
+		{"down", ColorDown, Colors.Down},
+	}
+
+	for _, tc := range []struct {
+		name  string
+		theme *core.Theme
+	}{
+		{"default", core.DefaultTheme()},
+		{"warm-dusk", WarmDuskTheme()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var scope *core.Scope
+			app, _ := start(t, desktopEnv, func(cx *core.Scope) core.Node {
+				cx.SetTheme(tc.theme)
+				scope = cx
+				children := make([]core.Node, 0, len(roles))
+				for _, r := range roles {
+					children = append(children, core.View{TestID: r.id, Style: core.Style{Width: core.Pt(10), Height: core.Pt(10), Background: r.color}})
+				}
+				return core.VStack(core.Style{}, children...)
+			})
+
+			check := func(mode string) {
+				t.Helper()
+				colors := ColorsOf(scope)
+				for _, r := range roles {
+					v := app.Find(r.id)
+					if v == nil {
+						t.Fatalf("%s: missing view %q", mode, r.id)
+					}
+					want := r.want(colors)
+					if got := v.Style.Background; got != want {
+						t.Errorf("%s %s: Background = %v, want %v", mode, r.id, got, want)
+					}
+				}
+			}
+
+			check("light")
+			dark := desktopEnv
+			dark.Dark = true
+			app.SetEnvironment(dark)
+			app.FastForward(time.Second)
+			check("dark")
+		})
+	}
+}
+
+func TestDeferredAlphaMixOverAndStaticHelpers(t *testing.T) {
+	var scope *core.Scope
+	app, _ := start(t, desktopEnv, func(cx *core.Scope) core.Node {
+		scope = cx
+		return core.VStack(core.Style{},
+			core.View{TestID: "alpha", Style: core.Style{Width: core.Pt(10), Height: core.Pt(10), Background: Alpha(core.ColorBorder, 0.5)}},
+			core.View{TestID: "mix", Style: core.Style{Width: core.Pt(10), Height: core.Pt(10), Background: Mix(core.ColorBackground, core.ColorAccent, 0.12)}},
+			core.View{TestID: "mix-translucent", Style: core.Style{Width: core.Pt(10), Height: core.Pt(10), Background: Mix(core.ColorBorder, core.ColorAccent, 0.35)}},
+			core.View{TestID: "over", Style: core.Style{Width: core.Pt(10), Height: core.Pt(10), Background: core.ColorText.Faded(0.12).Over(core.ColorSurface)}},
+			core.View{TestID: "card", Style: CardStyle.Merge(core.Style{Width: core.Pt(10), Height: core.Pt(10)})},
+			core.View{TestID: "hovered", Style: core.Style{Width: core.Pt(10), Height: core.Pt(10), Background: Hovered().Background}},
+			core.View{TestID: "focus", Style: core.Style{Width: core.Pt(10), Height: core.Pt(10), OutlineWidth: FocusRing(2).OutlineWidth, OutlineColor: FocusRing(2).OutlineColor, OutlineOffset: FocusRing(2).OutlineOffset}},
+		)
+	})
+
+	check := func(mode string) {
+		t.Helper()
+		p := scope.Palette()
+		colors := ColorsOf(scope)
+		if got, want := app.Find("alpha").Style.Background, Alpha(p.Border, 0.5); got != want {
+			t.Errorf("%s Alpha(ColorBorder, 0.5) = %#x, want %#x", mode, got, want)
+		}
+		if got, want := app.Find("mix").Style.Background, Mix(p.Background, p.Accent, 0.12); got != want {
+			t.Errorf("%s Mix(ColorBackground, ColorAccent, 0.12) = %#x, want %#x", mode, got, want)
+		}
+		if got, want := app.Find("mix-translucent").Style.Background, Mix(p.Border, p.Accent, 0.35); got != want {
+			t.Errorf("%s Mix(ColorBorder, ColorAccent, 0.35) = %#x, want %#x", mode, got, want)
+		}
+		if got, want := app.Find("over").Style.Background, p.Text.Faded(0.12).Over(p.Surface); got != want {
+			t.Errorf("%s ColorText.Faded(0.12).Over(ColorSurface) = %#x, want %#x", mode, got, want)
+		}
+		if got := app.Find("card").Style; got.Background != p.Surface || got.BorderColor != p.Border {
+			t.Errorf("%s CardStyle = bg:%#x border:%#x, want %#x/%#x", mode, got.Background, got.BorderColor, p.Surface, p.Border)
+		}
+		if got, want := app.Find("hovered").Style.Background, p.Text.Faded(0.05); got != want {
+			t.Errorf("%s Hovered() = %#x, want %#x", mode, got, want)
+		}
+		if got, want := app.Find("focus").Style.Outline.Color, colors.Info(); got != want {
+			t.Errorf("%s FocusRing(2) outline = %#x, want %#x", mode, got, want)
+		}
+		if got, want := scope.ResolveColor(core.ColorAccent.Faded(0.5)), p.Accent.Faded(0.5); got != want {
+			t.Errorf("%s ResolveColor(ColorAccent.Faded(0.5)) = %#x, want %#x", mode, got, want)
+		}
+	}
+
+	check("light")
+	dark := desktopEnv
+	dark.Dark = true
+	app.SetEnvironment(dark)
+	app.FastForward(time.Second)
+	check("dark")
 }

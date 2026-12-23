@@ -11,16 +11,16 @@ order: 22
 
 ```go
 card := core.Style{
-	Background: core.RGB(0xffffff),
+	Background:   core.ColorSurface,
 	CornerRadius: 12,
-	Padding: core.All(16),
-	Gap: 12,
-	BorderWidth: 1,
-	BorderColor: core.RGBA(0x000000, 0.1),
+	Padding:      core.All(16),
+	Gap:          12,
+	BorderWidth:  1,
+	BorderColor:  core.ColorBorder,
 }
 ```
 
-- **色**：`core.RGB`、`core.RGBA`、`core.ParseColor`。`core.Transparent` で消します。
+- **色**：`core.RGB`、`core.RGBA`、`core.ParseColor`（`currentColor` と `color-mix()` を含む）、`core.CurrentColor`。`core.Transparent` で消します。
 - **形**：角丸、ボーダー、アウトライン、影、グラデーションは CSS と同じです。`BorderCurveContinuous` は iOS のように滑らかに角を丸めます。
 - **効果**：フィルター、マスク、ブレンドモード、3D 変形、トランジション。
 - **背景効果**：`BackdropFilters` はビューの背後をぼかします。`GlassEffect` は macOS と iOS 26 で Liquid Glass を描き、ほかでは同じように模倣します。
@@ -65,7 +65,7 @@ core.View{Class: "flex items-center gap-3 rounded-xl border border-zinc-200 bg-w
 - 環境のバリアント：`dark:`、`rtl:`、`pointer-fine:`、`pointer-coarse:`。
 - コンテナクエリ：`@container` でビューがコンテナになり、`@md:`、`@max-md:`、`@[480px]:` はウィンドウではなくその幅に従います。
 - `[&_svg]:size-4` や `has-[>svg]:px-3` などの任意セレクタは NSGo の要素に一致します。
-- パレットのロールを色として使えます：`bg-accent`、`text-text-muted/70`。
+- パレットのロールを色として使えます：`bg-surface`、`hover:bg-surface-hover`、`bg-accent`、`text-text-muted/70`。
 
 ## テーマ
 
@@ -87,16 +87,27 @@ cx.SetTheme(theme)
 
 ## コンポーネントの色
 
-色は `StyleFunc` の中で読みます。テーマや外観が変わると再実行されます。
+セマンティックテーマカラー（`core.Color*`、`ui.Color*`、`core.ThemeColor`）は `core.Color` の値であり、`Style` のフィールド（`Background`、`Color`、`BorderColor`、`Hover` など）に直接指定するだけで、`StyleFunc` なしでテーマや外観の変化に追従します。
 
 ```go
-colors := ui.ColorsOf(cx)
-core.Text{Content: "Hello", StyleFunc: func() core.Style {
-	return core.Style{Color: colors.Text(), FontSize: 15}
-}}
+row := core.Style{
+	Gap:          12,
+	Padding:      core.Symmetric(12, 16),
+	CornerRadius: 8,
+	Background:   core.ColorSurface,
+	BorderWidth:  1,
+	BorderColor:  core.ColorBorder,
+	Hover:        &core.Style{Background: core.ColorSurfaceHover},
+}
+
+core.HStack(row,
+	core.Text{Content: "Hello", Style: core.Style{FontSize: 15, Color: core.ColorText}},
+)
 ```
 
-`ui.ColorsOf(cx)` は `ui` の色ロールを、`ui.TintsOf(cx)` はその半透明の塗りを返します。
+- `core.Color*`（`ColorBackground`、`ColorSurface`、`ColorText`、`ColorTextMuted`、`ColorBorder`、`ColorAccent`、`ColorDanger` など）と `ui.Color*`（`ColorInset`、`ColorRaised`、`ColorLine`、`ColorFaint`、`ColorCode` など）は `Style` フィールドに直接渡せる `core.Color` 値で、コミット時にスコープのパレットから解決され、`StyleFunc` なしでライト・ダーク・カスタムテーマに追従します。
+- `core.ThemeColor("card")` は任意の `Palette.Colors` トークン（shadcn/ui 名を含む）の `core.Color` を返し、`.Faded(0.15)`、`.WithAlpha`、`.Mix`（`ui.Mix`）、`.Over` はセマンティックカラー上でそのまま合成できます。
+- シグナル連動の色やキャンバス描画には、`StyleFunc` または `Canvas.Draw` 内で `cx.ResolveColor` でロールを解決するか、`ui.ColorsOf(cx)`（および `ui.TintsOf(cx)`）を読み取ります。
 
 ## カーソル
 

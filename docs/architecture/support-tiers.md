@@ -9,7 +9,7 @@ The single source of truth is [`support-tiers.yaml`](../../support-tiers.yaml) a
 | Dimension | Tier 1 (`tier1`) | Tier 2 (`tier2`) | Experimental (`experimental`) |
 | --- | --- | --- | --- |
 | **Release blocking** | **Yes** (`blocks_release: true`) | **No** (`blocks_release: false`) | **Never** (`blocks_release: false`) |
-| **CI gate** | Required build, vet, formatting, API diff, and automated runtime tests in `check.yml`, `test.yml`, `quality.yml`, and `release.yml`. | Cross-target vet in `check.yml` (merge queue/release) plus headless unit tests and simulator/mock smoke checks where runners exist. | Best-effort vet and pure-Go or host-independent Wasm/unit smoke checks; must never require proprietary vendor IDEs, closed emulators, or physical hardware. |
+| **CI gate** | Required build, vet, formatting, API diff, and automated runtime tests in `check.yml`, `test.yml`, `quality.yml`, and `release.yml`. | Cross-target vet in `check.yml` and `test.yml` plus headless unit tests and simulator/mock smoke checks where runners exist. | Best-effort vet and pure-Go or host-independent Wasm/unit smoke checks; must never require proprietary vendor IDEs, closed emulators, or physical hardware. |
 | **Test gate** | Headless suites + automated native, simulator, emulator, or headless-browser suites + `nsgotest.RunBackendContract`. | Headless unit/contract-model suites + available simulator or mock-host tests; physical-device or live-account acceptance tracked in [roadmap](../roadmap.md). | Pure-Go logic, wire-protocol, or stand-in host tests; real vendor DevTools, emulator, or hardware runs remain advisory. |
 | **Performance gate** | Tracked against NSH baselines and `perf-budgets.yaml` via `tools/perfcheck` and gallery scenarios; unapproved regressions block releases. | Best-effort efficiency aligned with core engine optimizations; standalone hardware `perf-budgets.yaml` profiles are optional. | No release-blocking performance budget; profiling proceeds opportunistically. |
 | **Compatibility / API gate** | Public packages are `stable` in `api-stability.yaml`, enforced by `tools/apidiff` (`### Breaking` notes pre-1.0, SemVer post-1.0). | Public packages are `stable` in `api-stability.yaml`; non-participating targets return deterministic `ErrUnsupported` or no-op fallbacks. | Public packages carry `Experimental:` doc markers in `api-stability.yaml` and may iterate freely; backends declare `maturity: experimental`. |
@@ -52,6 +52,7 @@ Every public library package in [`api-stability.yaml`](../../api-stability.yaml)
 | `gpu_and_3d_surfaces` | **Experimental** | Non-blocking | `experimental` | `core-repo` | `gpu`, `gpu/headless` |
 | `native_extensions` | **Experimental** | Non-blocking | `experimental` | `extraction-candidate` | `nativeext` |
 | `keyboard_extensions` | **Experimental** | Non-blocking | `experimental` | `extraction-candidate` | `keyboard` |
+| `bluetooth` | **Experimental** | Non-blocking | `experimental` | `extraction-candidate` | `ble` |
 | `screen_capture` | **Experimental** | Non-blocking | `experimental` | `extraction-candidate` | `screencapture` |
 | `camera_streaming` | **Experimental** | Non-blocking | `experimental` | `extraction-candidate` | `camera` |
 | `full_duplex_voice` | **Experimental** | Non-blocking | `experimental` | `core-repo` | `audio/voice` |

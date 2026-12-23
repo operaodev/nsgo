@@ -13,11 +13,11 @@ The simplest animation: a `Transition` animates a view's style when it changes.
 
 ```go
 core.View{Style: core.Style{
-	Background:  core.RGB(0xffffff),
+	Background:   core.ColorSurface,
 	CornerRadius: 12,
-	Transition:  core.Transition{Duration: 200 * time.Millisecond, Properties: core.TransitionBackground | core.TransitionTransform},
-	Transform:   core.Transform{Scale: 1},
-	Hover:       &core.Style{Transform: core.Transform{Scale: 1.02}, Background: core.RGB(0xf5f5f5)},
+	Transition:   core.Transition{Duration: 200 * time.Millisecond, Properties: core.TransitionBackground | core.TransitionTransform},
+	Transform:    core.Transform{Scale: 1},
+	Hover:        &core.Style{Background: core.ColorSurfaceHover, Transform: core.Transform{Scale: 1.02}},
 }}
 ```
 
@@ -38,7 +38,9 @@ cx.AnimateLayout(core.LayoutAnimation{
 open.Set(!open.Get())
 ```
 
-`core.LayoutEaseInEaseOutPreset` and the other presets cover the common curves.
+`core.LayoutEaseInEaseOutPreset` and the other presets cover the common curves. Set `OnEnd` on `LayoutAnimation` to run a callback once the longest configured phase completes (delays, durations and spring settling times included).
+
+Use `ref.TransitionTime()` to query the longest style transition or finite keyframe animation duration on a mounted element (`View.OnTransitionEnd` waits for the same duration).
 
 ## Animated values
 
@@ -72,7 +74,7 @@ To animate a number in text, `cx.Tween` calls a function with each step:
 freed := core.NewSignal(cx, 0.0)
 cx.Tween(0, 18.7, core.TimingConfig{Duration: 600 * time.Millisecond, Easing: core.BezierEasing(core.EaseOut)}, freed.Set, nil)
 
-core.Text{ContentFunc: func() string { return fmt.Sprintf("%.1f GB can be freed", freed.Get()) }}
+core.Text{ContentFunc: core.Format("%.1f GB can be freed", freed)}
 ```
 
 `cx.RequestAnimationFrame` runs a function at the next frame, for game loops; `cx.SetPreferredFrameRate` sets the pace.

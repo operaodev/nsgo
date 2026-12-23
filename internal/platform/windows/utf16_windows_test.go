@@ -38,6 +38,8 @@ func TestTrayDataHandlesNUL(t *testing.T) {
 		{name: "leading_nul", tooltip: "\x00hidden", want: ""},
 		{name: "trailing_nul", tooltip: "Ready\x00", want: "Ready"},
 		{name: "long_with_nul", tooltip: strings.Repeat("a", 200) + "\x00tail", want: strings.Repeat("a", 127)},
+		{name: "long_surrogate_boundary", tooltip: strings.Repeat("a", 126) + "\U0001F600tail", want: strings.Repeat("a", 126)},
+		{name: "long_surrogate_fits", tooltip: strings.Repeat("a", 125) + "\U0001F600tail", want: strings.Repeat("a", 125) + "\U0001F600"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			d := w.trayData(driver.TrayConfig{ID: 7, Tooltip: tc.tooltip}, 0)
@@ -97,5 +99,29 @@ func TestAlertClipsATallMessage(t *testing.T) {
 	s.layout(driver.Size{Width: 420}, false)
 	if s.messageShown != s.messageH {
 		t.Fatalf("with no height, message shown %v of %v, want all", s.messageShown, s.messageH)
+	}
+}
+
+// TestAlertTextFollowsFontScale lays an alert out at the app's text size
+// and twice it, which doubles the title's and the message's lines and
+// grows the buttons with them.
+func TestAlertTextFollowsFontScale(t *testing.T) {
+	measure := func(scale float32) (title, message, button float32) {
+		s := &shownAlert{
+			config: driver.AlertConfig{Title: "Delete file?", Message: "It cannot be undone.", FontScale: scale},
+			labels: []string{"Cancel", "Delete"},
+		}
+		defer s.resetLayouts()
+		s.layout(driver.Size{Width: 1200, Height: 900}, false)
+		b := s.buttons[0]
+		return s.titleH, s.messageH, b.bottom - b.top
+	}
+	t1, m1, b1 := measure(1)
+	t2, m2, b2 := measure(2)
+	if t2 < 1.8*t1 || m2 < 1.8*m1 {
+		t.Errorf("at twice the text size, title %v → %v and message %v → %v, want about double", t1, t2, m1, m2)
+	}
+	if b2 <= b1 {
+		t.Errorf("at twice the text size, button height %v → %v, want taller", b1, b2)
 	}
 }

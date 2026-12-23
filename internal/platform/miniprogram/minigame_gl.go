@@ -939,7 +939,7 @@ func (sg *screenWebGL) texture(src driver.ImageSource, id driver.NodeID) (glText
 	gl := sg.gl
 	if px := src.Pixels; px != nil {
 		density := 1.0
-		if src.Size.Width > 0 {
+		if driver.ValidImageSize(src.Size) {
 			density = float64(px.Rect.Dx()) / float64(src.Size.Width)
 		}
 		if t := sg.pixels[px]; t != nil {
@@ -1087,7 +1087,7 @@ func (sg *screenWebGL) shadeCanvas(ctx js.Value, drawing *driver.Drawing, op *dr
 		switch {
 		case i == 0 && op.Kind != driver.DrawShader:
 			textures[i] = first
-		case i < len(pass.Images):
+		case pass.HasImage(i):
 			if t, _, ok := sg.texture(pass.Images[i], 0); ok {
 				textures[i] = t
 			}

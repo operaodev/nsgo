@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/nsgo-dev/nsgo/project"
+	"github.com/nsgo-dev/nsgo/targets"
 	"github.com/nsgo-dev/nsgo/updater/updatekey"
 )
 
@@ -84,6 +85,33 @@ func TestLoadWebCompress(t *testing.T) {
 			}
 		} else if err != nil || cfg.Web.Compress != compress {
 			t.Fatalf("web.compress %q: config = %v, error = %v", compress, cfg, err)
+		}
+	}
+}
+
+func TestLoadWebMount(t *testing.T) {
+	dir := t.TempDir()
+	for _, tc := range []struct{ web, mount, err string }{
+		{"", "", ""},
+		{"  mount: auto\n", "auto", ""},
+		{"  mount: manual\n", "manual", ""},
+		{"  mount: manual\n  offline: false\n", "manual", ""},
+		{"  mount: lazy\n", "", `web.mount is "lazy"`},
+		{"  mount: manual\n  offline: true\n", "", "web.mount: manual cannot be used with web.offline"},
+		{"  mount: manual\n  offline:\n    precache: [resources/**]\n", "", "web.mount: manual cannot be used with web.offline"},
+	} {
+		yaml := "name: My Game\n"
+		if tc.web != "" {
+			yaml += "web:\n" + tc.web
+		}
+		writeYAML(t, dir, yaml)
+		cfg, err := project.Load(dir)
+		if tc.err != "" {
+			if err == nil || !strings.Contains(err.Error(), tc.err) {
+				t.Errorf("%q: error = %v, want %q", tc.web, err, tc.err)
+			}
+		} else if err != nil || cfg.Web.Mount != tc.mount {
+			t.Errorf("%q: config = %v, error = %v", tc.web, cfg, err)
 		}
 	}
 }
@@ -433,6 +461,9 @@ dev:
       watch: [server, cmd/server]
   env:
     SERVER_URL: http://localhost:8080
+  strict_port: true
+  headers:
+    Content-Security-Policy: frame-ancestors https://portal.example
 `)
 	cfg, err := project.Load(dir)
 	if err != nil {
@@ -450,6 +481,12 @@ dev:
 	}
 	if got := cfg.Dev.Env["SERVER_URL"]; got != "http://localhost:8080" {
 		t.Errorf("Dev.Env[SERVER_URL] = %q", got)
+	}
+	if !cfg.Dev.StrictPort {
+		t.Error("Dev.StrictPort = false, want true")
+	}
+	if got := cfg.Dev.Headers["Content-Security-Policy"]; got != "frame-ancestors https://portal.example" {
+		t.Errorf("Dev.Headers[Content-Security-Policy] = %q", got)
 	}
 }
 
@@ -469,6 +506,11 @@ func TestDevServicesValidation(t *testing.T) {
 		{"ready other scheme", "  services: [{name: db, run: x, ready: 'postgres://localhost:5432'}]\n", "http or https URL"},
 		{"empty watch", "  services: [{name: db, run: x, watch: ['']}]\n", "watch entry 1 is empty"},
 		{"env name with =", "  env: {'A=B': x}\n", `"A=B" is not an environment variable's name`},
+		{"header name with a space", "  headers: {'X Frame': x}\n", `"X Frame" is not an HTTP header's name`},
+		{"header value with a line break", "  headers: {X-Test: \"a\\r\\nSet-Cookie: b\"}\n", "X-Test's value"},
+		{"header the server sets", "  headers: {cache-control: no-store}\n", "Cache-Control is the dev server's own"},
+		{"validator the server sets", "  headers: {ETag: '\"dev\"'}\n", "Etag is the dev server's own"},
+		{"header named twice", "  headers: {X-Test: a, x-test: b}\n", "X-Test and x-test name the same header"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -662,6 +704,20 @@ func TestLoadValidationErrors(t *testing.T) {
 				t.Fatalf("Load error = %v, want substring %q", err, tc.want)
 			}
 		})
+	}
+}
+
+func TestLoadRejectsUnknownDevTarget(t *testing.T) {
+	dir := t.TempDir()
+	writeYAML(t, dir, "name: App\ndev:\n  target: amiga\n")
+	_, err := project.Load(dir)
+	if err == nil || !strings.Contains(err.Error(), "dev.target") {
+		t.Fatalf("Load error = %v, want a dev.target error", err)
+	}
+	for _, name := range targets.DevNames() {
+		if !strings.Contains(err.Error(), name) {
+			t.Errorf("Load error %q does not name %s", err, name)
+		}
 	}
 }
 
@@ -1434,6 +1490,44 @@ licenses:
 			writeYAML(t, dir, "name: Fox Game\n"+tc.yaml)
 			if _, err := project.Load(dir); err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("Load error = %v, want %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestAndroidIconBackgroundColorErrorNamesKey(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "assets"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "assets", "fg.png"), []byte("png"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name string
+		yaml string
+		want string
+	}{
+		{
+			name: "icon",
+			yaml: "name: Demo\nicon:\n  android:\n    foreground: assets/fg.png\n    background: \"#zz\"\n",
+			want: "icon.android.background:",
+		},
+		{
+			name: "dev.icon",
+			yaml: "name: Demo\ndev:\n  icon:\n    android:\n      foreground: assets/fg.png\n      background: \"#zz\"\n",
+			want: "dev.icon.android.background:",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			writeYAML(t, dir, tc.yaml)
+			_, err := project.Load(dir)
+			if err == nil {
+				t.Fatalf("Load succeeded, want error containing %q", tc.want)
+			}
+			if !strings.HasPrefix(err.Error(), "nsgo.yaml: "+tc.want) {
+				t.Fatalf("Load error = %q, want prefix %q", err.Error(), "nsgo.yaml: "+tc.want)
 			}
 		})
 	}

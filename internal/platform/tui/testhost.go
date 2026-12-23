@@ -11,6 +11,8 @@ import (
 	"image/draw"
 	"image/png"
 	"os"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -140,10 +142,13 @@ func (t *testSurface) Drag(path []driver.Point) error {
 	return t.onLoop(func() { t.w.tree.mouseUp(path[len(path)-1], driver.Modifiers{}) })
 }
 func (t *testSurface) Scroll(at, delta driver.Point) error {
-	return t.onLoop(func() { t.w.tree.wheel(at, delta) })
+	return t.onLoop(func() { t.w.tree.wheel(at, delta, driver.Modifiers{}) })
 }
-func (*testSurface) Wheel(driver.Point, driver.Point, driver.Modifiers) error {
-	return testhost.ErrNoMouse
+func (t *testSurface) Wheel(at, delta driver.Point, mods driver.Modifiers) error {
+	return t.onLoop(func() {
+		t.w.engine.InputModality(driver.ModalityPointer)
+		t.w.tree.wheel(at, delta, mods)
+	})
 }
 func (t *testSurface) Hover(at driver.Point) error {
 	return t.onLoop(func() { t.w.tree.hover(at, driver.Modifiers{}) })
@@ -179,6 +184,8 @@ func (t *testSurface) Key(key string) error {
 		k, text = v, ""
 	} else if name == "space" {
 		text = " "
+	} else if n, err := strconv.Atoi(strings.TrimPrefix(name, "f")); err == nil && len(name) > 1 && name[0] == 'f' && n >= 1 && n <= 24 {
+		k, text = tcell.KeyF1+tcell.Key(n-1), ""
 	} else if len([]rune(text)) != 1 {
 		return fmt.Errorf("unsupported terminal test key %q", key)
 	}

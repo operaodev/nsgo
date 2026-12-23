@@ -36,16 +36,18 @@ type SidebarButton struct {
 
 // Render implements core.Node.
 func (b SidebarButton) Render(cx *core.Scope) core.Node {
-	colors := ColorsOf(cx)
-	ink := colors.Text
+	ink := core.ColorText
 	if b.Variant == SidebarButtonField {
-		ink = colors.Muted
+		ink = core.ColorTextMuted
 	}
-	label := Text(b.Text, 13, Regular, ink)
-	label.MaxLines, label.Style.FlexGrow, label.Style.FlexShrink = 1, 1, core.Shrink(1)
+	label := core.Text{
+		Content:  b.Text,
+		MaxLines: 1,
+		Style:    core.Style{FontSize: 13, FlexGrow: 1, FlexShrink: core.Shrink(1), Color: ink},
+	}
 	var children []core.Node
 	if b.Icon != nil {
-		children = append(children, Icon(b.Icon, 16, colors.Muted))
+		children = append(children, core.Icon{SVGFunc: b.Icon, Style: core.Style{Width: core.Pt(16), Height: core.Pt(16), Color: core.ColorTextMuted}})
 	}
 	children = append(children, label)
 	if b.Shortcut != "" {
@@ -53,9 +55,15 @@ func (b SidebarButton) Render(cx *core.Scope) core.Node {
 			When: func() bool { return showShortcuts(cx) },
 			Then: func(cx *core.Scope) core.Node {
 				return core.Text{ContentFunc: func() string { return cx.KeyLabel(b.Shortcut) }, MaxLines: 1,
-					Style: TypeCaption.Merge(core.Style{FlexShrink: core.NoShrink}), StyleFunc: Colored(colors.Muted)}
+					Style: TypeCaption.Merge(core.Style{FlexShrink: core.NoShrink, Color: core.ColorTextMuted})}
 			},
 		})
+	}
+	style := core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 8, MinHeight: core.Pt(32), MinWidth: core.Pt(0), FlexShrink: core.NoShrink,
+		Padding: core.Symmetric(0, 8), CornerRadius: 8, Cursor: core.CursorDefault,
+		Selected: &core.Style{Background: core.ColorText.Faded(0.1)}, FocusVisible: FocusRing(-2)}
+	if b.Variant == SidebarButtonField {
+		style.Background, style.Hover = core.ColorText.Faded(0.06), &core.Style{Background: core.ColorText.Faded(0.1)}
 	}
 	return base.Button{Label: b.Text, Selected: b.Selected, TestID: b.TestID,
 		OnPress: func(core.PressEvent) {
@@ -63,14 +71,6 @@ func (b SidebarButton) Render(cx *core.Scope) core.Node {
 				b.OnPress()
 			}
 		},
-		Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 8, MinHeight: core.Pt(32), MinWidth: core.Pt(0), FlexShrink: core.NoShrink,
-			Padding: core.Symmetric(0, 8), CornerRadius: 8, Cursor: core.CursorDefault},
-		StyleFunc: func() core.Style {
-			s := core.Style{Selected: &core.Style{Background: Alpha(colors.Text(), 0.1)}, FocusVisible: FocusRing(cx, -2)}
-			if b.Variant == SidebarButtonField {
-				s.Background, s.Hover = Alpha(colors.Text(), 0.06), &core.Style{Background: Alpha(colors.Text(), 0.1)}
-			}
-			return s
-		},
+		Style:    style,
 		Children: children}
 }

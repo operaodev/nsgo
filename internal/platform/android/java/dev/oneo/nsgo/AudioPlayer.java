@@ -8,15 +8,17 @@ import android.media.AudioAttributes;
 import android.media.AudioDeviceInfo;
 import android.media.AudioFocusRequest;
 import android.media.AudioManager;
-import android.media.MediaPlayer;
 import android.os.Build;
 import android.os.Handler;
 
 import java.io.FileNotFoundException;
 import java.io.IOException;
 
-/** One long audio source. All calls and callbacks belong to the engine's media looper. */
-final class AudioPlayer {
+/**
+ * One long audio source. All calls and callbacks belong to the engine's media looper. MediaPlayer plays it unless
+ * mono output is on, which needs a DecodedPlayer to mix it down: turning mono on moves a player there at its position.
+ */
+final class AudioPlayer implements PlayerEngine.Listener {
     private static final long LOAD_TIMEOUT = 60000;
     private static final int PLAYBACK = 1;
     private static final int VOICE_CHAT = 3;
@@ -28,12 +30,14 @@ final class AudioPlayer {
     private final AudioAttributes attributes;
     private final int session;
     private final long interval;
-    /** loopStart is where a loop starts over once a pass ends, in milliseconds. */
-    private final long loopStart;
+    /** loopStart is where a loop starts over once a pass ends, at loopEnd or the end of the track (driver.AudioLoopEnd), in milliseconds. */
+    private final long loopStart, loopEnd;
     private String source;
     private String sourceError = "", sourceMessage = "";
-    private MediaPlayer player;
+    private PlayerEngine player;
     private boolean prepareWanted, prepared, wanted, playing, loop, ended;
+    /** mono is the engine's mono output; reopening is set while a player moves to a DecodedPlayer, which reports no second open; decodeFailed sends a source the decoder could not open to MediaPlayer, in stereo. */
+    private boolean mono, reopening, decodeFailed;
     private boolean pendingSeek, seeking, listeningForRoute, transientLoss;
     private float volume, rate;
     private long position, duration;
@@ -44,6 +48,7 @@ final class AudioPlayer {
     private boolean holdsCommMode;
     private AudioDeviceInfo preferredDevice;
     private final Runnable progress = this::progress;
+    private final Runnable loopEndCheck = this::loopEndCheck;
     private final Runnable timeout = () -> fail(
             AudioSource.remote(source) ? "network" : "failed", "audio preparation timed out");
     private final BroadcastReceiver route = new BroadcastReceiver() {
@@ -56,8 +61,10 @@ final class AudioPlayer {
     };
 
     AudioPlayer(Audio audio, Context context, Handler media, int owner, int id, String source,
-            float volume, float rate, boolean loop, long loopStart, int session, long interval, long position) {
+            float volume, float rate, boolean loop, long loopStart, long loopEnd, int session, long interval, long position,
+            boolean mono) {
         this.audio = audio;
+        this.mono = mono;
         this.context = context;
         this.media = media;
         this.owner = owner;
@@ -67,6 +74,7 @@ final class AudioPlayer {
         this.rate = rate;
         this.loop = loop;
         this.loopStart = Math.max(0, loopStart);
+        this.loopEnd = Math.max(0, loopEnd);
         this.session = session;
         this.interval = Math.max(16, interval);
         this.position = position;
@@ -125,29 +133,14 @@ final class AudioPlayer {
             return;
         }
         try {
-            MediaPlayer p = new MediaPlayer();
-            player = p;
-            p.setAudioAttributes(attributes);
-            if (preferredDevice != null) {
-                p.setPreferredDevice(preferredDevice);
+            if (mono && !decodeFailed) {
+                String from = source;
+                player = new DecodedPlayer(extractor -> AudioSource.extractor(context, extractor, from),
+                        attributes, preferredDevice, true, media, this);
+            } else {
+                player = new MediaEngine(context, source, attributes, preferredDevice, this);
             }
-            p.setOnPreparedListener(this::prepared);
-            p.setOnCompletionListener(this::completed);
-            p.setOnSeekCompleteListener(this::sought);
-            p.setOnInfoListener((mp, what, extra) -> {
-                if (mp != player) return false;
-                if (what == MediaPlayer.MEDIA_INFO_BUFFERING_START || what == MediaPlayer.MEDIA_INFO_BUFFERING_END) {
-                    report(Audio.BUFFER, what == MediaPlayer.MEDIA_INFO_BUFFERING_START);
-                    return true;
-                }
-                return false;
-            });
-            p.setOnErrorListener((mp, what, extra) -> {
-                if (mp == player) fail(mediaError(what, extra), "media error " + what + " (" + extra + ")");
-                return true;
-            });
-            AudioSource.player(context, p, source);
-            p.prepareAsync();
+            player.prepareAsync();
             media.postDelayed(timeout, LOAD_TIMEOUT);
         } catch (FileNotFoundException | SecurityException e) {
             fail(AudioSource.remote(source) ? "network" : "not-supported", e.toString());
@@ -158,30 +151,64 @@ final class AudioPlayer {
         }
     }
 
-    private String mediaError(int what, int extra) {
-        if (what == MediaPlayer.MEDIA_ERROR_SERVER_DIED) return "failed";
-        if (extra == MediaPlayer.MEDIA_ERROR_MALFORMED || extra == MediaPlayer.MEDIA_ERROR_UNSUPPORTED) return "decode";
-        if (AudioSource.remote(source)
-                && (extra == MediaPlayer.MEDIA_ERROR_IO || extra == MediaPlayer.MEDIA_ERROR_TIMED_OUT)) return "network";
-        return prepared ? "failed" : "decode";
+    /** setMono follows audio.SetMonoOutput: turning it on moves a MediaPlayer's source to a DecodedPlayer at its position. */
+    void setMono(boolean on) {
+        mono = on;
+        if (player == null) return;
+        player.setMono(on);
+        if (!on || player.mixes() || decodeFailed) return;
+        media.removeCallbacks(timeout);
+        media.removeCallbacks(loopEndCheck);
+        if (prepared && !ended && !seeking && !pendingSeek) {
+            try {
+                position = player.position();
+            } catch (RuntimeException ignored) {
+            }
+        }
+        pendingSeek = !ended && (pendingSeek || seeking || position > 0);
+        boolean wasPrepared = prepared;
+        PlayerEngine old = player;
+        player = null;
+        old.release();
+        prepared = seeking = false;
+        reopening = wasPrepared;
+        prepare();
     }
 
-    private void prepared(MediaPlayer p) {
+    @Override
+    public void buffering(PlayerEngine engine, boolean buffering) {
+        if (engine == player) report(Audio.BUFFER, buffering);
+    }
+
+    @Override
+    public void failed(PlayerEngine engine, String code, String message) {
+        if (engine != player) return;
+        if (engine.mixes() && !prepared) {
+            // A source the decoder cannot open plays through MediaPlayer, in stereo.
+            decodeFailed = true;
+            media.removeCallbacks(timeout);
+            player = null;
+            engine.release();
+            prepare();
+            return;
+        }
+        fail(code, message);
+    }
+
+    @Override
+    public void prepared(PlayerEngine p) {
         if (p != player) return;
         media.removeCallbacks(timeout);
         try {
-            boolean hasAudio = false;
-            for (MediaPlayer.TrackInfo track : p.getTrackInfo()) {
-                if (track.getTrackType() == MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_AUDIO) hasAudio = true;
-            }
-            if (!hasAudio) {
+            if (!p.hasAudio()) {
                 fail("decode", "the source has no audio track");
                 return;
             }
             prepared = true;
-            duration = Math.max(0, p.getDuration());
-            p.setVolume(volume, volume);
-            report(Audio.OPENED, false);
+            duration = p.duration();
+            p.setVolume(volume);
+            if (reopening) reopening = false;
+            else report(Audio.OPENED, false);
             if (pendingSeek) applySeek();
             else start();
         } catch (RuntimeException e) {
@@ -210,6 +237,7 @@ final class AudioPlayer {
                 report(Audio.PLAYING, false);
                 scheduleProgress();
             }
+            scheduleLoopEnd();
         } catch (RuntimeException e) {
             fail("failed", e.toString());
         }
@@ -236,7 +264,7 @@ final class AudioPlayer {
         if (playing) {
             try {
                 player.pause();
-                if (!seeking && !pendingSeek) position = Math.max(0, player.getCurrentPosition());
+                if (!seeking && !pendingSeek) position = player.position();
             } catch (RuntimeException e) {
                 fail("failed", e.toString());
                 return;
@@ -262,13 +290,14 @@ final class AudioPlayer {
             pendingSeek = false;
             seeking = true;
             seekingNumber = seeks;
-            player.seekTo(duration > 0 ? Math.min(position, duration) : position, MediaPlayer.SEEK_CLOSEST);
+            player.seekTo(duration > 0 ? Math.min(position, duration) : position);
         } catch (RuntimeException e) {
             fail("failed", e.toString());
         }
     }
 
-    private void sought(MediaPlayer p) {
+    @Override
+    public void sought(PlayerEngine p) {
         if (p != player || !seeking) return;
         seeking = false;
         appliedSeeks = seekingNumber;
@@ -277,7 +306,7 @@ final class AudioPlayer {
             return;
         }
         try {
-            position = Math.max(0, p.getCurrentPosition());
+            position = p.position();
             report(Audio.PROGRESS, false);
             start();
         } catch (RuntimeException e) {
@@ -291,30 +320,32 @@ final class AudioPlayer {
         this.loop = loop;
         if (!prepared) return;
         try {
-            player.setVolume(volume, volume);
+            player.setVolume(volume);
             if (playing) applyRate();
+            scheduleLoopEnd();
         } catch (RuntimeException e) {
             fail("failed", e.toString());
         }
     }
 
     private void applyRate() {
-        android.media.PlaybackParams params = player.getPlaybackParams();
-        if (params.getSpeed() != rate) player.setPlaybackParams(params.setSpeed(rate));
+        player.setRate(rate);
     }
 
-    private void completed(MediaPlayer p) {
+    @Override
+    public void completed(PlayerEngine p) {
         if (p != player || !playing || seeking || pendingSeek) return;
         if (loop) {
             try {
                 // A loop starts over at its LoopStart, within the track (driver.AudioLoopStart), with the short gap of a seek.
-                position = loopStart < duration ? loopStart : 0;
+                position = loopFrom();
                 laps++;
-                if (position > 0) p.seekTo((int) position);
+                if (position > 0) p.seekTo(position);
                 p.start();
                 applyRate();
                 report(Audio.PROGRESS, false);
                 scheduleProgress();
+                scheduleLoopEnd();
             } catch (RuntimeException e) {
                 fail("failed", e.toString());
             }
@@ -333,11 +364,47 @@ final class AudioPlayer {
         media.postDelayed(progress, interval);
     }
 
+    /** loopFrom is where a loop starts over: loopStart inside the track, else 0 (driver.AudioLoopStart). */
+    private long loopFrom() {
+        return loopStart < duration ? loopStart : 0;
+    }
+
+    /** loopTo is where a loop's pass ends: loopEnd after loopFrom inside the track, else the track's end (driver.AudioLoopEnd). */
+    private long loopTo() {
+        return loopEnd <= loopFrom() || loopEnd >= duration ? duration : loopEnd;
+    }
+
+    /** scheduleLoopEnd wakes a playing loop as it should reach a loop end before the track's end, which MediaPlayer plays past, at its rate. */
+    private void scheduleLoopEnd() {
+        media.removeCallbacks(loopEndCheck);
+        if (!playing || !loop || !prepared || seeking || pendingSeek || loopTo() >= duration) return;
+        long left = loopTo() - player.position();
+        media.postDelayed(loopEndCheck, Math.max(1, (long) (left / Math.max(rate, 0.5f))));
+    }
+
+    /** loopEndCheck starts a loop over at its loop end before the track's end, with the short gap of a seek, as at the track's end. */
+    private void loopEndCheck() {
+        if (!playing || !loop || !prepared || seeking || pendingSeek || loopTo() >= duration) return;
+        try {
+            if (player.position() < loopTo() - 1) {
+                scheduleLoopEnd();
+                return;
+            }
+            laps++;
+            position = loopFrom();
+            pendingSeek = true;
+            applySeek();
+            report(Audio.PROGRESS, false);
+        } catch (RuntimeException e) {
+            fail("failed", e.toString());
+        }
+    }
+
     private void progress() {
         if (!playing) return;
         try {
-            if (!seeking && !pendingSeek) {
-                position = Math.max(0, player.getCurrentPosition());
+            if (prepared && !seeking && !pendingSeek) {
+                position = player.position();
                 report(Audio.PROGRESS, false);
             }
             scheduleProgress();
@@ -387,6 +454,7 @@ final class AudioPlayer {
 
     private void releaseOutput(boolean abandonFocus) {
         media.removeCallbacks(progress);
+        media.removeCallbacks(loopEndCheck);
         if (abandonFocus && focus != null) {
             AudioManager manager = context.getSystemService(AudioManager.class);
             if (manager != null) manager.abandonAudioFocusRequest(focus);
@@ -407,7 +475,7 @@ final class AudioPlayer {
         transientLoss = false;
         releaseOutput(true);
         if (player != null) {
-            MediaPlayer p = player;
+            PlayerEngine p = player;
             player = null;
             p.release();
         }

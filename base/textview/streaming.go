@@ -21,12 +21,12 @@ func wordRune(r rune) bool {
 // code, `$x^2` and `\(x^2` as formulas, `[text](htt` as its text and a
 // table's header as a table, instead of markers as text. A last line not
 // yet ended whose meaning the next characters decide is held back: a
-// list marker or task box alone, digits that may become one, a line of
-// - or = (an underline now, a rule, an item or text later), a fence's
-// opening line and the start of its closer. The blocks before the last
-// are complete and kept.
+// list marker or task box alone, digits that may become one, a heading's
+// # markers alone, a line of - or = (an underline now, a rule, an item or
+// text later), a fence's opening line and the start of its closer. The
+// blocks before the last are complete and kept.
 func RepairStreaming(markdown string) string {
-	out, _ := repairStreaming(markdown, false, nil)
+	out, _ := repairStreaming(markdown, false, false, nil)
 	return out
 }
 
@@ -36,7 +36,7 @@ func RepairStreaming(markdown string) string {
 // onBlank, and returns ok=false when holding back a line would reach
 // before tail.
 func repairTail(tail string, onBlank func(int)) (string, bool) {
-	return repairStreaming(tail, true, onBlank)
+	return repairStreaming(tail, true, false, onBlank)
 }
 
 // scanBlanks reports every line start after a blank line outside fenced
@@ -45,7 +45,10 @@ func scanBlanks(src string, onBlank func(int)) {
 	scanLastBlock(src, onBlank)
 }
 
-func repairStreaming(src string, isTail bool, onBlank func(int)) (string, bool) {
+// repairStreaming repairs src. With isTail, it returns ok=false when holding
+// back a line would reach before src. With lastLineEnded, the last line of src
+// had already ended (a held line followed it), so no marker on it is held.
+func repairStreaming(src string, isTail, lastLineEnded bool, onBlank func(int)) (string, bool) {
 	kind, at := scanLastBlock(src, onBlank)
 	switch kind {
 	case lastFenced:
@@ -55,7 +58,7 @@ func repairStreaming(src string, isTail bool, onBlank func(int)) (string, bool) 
 		if isTail && kept == "" {
 			return "", false
 		}
-		return repairStreaming(kept, isTail, nil)
+		return repairStreaming(kept, isTail, true, nil)
 	}
 	tail := src[at:]
 	if strings.TrimSpace(tail) == "" {
@@ -66,20 +69,24 @@ func repairStreaming(src string, isTail bool, onBlank func(int)) (string, bool) 
 		repaired = tbl
 	} else {
 		var text string
-		if h, ok := heldLine(tail); ok {
-			text = repairInline(strings.TrimRightFunc(tail[:h], unicode.IsSpace))
-		} else {
-			text = repairInline(tail)
-		}
-		// Checked again after the repair, which may leave a marker alone
-		// (`- **` without its `**`, `- [x] **` without its `**`).
-		for {
-			h, ok := heldLine(text)
-			if !ok {
-				break
+		if !lastLineEnded {
+			if h, ok := heldLine(tail); ok {
+				// The line before a held one had ended: it is not held.
+				text = repairInline(strings.TrimRightFunc(tail[:h], unicode.IsSpace))
+				goto doneInline
 			}
-			text = repairInline(strings.TrimRightFunc(text[:h], unicode.IsSpace))
 		}
+		text = repairInline(tail)
+		if !lastLineEnded {
+			// Checked again after the repair, which may leave the last line's
+			// marker alone (`- **` without its `**`, `### **` without its `**`),
+			// but not on a line before it that had ended.
+			lines := strings.Count(tail, "\n")
+			if h, ok := heldLine(text); ok && strings.Count(text[:h], "\n") == lines {
+				text = repairInline(strings.TrimRightFunc(text[:h], unicode.IsSpace))
+			}
+		}
+	doneInline:
 		repaired = text
 	}
 	if isTail && at == 0 && strings.TrimSpace(repaired) == "" {
@@ -169,8 +176,9 @@ func closerTyped(line string, ch byte, n int) bool {
 // heldLine returns the start offset of tail's last line when its end has
 // not arrived and what it holds so far is undecided: a list marker alone
 // (`-`, `2.`), digits that may become one, a list item's task box alone
-// (`- [`, `- [x`, `- [x]`), or a line of `-` or `=` (a heading's underline
-// now; a rule, an item or text later).
+// (`- [`, `- [x`, `- [x]`), a heading's `#` markers alone (an empty heading
+// now; its text later), or a line of `-` or `=` (a heading's underline now;
+// a rule, an item or text later).
 func heldLine(tail string) (int, bool) {
 	if tail == "" || strings.HasSuffix(tail, "\n") {
 		return 0, false
@@ -197,7 +205,20 @@ func heldLine(tail string) (int, bool) {
 		(trimmed == "[" || trimmed == "[x" || trimmed == "[X" ||
 			trimmed == "[ ]" || trimmed == "[x]" || trimmed == "[X]")
 	underline := trimmed != "" && (strings.Trim(trimmed, "- \t") == "" || strings.Trim(trimmed, "=") == "")
-	if marker || taskBox || underline {
+	// A heading's markers start within 3 columns: more is indented code.
+	indent := 0
+	for i := 0; i < len(line); i++ {
+		if line[i] == ' ' {
+			indent++
+		} else if line[i] == '\t' {
+			indent = indent/4*4 + 4
+		} else {
+			break
+		}
+	}
+	opener := strings.TrimRight(content, " \t")
+	heading := indent < 4 && len(opener) >= 1 && len(opener) <= 6 && strings.Trim(opener, "#") == ""
+	if marker || taskBox || underline || heading {
 		return start, true
 	}
 	return 0, false
@@ -382,13 +403,19 @@ func (c *codeCursor) outside(i int) bool {
 // \[…\]) too, and the start and length of an opening backtick run nothing
 // closes, its start -1 when there is none.
 func inlineCode(text string, tex bool) (spans [][2]int, open, openLen int) {
+	var texCache texEndCache
+	if tex {
+		texCache = newTexEndCache()
+	}
 	for i := 0; i < len(text); {
 		switch text[i] {
 		case '\\':
-			if end, ok := texEnd(text, i); tex && ok {
-				spans = append(spans, [2]int{i, end})
-				i = end
-				continue
+			if tex {
+				if end, ok := texCache.end(text, i); ok {
+					spans = append(spans, [2]int{i, end})
+					i = end
+					continue
+				}
 			}
 			i += 2
 			continue
@@ -423,7 +450,11 @@ func inlineCode(text string, tex bool) (spans [][2]int, open, openLen int) {
 // closeTeX closes a TeX formula left open (`\(x`, `\[` and lines of
 // it), or removes its opener while nothing follows it.
 func closeTeX(text string) string {
+	if !strings.Contains(text, `\(`) && !strings.Contains(text, `\[`) {
+		return text
+	}
 	code := newCodeCursor(text, false)
+	texCache := newTexEndCache()
 	for i := 0; i < len(text); {
 		if !code.outside(i) || text[i] != '\\' {
 			i++
@@ -433,7 +464,7 @@ func closeTeX(text string) string {
 			i += 2
 			continue
 		}
-		if end, ok := texEnd(text, i); ok {
+		if end, ok := texCache.end(text, i); ok {
 			i = end
 			continue
 		}
@@ -469,6 +500,9 @@ func closeTeX(text string) string {
 // `[text](partial`, as their text, and removes images and footnote
 // references not finished.
 func removeLinks(text string) string {
+	if strings.IndexByte(text, '[') < 0 {
+		return text
+	}
 	code := newCodeCursor(text, true)
 	var remove [][2]int
 	var brackets []int
@@ -586,6 +620,9 @@ func removeTag(text string) string {
 // marker with nothing after it yet is removed instead. `$5` opens
 // nothing.
 func closeMarkers(text string) string {
+	if strings.IndexAny(text, "*_~$`") < 0 {
+		return text
+	}
 	code := newCodeCursor(text, true)
 	openCode, openLen := code.open, code.openLen
 	// A run of markers at the end after a space opens nothing yet (`a **`):

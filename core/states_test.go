@@ -383,6 +383,92 @@ func TestFocusVisibleShowsOnlyAKeyboardsFocus(t *testing.T) {
 	}
 }
 
+func TestFocusVisibleFollowsKeyboardCuesSetting(t *testing.T) {
+	newTree := func(env Environment) (*host, func(uint32), func(string, bool), func(string) Color) {
+		h := newHost(t, Size{Width: 390, Height: 844}, func(cx *Scope) Node {
+			return View{Children: []Node{
+				View{TestID: "first", OnPress: press, Class: "focus:bg-[#111111] focus-visible:bg-[#222222]"},
+				View{TestID: "second", OnPress: press, Class: "focus:bg-[#111111] focus-visible:bg-[#222222]"},
+				Input{TestID: "field", Class: "focus-visible:bg-[#333333]"},
+			}}
+		})
+		h.tree.SetEnvironment(env)
+		h.commit()
+		modality := func(m uint32) { h.tree.Dispatch(driver.Event{Kind: driver.EventInputModality, Count: m}) }
+		focus := func(id string, on bool) {
+			kind := driver.EventBlur
+			if on {
+				kind = driver.EventFocus
+			}
+			h.tree.Dispatch(driver.Event{Kind: kind, ID: h.find(id).id})
+			h.commit()
+		}
+		bg := func(id string) Color { return h.find(id).style.Background }
+		return h, modality, focus, bg
+	}
+
+	// KeyboardCuesOff hides initial focus before any input (Windows UISF_HIDEFOCUS)
+	// until a key is typed.
+	t.Run("off_hides_initial_focus_until_key", func(t *testing.T) {
+		h, modality, focus, bg := newTree(Environment{KeyboardCues: driver.KeyboardCuesOff})
+		focus("first", true)
+		if bg("first") != RGB(0x111111) {
+			t.Fatalf("initial focus with cues off: bg=%x, want focus-only 111111", bg("first"))
+		}
+		modality(driver.ModalityKeyboard)
+		h.commit()
+		if bg("first") != RGB(0x222222) {
+			t.Fatalf("after keyboard input with cues off: bg=%x, want focus-visible 222222", bg("first"))
+		}
+		// Editable inputs always show focus-visible even when cues are off.
+		modality(driver.ModalityPointer)
+		focus("field", true)
+		focus("first", false)
+		if bg("field") != RGB(0x333333) {
+			t.Fatalf("editable input with cues off: bg=%x, want 333333", bg("field"))
+		}
+	})
+
+	// KeyboardCuesOn shows focus-visible even for pointer-moved focus, and live
+	// toggles update the currently focused node immediately without moving focus.
+	t.Run("on_shows_pointer_focus_and_live_toggles", func(t *testing.T) {
+		h, modality, focus, bg := newTree(Environment{})
+		modality(driver.ModalityPointer)
+		focus("first", true)
+		if bg("first") != RGB(0x111111) {
+			t.Fatalf("pointer focus before cues on: bg=%x, want 111111", bg("first"))
+		}
+		// Turning keyboard cues on shows the ring immediately on the focused view.
+		h.tree.SetEnvironment(Environment{KeyboardCues: driver.KeyboardCuesOn})
+		h.commit()
+		if bg("first") != RGB(0x222222) {
+			t.Fatalf("after toggling cues on: bg=%x, want 222222", bg("first"))
+		}
+		// Moving focus by pointer keeps showing the ring on the newly focused view.
+		modality(driver.ModalityPointer)
+		focus("second", true)
+		focus("first", false)
+		if bg("second") != RGB(0x222222) || bg("first") != 0 {
+			t.Fatalf("pointer focus move with cues on: second=%x first=%x, want 222222 / 0", bg("second"), bg("first"))
+		}
+		// Turning keyboard cues off hides the ring immediately on the pointer-focused view.
+		h.tree.SetEnvironment(Environment{KeyboardCues: driver.KeyboardCuesOff})
+		h.commit()
+		if bg("second") != RGB(0x111111) {
+			t.Fatalf("after toggling cues off: bg=%x, want 111111", bg("second"))
+		}
+	})
+
+	// Unspecified keeps the default behavior where initial focus before input shows.
+	t.Run("unspecified_shows_initial_focus", func(t *testing.T) {
+		_, _, focus, bg := newTree(Environment{})
+		focus("first", true)
+		if bg("first") != RGB(0x222222) {
+			t.Fatalf("initial focus with unspecified cues: bg=%x, want 222222", bg("first"))
+		}
+	})
+}
+
 func TestPointerEventsInheritNone(t *testing.T) {
 	h := newHost(t, Size{Width: 390, Height: 844}, func(cx *Scope) Node {
 		return View{Children: []Node{
@@ -578,18 +664,18 @@ func TestSidedAlignFollowsTheDirection(t *testing.T) {
 }
 
 func TestCurrentColorInAStyle(t *testing.T) {
-	mix, err := ParseColorValue("color-mix(in srgb, currentColor 50%, #0000ff)")
+	mix, err := ParseColor("color-mix(in srgb, currentColor 50%, #0000ff)")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !mix.IsDeferred() || mix.Color != 0 {
-		t.Fatalf("mix = %+v, want deferred color without literal RGBA payload", mix)
+	if !mix.IsDeferred() {
+		t.Fatalf("mix = %#x, want deferred color", mix)
 	}
 	g, _ := ParseGradients("linear-gradient(currentColor, #0000ff)")
 	s := Style{
-		DeferredColors: &DeferredColors{Background: mix.Deferred},
-		Gradients:      g,
-		Filters:        []Filter{{Kind: FilterDropShadow, Shadow: BoxShadow{Blur: 1, DeferredColor: CurrentColor}}},
+		Background: mix,
+		Gradients:  g,
+		Filters:    []Filter{{Kind: FilterDropShadow, Shadow: BoxShadow{Blur: 1, Color: CurrentColor}}},
 	}
 	v := s.viewStyle(Size{Width: 10, Height: 10}, RGB(0x00ff00), false)
 	want(t, "mix", v.Background, RGB(0x008080))
@@ -597,12 +683,12 @@ func TestCurrentColorInAStyle(t *testing.T) {
 		t.Errorf("stop %x", c)
 	}
 	want(t, "drop shadow", v.Effects.Filters[0].Shadow.Color, RGB(0x00ff00))
-	if v.Effects.Filters[0].Shadow.DeferredColor.IsSet() {
+	if v.Effects.Filters[0].Shadow.Color.IsDeferred() {
 		t.Error("resolved drop shadow kept deferred color")
 	}
 	sh, _ := ParseBoxShadows("1px 2px")
-	if sh[0].Color != 0 || !sh[0].DeferredColor.IsCurrentColor() {
-		t.Errorf("a shadow without a color = %+v, want DeferredColor=CurrentColor", sh[0])
+	if sh[0].Color != CurrentColor {
+		t.Errorf("a shadow without a color = %+v, want Color=CurrentColor", sh[0])
 	}
 }
 

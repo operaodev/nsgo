@@ -293,9 +293,10 @@ func (s ToastSwipe) direction(p ToastPlacement, rtl bool) toast.SwipeDirection {
 // area: glass cards up to 360 points wide, the newest in front and older
 // ones tucked behind it, fanning out under the pointer or a finger.
 // Reverse puts the newest farthest from the edge, as a list growing away
-// from it. Swiping one away, Swipe's way, or Escape closes it. Inset adds
-// room at the placement's edge, as for a shell's header. CloseLabel names
-// each toast's close button for assistive technology.
+// from it. Swiping one away, Swipe's way, or Escape and back closes it
+// unless NoCloseOnEscape. Inset adds room at the placement's edge, as for
+// a shell's header. CloseLabel names each toast's close button for
+// assistive technology.
 type Toasts struct {
 	Toaster    *Toaster
 	Placement  ToastPlacement
@@ -309,6 +310,8 @@ type Toasts struct {
 	StyleFunc func() core.Style
 	// NoClose omits the close button from every toast in the stack, whatever its ToastContent.NoClose.
 	NoClose bool
+	// NoCloseOnEscape leaves Escape and back to what is under the toasts instead of closing the newest toast.
+	NoCloseOnEscape bool
 	// Polite reads every toast as a status, a polite live region, rather
 	// than an alert; an error keeps its alert.
 	Polite bool
@@ -346,8 +349,9 @@ func (ts Toasts) Render(cx *core.Scope) core.Node {
 	}
 	return core.Overlay{PointerEvents: core.PointerEventsBoxNone, Style: place,
 		Children: []core.Node{toast.Stack[toastEntry, string]{TestID: ts.TestID, Placement: anchor, Reverse: ts.Reverse,
-			Motion: motion,
-			Toasts: t.shown.Get, Key: func(e toastEntry) string { return e.ID },
+			NoCloseOnEscape: ts.NoCloseOnEscape,
+			Motion:          motion,
+			Toasts:          t.shown.Get, Key: func(e toastEntry) string { return e.ID },
 			Toast: func(cx *core.Scope, e func() toastEntry) core.Node {
 				return ts.item(cx, e)
 			},
@@ -367,7 +371,6 @@ func (ts Toasts) Render(cx *core.Scope) core.Node {
 // item is one toast.
 func (ts Toasts) item(cx *core.Scope, e func() toastEntry) core.Node {
 	t := ts.Toaster
-	colors := ColorsOf(cx)
 	id := core.Untracked(cx, e).ID
 	motion := ts.Motion
 	if motion.Duration == 0 {
@@ -406,18 +409,20 @@ func (ts Toasts) item(cx *core.Scope, e func() toastEntry) core.Node {
 		return style
 	}
 	// The title and description take the surface's Color when the app sets one, so text stays legible on a surface of the app's own, such as a dark pill.
-	titleColor := func() core.Color { return cmp.Or(custom().Color, colors.Text()) }
+	titleColor := func() core.Color { return cmp.Or(custom().Color, core.ColorText) }
 	detailColor := func() core.Color {
 		if c := custom().Color; c != 0 {
 			return Alpha(c, 0.7)
 		}
-		return colors.Muted()
+		return core.ColorTextMuted
 	}
 	textBody := core.Dynamic(func(*core.Scope) core.Node {
 		c := content.Get()
-		texts := []core.Node{core.Text{Content: c.Title, Style: TypeLabel, StyleFunc: Colored(titleColor)}}
+		texts := []core.Node{core.Text{Content: c.Title, Style: TypeLabel,
+			StyleFunc: func() core.Style { return core.Style{Color: titleColor()} }}}
 		if c.Description != "" {
-			texts = append(texts, core.Text{Content: c.Description, Style: TypeCaption, StyleFunc: Colored(detailColor)})
+			texts = append(texts, core.Text{Content: c.Description, Style: TypeCaption,
+				StyleFunc: func() core.Style { return core.Style{Color: detailColor()} }})
 		}
 		// The text keeps at least toastTextShare of the row: an action that needs more than the rest moves under it (body).
 		return core.View{Style: core.Style{FlexGrow: 1, FlexShrink: core.Shrink(1), FlexBasis: core.Pct(toastTextShare), MinWidth: core.Pt(0), Gap: 2}, Children: texts}
@@ -499,7 +504,7 @@ func (ts Toasts) item(cx *core.Scope, e func() toastEntry) core.Node {
 			}
 			return core.Style{Direction: core.Row, AlignItems: align, Gap: 12,
 				Padding: core.Edges{Top: 12, Right: 8, Bottom: 12, Left: 16}, CornerRadius: RadiusCard, BorderCurve: core.BorderCurveContinuous,
-				BorderWidth: 1, BorderColor: colors.Border(), Background: Alpha(colors.Background(), 0.92), Color: colors.Text(),
+				BorderWidth: 1, BorderColor: core.ColorBorder, Background: Alpha(core.ColorBackground, 0.92), Color: core.ColorText,
 				Shadows: glass.Shadows, BackdropFilters: glass.Backdrop,
 				Transition: core.Transition{Duration: d, Easing: core.EaseOut}}.Merge(custom())
 		},
@@ -512,21 +517,19 @@ func toastLeading(c ToastContent) core.Node {
 		return c.Leading
 	}
 	var name func() *core.SVG
-	var tint func(Colors) func() core.Color
+	var tint core.Color
 	switch c.Type {
 	case ToastInfo:
-		name, tint = lucide.Info, func(c Colors) func() core.Color { return c.Accent }
+		name, tint = lucide.Info, core.ColorAccent
 	case ToastSuccess:
-		name, tint = lucide.CircleCheck, func(c Colors) func() core.Color { return c.Up }
+		name, tint = lucide.CircleCheck, core.ColorSuccess
 	case ToastWarning:
-		name, tint = lucide.TriangleAlert, func(c Colors) func() core.Color { return c.Warn }
+		name, tint = lucide.TriangleAlert, core.ColorWarning
 	case ToastError:
-		name, tint = lucide.CircleX, func(c Colors) func() core.Color { return c.Danger }
+		name, tint = lucide.CircleX, core.ColorDanger
 	default:
 		return nil
 	}
-	return core.Func(func(cx *core.Scope) core.Node {
-		return core.View{Style: core.Style{Height: core.Pt(18), JustifyContent: core.JustifyCenter},
-			Children: []core.Node{Icon(name, 18, tint(ColorsOf(cx)))}}
-	})
+	return core.View{Style: core.Style{Height: core.Pt(18), JustifyContent: core.JustifyCenter},
+		Children: []core.Node{core.Icon{SVGFunc: name, Style: core.Style{Width: core.Pt(18), Height: core.Pt(18), Color: tint}}}}
 }

@@ -9,7 +9,7 @@ Eine gestylte Komponente umschließt eine ungestylte, in einem eigenen Paket wie
 
 ## Farben aus dem Theme
 
-Lies Farben in einer `StyleFunc`, die erneut läuft, wenn sich Theme oder Erscheinungsbild ändern. Codiere nie eine Farbe fest: Sie bricht im Dunkelmodus.
+Setze semantische Theme-Farben (`core.ColorAccent`, `ui.ColorInset`, `core.ThemeColor`, kombiniert mit `ui.Alpha` oder `ui.Mix`) direkt auf `core.Style`, damit Views Theme- und Erscheinungsbildwechseln folgen; nutze `cx.ResolveColor`, `ui.ColorsOf(cx)` oder `ui.FinOf(cx)` nur für signalgesteuerte `StyleFunc`, Oberflächen-Finishes oder `Canvas.Draw`. Codiere nie eine Farbe fest: Sie bricht im Dunkelmodus.
 
 ```go
 // Toggle is chips.Toggle in the theme's colors.
@@ -19,25 +19,24 @@ type Toggle struct {
 	Label    string
 }
 
-func (t Toggle) Render(cx *core.Scope) core.Node {
-	colors := ui.ColorsOf(cx)
+func (t Toggle) Render(*core.Scope) core.Node {
 	on := func() bool { return t.On != nil && t.On() }
 	return chips.Toggle{On: t.On, OnChange: t.OnChange, Label: t.Label,
 		Class: "flex-row items-center gap-2 rounded-full px-3 py-1",
 		StyleFunc: func() core.Style {
 			if on() {
-				return core.Style{Background: colors.Accent()}
+				return core.Style{Background: core.ColorAccent}
 			}
-			return core.Style{Background: colors.Inset()}
+			return core.Style{Background: ui.ColorInset}
 		},
 		DotClass: "size-2 rounded-full",
 		DotStyleFunc: func() core.Style {
 			if on() {
-				return core.Style{Background: colors.OnAccent()}
+				return core.Style{Background: core.ColorAccentText}
 			}
-			return core.Style{Background: colors.Faint()}
+			return core.Style{Background: ui.ColorFaint}
 		},
-		Children: []core.Node{ui.Text(t.Label, 13, ui.Medium, colors.Text)},
+		Children: []core.Node{core.Text{Content: t.Label, Style: core.Style{FontSize: 13, FontWeight: core.FontWeightMedium}}},
 	}
 }
 ```
@@ -53,7 +52,7 @@ theme.Dark.SetColor("chip", core.RGB(0x1b2a3d))
 cx.SetTheme(theme)
 ```
 
-Lies sie mit `cx.Palette().Color("chip")`, das sagt, ob das Theme sie hat, damit du auf eine Rolle zurückfallen kannst.
+Referenziere sie semantisch mit `core.ThemeColor("chip")` oder lies sie direkt mit `cx.Palette().Color("chip")`, das sagt, ob das Theme sie hat, damit du auf eine Rolle zurückfallen kannst.
 
 ## Varianten
 

@@ -9,7 +9,7 @@ order: 102
 
 ## Цвета из темы
 
-Читайте цвета внутри `StyleFunc`, которая выполняется снова при смене темы или вида. Никогда не задавайте цвет жёстко: он ломается в тёмном режиме.
+Указывайте семантические цвета темы (`core.ColorAccent`, `ui.ColorInset`, `core.ThemeColor`, скомбинированные через `ui.Alpha` или `ui.Mix`) прямо в `core.Style`, чтобы представления следовали за сменой темы и вида; используйте `cx.ResolveColor`, `ui.ColorsOf(cx)` или `ui.FinOf(cx)` только для `StyleFunc` от сигналов, отделок или `Canvas.Draw`. Никогда не задавайте цвет жёстко: он ломается в тёмном режиме.
 
 ```go
 // Toggle is chips.Toggle in the theme's colors.
@@ -19,25 +19,24 @@ type Toggle struct {
 	Label    string
 }
 
-func (t Toggle) Render(cx *core.Scope) core.Node {
-	colors := ui.ColorsOf(cx)
+func (t Toggle) Render(*core.Scope) core.Node {
 	on := func() bool { return t.On != nil && t.On() }
 	return chips.Toggle{On: t.On, OnChange: t.OnChange, Label: t.Label,
 		Class: "flex-row items-center gap-2 rounded-full px-3 py-1",
 		StyleFunc: func() core.Style {
 			if on() {
-				return core.Style{Background: colors.Accent()}
+				return core.Style{Background: core.ColorAccent}
 			}
-			return core.Style{Background: colors.Inset()}
+			return core.Style{Background: ui.ColorInset}
 		},
 		DotClass: "size-2 rounded-full",
 		DotStyleFunc: func() core.Style {
 			if on() {
-				return core.Style{Background: colors.OnAccent()}
+				return core.Style{Background: core.ColorAccentText}
 			}
-			return core.Style{Background: colors.Faint()}
+			return core.Style{Background: ui.ColorFaint}
 		},
-		Children: []core.Node{ui.Text(t.Label, 13, ui.Medium, colors.Text)},
+		Children: []core.Node{core.Text{Content: t.Label, Style: core.Style{FontSize: 13, FontWeight: core.FontWeightMedium}}},
 	}
 }
 ```
@@ -53,7 +52,7 @@ theme.Dark.SetColor("chip", core.RGB(0x1b2a3d))
 cx.SetTheme(theme)
 ```
 
-Читайте его через `cx.Palette().Color("chip")`, который сообщает, есть ли он в теме, чтобы иначе взять роль по умолчанию.
+Ссылайтесь на него семантически через `core.ThemeColor("chip")` или читайте напрямую через `cx.Palette().Color("chip")`, который сообщает, есть ли он в теме, чтобы иначе взять роль по умолчанию.
 
 ## Варианты
 

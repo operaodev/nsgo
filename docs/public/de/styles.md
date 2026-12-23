@@ -11,16 +11,16 @@ order: 22
 
 ```go
 card := core.Style{
-	Background: core.RGB(0xffffff),
+	Background:   core.ColorSurface,
 	CornerRadius: 12,
-	Padding: core.All(16),
-	Gap: 12,
-	BorderWidth: 1,
-	BorderColor: core.RGBA(0x000000, 0.1),
+	Padding:      core.All(16),
+	Gap:          12,
+	BorderWidth:  1,
+	BorderColor:  core.ColorBorder,
 }
 ```
 
-- **Farben**: `core.RGB`, `core.RGBA`, `core.ParseColor`; `core.Transparent` löscht eine.
+- **Farben**: `core.RGB`, `core.RGBA`, `core.ParseColor` (`currentColor` und `color-mix()` eingeschlossen), `core.CurrentColor`; `core.Transparent` löscht eine.
 - **Formen**: Ecken, Rahmen, Umrisse, Schatten und Verläufe, wie in CSS. `BorderCurveContinuous` rundet Ecken wie iOS.
 - **Effekte**: Filter, Masken, Mischmodi, 3D-Transformationen und Übergänge.
 - **Hintergründe**: `BackdropFilters` macht unscharf, was hinter einer View liegt. `GlassEffect` zeichnet Liquid Glass auf macOS und iOS 26 und eine Nachahmung anderswo.
@@ -65,7 +65,7 @@ core.View{Class: "flex items-center gap-3 rounded-xl border border-zinc-200 bg-w
 - Umgebungsvarianten: `dark:`, `rtl:`, `pointer-fine:`, `pointer-coarse:`.
 - Container-Queries: `@container` macht eine View zum Container, und `@md:`, `@max-md:` und `@[480px]:` folgen seiner Breite statt der des Fensters.
 - Beliebige Selektoren wie `[&_svg]:size-4` und `has-[>svg]:px-3` treffen NSGo-Elemente.
-- Paletten-Rollen funktionieren als Farben: `bg-accent`, `text-text-muted/70`.
+- Paletten-Rollen funktionieren als Farben: `bg-surface`, `hover:bg-surface-hover`, `bg-accent`, `text-text-muted/70`.
 
 ## Themes
 
@@ -87,16 +87,27 @@ cx.SetTheme(theme)
 
 ## Farben in Komponenten
 
-Lies Farben in einer `StyleFunc`, die erneut läuft, wenn sich Theme oder Erscheinungsbild ändern:
+Semantische Theme-Farben (`core.Color*`, `ui.Color*`, `core.ThemeColor`) sind `core.Color`-Werte, die direkt in `Style`-Feldern (`Background`, `Color`, `BorderColor`, `Hover` usw.) stehen, damit Views Theme- und Erscheinungsbildwechseln ohne `StyleFunc` folgen:
 
 ```go
-colors := ui.ColorsOf(cx)
-core.Text{Content: "Hello", StyleFunc: func() core.Style {
-	return core.Style{Color: colors.Text(), FontSize: 15}
-}}
+row := core.Style{
+	Gap:          12,
+	Padding:      core.Symmetric(12, 16),
+	CornerRadius: 8,
+	Background:   core.ColorSurface,
+	BorderWidth:  1,
+	BorderColor:  core.ColorBorder,
+	Hover:        &core.Style{Background: core.ColorSurfaceHover},
+}
+
+core.HStack(row,
+	core.Text{Content: "Hello", Style: core.Style{FontSize: 15, Color: core.ColorText}},
+)
 ```
 
-`ui.ColorsOf(cx)` liefert die Farbrollen von `ui`, und `ui.TintsOf(cx)` ihre durchscheinenden Füllungen.
+- `core.Color*` (`ColorBackground`, `ColorSurface`, `ColorText`, `ColorTextMuted`, `ColorBorder`, `ColorAccent`, `ColorDanger` und weitere) sowie `ui.Color*` (`ColorInset`, `ColorRaised`, `ColorLine`, `ColorFaint`, `ColorCode` und weitere) sind `core.Color`-Werte, die direkt in `Style`-Feldern stehen und beim Commit aus der Palette des Scopes für helle, dunkle und eigene Themes ohne `StyleFunc` aufgelöst werden.
+- `core.ThemeColor("card")` gibt ein `core.Color` für jedes `Palette.Colors`-Token zurück (einschließlich shadcn/ui-Namen), und `.Faded(0.15)`, `.WithAlpha`, `.Mix` (`ui.Mix`) sowie `.Over` lassen sich direkt auf semantischen Farben kombinieren.
+- Für signalgesteuerte Farben oder das Zeichnen auf einer Canvas löse Rollen mit `cx.ResolveColor` auf oder lies `ui.ColorsOf(cx)` (und `ui.TintsOf(cx)`) in `StyleFunc` oder `Canvas.Draw`.
 
 ## Zeiger
 

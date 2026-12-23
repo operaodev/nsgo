@@ -71,6 +71,13 @@ type Environment struct {
 	// IncreaseContrast says the user asked the system for stronger contrast.
 	IncreaseContrast bool
 	ScreenReader     bool
+	// KeyboardCues is the system's preference for showing keyboard focus cues
+	// (Windows' "Underline access keys", SPI_GETKEYBOARDCUES): KeyboardCuesOn
+	// shows focus-visible: whatever moved the focus, KeyboardCuesOff hides it
+	// until a key is typed (an initial autofocus shows none, Windows'
+	// UISF_HIDEFOCUS), and KeyboardCuesUnspecified (zero) keeps the default
+	// where initial focus before any input shows.
+	KeyboardCues uint8
 	// Captions says the user enabled closed captions or subtitles system-wide.
 	Captions bool
 	// MonoAudio says the user asked to combine stereo audio channels into mono.
@@ -127,6 +134,8 @@ type Environment struct {
 	CanQuickLook bool
 	// CanDockPanels says the backend can attach panels to a display's usable edge.
 	CanDockPanels bool
+	// PopupMaterials says a view with a backdrop blur and a BackdropMaterial in a popup shown past its window draws the system's material of what is behind the popup: macOS, and Windows 11 or later.
+	PopupMaterials bool
 	// WindowCapabilities describes what desktop windows and panels the app opens can do on this platform and session, known from startup even in the app's own hidden surface or a tray icon's.
 	WindowCapabilities WindowCapabilities
 	// CanSetWindowLevel says WindowSetLevel reaches the surface's window's stacking, and CanPlaceWindows that WindowSetFrame's position moves it: on macOS, Windows and Linux on X11 (CanPlaceWindows also for an Android overlay, which has no level). Both are false without a window of the surface's own (an embedded view, the app's own hidden surface, a tray icon) and on Wayland; CanSetWindowLevel is also false for an unmanaged X11 panel, and CanPlaceWindows for a docked panel.
@@ -176,6 +185,9 @@ type Environment struct {
 	CanSkipTaskbar            bool
 	// CanSetAppIcon says ItemAppIcon changes the running app's icon: the Dock's on macOS, and every window's, its taskbar button's and Alt+Tab's on Windows; false in an embedded view, whose icon is its host's, and elsewhere (see desktop.CanSetAppIcon).
 	CanSetAppIcon bool
+	// TreeOrder says the platform takes ItemTreeOrder, as its Tab or its
+	// screen reader walks the native children, which a ZIndex reorders.
+	TreeOrder bool
 	// CanExcludeFromCapture says SurfaceConfig.ExcludeFromCapture and WindowSetExcludedFromCapture keep the surface's window or panel out of screenshots, screen recordings and screen sharing: on macOS, and on Windows 10 version 2004 and later; false without a desktop window or panel of the surface's own (an embedded view, the app's own hidden surface, a tray icon), on Windows before 2004, Linux, phones and the web (see desktop.CanExcludeWindowsFromCapture).
 	CanExcludeFromCapture bool
 	// VerticalBarEdge is the edge the system chose for a vertical bar where it may place one, as iOS 27.1 does; Unspecified elsewhere. It is not geometry: Tree.Resize reports that.
@@ -244,8 +256,12 @@ type Environment struct {
 	CanStartDrag bool
 	// CustomCursor says the platform shows image-based custom cursors (Style.CursorImage): true on macOS, Windows, Linux and the web; false on touch platforms.
 	CustomCursor bool
+	// AccessibilityDocuments says screen readers here read a custom editor's document (ItemViewProps' Document): on macOS, iOS, Windows, Linux, Android and the web.
+	AccessibilityDocuments bool
 	// CanRenderDrawings says ItemRenderDrawing plays a drawing into pixels off the screen here.
 	CanRenderDrawings bool
+	// CanvasBackend is the 2D graphics API the platform plays canvases into (core.Env.CanvasBackend), empty where none plays them.
+	CanvasBackend CanvasBackend
 	// WideColor says the surface can show colors outside sRGB (such as Display P3).
 	// False on Linux (Cairo is sRGB-only) and on sRGB-only displays or contexts.
 	WideColor bool
@@ -538,6 +554,7 @@ func (e Environment) Equal(other Environment) bool {
 		e.ReduceMotion == other.ReduceMotion &&
 		e.IncreaseContrast == other.IncreaseContrast &&
 		e.ScreenReader == other.ScreenReader &&
+		e.KeyboardCues == other.KeyboardCues &&
 		e.Captions == other.Captions &&
 		e.MonoAudio == other.MonoAudio &&
 		e.DifferentiateWithoutColor == other.DifferentiateWithoutColor &&
@@ -569,6 +586,7 @@ func (e Environment) Equal(other Environment) bool {
 		e.CanLookUp == other.CanLookUp &&
 		e.CanQuickLook == other.CanQuickLook &&
 		e.CanDockPanels == other.CanDockPanels &&
+		e.PopupMaterials == other.PopupMaterials &&
 		e.WindowCapabilities == other.WindowCapabilities &&
 		e.CanSetWindowLevel == other.CanSetWindowLevel &&
 		e.CanPlaceWindows == other.CanPlaceWindows &&
@@ -593,6 +611,7 @@ func (e Environment) Equal(other Environment) bool {
 		e.CanMakeWindowsTransparent == other.CanMakeWindowsTransparent &&
 		e.CanSkipTaskbar == other.CanSkipTaskbar &&
 		e.CanSetAppIcon == other.CanSetAppIcon &&
+		e.TreeOrder == other.TreeOrder &&
 		e.CanExcludeFromCapture == other.CanExcludeFromCapture &&
 		e.VerticalBarEdge == other.VerticalBarEdge &&
 		e.InterfaceOrientation == other.InterfaceOrientation &&
@@ -627,7 +646,9 @@ func (e Environment) Equal(other Environment) bool {
 		e.CanWatchPointer == other.CanWatchPointer &&
 		e.CanStartDrag == other.CanStartDrag &&
 		e.CustomCursor == other.CustomCursor &&
+		e.AccessibilityDocuments == other.AccessibilityDocuments &&
 		e.CanRenderDrawings == other.CanRenderDrawings &&
+		e.CanvasBackend == other.CanvasBackend &&
 		e.WideColor == other.WideColor &&
 		e.WeakRandom == other.WeakRandom &&
 		e.Lazy == other.Lazy
@@ -652,6 +673,17 @@ func sameNetwork(a, b *Network) bool {
 	}
 	return *a == *b
 }
+
+// KeyboardCues values for Environment.KeyboardCues.
+const (
+	// KeyboardCuesUnspecified indicates the platform exposes no keyboard-cues
+	// preference; initial focus before any input shows focus-visible:.
+	KeyboardCuesUnspecified uint8 = iota
+	// KeyboardCuesOff hides focus-visible: before any input until a key is typed.
+	KeyboardCuesOff
+	// KeyboardCuesOn shows focus-visible: for every focus, including pointer-moved focus.
+	KeyboardCuesOn
+)
 
 // VerticalBarEdge is the edge where the system places a vertical bar.
 type VerticalBarEdge uint8
@@ -722,6 +754,24 @@ const (
 	OSWindows OS = "windows"
 	OSLinux   OS = "linux"
 	OSWeb     OS = "web"
+)
+
+// CanvasBackend names the 2D graphics API a platform plays canvas drawings into, which the platform sets from the player it uses; the zero value is a host that plays none, as headless tests are.
+type CanvasBackend string
+
+const (
+	// CanvasBackendCanvas2D is a CanvasRenderingContext2D: the browser's on the web, the host's in mini programs and mini games, and ArkUI's on HarmonyOS.
+	CanvasBackendCanvas2D CanvasBackend = "canvas2d"
+	// CanvasBackendCoreGraphics is Core Graphics, on macOS, iOS, tvOS and watchOS.
+	CanvasBackendCoreGraphics CanvasBackend = "coregraphics"
+	// CanvasBackendDirect2D is Direct2D, on Windows.
+	CanvasBackendDirect2D CanvasBackend = "direct2d"
+	// CanvasBackendCairo is Cairo, on Linux.
+	CanvasBackendCairo CanvasBackend = "cairo"
+	// CanvasBackendSkia is Android's android.graphics.Canvas, which Skia draws.
+	CanvasBackendSkia CanvasBackend = "skia"
+	// CanvasBackendTerminal is the terminal target's own player, which draws canvases in Braille dots.
+	CanvasBackendTerminal CanvasBackend = "terminal"
 )
 
 // Idiom is the kind of device, which decides how components present.

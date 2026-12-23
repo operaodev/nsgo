@@ -85,7 +85,6 @@ func (p EffortPicker) Render(cx *core.Scope) core.Node {
 	if n == 0 {
 		return nil
 	}
-	colors := tonesOf(cx)
 	open := core.NewSignal(cx, false)
 	selected := func() int {
 		if p.Selected != nil {
@@ -107,14 +106,18 @@ func (p EffortPicker) Render(cx *core.Scope) core.Node {
 	}
 	ink := func() core.Color {
 		s := float32(chatEffortStrength(selected(), n, p.Off))
-		c := ui.Mix(colors.Muted(), chatEffortInk(cx, s), min(1, s*1.5))
+		c := ui.Mix(core.ColorTextMuted, chatEffortInk(cx, s), min(1, s*1.5))
 		if off() {
 			c = ui.Alpha(c, 0.5)
 		}
 		return c
 	}
 	chip := Chip{TextFunc: level, Caret: true, Active: open.Get, Leading: func(cx *core.Scope, size core.Points) core.Node {
-		children := []core.Node{ui.Icon(p.Icon, 12, ink)}
+		children := []core.Node{core.Icon{
+			SVGFunc:   p.Icon,
+			Style:     core.Style{Width: core.Pt(12), Height: core.Pt(12)},
+			StyleFunc: func() core.Style { return core.Style{Color: ink()} },
+		}}
 		if iconProg != nil {
 			children = []core.Node{
 				core.Shader{Program: iconProg, Style: core.Style{Position: core.Absolute, Top: core.Pt(-8), Left: core.Pt(-8), Width: core.Pt(30), Height: core.Pt(30)},
@@ -124,7 +127,7 @@ func (p EffortPicker) Render(cx *core.Scope) core.Node {
 		}
 		return core.View{Style: core.Style{Width: core.Pt(size), Height: core.Pt(size), FlexShrink: core.NoShrink, AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter}, Children: children}
 	}}
-	style, states := chip.shape(cx)
+	style, states := chip.shape()
 	trigger := base.Popover{Open: open.Get, OnOpenChange: func(v bool, _ base.Reason) { open.Set(v) }, Placement: core.PlaceTop, Align: core.AlignStart, Offset: 4, Margin: 8,
 		Style: style, StyleFunc: states, Trigger: core.Group(chip.face(cx)), Label: p.Label, TestID: p.TestID, PopupStyleFunc: chatPopup(cx),
 		PopupStyle: core.Style{Padding: core.All(0), MaxWidth: core.Pt(480)},
@@ -140,7 +143,6 @@ func (p EffortPicker) Render(cx *core.Scope) core.Node {
 // panel is the open panel: the wash, the heading and the bar over a shader
 // that fills it.
 func (p EffortPicker) panel(cx *core.Scope, motion *chatEffortMotion, selected func() int) core.Node {
-	colors := tonesOf(cx)
 	n := len(p.Levels)
 	// Names keep their selected weight's room, so selecting one does not
 	// move the others.
@@ -202,9 +204,9 @@ func (p EffortPicker) panel(cx *core.Scope, motion *chatEffortMotion, selected f
 		names[i] = core.Text{Content: o.Label, MaxLines: 1, Style: core.Style{Width: core.Pt(slots[i]), FontSize: 11.5, LineHeight: chatEffortName, TextAlign: align},
 			StyleFunc: func() core.Style {
 				if selected() == i {
-					return core.Style{Color: colors.Text(), FontWeight: ui.Semibold}
+					return core.Style{Color: core.ColorText, FontWeight: ui.Semibold}
 				}
-				return core.Style{Color: colors.Muted()}
+				return core.Style{Color: core.ColorTextMuted}
 			}}
 	}
 	focus := &core.Ref{}
@@ -240,7 +242,7 @@ func (p EffortPicker) panel(cx *core.Scope, motion *chatEffortMotion, selected f
 				if hovered.Get() {
 					alpha = 0.12
 				}
-				return core.Style{Background: ui.Alpha(colors.Text(), alpha)}
+				return core.Style{Background: ui.Alpha(core.ColorText, alpha)}
 			},
 			Children: []core.Node{
 				core.View{
@@ -255,17 +257,22 @@ func (p EffortPicker) panel(cx *core.Scope, motion *chatEffortMotion, selected f
 		}
 		control.Children = []core.Node{fallback, slider}
 	}
-	label := ui.Text(p.Label, 12.5, ui.Regular, colors.Text)
-	label.MaxLines = 1
-	label.Style.FlexGrow, label.Style.FlexShrink, label.Style.MinWidth = 1, core.Shrink(1), core.Pt(0)
-	value := ui.Textf(func() string { return p.Levels[selected()].Label }, 12.5, ui.Semibold, func() core.Color {
-		s := float32(chatEffortStrength(selected(), n, p.Off))
-		if p.Off && selected() == 0 {
-			return colors.Muted()
-		}
-		return chatEffortInk(cx, s)
-	})
-	value.Style.FlexShrink = core.NoShrink
+	label := core.Text{
+		Content:  p.Label,
+		MaxLines: 1,
+		Style:    core.Style{FontSize: 12.5, FlexGrow: 1, FlexShrink: core.Shrink(1), MinWidth: core.Pt(0), Color: core.ColorText},
+	}
+	value := core.Text{
+		ContentFunc: func() string { return p.Levels[selected()].Label },
+		Style:       core.Style{FontSize: 12.5, FontWeight: ui.Semibold, FlexShrink: core.NoShrink},
+		StyleFunc: func() core.Style {
+			s := float32(chatEffortStrength(selected(), n, p.Off))
+			if p.Off && selected() == 0 {
+				return core.Style{Color: core.ColorTextMuted}
+			}
+			return core.Style{Color: chatEffortInk(cx, s)}
+		},
+	}
 	header := core.View{Style: core.Style{Direction: core.Row, MinWidth: core.Pt(0), AlignItems: core.AlignCenter, Gap: 8}, Children: []core.Node{label, value}}
 	children := []core.Node{header, control}
 	if panelProg != nil && motion != nil {
@@ -275,9 +282,10 @@ func (p EffortPicker) panel(cx *core.Scope, motion *chatEffortMotion, selected f
 				Uniforms: core.Uniforms{"Fill": fill, "Strength": motion.strength, "Clock": motion.clock, "Lively": motion.lively(), "Rtl": chatFlag(rtl), "Radius": float64(ui.RadiusCard)},
 				UniformsFunc: func() core.Uniforms {
 					b := bar.Get()
-					rest := ui.Alpha(colors.Text(), 0.08)
+					text := cx.ResolveColor(core.ColorText)
+					rest := ui.Alpha(text, 0.08)
 					if hovered.Get() {
-						rest = ui.Alpha(colors.Text(), 0.12)
+						rest = ui.Alpha(text, 0.12)
 					}
 					return core.Uniforms{"Bar": []any{float64(b.Origin.X), float64(b.Origin.Y), float64(inner), float64(chatEffortBar)},
 						"Rest": rest, "Dark": chatFlag(cx.Dark())}

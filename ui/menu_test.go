@@ -46,7 +46,7 @@ func TestMenuFace(t *testing.T) {
 		app, _ := start(t, e, func(cx *core.Scope) core.Node {
 			zone := core.NewSignal(cx, "UTC")
 			return core.View{Style: core.Style{AlignItems: core.AlignStart}, Children: []core.Node{
-				Menu{TestID: "menu", Label: "Zone", MaxHeight: 100, Face: Textf(zone.Get, 13, Regular, ColorsOf(cx).Text), Children: []core.Node{
+				Menu{TestID: "menu", Label: "Zone", MaxHeight: 100, Face: core.Text{ContentFunc: zone.Get, Style: core.Style{FontSize: 13, Color: core.ColorText}}, Children: []core.Node{
 					MenuItem{Text: "Tokyo", OnSelect: func() { zone.Set("Tokyo") }},
 				}},
 			}}
@@ -97,20 +97,21 @@ func TestPopupSurfaceOpaqueElsewhereAndMenuGlassOnMacOS(t *testing.T) {
 		env   core.Environment
 		glass bool
 	}{
-		{"macos", core.Environment{OS: core.OSMacOS, Idiom: core.IdiomDesktop, Locale: "en-US"}, true},
-		{"macos dark", core.Environment{OS: core.OSMacOS, Idiom: core.IdiomDesktop, Locale: "en-US", Dark: true}, true},
-		{"macos simulated", core.Environment{OS: core.OSMacOS, Idiom: core.IdiomDesktop, Locale: "en-US", Simulated: true}, false},
-		{"windows", core.Environment{OS: core.OSWindows, Idiom: core.IdiomDesktop, Locale: "en-US"}, false},
+		{"macos", core.Environment{OS: core.OSMacOS, Idiom: core.IdiomDesktop, Locale: "en-US", PopupMaterials: true}, true},
+		{"macos dark", core.Environment{OS: core.OSMacOS, Idiom: core.IdiomDesktop, Locale: "en-US", Dark: true, PopupMaterials: true}, true},
+		{"macos simulated", core.Environment{OS: core.OSMacOS, Idiom: core.IdiomDesktop, Locale: "en-US", Simulated: true, PopupMaterials: true}, false},
+		{"windows 11", core.Environment{OS: core.OSWindows, Idiom: core.IdiomDesktop, Locale: "en-US", PopupMaterials: true}, true},
+		{"windows 10", core.Environment{OS: core.OSWindows, Idiom: core.IdiomDesktop, Locale: "en-US"}, false},
 		{"linux", core.Environment{OS: core.OSLinux, Idiom: core.IdiomDesktop, Locale: "en-US"}, false},
 		{"web", core.Environment{OS: core.OSWeb, Idiom: core.IdiomDesktop, Locale: "en-US"}, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			app, palette := start(t, tc.env, func(*core.Scope) core.Node {
-				return HStack{Gap: 8, Children: []core.Node{
+				return core.HStack(core.Style{Gap: 8},
 					Menu{TestID: "menu", Trigger: Button{Text: "Menu"}, Children: []core.Node{MenuItem{Text: "Copy"}}},
 					Popover{TestID: "pop", Trigger: Button{Text: "Pop"}, Children: []core.Node{core.Text{Content: "Body"}}},
-				}}
+				)
 			})
 			check := func(kind, selector string) {
 				t.Helper()

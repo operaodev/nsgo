@@ -11,16 +11,16 @@ order: 22
 
 ```go
 card := core.Style{
-	Background: core.RGB(0xffffff),
+	Background:   core.ColorSurface,
 	CornerRadius: 12,
-	Padding: core.All(16),
-	Gap: 12,
-	BorderWidth: 1,
-	BorderColor: core.RGBA(0x000000, 0.1),
+	Padding:      core.All(16),
+	Gap:          12,
+	BorderWidth:  1,
+	BorderColor:  core.ColorBorder,
 }
 ```
 
-- **색**: `core.RGB`, `core.RGBA`, `core.ParseColor`. `core.Transparent`로 지웁니다.
+- **색**: `core.RGB`, `core.RGBA`, `core.ParseColor`(`currentColor` 및 `color-mix()` 포함), `core.CurrentColor`. `core.Transparent`로 지웁니다.
 - **모양**: 모서리, 테두리, 윤곽선, 그림자, 그라데이션은 CSS와 같습니다. `BorderCurveContinuous`는 iOS처럼 부드럽게 둥글립니다.
 - **효과**: 필터, 마스크, 블렌드 모드, 3D 변환, 트랜지션.
 - **배경 효과**: `BackdropFilters`는 뷰 뒤를 흐리게 합니다. `GlassEffect`는 macOS와 iOS 26에서 Liquid Glass를 그리고, 다른 곳에서는 같은 방식으로 흉내 냅니다.
@@ -65,7 +65,7 @@ core.View{Class: "flex items-center gap-3 rounded-xl border border-zinc-200 bg-w
 - 환경 변형: `dark:`, `rtl:`, `pointer-fine:`, `pointer-coarse:`.
 - 컨테이너 쿼리: `@container`는 뷰를 컨테이너로 만들고, `@md:`, `@max-md:`, `@[480px]:`는 창이 아니라 그 너비를 따릅니다.
 - `[&_svg]:size-4`, `has-[>svg]:px-3` 같은 임의 선택자는 NSGo 요소에 일치합니다.
-- 팔레트 역할을 색으로 쓸 수 있습니다: `bg-accent`, `text-text-muted/70`.
+- 팔레트 역할을 색으로 쓸 수 있습니다: `bg-surface`, `hover:bg-surface-hover`, `bg-accent`, `text-text-muted/70`.
 
 ## 테마
 
@@ -87,16 +87,27 @@ cx.SetTheme(theme)
 
 ## 컴포넌트의 색
 
-색은 `StyleFunc` 안에서 읽습니다. 테마나 외형이 바뀌면 다시 실행됩니다.
+시맨틱 테마 색상(`core.Color*`, `ui.Color*`, `core.ThemeColor`)은 `core.Color` 값으로 `Style` 필드(`Background`, `Color`, `BorderColor`, `Hover` 등)에 직접 넣을 수 있어 `StyleFunc` 없이도 테마와 화면 모드 변화에 따릅니다.
 
 ```go
-colors := ui.ColorsOf(cx)
-core.Text{Content: "Hello", StyleFunc: func() core.Style {
-	return core.Style{Color: colors.Text(), FontSize: 15}
-}}
+row := core.Style{
+	Gap:          12,
+	Padding:      core.Symmetric(12, 16),
+	CornerRadius: 8,
+	Background:   core.ColorSurface,
+	BorderWidth:  1,
+	BorderColor:  core.ColorBorder,
+	Hover:        &core.Style{Background: core.ColorSurfaceHover},
+}
+
+core.HStack(row,
+	core.Text{Content: "Hello", Style: core.Style{FontSize: 15, Color: core.ColorText}},
+)
 ```
 
-`ui.ColorsOf(cx)`는 `ui`의 색 역할을, `ui.TintsOf(cx)`는 그 반투명 채우기를 줍니다.
+- `core.Color*`(`ColorBackground`, `ColorSurface`, `ColorText`, `ColorTextMuted`, `ColorBorder`, `ColorAccent`, `ColorDanger` 등)와 `ui.Color*`(`ColorInset`, `ColorRaised`, `ColorLine`, `ColorFaint`, `ColorCode` 등)는 `Style` 필드에 직접 넣는 `core.Color` 값으로, 커밋 시 스코프의 팔레트에서 해석되어 `StyleFunc` 없이 라이트, 다크, 사용자 테마를 따릅니다.
+- `core.ThemeColor("card")`는 모든 `Palette.Colors` 토큰(shadcn/ui 이름 포함)에 대한 `core.Color`를 반환하며, `.Faded(0.15)`, `.WithAlpha`, `.Mix`(`ui.Mix`), `.Over`는 시맨틱 색상에 직접 합성됩니다.
+- 시그널 기반 색상이나 캔버스 그리기가 필요하면 `StyleFunc` 또는 `Canvas.Draw` 안에서 `cx.ResolveColor`로 역할을 해석하거나 `ui.ColorsOf(cx)`(및 `ui.TintsOf(cx)`)를 읽습니다.
 
 ## 커서
 

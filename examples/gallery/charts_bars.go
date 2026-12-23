@@ -40,7 +40,6 @@ func rightAxis(cx *core.Scope, values ...float64) plot.Axis {
 // others fade.
 func salesCard(cx *core.Scope) core.Node {
 	tr := locales.For(cx)
-	colors := ui.ColorsOf(cx)
 	stacked := core.NewSignal(cx, false)
 	hover := core.NewSignal(cx, -1)
 	shown := func() sale {
@@ -52,9 +51,7 @@ func salesCard(cx *core.Scope) core.Node {
 	total := func(s sale) float64 { return s.online + s.store }
 	k := func(v float64) string { return fixed(v, 0) + "k" }
 	best := slices.MaxFunc(sales, func(a, b sale) int { return cmp.Compare(total(a), total(b)) })
-	labelStyle := func() core.Style {
-		return core.Style{FontSize: 10.5, FontFamily: ui.Mono, Padding: core.Edges{Bottom: 3}, Color: colors.Muted(), FontVariant: core.FontTabularNums}
-	}
+	labelStyle := core.Style{FontSize: 10.5, FontFamily: ui.Mono, Padding: core.Edges{Bottom: 3}, FontVariant: core.FontTabularNums, Color: core.ColorTextMuted}
 	values := func(f func(sale) float64) func() []float64 { return func() []float64 { return column(sales, f) } }
 	labels := func(f func(sale) float64) func() []string {
 		return func() []string {
@@ -69,10 +66,10 @@ func salesCard(cx *core.Scope) core.Node {
 	tip := plot.Corners{TopLeft: 3, TopRight: 3}
 	bars := core.Dynamic(func(cx *core.Scope) core.Node {
 		online := plot.Bar{Value: values(func(s sale) float64 { return s.online }), Corners: tip, Stagger: 0.4, HoverDim: 0.55,
-			Label: labels(func(s sale) float64 { return s.online }), LabelStyleFunc: labelStyle,
+			Label: labels(func(s sale) float64 { return s.online }), LabelStyle: labelStyle,
 			StyleFunc: func() core.Style { return core.Style{Fill: core.PaintColor(chartSeries(cx)[0])} }}
 		store := plot.Bar{Value: values(func(s sale) float64 { return s.store }), Corners: tip, Stagger: 0.4, HoverDim: 0.55,
-			Label: labels(func(s sale) float64 { return s.store }), LabelStyleFunc: labelStyle,
+			Label: labels(func(s sale) float64 { return s.store }), LabelStyle: labelStyle,
 			StyleFunc: func() core.Style { return core.Style{Fill: core.PaintColor(chartSeries(cx)[1])} }}
 		if stacked.Get() {
 			// Stacked, the top bar's label is the month's total.
@@ -88,7 +85,7 @@ func salesCard(cx *core.Scope) core.Node {
 					return tr.ChartsTheLastMonth(shown().month)
 				}
 				return shown().month
-			}, colors.Muted)),
+			}, core.ColorTextMuted)),
 		keys(8,
 			chartLegend(cx, chartSeriesColor(cx, 0), constant(tr.ChartsOnline()), func() string { return k(shown().online) }),
 			chartLegend(cx, chartSeriesColor(cx, 1), constant(tr.ChartsInStore()), func() string { return k(shown().store) })),
@@ -116,8 +113,8 @@ func salesCard(cx *core.Scope) core.Node {
 			OnHoverChange:      hover.Set,
 			Style:              core.Style{Height: core.Pt(salesHeight), Margin: core.Edges{Right: chartAxisGap + 8, Bottom: chartBelow}},
 			Children: []core.Node{
-				plot.Grid{Y: func() []float64 { return []float64{40, 80, 120} }, StyleFunc: gridStyle(cx)},
-				plot.Grid{Y: func() []float64 { return []float64{0} }, StyleFunc: baselineStyle(cx)},
+				plot.Grid{Y: func() []float64 { return []float64{40, 80, 120} }, Style: gridStyle},
+				plot.Grid{Y: func() []float64 { return []float64{0} }, Style: baselineStyle},
 				bars,
 				// The grid's values right of it, and a month under each band.
 				rightAxis(cx, 0, 40, 80, 120),
@@ -239,13 +236,13 @@ func bridgeCard(cx *core.Scope) core.Node {
 		s, ok := shown()
 		switch {
 		case !ok:
-			return colors.Text()
+			return core.ColorText
 		case s.kind == "increase":
-			return colors.Up()
+			return core.ColorSuccess
 		case s.kind == "decrease":
-			return colors.Down()
+			return ui.ColorDown
 		}
-		return colors.Muted()
+		return core.ColorTextMuted
 	}
 	written := func(s bridgeStep) string {
 		if s.kind == "total" {
@@ -260,33 +257,9 @@ func bridgeCard(cx *core.Scope) core.Node {
 	for _, q := range bridgeQuarters {
 		options = append(options, ui.Option[string]{Value: q, Label: q})
 	}
-	return Card{TestID: "card-bridge", Title: tr.ChartsBridge(), Description: tr.ChartsBridgeNote(), Children: []core.Node{
-		core.View{Style: core.Style{Gap: 4}, Children: []core.Node{
-			tipTitleText(cx, func() string {
-				if s, ok := shown(); ok {
-					return upper(s.name)
-				}
-				return upper(tr.ChartsNetProfit())
-			}),
-			baseline(10,
-				headline(cx, func() string {
-					if s, ok := shown(); ok {
-						return written(s)
-					}
-					return millions(net())
-				}, stepColor),
-				note(cx, func() string {
-					if s, ok := shown(); ok {
-						return tr.ChartsOfRevenue(margin(math.Abs(s.amount())))
-					}
-					return tr.ChartsNetMarginOf(margin(net()))
-				}, colors.Muted)),
-		}},
-		keys(8,
-			chartLegend(cx, chartSeriesColor(cx, 1), constant(tr.ChartsTotal()), nil),
-			chartLegend(cx, colors.Up, constant(tr.ChartsAdds()), nil),
-			chartLegend(cx, colors.Down, constant(tr.ChartsTakes()), nil)),
-		core.View{Style: core.Style{Margin: core.Edges{Top: chartGap()}}, OnLayout: func(b core.Bounds) { plotWidth.Set(b.Size.Width - chartAxisGap - 8) }, Children: []core.Node{plot.Plot{
+	bridgeWrap := core.VStack(
+		core.Style{Margin: core.Edges{Top: chartGap()}},
+		plot.Plot{
 			TestID: "bridge-plot",
 			Count:  func() int { return len(steps.Get()) },
 			XScale: func() plot.Scale {
@@ -313,7 +286,7 @@ func bridgeCard(cx *core.Scope) core.Node {
 			OnHoverChange:      hover.Set,
 			Style:              core.Style{Height: core.Pt(bridgeHeight), Margin: core.Edges{Right: chartAxisGap + 8, Bottom: chartBelow}},
 			Children: []core.Node{
-				plot.Grid{Y: func() []float64 { return []float64{40, 80, 120} }, StyleFunc: gridStyle(cx)},
+				plot.Grid{Y: func() []float64 { return []float64{40, 80, 120} }, Style: gridStyle},
 				// Connectors: each step's level carried across the gap to the
 				// next step, placed on the scales (from a band's right edge,
 				// half a band past its middle) so they follow the plot's ranges
@@ -323,11 +296,11 @@ func bridgeCard(cx *core.Scope) core.Node {
 					out := make([]plot.PlotText, len(s)-1)
 					for i := range out {
 						out[i] = plot.PlotText{X: float64(i) + (1-bridgeInner)/2, Y: s[i].end, Style: core.Style{Width: core.Pt(gap()), Height: core.Pt(0),
-							Borders: core.Edges{Top: 1}, BorderStyle: core.BorderDashed, BorderColors: core.EdgeColors{Top: ui.Alpha(colors.Text(), 0.3)}}}
+							Borders: core.Edges{Top: 1}, BorderStyle: core.BorderDashed, BorderColors: core.EdgeColors{Top: ui.Alpha(core.ColorText, 0.3)}}}
 					}
 					return out
 				}},
-				plot.Grid{Y: func() []float64 { return []float64{0} }, StyleFunc: baselineStyle(cx)},
+				plot.Grid{Y: func() []float64 { return []float64{0} }, Style: baselineStyle},
 				plot.Bar{Value: values(func(s bridgeStep) float64 { return s.end }), Bases: values(func(s bridgeStep) float64 { return s.start }),
 					Color: func() []string {
 						s := steps.Get()
@@ -350,9 +323,7 @@ func bridgeCard(cx *core.Scope) core.Node {
 						}
 						return out
 					},
-					LabelStyleFunc: func() core.Style {
-						return core.Style{FontSize: 10.5, FontFamily: ui.Mono, Padding: core.Symmetric(3, 0), Color: colors.Muted(), FontVariant: core.FontTabularNums}
-					}},
+					LabelStyle: core.Style{FontSize: 10.5, FontFamily: ui.Mono, Padding: core.Symmetric(3, 0), FontVariant: core.FontTabularNums, Color: core.ColorTextMuted}},
 				rightAxis(cx, 0, 40, 80, 120),
 				plot.Axis{Format: func(v float64, _ int) string {
 					if s := steps.Get(); int(v) < len(s) {
@@ -361,7 +332,37 @@ func bridgeCard(cx *core.Scope) core.Node {
 					return ""
 				}, LabelStyleFunc: belowStyle(cx)},
 			},
-		}}},
+		},
+	)
+	bridgeWrap.OnLayout = func(b core.Bounds) { plotWidth.Set(b.Size.Width - chartAxisGap - 8) }
+	return Card{TestID: "card-bridge", Title: tr.ChartsBridge(), Description: tr.ChartsBridgeNote(), Children: []core.Node{
+		core.VStack(
+			core.Style{Gap: 4},
+			tipTitleText(cx, func() string {
+				if s, ok := shown(); ok {
+					return upper(s.name)
+				}
+				return upper(tr.ChartsNetProfit())
+			}),
+			baseline(10,
+				headline(cx, func() string {
+					if s, ok := shown(); ok {
+						return written(s)
+					}
+					return millions(net())
+				}, stepColor),
+				note(cx, func() string {
+					if s, ok := shown(); ok {
+						return tr.ChartsOfRevenue(margin(math.Abs(s.amount())))
+					}
+					return tr.ChartsNetMarginOf(margin(net()))
+				}, core.ColorTextMuted)),
+		),
+		keys(8,
+			chartLegend(cx, chartSeriesColor(cx, 1), constant(tr.ChartsTotal()), nil),
+			chartLegend(cx, colors.Up, constant(tr.ChartsAdds()), nil),
+			chartLegend(cx, colors.Down, constant(tr.ChartsTakes()), nil)),
+		bridgeWrap,
 		chartFigures(cx, chartGap()+4,
 			chartFigure(cx, tr.ChartsRevenueStep(), func() string { return millions(revenue()) }, nil),
 			chartFigure(cx, tr.ChartsGross(), func() string { return margin(steps.Get()[2].end) }, nil),
@@ -470,7 +471,6 @@ func shareText(v float64) string { return fixed(v*100, 1) + "%" }
 // over the plot.
 func funnelCard(cx *core.Scope) core.Node {
 	tr := locales.For(cx)
-	colors := ui.ColorsOf(cx)
 	channel := core.NewSignal(cx, "all")
 	hover := core.NewSignal(cx, -1)
 	rows := core.NewMemoFunc(cx, func() []funnelStage { return funnelOf(channel.Get()) }, nil)
@@ -578,43 +578,50 @@ func funnelCard(cx *core.Scope) core.Node {
 	var names, kept []core.Node
 	for i, name := range funnelStages {
 		_, _, middle, _ := funnelRow(i)
-		names = append(names, core.View{Style: core.Style{Position: core.Absolute, Left: core.Pt(0), Right: core.Pt(0), Top: core.Pt(middle - 16), Height: core.Pt(32),
-			JustifyContent: core.JustifyCenter, Animated: &core.AnimatedStyle{Opacity: labelsIn[i]}}, Children: []core.Node{
-			core.View{Style: core.Style{AlignItems: core.AlignEnd, Gap: 2, Transition: fading}, StyleFunc: func() core.Style { return dim(i) }, Children: []core.Node{
-				core.Text{Content: name, Style: core.Style{NumberOfLines: 1, FontSize: 11}, StyleFunc: ui.Colored(colors.Muted)},
-				core.Text{ContentFunc: func() string { return count(rows.Get()[i].count) }, Style: core.Style{FontSize: 13, FontWeight: ui.Medium, FontVariant: core.FontTabularNums},
-					StyleFunc: ui.Colored(colors.Text)},
-			}},
-		}})
-		kept = append(kept, core.View{Style: core.Style{Position: core.Absolute, Right: core.Pt(0), Top: core.Pt(middle - 9), Height: core.Pt(18),
-			Animated: &core.AnimatedStyle{Opacity: labelsIn[i]}}, Children: []core.Node{
-			core.View{Style: core.Style{Height: core.Pt(18), JustifyContent: core.JustifyCenter, Padding: core.Symmetric(0, 6), CornerRadius: 9, Transition: fading},
+		names = append(names, core.VStack(
+			core.Style{Height: core.Pt(32), JustifyContent: core.JustifyCenter, Position: core.Absolute, Left: core.Pt(0), Right: core.Pt(0), Top: core.Pt(middle - 16), Animated: &core.AnimatedStyle{Opacity: labelsIn[i]}},
+			core.View{
+				Style:     core.Style{AlignItems: core.AlignEnd, Gap: 2, Transition: fading},
+				StyleFunc: func() core.Style { return dim(i) },
+				Children: []core.Node{
+					core.Text{Content: name, MaxLines: 1, Style: core.Style{FontSize: 11, Color: core.ColorTextMuted}},
+					core.Text{ContentFunc: func() string { return count(rows.Get()[i].count) }, Style: core.Style{FontSize: 13, FontWeight: core.FontWeightMedium, FontVariant: core.FontTabularNums, Color: core.ColorText}},
+				},
+			},
+		))
+		kept = append(kept, core.VStack(
+			core.Style{Height: core.Pt(18), Position: core.Absolute, Right: core.Pt(0), Top: core.Pt(middle - 9), Animated: &core.AnimatedStyle{Opacity: labelsIn[i]}},
+			core.View{
+				Style: core.Style{Height: core.Pt(18), JustifyContent: core.JustifyCenter, Padding: core.Symmetric(0, 6), CornerRadius: 9, Transition: fading},
 				StyleFunc: func() core.Style {
-					bg := ui.Alpha(colors.Text(), 0.06)
 					if hover.Get() == i {
-						bg = ui.Alpha(chartSeries(cx)[0], 0.22)
+						return dim(i).Merge(core.Style{Background: ui.Alpha(chartSeries(cx)[0], 0.22)})
 					}
-					return dim(i).Merge(core.Style{Background: bg})
-				}, Children: []core.Node{core.Text{ContentFunc: func() string {
-					if i == 0 {
-						return "100%"
-					}
-					return shareText(rows.Get()[i].kept)
-				}, StyleFunc: axisColored(cx, core.Style{}, colors.Text)}}},
-		}})
+					return dim(i).Merge(core.Style{Background: core.ColorText.Faded(0.06)})
+				},
+				Children: []core.Node{
+					core.Text{ContentFunc: func() string {
+						if i == 0 {
+							return "100%"
+						}
+						return shareText(rows.Get()[i].kept)
+					}, Style: axisText(cx).Merge(core.Style{Color: core.ColorText})},
+				},
+			},
+		))
 	}
 	for k := range n - 1 {
 		_, _, _, gap := funnelRow(k)
-		kept = append(kept, core.View{Style: core.Style{Position: core.Absolute, Right: core.Pt(0), Top: core.Pt(gap - 7), Height: core.Pt(14), JustifyContent: core.JustifyCenter,
-			Animated: &core.AnimatedStyle{Opacity: necksIn[k]}}, Children: []core.Node{
-			core.Text{ContentFunc: func() string { return "−" + shareText(1-rows.Get()[k+1].kept) }, Style: core.Style{Transition: fading}, StyleFunc: func() core.Style {
-				c := colors.Faint()
+		kept = append(kept, core.VStack(
+			core.Style{Height: core.Pt(14), JustifyContent: core.JustifyCenter, Position: core.Absolute, Right: core.Pt(0), Top: core.Pt(gap - 7), Animated: &core.AnimatedStyle{Opacity: necksIn[k]}},
+			core.Text{ContentFunc: func() string { return "−" + shareText(1-rows.Get()[k+1].kept) }, Style: axisText(cx).Merge(core.Style{FontSize: 10, Padding: core.Edges{Right: 6}, Transition: fading}), StyleFunc: func() core.Style {
+				s := dim(k + 1)
 				if leak().name == funnelStages[k+1] {
-					c = colors.Down()
+					return s.Merge(core.Style{Color: ui.ColorDown})
 				}
-				return axisText(cx).Merge(core.Style{FontSize: 10, Padding: core.Edges{Right: 6}, Color: c}).Merge(dim(k + 1))
+				return s.Merge(core.Style{Color: ui.ColorFaint})
 			}},
-		}})
+		))
 	}
 	// The necks, beside the bars: from one bar's ends to the next one's,
 	// curving through the gap. Their edges at the bars follow the bars'
@@ -672,8 +679,50 @@ func funnelCard(cx *core.Scope) core.Node {
 	for i := range tiers {
 		tiers[i] = strconv.Itoa(i)
 	}
+	funnelWrap := core.VStack(
+		core.Style{FlexGrow: 1, Height: core.Pt(height)},
+		plot.Plot{
+			TestID: "funnel-plot",
+			Count:  func() int { return n },
+			// Stages down the plot, the counts across it, centered on zero.
+			XScale: func() plot.Scale { return plot.LinearScale(-funnelHalf, funnelHalf) },
+			YScale: func() plot.Scale {
+				return plot.BandScale(plot.Band{PaddingInner: funnelInner, PaddingOuter: funnelOuter})
+			},
+			// One hue, deepest at the top stage.
+			ColorScale: func() plot.ColorScale {
+				shades := make([]core.Color, n)
+				for i := range shades {
+					shades[i] = tier(i)
+				}
+				return plot.OrdinalColors(tiers, shades...)
+			},
+			AppearGeneration: func() any { return 1 },
+			Motion:           chartMotion(ms(funnelAppear), ms(550), false),
+			LabelFunc: func() string {
+				r := rows.Get()
+				return tr.ChartsFunnelLabel(channelName(), count(r[0].count), count(r[n-1].count), shareText(overall()))
+			},
+			AccessibilityValue: func() core.AccessibilityValue {
+				if s, ok := shown(); ok {
+					return core.AccessibilityValue{Text: tr.ChartsFunnelValue(s.name, count(s.count), shareText(s.kept))}
+				}
+				return core.AccessibilityValue{}
+			},
+			CrossLineStyleFunc: crossBand(cx, 0.045, 6),
+			OnHoverChange:      onHover,
+			Style:              core.Style{Height: core.Pt(height)},
+			Children: []core.Node{
+				necks,
+				plot.Bar{Bases: barEnd(-1), Value: barEnd(1), Color: func() []string { return tiers }, Corners: plot.AllCorners(funnelRadius),
+					Stagger: funnelStagger, HoverDim: 0.65},
+			},
+		},
+	)
+	funnelWrap.OnLayout = func(b core.Bounds) { plotWidth.Set(b.Size.Width) }
 	return Card{TestID: "card-funnel", Title: tr.ChartsFunnel(), Description: tr.ChartsFunnelNote(), Children: []core.Node{
-		core.View{Style: core.Style{Gap: 4}, Children: []core.Node{
+		core.VStack(
+			core.Style{Gap: 4},
 			tipTitleText(cx, func() string {
 				if s, ok := shown(); ok {
 					return upper(s.name)
@@ -697,53 +746,14 @@ func funnelCard(cx *core.Scope) core.Node {
 						return tr.ChartsTopOfTheFunnel()
 					}
 					return tr.ChartsKeptOf(shareText(s.kept), strings.ToLower(r[hover.Get()-1].name), shareText(s.count/r[0].count))
-				}, colors.Muted)),
-		}},
-		core.View{Style: core.Style{Direction: core.Row, Gap: 10, Margin: core.Edges{Top: chartGap() + 6}}, Children: []core.Node{
-			// Each stage's name over its count, end-aligned on its bar's
-			// middle.
-			core.View{Style: core.Style{Width: core.Pt(funnelLeft), Height: core.Pt(height)}, Children: names},
-			core.View{Style: core.Style{FlexGrow: 1, Height: core.Pt(height)}, OnLayout: func(b core.Bounds) { plotWidth.Set(b.Size.Width) }, Children: []core.Node{plot.Plot{
-				TestID: "funnel-plot",
-				Count:  func() int { return n },
-				// Stages down the plot, the counts across it, centered on zero.
-				XScale: func() plot.Scale { return plot.LinearScale(-funnelHalf, funnelHalf) },
-				YScale: func() plot.Scale {
-					return plot.BandScale(plot.Band{PaddingInner: funnelInner, PaddingOuter: funnelOuter})
-				},
-				// One hue, deepest at the top stage.
-				ColorScale: func() plot.ColorScale {
-					shades := make([]core.Color, n)
-					for i := range shades {
-						shades[i] = tier(i)
-					}
-					return plot.OrdinalColors(tiers, shades...)
-				},
-				AppearGeneration: func() any { return 1 },
-				Motion:           chartMotion(ms(funnelAppear), ms(550), false),
-				LabelFunc: func() string {
-					r := rows.Get()
-					return tr.ChartsFunnelLabel(channelName(), count(r[0].count), count(r[n-1].count), shareText(overall()))
-				},
-				AccessibilityValue: func() core.AccessibilityValue {
-					if s, ok := shown(); ok {
-						return core.AccessibilityValue{Text: tr.ChartsFunnelValue(s.name, count(s.count), shareText(s.kept))}
-					}
-					return core.AccessibilityValue{}
-				},
-				CrossLineStyleFunc: crossBand(cx, 0.045, 6),
-				OnHoverChange:      onHover,
-				Style:              core.Style{Height: core.Pt(height)},
-				Children: []core.Node{
-					necks,
-					plot.Bar{Bases: barEnd(-1), Value: barEnd(1), Color: func() []string { return tiers }, Corners: plot.AllCorners(funnelRadius),
-						Stagger: funnelStagger, HoverDim: 0.65},
-				},
-			}}},
-			// What each stage keeps of the one before, on its row; what is
-			// lost, in the gap above it.
-			core.View{Style: core.Style{Width: core.Pt(funnelRight), Height: core.Pt(height)}, Children: kept},
-		}},
+				}, core.ColorTextMuted)),
+		),
+		core.HStack(
+			core.Style{AlignItems: core.AlignStretch, Gap: 10, Margin: core.Edges{Top: chartGap() + 6}},
+			core.VStack(core.Style{Width: core.Pt(funnelLeft), Height: core.Pt(height)}, names...),
+			funnelWrap,
+			core.VStack(core.Style{Width: core.Pt(funnelRight), Height: core.Pt(height)}, kept...),
+		),
 		chartFigures(cx, chartGap()+4,
 			chartFigure(cx, tr.ChartsOverall(), func() string { return shareText(overall()) }, fixedTone(ToneUp)),
 			chartFigure(cx, tr.ChartsBiggestDrop(), func() string { return leak().name }, nil),

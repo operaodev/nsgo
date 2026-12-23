@@ -16,13 +16,16 @@ import (
 	"image/draw"
 	"image/png"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"text/template"
 
 	"github.com/nsgo-dev/nsgo/cmd/nsgo/apk"
+	projectcfg "github.com/nsgo-dev/nsgo/project"
 )
 
 // assetsDir is the directory beside nsgo.yaml for project files that
@@ -84,20 +87,29 @@ func (p *project) androidIconImage() (image.Image, error) {
 // adaptiveLayerSize is an adaptive icon layer's side in pixels: 108 dp at xxxhdpi, where the table puts the layers.
 const adaptiveLayerSize = 432
 
+// androidIconKey returns the nsgo.yaml key for the active Android icon set.
+func (p *project) androidIconKey() string {
+	if p.Dev.Icon.Android != nil && p.Icon.Android == p.Dev.Icon.Android {
+		return "dev.icon"
+	}
+	return "icon"
+}
+
 // androidAdaptiveIcon decodes icon.android's layers, nil when it has none, and returns with them the legacy icon they make, the foreground over the background within the 72 dp a launcher shows of them, for an app without icon.png.
 func (p *project) androidAdaptiveIcon() (*apk.AdaptiveIcon, image.Image, error) {
 	if p.Icon.Android == nil || (p.Icon.Android.PNG != "" && p.Icon.Android.Foreground == "" && p.Icon.Android.Background == "" && p.Icon.Android.Monochrome == "") {
 		return nil, nil, nil
 	}
+	key := p.androidIconKey()
 	a := p.Icon.Android
 	if a.Foreground == "" || a.Background == "" {
-		return nil, nil, errors.New("icon.android needs foreground and background")
+		return nil, nil, fmt.Errorf("%s.android needs foreground and background", key)
 	}
 	foreground, err := readSquareIcon(a.Foreground)
 	if err != nil {
 		return nil, nil, err
 	}
-	background, err := androidIconLayer(a.Background)
+	background, err := androidIconLayer(key+".android.background", a.Background)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -118,13 +130,13 @@ func (p *project) androidAdaptiveIcon() (*apk.AdaptiveIcon, image.Image, error) 
 }
 
 // androidIconLayer decodes an adaptive icon layer: a square PNG, or a #RRGGBB or #RRGGBBAA color as a one-pixel image.
-func androidIconLayer(value string) (image.Image, error) {
+func androidIconLayer(field, value string) (image.Image, error) {
 	if !strings.HasPrefix(value, "#") {
 		return readSquareIcon(value)
 	}
 	rgba, err := hex.DecodeString(value[1:])
 	if err != nil || len(rgba) != 3 && len(rgba) != 4 {
-		return nil, fmt.Errorf("icon.android.background: %q is not a #RRGGBB or #RRGGBBAA color", value)
+		return nil, fmt.Errorf("%s: %q is not a #RRGGBB or #RRGGBBAA color", field, value)
 	}
 	c := color.NRGBA{R: rgba[0], G: rgba[1], B: rgba[2], A: 255}
 	if len(rgba) == 4 {
@@ -916,32 +928,56 @@ func writeLinuxIcon(p *project, dir string) error {
 			return err
 		}
 	}
-	n, err := p.appNames()
+	desktop, err := p.linuxDesktopEntry(p.Name, types)
 	if err != nil {
 		return err
 	}
-	entry := desktopData{Name: p.Name, Exec: p.Name, ID: p.ID, MIMETypes: types, URLSchemes: p.URLSchemes, Categories: p.linuxCategories()}
+	return os.WriteFile(filepath.Join(dir, p.ID+".desktop"), desktop, 0o644)
+}
+
+// linuxDesktopEntry renders the app's freedesktop .desktop file for execPath
+// (the bare executable name for staged, AppImage and Flatpak payloads, or the
+// installed /opt/<slug>/<name> path for Debian and Arch packages).
+func (p *project) linuxDesktopEntry(execPath string, mimeTypes []string) ([]byte, error) {
+	if err := projectcfg.ValidateLinuxDesktop(p.Linux.Desktop); err != nil {
+		return nil, err
+	}
+	n, err := p.appNames()
+	if err != nil {
+		return nil, err
+	}
+	entry := desktopData{
+		Name:       p.Name,
+		Exec:       execPath,
+		ID:         p.ID,
+		MIMETypes:  mimeTypes,
+		URLSchemes: p.URLSchemes,
+		Categories: p.linuxCategories(),
+	}
 	if n != nil {
 		entry.Name = n.names[n.source]
 		for _, lang := range n.languages()[1:] {
 			entry.Names = append(entry.Names, [2]string{desktopLocale(lang), n.names[lang]})
 		}
 	}
-	f, err := os.Create(filepath.Join(dir, p.ID+".desktop"))
-	if err != nil {
-		return err
+	for _, key := range slices.Sorted(maps.Keys(p.Linux.Desktop)) {
+		entry.Extra = append(entry.Extra, [2]string{key, p.Linux.Desktop[key]})
 	}
-	defer f.Close()
-	return desktopEntry.Execute(f, entry)
+	var out bytes.Buffer
+	if err := desktopEntry.Execute(&out, entry); err != nil {
+		return nil, err
+	}
+	return out.Bytes(), nil
 }
 
-// desktopData is what a desktop entry says: the app's name, in its other languages by locale too, its executable, and its ID, which names its icon and is the class of its windows that docks match them by, as the Linux backend gives them the ID as the program name. It registers the media types of the files the app opens, and its URL schemes as x-scheme-handler types, whose links the launcher passes as %U, with files as file URLs.
+// desktopData is what a desktop entry says: the app's name, in its other languages by locale too, its executable, and its ID, which names its icon and is the class of its windows that docks match them by, as the Linux backend gives them the ID as the program name. It registers the media types of the files the app opens, and its URL schemes as x-scheme-handler types, whose links the launcher passes as %U, with files as file URLs, plus any extra keys from linux.desktop in sorted order.
 type desktopData struct {
 	Name, Exec, ID string
 	Names          [][2]string
 	MIMETypes      []string
 	URLSchemes     []string
 	Categories     []string
+	Extra          [][2]string
 }
 
 // desktopString escapes a Desktop Entry string, before Exec's separate argument parsing. Keep field codes out of the executable's name.
@@ -976,6 +1012,9 @@ MimeType={{range .MIMETypes}}{{.}};{{end}}{{range .URLSchemes}}x-scheme-handler/
 StartupWMClass={{.ID}}
 {{- if .Categories}}
 Categories={{range .Categories}}{{.}};{{end}}
+{{- end}}
+{{- range .Extra}}
+{{index . 0}}={{s (index . 1)}}
 {{- end}}
 `))
 

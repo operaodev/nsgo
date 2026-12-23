@@ -34,7 +34,8 @@ func TestASoundPlaysOnATap(t *testing.T) {
 		})
 		return core.View{TestID: "pad", Class: "size-12", OnPress: func(core.PressEvent) {
 			click.Play(audio.Voice{})
-			click.Play(audio.Voice{Volume: 0.5, Rate: 1.2, Loop: true})
+			// The loop repeats 10 to 60 ms of the click, before the padding an encoder left after it.
+			click.Play(audio.Voice{Volume: 0.5, Rate: 1.2, Loop: true, LoopStart: 10 * time.Millisecond, LoopEnd: 60 * time.Millisecond})
 		}}
 	}, playsAudio, func(a *nsgotest.App) {
 		a.AudioDurations = map[string]time.Duration{"asset:sounds/click.wav": 80 * time.Millisecond, "asset:sounds/long.wav": time.Minute}
@@ -47,7 +48,7 @@ func TestASoundPlaysOnATap(t *testing.T) {
 		t.Fatalf("%d sounds decoded", len(app.Sounds))
 	}
 	s := app.Sounds[0]
-	if s.Source.URI != "asset:sounds/click.wav" || !slices.Equal(s.Plays, []audio.Voice{{Volume: 1, Rate: 1}, {Volume: 0.5, Rate: 1.2, Loop: true}}) {
+	if s.Source.URI != "asset:sounds/click.wav" || !slices.Equal(s.Plays, []audio.Voice{{Volume: 1, Rate: 1}, {Volume: 0.5, Rate: 1.2, Loop: true, LoopStart: 10 * time.Millisecond, LoopEnd: 60 * time.Millisecond}}) {
 		t.Fatalf("plays %+v", s)
 	}
 	if !app.Sounds[1].Unloaded {
@@ -210,6 +211,59 @@ func TestAPlayerLoopsFromAfterItsIntro(t *testing.T) {
 	}
 }
 
+// A loop with an end starts over at LoopStart there, before the padded end of the track; one that ends outside the loop plays to the track's end.
+func TestAPlayerLoopsAtItsLoopEnd(t *testing.T) {
+	const start, end = 200 * time.Millisecond, 700 * time.Millisecond
+	for _, c := range []struct {
+		name              string
+		loopEnd, position time.Duration
+		laps              int
+	}{
+		// 1.2 s is the first pass to 700 ms, a 500 ms pass back from 200 ms, and 0 more: 200 ms in the third pass.
+		{"before the track's end", end, start, 2},
+		// Zero, at or before LoopStart, or at or past the track's end, loops at the track's 1 s end: 200 ms past it, 400 ms into the second pass.
+		{"zero", 0, start + 200*time.Millisecond, 1},
+		{"at the loop start", start, start + 200*time.Millisecond, 1},
+		{"before the loop start", start / 2, start + 200*time.Millisecond, 1},
+		{"at the track's end", time.Second, start + 200*time.Millisecond, 1},
+		{"past the track's end", 2 * time.Second, start + 200*time.Millisecond, 1},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			var player *audio.Player
+			var laps int
+			var last time.Duration
+			app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+				player = audio.NewPlayer(cx, audio.Source{URI: "asset:music.m4a"}, audio.PlayerOptions{
+					LoopStart: start, LoopEnd: c.loopEnd, ProgressInterval: 20 * time.Millisecond,
+					OnProgress: func(position, _ time.Duration) {
+						if position < last {
+							laps++
+						}
+						last = position
+					},
+				})
+				player.SetLoop(true)
+				player.Play(nil)
+				return core.View{}
+			}, playsAudio, func(a *nsgotest.App) {
+				a.AudioDurations = map[string]time.Duration{"asset:music.m4a": time.Second}
+			})
+			if p := app.Players[0]; p.LoopEnd != c.loopEnd {
+				t.Fatalf("the platform's player has LoopEnd %s, want %s", p.LoopEnd, c.loopEnd)
+			}
+			for range 60 {
+				app.Advance(20 * time.Millisecond)
+				if player.Position() > end && c.loopEnd == end {
+					t.Fatalf("the loop played on to %s, past its end %s", player.Position(), end)
+				}
+			}
+			if got := app.Players[0].Position; got < c.position-time.Millisecond || got > c.position+time.Millisecond || laps != c.laps {
+				t.Fatalf("after 1.2 s, position %s after %d laps, want %s after %d", got, laps, c.position, c.laps)
+			}
+		})
+	}
+}
+
 func TestAPlayerTheBrowserRefuses(t *testing.T) {
 	var player *audio.Player
 	var errs []error
@@ -281,6 +335,40 @@ func TestASoundPlaysWithStereoPan(t *testing.T) {
 	}
 	if !slices.Equal(app.Sounds[0].Plays, want) {
 		t.Fatalf("plays = %+v, want %+v", app.Sounds[0].Plays, want)
+	}
+}
+
+// TestSoundRatesRunFromAQuarterToFour plays and changes sound playbacks at rates past the players' 0.5 to 2: 2.52, a cue 16 semitones up, plays as asked, and the rest clamp to 0.25 and 4.
+func TestSoundRatesRunFromAQuarterToFour(t *testing.T) {
+	const uri = "asset:cue.wav"
+	var sound *audio.Sound
+	app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+		audio.LoadSound(cx, audio.Source{URI: uri}, func(s *audio.Sound, err error) {
+			if err != nil {
+				t.Error(err)
+			}
+			sound = s
+		})
+		return core.View{}
+	}, playsAudio, func(a *nsgotest.App) { a.AudioDurations = map[string]time.Duration{uri: time.Second} })
+	up := sound.Play(audio.Voice{Rate: 2.52})
+	sound.Play(audio.Voice{Rate: 0.1})
+	sound.Play(audio.Voice{Rate: 10})
+	app.Settle()
+	p := app.Sounds[0].Playbacks
+	var rates []float32
+	for _, play := range p {
+		rates = append(rates, play.Rate)
+	}
+	if !slices.Equal(rates, []float32{2.52, 0.25, 4}) {
+		t.Fatalf("plays at rates %v, want [2.52 0.25 4]", rates)
+	}
+	for _, c := range []struct{ set, want float32 }{{3.5, 3.5}, {0.3, 0.3}, {0.2, 0.25}, {100, 4}, {0, 1}} {
+		up.SetRate(c.set)
+		app.Settle()
+		if p[0].Rate != c.want {
+			t.Fatalf("SetRate(%v) plays at %v, want %v", c.set, p[0].Rate, c.want)
+		}
 	}
 }
 
@@ -563,6 +651,51 @@ func TestSoundPlaybackPauseResumeEvictionAndMono(t *testing.T) {
 	app.Settle()
 	if app.AudioMono {
 		t.Fatal("SetMonoOutput(false) did not reach the backend")
+	}
+}
+
+func TestMonoOutputReadsTheSetMonoOutputSetting(t *testing.T) {
+	var appScope *core.Scope
+	app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+		appScope = cx
+		return core.View{}
+	}, playsAudio)
+	var nilScope *core.Scope
+	if audio.MonoOutput(nilScope) || nilScope.AudioMonoOutput() || audio.MonoOutput(appScope) || appScope.AudioMonoOutput() {
+		t.Fatal("mono output defaults on")
+	}
+	audio.SetMonoOutput(appScope, true)
+	app.Settle()
+	if !audio.MonoOutput(appScope) || !appScope.AudioMonoOutput() {
+		t.Fatal("MonoOutput is false after SetMonoOutput(true)")
+	}
+	audio.SetMonoOutput(appScope, false)
+	app.Settle()
+	if audio.MonoOutput(appScope) || appScope.AudioMonoOutput() {
+		t.Fatal("MonoOutput is true after SetMonoOutput(false)")
+	}
+
+	// Concurrent reads and writes on a fresh scope must not race on lazy audioState init.
+	var freshScope *core.Scope
+	fresh := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+		freshScope = cx
+		return core.View{}
+	}, playsAudio)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range 100 {
+			audio.MonoOutput(freshScope)
+		}
+	}()
+	for i := range 100 {
+		audio.SetMonoOutput(freshScope, i%2 == 0)
+	}
+	<-done
+	audio.SetMonoOutput(freshScope, false)
+	fresh.Settle()
+	if audio.MonoOutput(freshScope) {
+		t.Fatal("MonoOutput is true after the final SetMonoOutput(false)")
 	}
 }
 

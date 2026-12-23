@@ -13,23 +13,31 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/nsgo-dev/nsgo/internal/fullmatrix"
 )
 
 // nsgo check: the catalogs and their code, go vet, then the checks of the app's plugins, such as
 // nsgo-tsx's type-checking. A directory without nsgo.yaml has no plugins; one with nsgo.yaml but no Go,
 // as a package's TSX app that a host runs, has nothing to vet, and runs its plugins' checks alone.
 
-// check checks p: its catalogs, go vet and its plugins' checks. Without targets go vet runs for the host, and in NSGo's repository for the dev client too; with targets it runs for them alone, up to jobs at once (checkTargets), defaulting to half the CPUs when jobs is 0, with each command's compile workers (-p) set by compileWorkers(slots). Checks of one module wait for each other (lockCheck).
+// check checks p: its catalogs, static Tailwind classes, go vet and its plugins' checks. Without targets go vet runs for the host, and in NSGo's repository for the dev client too; with targets it runs for them alone, up to jobs at once (checkTargets), defaulting to half the CPUs when jobs is 0, with each command's compile workers (-p) set by compileWorkers(slots). Checks of one module wait for each other (lockCheck).
 func check(ctx context.Context, p *project, target string, jobs int) error {
 	if jobs < 0 {
 		return fmt.Errorf("-jobs is %d; use 1 or more, or 0 for half the CPUs", jobs)
 	}
+	col := checkCollectorOf(ctx)
+	col.setRoot(p.Dir)
 	unlock, err := lockCheck(ctx, p.Dir)
 	if err != nil {
 		return err
 	}
 	defer unlock()
 	if err := checkGoFormat(ctx, p, jobs); err != nil {
+		if col == nil {
+			return err
+		}
+		checkUnknownClasses(ctx, p)
 		return err
 	}
 	if !p.bare {
@@ -38,21 +46,30 @@ func check(ctx context.Context, p *project, target string, jobs int) error {
 		}
 	}
 	if err := checkModuleComponents(ctx, p); err != nil {
+		if col != nil {
+			recordGoToolDiagnostics(col, "nsgo-component", "nsgo", err)
+		}
 		return err
 	}
 	s := begin("checking catalogs")
 	if err := p.prepareCatalogs(ctx, true, "./..."); err != nil {
 		s.fail()
+		if col != nil {
+			col.add(checkDiagnostic{Code: "nsgo-locale", Severity: severityError, Source: "nsgo", Message: strings.TrimSpace(err.Error())})
+		}
 		return err
 	}
 	s.done("checked catalogs", "")
 	if err := checkCopies(p.Dir); err != nil {
+		if col != nil {
+			col.add(checkDiagnostic{Code: "nsgo-copy", Severity: severityError, Source: "nsgo", File: "nsgo-copy.yaml", Message: strings.TrimSpace(err.Error())})
+		}
 		return err
 	}
+	checkUnknownClasses(ctx, p)
 	if !p.bare && !hasGo(p.Dir) {
 		return p.checkPlugins(ctx)
 	}
-	ctx = withSmallJSONCache(ctx)
 	if target == "" {
 		if err := checkHost(ctx, p, jobs); err != nil {
 			return err
@@ -89,6 +106,7 @@ func checkHost(ctx context.Context, p *project, jobs int) error {
 	}
 	if err := vetVariants(ctx, p, hostEnv, nil, compileWorkers(1)); err != nil {
 		s.fail()
+		recordGoToolDiagnostics(checkCollectorOf(ctx), "go-vet", "go", err)
 		return err
 	}
 	s.done("vetted", "")
@@ -97,36 +115,19 @@ func checkHost(ctx context.Context, p *project, jobs int) error {
 			warn("%s", w)
 		}
 	}
-	// The dev client builds only into nsgo dev's builds, which take the nsgodev tag, and the automation agent with nsgoautomation, so NSGo's own repository vets them as they build them.
+	// The dev client builds only into nsgo dev's builds, which take the nsgodev tag, and the automation agent with nsgoautomation, so NSGo's own repository vets them as they build them: for this machine's system and, when NSGO_FULL_MATRIX names any other target (fullmatrix), for the others too.
 	if path, err := importPathOf(p.Dir); err == nil && path == nsgoModule {
 		s = begin("vetting the dev client")
-		vetTasks := []func(context.Context, int) error{
-			func(ctx context.Context, w int) error {
-				return goToolWithTags(ctx, p, nil, []string{"nsgodev"}, vetArgs(w, ".", "./internal/dev")...)
-			},
-			func(ctx context.Context, w int) error {
-				return vetAutomation(ctx, p, []string{"GOOS=darwin", "GOARCH=arm64", "CGO_ENABLED=0"}, w, "macos")
-			},
-			func(ctx context.Context, w int) error {
-				return goToolWithTags(ctx, p, []string{"GOOS=android", "GOARCH=arm64", "CGO_ENABLED=0"}, []string{"nsgodev", "nsgoautomation"}, vetArgs(w, ".", "./internal/dev", "./nsgotest", "./internal/platform/android")...)
-			},
-			func(ctx context.Context, w int) error {
-				return goToolWithTags(ctx, p, []string{"GOOS=windows", "GOARCH=arm64", "CGO_ENABLED=0"}, []string{"nsgodev", "nsgoautomation"}, vetArgs(w, ".", "./internal/dev", "./nsgotest", "./internal/platform/windows")...)
-			},
-			func(ctx context.Context, w int) error {
-				return goToolWithTags(ctx, p, []string{"GOOS=js", "GOARCH=wasm"}, []string{"nsgodev", "nsgoautomation"}, vetArgs(w, ".", "./internal/dev", "./nsgotest", "./internal/platform/web")...)
-			},
-		}
-		if runtime.GOOS == "linux" {
-			vetTasks = append(vetTasks, func(ctx context.Context, w int) error {
-				return vetAutomation(ctx, p, nil, w, "linux")
-			})
-		}
-		if err := runCheckTasks(ctx, jobs, vetTasks); err != nil {
+		if err := runCheckTasks(ctx, jobs, devClientTasks(p, devClientVets(runtime.GOOS, fullmatrix.On()))); err != nil {
 			s.fail()
+			recordGoToolDiagnostics(checkCollectorOf(ctx), "go-vet", "go", err)
 			return err
 		}
-		s.done("vetted the dev client", "")
+		note := ""
+		if !fullmatrix.On() {
+			note = "this system's; " + fullmatrix.Env + "=1 vets the others"
+		}
+		s.done("vetted the dev client", note)
 	}
 	repo, err := nsgoRepositoryOf(p)
 	if err != nil || repo == nil {
@@ -143,10 +144,51 @@ func checkHost(ctx context.Context, p *project, jobs int) error {
 	}
 	if err := runCheckTasks(ctx, jobs, fixTasks); err != nil {
 		s.fail()
+		recordGoToolDiagnostics(checkCollectorOf(ctx), "go-fix", "go", err)
 		return err
 	}
 	s.done("checked go fix", "")
 	return nil
+}
+
+// devClientVet is one of the dev client's vets in NSGo's own repository: for goos, in env, with the automation's platform when automation is set.
+type devClientVet struct {
+	goos       string
+	env        []string
+	automation string
+}
+
+// devClientVets are the dev client's vets nsgo check runs in NSGo's own repository on host: the dev client alone for the host, and with the automation for each system, only host's unless all is set, as building for the others compiles core and its dependents again for each (fullmatrix).
+func devClientVets(host string, all bool) []devClientVet {
+	vets := []devClientVet{
+		{goos: host},
+		{goos: "darwin", env: []string{"GOOS=darwin", "GOARCH=arm64", "CGO_ENABLED=0"}, automation: "macos"},
+		{goos: "android", env: []string{"GOOS=android", "GOARCH=arm64", "CGO_ENABLED=0"}, automation: "android"},
+		{goos: "windows", env: []string{"GOOS=windows", "GOARCH=arm64", "CGO_ENABLED=0"}, automation: "windows"},
+		{goos: "js", env: []string{"GOOS=js", "GOARCH=wasm"}, automation: "web"},
+	}
+	// Linux's automation vets on Linux alone, as its backend needs the host's cgo.
+	if host == "linux" {
+		vets = append(vets, devClientVet{goos: "linux", automation: "linux"})
+	}
+	if !all {
+		vets = slices.DeleteFunc(vets, func(v devClientVet) bool { return v.goos != host })
+	}
+	return vets
+}
+
+// devClientTasks are the check tasks that run vets in p.
+func devClientTasks(p *project, vets []devClientVet) []func(context.Context, int) error {
+	tasks := make([]func(context.Context, int) error, len(vets))
+	for i, v := range vets {
+		tasks[i] = func(ctx context.Context, w int) error {
+			if v.automation == "" {
+				return goToolWithTags(ctx, p, v.env, []string{"nsgodev"}, vetArgs(w, ".", "./internal/dev")...)
+			}
+			return vetAutomation(ctx, p, v.env, w, v.automation)
+		}
+	}
+	return tasks
 }
 
 // nsgoRepository is NSGo's own module as nsgo check guards it with go fix -diff: root is the project at the module's root, and sub the checked directory relative to it, "." at the root.
@@ -373,6 +415,23 @@ const emptyVetError = `go vet failed
 go: warning: "./..." matched no packages
 no packages to vet`
 
+// checkTargetOrder returns indices into names so full base targets dispatch
+// before narrowed sibling targets (vetBaseTarget != ""). Base targets finish
+// sooner to warm shared GOCACHE entries and shorter narrowed siblings fill the
+// worker pool's tail while outcomes keep the caller's target order.
+func checkTargetOrder(names, active []string) []int {
+	base := make([]int, 0, len(names))
+	narrowed := make([]int, 0, len(names))
+	for i, name := range names {
+		if vetBaseTarget(name, active) != "" {
+			narrowed = append(narrowed, i)
+		} else {
+			base = append(base, i)
+		}
+	}
+	return append(base, narrowed...)
+}
+
 // checkTargets vets the requested targets, up to jobs at once (half the CPUs
 // when jobs is 0), bounding each go vet and go fix invocation with
 // compileWorkers(slots). It skips empty package sets and, only for Apple mobile
@@ -537,7 +596,8 @@ func checkTargets(ctx context.Context, p *project, target string, jobs int) erro
 		return claimed, true
 	}
 	var wg sync.WaitGroup
-	for i, name := range names {
+	for _, i := range checkTargetOrder(names, activeNames) {
+		name := names[i]
 		if ctx.Err() != nil {
 			break
 		}
@@ -710,6 +770,9 @@ func checkTargets(ctx context.Context, p *project, target string, jobs int) erro
 			}
 			skipped = append(skipped, names[i])
 		case o.err != nil:
+			if col := checkCollectorOf(ctx); col != nil {
+				recordGoToolDiagnostics(col, "go-vet", "go", o.err)
+			}
 			failures = append(failures, o.err)
 		default:
 			vetted = true
@@ -861,18 +924,11 @@ func goToolWithTags(ctx context.Context, p *project, env, extra []string, args .
 	args = append(append([]string{args[0]}, tagsArgs(tags)...), args[1:]...)
 	given := env
 	if args[0] == "vet" || args[0] == "fix" {
+		// Mini programs build with the small encoding/json even in development, so their vets do too; the rest vet as the go command builds, with Go's default.
 		if slices.Contains(extra, "nsgominiprogram") {
-			env, err = miniProgramJSONEnv(ctx, p.Dir, env)
-		} else {
-			// Include test dependencies and leave package load errors to vet or fix.
-			listArgs := append([]string{"-e", "-test"}, args[1:]...)
-			if args[0] == "fix" {
-				listArgs = slices.DeleteFunc(listArgs, func(a string) bool { return a == "-diff" })
+			if env, err = miniProgramJSONEnv(ctx, p.Dir, env); err != nil {
+				return err
 			}
-			env, err = smallJSON(ctx, p.Dir, env, listArgs...)
-		}
-		if err != nil {
-			return err
 		}
 	}
 	err = goTool(ctx, p.Dir, env, args...)

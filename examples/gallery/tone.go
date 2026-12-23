@@ -18,6 +18,36 @@ const (
 	ToneDown
 )
 
+// Role returns the tone's semantic Color without reading the current
+// palette, so callers can assign it directly on core.Style fields.
+func (t Tone) Role() core.Color {
+	switch t {
+	case ToneAccent:
+		return core.ColorAccent
+	case ToneInfo:
+		return ui.ColorInfo
+	case ToneWarn:
+		return core.ColorWarning
+	case ToneDanger:
+		return core.ColorDanger
+	case ToneUp:
+		return core.ColorSuccess
+	case ToneDown:
+		return ui.ColorDown
+	default:
+		return core.ColorTextMuted
+	}
+}
+
+// TextRole returns the tone's semantic Color for text and icons:
+// ColorText when neutral, otherwise Role.
+func (t Tone) TextRole() core.Color {
+	if t == ToneNeutral {
+		return core.ColorText
+	}
+	return t.Role()
+}
+
 // Color is the tone's foreground, read where ColorsOf's colors are.
 func (t Tone) Color(cx *core.Scope) core.Color {
 	colors := ui.ColorsOf(cx)

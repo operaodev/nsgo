@@ -698,3 +698,563 @@ func TestFencedCodeInfoTab(t *testing.T) {
 		t.Fatalf("tabbed extension fence = %#v, want Custom chart meta=bar", doc.Blocks)
 	}
 }
+
+func TestCJKFriendlyEmphasisFlanking(t *testing.T) {
+	cases := []struct {
+		name      string
+		src       string
+		streaming bool
+		want      []Block
+	}{
+		{
+			name: "cjk-colon-inside-bold",
+			src:  "**验证：**通过",
+			want: []Block{Paragraph{Content: []Inline{Strong{Content: []Inline{Text{"验证："}}}, Text{"通过"}}}},
+		},
+		{
+			name: "cjk-period-inside-bold",
+			src:  "**结论。**下一步",
+			want: []Block{Paragraph{Content: []Inline{Strong{Content: []Inline{Text{"结论。"}}}, Text{"下一步"}}}},
+		},
+		{
+			name: "cjk-punct-inside-ascii-outside",
+			src:  "**验证：**OK",
+			want: []Block{Paragraph{Content: []Inline{Strong{Content: []Inline{Text{"验证："}}}, Text{"OK"}}}},
+		},
+		{
+			name: "ascii-punct-inside-cjk-outside",
+			src:  "**foo:**通过",
+			want: []Block{Paragraph{Content: []Inline{Strong{Content: []Inline{Text{"foo:"}}}, Text{"通过"}}}},
+		},
+		{
+			name: "cjk-parens-around-bold",
+			src:  "中文**（重点）**说明",
+			want: []Block{Paragraph{Content: []Inline{Text{"中文"}, Strong{Content: []Inline{Text{"（重点）"}}}, Text{"说明"}}}},
+		},
+		{
+			name: "ascii-alnum-before-cjk-parens-bold",
+			src:  "v2**（推荐）**说明",
+			want: []Block{Paragraph{Content: []Inline{Text{"v2"}, Strong{Content: []Inline{Text{"（推荐）"}}}, Text{"说明"}}}},
+		},
+		{
+			name: "ascii-parens-between-cjk",
+			src:  "查看**(重要)**说明",
+			want: []Block{Paragraph{Content: []Inline{Text{"查看"}, Strong{Content: []Inline{Text{"(重要)"}}}, Text{"说明"}}}},
+		},
+		{
+			name: "curly-quotes-between-cjk",
+			src:  "这是**“重要”**内容",
+			want: []Block{Paragraph{Content: []Inline{Text{"这是"}, Strong{Content: []Inline{Text{"“重要”"}}}, Text{"内容"}}}},
+		},
+		{
+			name: "cpp-followed-by-cjk",
+			src:  "**C++**语言",
+			want: []Block{Paragraph{Content: []Inline{Strong{Content: []Inline{Text{"C++"}}}, Text{"语言"}}}},
+		},
+		{
+			name: "multiple-cjk-bold-runs",
+			src:  "**A：**B，**C：**D",
+			want: []Block{Paragraph{Content: []Inline{
+				Strong{Content: []Inline{Text{"A："}}},
+				Text{"B，"},
+				Strong{Content: []Inline{Text{"C："}}},
+				Text{"D"},
+			}}},
+		},
+		{
+			name: "cjk-italic",
+			src:  "*验证：*通过",
+			want: []Block{Paragraph{Content: []Inline{Emphasis{Content: []Inline{Text{"验证："}}}, Text{"通过"}}}},
+		},
+		{
+			name: "cjk-bold-italic",
+			src:  "***验证：***通过",
+			want: []Block{Paragraph{Content: []Inline{Emphasis{Content: []Inline{Strong{Content: []Inline{Text{"验证："}}}}}, Text{"通过"}}}},
+		},
+		{
+			name: "cjk-strikethrough",
+			src:  "~~验证：~~通过",
+			want: []Block{Paragraph{Content: []Inline{Strikethrough{Content: []Inline{Text{"验证："}}}, Text{"通过"}}}},
+		},
+		{
+			name: "cjk-strikethrough-parens",
+			src:  "中文~~（旧）~~新",
+			want: []Block{Paragraph{Content: []Inline{Text{"中文"}, Strikethrough{Content: []Inline{Text{"（旧）"}}}, Text{"新"}}}},
+		},
+		{
+			name: "japanese-brackets-and-katakana-middle-dot",
+			src:  "**「重要」**です、**テスト・**確認",
+			want: []Block{Paragraph{Content: []Inline{
+				Strong{Content: []Inline{Text{"「重要」"}}},
+				Text{"です、"},
+				Strong{Content: []Inline{Text{"テスト・"}}},
+				Text{"確認"},
+			}}},
+		},
+		{
+			name: "korean-hangul",
+			src:  "**확인:**통과",
+			want: []Block{Paragraph{Content: []Inline{Strong{Content: []Inline{Text{"확인:"}}}, Text{"통과"}}}},
+		},
+		{
+			name: "heading-list-table-link-contexts",
+			src:  "# **验证：**标题\n\n- **列表：**项\n\n| 列 |\n|---|\n| **表：**值 |\n\n[**验证：**通过](https://example.com)",
+			want: []Block{
+				Heading{Level: 1, Anchor: "验证标题", Content: []Inline{Strong{Content: []Inline{Text{"验证："}}}, Text{"标题"}}},
+				List{Items: []ListItem{{Children: []Block{Paragraph{Content: []Inline{Strong{Content: []Inline{Text{"列表："}}}, Text{"项"}}}}}}},
+				Table{
+					Align: []ColumnAlign{AlignNone},
+					Head:  []TableCell{{Content: []Inline{Text{"列"}}}},
+					Rows:  [][]TableCell{{{Content: []Inline{Strong{Content: []Inline{Text{"表："}}}, Text{"值"}}}}},
+				},
+				Paragraph{Content: []Inline{Link{URL: "https://example.com", Content: []Inline{Strong{Content: []Inline{Text{"验证："}}}, Text{"通过"}}}}},
+			},
+		},
+		{
+			name:      "streaming-cjk-bold",
+			src:       "**验证：**通",
+			streaming: true,
+			want:      []Block{Paragraph{Content: []Inline{Strong{Content: []Inline{Text{"验证："}}}, Text{"通"}}}},
+		},
+		// Whitespace, underscore, and General Punctuation boundaries that stay literal.
+		{
+			name: "space-before-closer-stays-literal",
+			src:  "**验证： **通过",
+			want: []Block{Paragraph{Content: []Inline{Text{"**验证： **通过"}}}},
+		},
+		{
+			name: "space-after-opener-stays-literal",
+			src:  "** 验证：**通过",
+			want: []Block{Paragraph{Content: []Inline{Text{"** 验证：**通过"}}}},
+		},
+		{
+			name: "ideographic-space-stays-literal",
+			src:  "**\u3000验证**",
+			want: []Block{Paragraph{Content: []Inline{Text{"**\u3000验证**"}}}},
+		},
+		{
+			name: "cjk-spaced-stars-stay-literal",
+			src:  "甲 * 乙 * 丙",
+			want: []Block{Paragraph{Content: []Inline{Text{"甲 * 乙 * 丙"}}}},
+		},
+		{
+			name: "underscore-intraword-with-cjk-stays-literal",
+			src:  "中文_foo_bar",
+			want: []Block{Paragraph{Content: []Inline{Text{"中文_foo_bar"}}}},
+		},
+		{
+			name: "underscore-cjk-punct-intraword-stays-literal",
+			src:  "_验证：_通过",
+			want: []Block{Paragraph{Content: []Inline{Text{"_验证：_通过"}}}},
+		},
+		{
+			name: "underscore-cjk-parens-intraword-stays-literal",
+			src:  "中文_（重点）_说明",
+			want: []Block{Paragraph{Content: []Inline{Text{"中文_（重点）_说明"}}}},
+		},
+		{
+			name: "curly-quotes-before-ascii-stays-literal",
+			src:  "**“重要”**OK",
+			want: []Block{Paragraph{Content: []Inline{Text{"**“重要”**OK"}}}},
+		},
+		// Pure ASCII / Western CommonMark lock-in cases.
+		{
+			name: "ascii-colon-inside-no-space-stays-literal",
+			src:  "**foo:**bar",
+			want: []Block{Paragraph{Content: []Inline{Text{"**foo:**bar"}}}},
+		},
+		{
+			name: "ascii-tilde-colon-inside-no-space-stays-literal",
+			src:  "~~foo:~~bar",
+			want: []Block{Paragraph{Content: []Inline{Text{"~~foo:~~bar"}}}},
+		},
+		{
+			name: "ascii-parens-italic-stays-literal",
+			src:  "a*(b)*c",
+			want: []Block{Paragraph{Content: []Inline{Text{"a*(b)*c"}}}},
+		},
+		{
+			name: "ascii-parens-bold-stays-literal",
+			src:  "a**(b)**c",
+			want: []Block{Paragraph{Content: []Inline{Text{"a**(b)**c"}}}},
+		},
+		{
+			name: "ascii-snake-case-stays-literal",
+			src:  "foo_bar_baz",
+			want: []Block{Paragraph{Content: []Inline{Text{"foo_bar_baz"}}}},
+		},
+		{
+			name: "ascii-double-underscore-intraword-stays-literal",
+			src:  "foo__bar__baz",
+			want: []Block{Paragraph{Content: []Inline{Text{"foo__bar__baz"}}}},
+		},
+		{
+			name: "ascii-straight-quotes-intraword-stays-literal",
+			src:  `foo**"bar"**baz`,
+			want: []Block{Paragraph{Content: []Inline{Text{`foo**"bar"**baz`}}}},
+		},
+		{
+			name: "western-curly-quotes-intraword-stays-literal",
+			src:  "foo**“bar”**baz",
+			want: []Block{Paragraph{Content: []Inline{Text{"foo**“bar”**baz"}}}},
+		},
+		{
+			name: "ascii-isolated-stars-stay-literal",
+			src:  "a * b * c\n\na** **b\n\n**foo **bar",
+			want: []Block{
+				Paragraph{Content: []Inline{Text{"a * b * c"}}},
+				Paragraph{Content: []Inline{Text{"a** **b"}}},
+				Paragraph{Content: []Inline{Text{"**foo **bar"}}},
+			},
+		},
+		{
+			name: "ascii-colon-inside-with-space-is-bold",
+			src:  "**foo:** bar",
+			want: []Block{Paragraph{Content: []Inline{Strong{Content: []Inline{Text{"foo:"}}}, Text{" bar"}}}},
+		},
+		{
+			name: "ascii-star-intraword-is-italic",
+			src:  "foo*bar*baz",
+			want: []Block{Paragraph{Content: []Inline{Text{"foo"}, Emphasis{Content: []Inline{Text{"bar"}}}, Text{"baz"}}}},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			doc := ParseWith(tc.src, Options{Streaming: tc.streaming})
+			if !reflect.DeepEqual(doc.Blocks, tc.want) {
+				t.Errorf("ParseWith(%q, streaming=%v)\n got %#v\nwant %#v", tc.src, tc.streaming, doc.Blocks, tc.want)
+			}
+		})
+	}
+}
+
+func TestCJKAndUnicodeBareAutolinks(t *testing.T) {
+	bareLink := func(u string) Link {
+		return Link{URL: u, Content: []Inline{Text{u}}}
+	}
+	cases := []struct {
+		name string
+		src  string
+		want []Block
+	}{
+		// Repro cases from #5215.
+		{
+			name: "list-bold-fullwidth-colon",
+			src:  "- **GitHub Release**：https://github.com/rxliuli/instagram-exporter/releases/tag/v0.0.38",
+			want: []Block{List{Items: []ListItem{{Children: []Block{Paragraph{Content: []Inline{
+				Strong{Content: []Inline{Text{"GitHub Release"}}},
+				Text{"："},
+				bareLink("https://github.com/rxliuli/instagram-exporter/releases/tag/v0.0.38"),
+			}}}}}}},
+		},
+		{
+			name: "fullwidth-parens-around-url",
+			src:  "链接（https://example.com/path）结束",
+			want: []Block{Paragraph{Content: []Inline{
+				Text{"链接（"},
+				bareLink("https://example.com/path"),
+				Text{"）结束"},
+			}}},
+		},
+		{
+			name: "ascii-colon-before-url",
+			src:  "URL:https://example.com/path",
+			want: []Block{Paragraph{Content: []Inline{
+				Text{"URL:"},
+				bareLink("https://example.com/path"),
+			}}},
+		},
+		{
+			name: "trailing-cjk-period",
+			src:  "见 https://example.com/path。",
+			want: []Block{Paragraph{Content: []Inline{
+				Text{"见 "},
+				bareLink("https://example.com/path"),
+				Text{"。"},
+			}}},
+		},
+		{
+			name: "trailing-cjk-comma-and-prose",
+			src:  "见 https://example.com/path，继续",
+			want: []Block{Paragraph{Content: []Inline{
+				Text{"见 "},
+				bareLink("https://example.com/path"),
+				Text{"，继续"},
+			}}},
+		},
+		// Direct CJK text boundaries (Han, Hiragana, Katakana, Hangul).
+		{
+			name: "han-before-url",
+			src:  "访问https://example.com/path",
+			want: []Block{Paragraph{Content: []Inline{
+				Text{"访问"},
+				bareLink("https://example.com/path"),
+			}}},
+		},
+		{
+			name: "hiragana-before-url",
+			src:  "こちらhttps://example.com/jp",
+			want: []Block{Paragraph{Content: []Inline{
+				Text{"こちら"},
+				bareLink("https://example.com/jp"),
+			}}},
+		},
+		{
+			name: "katakana-before-url",
+			src:  "リンクhttps://example.com/jp",
+			want: []Block{Paragraph{Content: []Inline{
+				Text{"リンク"},
+				bareLink("https://example.com/jp"),
+			}}},
+		},
+		{
+			name: "hangul-before-url",
+			src:  "링크https://example.com/kr",
+			want: []Block{Paragraph{Content: []Inline{
+				Text{"링크"},
+				bareLink("https://example.com/kr"),
+			}}},
+		},
+		// CJK brackets, punctuation, multiple links, www., and emphasis.
+		{
+			name: "cjk-lenticular-brackets",
+			src:  "【https://example.com/path】",
+			want: []Block{Paragraph{Content: []Inline{
+				Text{"【"},
+				bareLink("https://example.com/path"),
+				Text{"】"},
+			}}},
+		},
+		{
+			name: "japanese-corner-brackets",
+			src:  "「https://ja.wikipedia.org/wiki/東京」を参照",
+			want: []Block{Paragraph{Content: []Inline{
+				Text{"「"},
+				bareLink("https://ja.wikipedia.org/wiki/東京"),
+				Text{"」を参照"},
+			}}},
+		},
+		{
+			name: "multiple-urls-with-cjk-punctuation",
+			src:  "参见https://a.com/1，https://b.com/2。",
+			want: []Block{Paragraph{Content: []Inline{
+				Text{"参见"},
+				bareLink("https://a.com/1"),
+				Text{"，"},
+				bareLink("https://b.com/2"),
+				Text{"。"},
+			}}},
+		},
+		{
+			name: "ideographic-comma-between-urls",
+			src:  "https://a.com、https://b.com",
+			want: []Block{Paragraph{Content: []Inline{
+				bareLink("https://a.com"),
+				Text{"、"},
+				bareLink("https://b.com"),
+			}}},
+		},
+		{
+			name: "trailing-fullwidth-open-paren",
+			src:  "详见 https://example.com/path（需登录）",
+			want: []Block{Paragraph{Content: []Inline{
+				Text{"详见 "},
+				bareLink("https://example.com/path"),
+				Text{"（需登录）"},
+			}}},
+		},
+		{
+			name: "www-between-fullwidth-colon-and-period",
+			src:  "网址：www.example.com/path。",
+			want: []Block{Paragraph{Content: []Inline{
+				Text{"网址："},
+				Link{URL: "http://www.example.com/path", Content: []Inline{Text{"www.example.com/path"}}},
+				Text{"。"},
+			}}},
+		},
+		{
+			name: "bold-url-before-fullwidth-colon",
+			src:  "**https://example.com**：说明",
+			want: []Block{Paragraph{Content: []Inline{
+				Strong{Content: []Inline{bareLink("https://example.com")}},
+				Text{"：说明"},
+			}}},
+		},
+		// Unicode spaces, quotes, and ASCII brackets.
+		{
+			name: "ideographic-spaces",
+			src:  "见\u3000https://example.com/path\u3000继续",
+			want: []Block{Paragraph{Content: []Inline{
+				Text{"见\u3000"},
+				bareLink("https://example.com/path"),
+				Text{"\u3000继续"},
+			}}},
+		},
+		{
+			name: "nbsp-spaces",
+			src:  "见\u00a0https://example.com/path\u00a0next",
+			want: []Block{Paragraph{Content: []Inline{
+				Text{"见\u00a0"},
+				bareLink("https://example.com/path"),
+				Text{"\u00a0next"},
+			}}},
+		},
+		{
+			name: "curly-quotes",
+			src:  "“https://example.com/path”",
+			want: []Block{Paragraph{Content: []Inline{
+				Text{"“"},
+				bareLink("https://example.com/path"),
+				Text{"”"},
+			}}},
+		},
+		{
+			name: "guillemets",
+			src:  "«https://example.com/path»",
+			want: []Block{Paragraph{Content: []Inline{
+				Text{"«"},
+				bareLink("https://example.com/path"),
+				Text{"»"},
+			}}},
+		},
+		{
+			name: "ascii-square-brackets",
+			src:  "[https://example.com/path]",
+			want: []Block{Paragraph{Content: []Inline{
+				Text{"["},
+				bareLink("https://example.com/path"),
+				Text{"]"},
+			}}},
+		},
+		{
+			name: "ascii-curly-braces",
+			src:  "{https://example.com/path}",
+			want: []Block{Paragraph{Content: []Inline{
+				Text{"{"},
+				bareLink("https://example.com/path"),
+				Text{"}"},
+			}}},
+		},
+		{
+			name: "balanced-brackets-inside-ascii-brackets",
+			src:  "see [https://example.com/api?a[0]=1]",
+			want: []Block{Paragraph{Content: []Inline{
+				Text{"see ["},
+				bareLink("https://example.com/api?a[0]=1"),
+				Text{"]"},
+			}}},
+		},
+		{
+			name: "balanced-braces-in-url",
+			src:  "https://example.com/users/{id}",
+			want: []Block{Paragraph{Content: []Inline{
+				bareLink("https://example.com/users/{id}"),
+			}}},
+		},
+		// Valid Unicode IRIs and balanced ASCII parentheses.
+		{
+			name: "iri-han-path-with-cjk-period",
+			src:  "查看 https://zh.wikipedia.org/wiki/北京。",
+			want: []Block{Paragraph{Content: []Inline{
+				Text{"查看 "},
+				bareLink("https://zh.wikipedia.org/wiki/北京"),
+				Text{"。"},
+			}}},
+		},
+		{
+			name: "iri-with-balanced-ascii-parens-inside-cjk-parens",
+			src:  "链接（https://zh.wikipedia.org/wiki/北京_(消歧义)）结束",
+			want: []Block{Paragraph{Content: []Inline{
+				Text{"链接（"},
+				bareLink("https://zh.wikipedia.org/wiki/北京_(消歧义)"),
+				Text{"）结束"},
+			}}},
+		},
+		{
+			name: "iri-hangul-path-after-colon",
+			src:  "링크:https://ko.wikipedia.org/wiki/서울。",
+			want: []Block{Paragraph{Content: []Inline{
+				Text{"링크:"},
+				bareLink("https://ko.wikipedia.org/wiki/서울"),
+				Text{"。"},
+			}}},
+		},
+		{
+			name: "iri-idn-host",
+			src:  "https://中文.测试/路径，继续",
+			want: []Block{Paragraph{Content: []Inline{
+				bareLink("https://中文.测试/路径"),
+				Text{"，继续"},
+			}}},
+		},
+		{
+			name: "balanced-ascii-parens-wrapped-in-ascii-parens",
+			src:  "(https://en.wikipedia.org/wiki/Go_(programming_language))",
+			want: []Block{Paragraph{Content: []Inline{
+				Text{"("},
+				bareLink("https://en.wikipedia.org/wiki/Go_(programming_language)"),
+				Text{")"},
+			}}},
+		},
+		{
+			name: "ascii-trailing-punct-before-fullwidth-paren",
+			src:  "（https://example.com/path.）",
+			want: []Block{Paragraph{Content: []Inline{
+				Text{"（"},
+				bareLink("https://example.com/path"),
+				Text{".）"},
+			}}},
+		},
+		// Non-boundaries and invalid URLs stay literal.
+		{
+			name: "ascii-letter-not-boundary",
+			src:  "foohttps://example.com",
+			want: []Block{Paragraph{Content: []Inline{Text{"foohttps://example.com"}}}},
+		},
+		{
+			name: "ascii-letter-before-www-not-boundary",
+			src:  "mywww.example.com",
+			want: []Block{Paragraph{Content: []Inline{Text{"mywww.example.com"}}}},
+		},
+		{
+			name: "ascii-slash-not-boundary",
+			src:  "a/https://example.com",
+			want: []Block{Paragraph{Content: []Inline{Text{"a/https://example.com"}}}},
+		},
+		{
+			name: "ascii-equals-not-boundary",
+			src:  "a=https://example.com",
+			want: []Block{Paragraph{Content: []Inline{Text{"a=https://example.com"}}}},
+		},
+		{
+			name: "empty-host-before-cjk-period",
+			src:  "见 https://。",
+			want: []Block{Paragraph{Content: []Inline{Text{"见 https://。"}}}},
+		},
+		{
+			name: "dotless-host-before-cjk-period",
+			src:  "见 https://localhost。",
+			want: []Block{Paragraph{Content: []Inline{Text{"见 https://localhost。"}}}},
+		},
+		{
+			name: "empty-host-after-colon",
+			src:  "URL:https://",
+			want: []Block{Paragraph{Content: []Inline{Text{"URL:https://"}}}},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			doc := ParseWith(tc.src, Options{})
+			if !reflect.DeepEqual(doc.Blocks, tc.want) {
+				t.Errorf("ParseWith(%q)\n got %#v\nwant %#v", tc.src, doc.Blocks, tc.want)
+			}
+		})
+	}
+
+	// CJK bare autolink with a backtick stays aligned between bracketMatches and tokenizeInlines.
+	if got := Parse("[a](https://e.com)链接：https://example.com/`p [b](https://e.com) `z`").PlainText(); got != "a链接：https://example.com/`p b z" {
+		t.Fatalf("cjk bare autolink backtick plain text = %q, want %q", got, "a链接：https://example.com/`p b z")
+	}
+}

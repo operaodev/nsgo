@@ -20,7 +20,7 @@ core.View{
 	Label: "Add to cart",
 	Hint:  "Adds the item and opens the cart",
 	OnPress: add,
-	Children: []core.Node{core.Icon{SVG: lucide.ShoppingCart}},
+	Children: []core.Node{core.Icon{SVGFunc: lucide.ShoppingCart}},
 }
 ```
 
@@ -129,6 +129,8 @@ Text is drawn at the size the app sets, the same on every device, and follows th
 ## Canvas accessibility
 
 Custom-drawn `core.Canvas` controls expose semantic children to screen readers and `nsgotest` through `Drawing.Node(core.CanvasNode{...})`. Each node carries an `ID`, `Bounds`, `Role`, `Label`, `Hint`, numeric range (`Value`, `Min`, `Max`, `Step`) and `ValueText`, states (`Selected`, `Disabled`, `Expanded`, tri-state `Checked`, `Busy`), `Live` region, and `Actions`. Handle screen-reader actions on `core.Canvas.OnAccessibilityAction` and move focus programmatically with `Ref.SetAccessibilityFocusNode(id)`.
+
+A canvas is an image to assistive technology, named by its `Label`; one without a label is an unlabelled image, which accessibility audits report. Set `ElementsHidden` on a canvas that only decorates, or draws a scene whose meaning other views carry, to hide it and its nodes on every platform (`aria-hidden` on the web).
 
 ## Target support
 

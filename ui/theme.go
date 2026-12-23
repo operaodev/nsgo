@@ -16,6 +16,24 @@ type Colors struct{ cx *core.Scope }
 // ColorsOf is ui's colors where cx is.
 func ColorsOf(cx *core.Scope) Colors { return Colors{cx} }
 
+// Pass these semantic colors from core.DefaultTheme's Palette.Colors directly to core.Style color fields (Background, Color, BorderColor, etc.) to follow theme changes without StyleFunc closures.
+var (
+	ColorInset       = core.ThemeColor("inset")
+	ColorRaised      = core.ThemeColor("raised")
+	ColorField       = core.ThemeColor("field")
+	ColorFieldBorder = core.ThemeColor("fieldBorder")
+	ColorLine        = core.ThemeColor("line")
+	ColorFaint       = core.ThemeColor("faint")
+	ColorAccentFill  = core.ThemeColor("accentFill")
+	ColorLight       = core.ThemeColor("light")
+	ColorOnLight     = core.ThemeColor("onLight")
+	ColorTrack       = core.ThemeColor("track")
+	ColorKnob        = core.ThemeColor("knob")
+	ColorCode        = core.ThemeColor("code")
+	ColorInfo        = core.ThemeColor("info")
+	ColorDown        = core.ThemeColor("down")
+)
+
 func (c Colors) role(name string) core.Color { return c.cx.Palette().Colors[name] }
 
 // Background is the page behind the cards; Surface a card; Inset a
@@ -64,16 +82,6 @@ func (c Colors) Danger() core.Color { return c.cx.Palette().Danger }
 func (c Colors) Up() core.Color     { return c.cx.Palette().Success }
 func (c Colors) Down() core.Color   { return c.role("down") }
 
-// Colored is a StyleFunc that colors text and icons c.
-func Colored(c func() core.Color) func() core.Style {
-	return func() core.Style { return core.Style{Color: c()} }
-}
-
-// Filled is a StyleFunc that fills a view with c.
-func Filled(c func() core.Color) func() core.Style {
-	return func() core.Style { return core.Style{Background: c()} }
-}
-
 // Palette is ui's colors at one moment, for code that reads
 // many at once, such as a Draw.
 type Palette struct {
@@ -107,9 +115,6 @@ func (c Colors) Now() Palette {
 func Themed[T any](cx *core.Scope, build func() T) func() T {
 	return core.NewMemoFunc(cx, build, nil).Get
 }
-
-// Fixed is c as a color to hand to what takes one that may change.
-func Fixed(c core.Color) func() core.Color { return func() core.Color { return c } }
 
 // Tints are translucent tints of the tones where a scope is, for fills
 // behind text, read as ColorsOf's are.
@@ -177,15 +182,15 @@ func (f Fins) Chip() Finish { return f.shown().chip }
 // Glass is a bar floating over content: translucent, blurred, rimmed.
 func (f Fins) Glass() Finish { return f.floating(f.shown().glass) }
 
-// Menu is a floating popup panel (menus, popovers, dropdowns): opaque on
-// the theme's surface elsewhere, and macOS's system menu material with a
-// translucent tint on macOS, where anchored overlays render in their own
-// panels outside the window.
+// Menu is a floating popup panel (menus, popovers, dropdowns): the
+// system's material with a translucent tint where popups draw one
+// (core.Env.PopupMaterials: macOS, Windows 11), and opaque on the theme's
+// surface elsewhere.
 func (f Fins) Menu() Finish {
 	p := f.cx.Palette()
 	fin := f.shown().menu
 	fin.Border = p.Border
-	if f.cx.Env().OS() == core.OSMacOS && !f.cx.Env().Simulated() {
+	if f.cx.Env().PopupMaterials() {
 		fin.Background = Alpha(p.Surface, 0.45)
 		fin.Backdrop = []core.Filter{core.Blur(24)}
 		fin.BackdropMaterial = core.BackdropRegular
@@ -222,19 +227,10 @@ func (f Fins) floating(fin Finish) Finish {
 }
 
 // Alpha returns c at opacity a.
-func Alpha(c core.Color, a float32) core.Color {
-	r, g, b, _ := c.Components()
-	return core.RGBA(uint32(r*255+0.5)<<16|uint32(g*255+0.5)<<8|uint32(b*255+0.5), a)
-}
+func Alpha(c core.Color, a float32) core.Color { return c.WithAlpha(a) }
 
 // Mix is a mixed with b by t, from 0 (a) to 1 (b), alpha included.
-func Mix(a, b core.Color, t float32) core.Color {
-	ar, ag, ab, aa := a.Components()
-	br, bg, bb, ba := b.Components()
-	f := float64(t)
-	m := func(x, y float64) uint32 { return uint32((x+(y-x)*f)*255 + 0.5) }
-	return core.RGBA(m(ar, br)<<16|m(ag, bg)<<8|m(ab, bb), float32(aa+(ba-aa)*f))
-}
+func Mix(a, b core.Color, t float32) core.Color { return a.Mix(b, t) }
 
 // Finish is a surface's light and depth: a gradient over its color, its
 // shadows, a rim and, for glass, a blur and optional system material of
@@ -341,15 +337,13 @@ func Lerp(v core.AnimatedNode, from, to float64) core.AnimatedNode {
 }
 
 // Hovered is a pressable under the pointer: a whisper of the text color
-// over its surface, quieter than pressed and than selected. Like the rest
-// of a style, read it in a StyleFunc.
-func Hovered(cx *core.Scope) *core.Style {
-	return &core.Style{Background: Alpha(ColorsOf(cx).Text(), 0.05)}
+// over its surface, quieter than pressed and than selected.
+func Hovered() *core.Style {
+	return &core.Style{Background: core.ColorText.Faded(0.05)}
 }
 
 // FocusRing is the keyboard focus, for a FocusVisible style: a 2-point ring of info inside the
-// view's edge (offset 2 puts it outside, around a filled button), read in
-// a StyleFunc.
-func FocusRing(cx *core.Scope, offset core.Points) *core.Style {
-	return &core.Style{OutlineWidth: 2, OutlineColor: ColorsOf(cx).Info(), OutlineOffset: offset}
+// view's edge (offset 2 puts it outside, around a filled button).
+func FocusRing(offset core.Points) *core.Style {
+	return &core.Style{OutlineWidth: 2, OutlineColor: ColorInfo, OutlineOffset: offset}
 }

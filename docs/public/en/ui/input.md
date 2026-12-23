@@ -54,6 +54,8 @@ ui.Field{DefaultValue: "Untitled", Style: core.Style{FontSize: 24, FontWeight: u
 
 `Ref` focuses and blurs the field, moves its selection (`SetSelection`), replaces the selection or inserts at the caret as one edit (`InsertText`), ends an input method's composition (`CommitComposition`), and runs the edit menu's actions (`Cut`, `Copy`, `Paste`, `SelectAll`, `Undo`, `Redo`). `OnFocus`, `OnBlur`, `OnKeyPress`, `OnPaste` and `OnSelectionChange` follow what the user does.
 
+When [sending a draft](../forms.md#sending-a-draft) mid-composition, wait for `OnCompositionChange` with `Composing: false` after `Ref.CommitComposition` before reading or clearing the field.
+
 The field shows the platform's edit menu. Put it in a `ui.ContextMenu`'s `Trigger`, or set `OnContextMenu`, to show your own instead. Selection stays native. `Ref.EditActions` says what the platform's menu would have offered when it opened:
 
 ```go
@@ -80,7 +82,7 @@ The app owns the rules ([Forms](../forms.md#validation)):
 
 ```go preview=input/validation
 err := core.NewSignal(cx, "")
-core.View{Style: core.Style{Gap: 4}, Children: []core.Node{
+core.VStack(core.Style{Gap: 4},
 	ui.Input{Value: email.Get, OnChange: email.Set, Label: "Email",
 		OnSubmit: func(string) {
 			if !strings.Contains(email.Get(), "@") {
@@ -89,8 +91,8 @@ core.View{Style: core.Style{Gap: 4}, Children: []core.Node{
 				err.Set("")
 			}
 		}},
-	ui.Textf(err.Get, 12, ui.Regular, colors.Danger),
-}}
+	core.Text{ContentFunc: err.Get, Style: core.Style{FontSize: 12, Color: core.ColorDanger}},
+)
 ```
 
 ## Accessibility

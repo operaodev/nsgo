@@ -17,7 +17,9 @@ type DatePreset struct {
 // date is the value and closes it. With a time the popup stays on desktops,
 // each edit reported, until the selected day is pressed again; a tap on a
 // touch screen picks the day at its time and closes. Return opens and
-// closes it from the focused trigger, Delete and Backspace clear.
+// closes it from the focused trigger, Delete and Backspace clear a set
+// value. Its presets are one Tab stop, the arrows, Home and End moving
+// between them.
 type DatePicker struct {
 	// Invalid is core.View.Invalid, for accessibility and aria-invalid styles.
 	Invalid      func() bool
@@ -150,12 +152,25 @@ func (d DatePicker) Render(cx *core.Scope) core.Node {
 	date := core.NewMemo(cx, func() DateValue { return current.Get().dateOnly().shaped(d.Range) })
 	editsTime := d.TimePrecision != TimeNone && !d.Range
 	anchor, panel := new(core.Ref), new(core.Ref)
-	st.focusBack(cx, anchor, panel)
 	width := core.NewSignal[core.Points](cx, -1)
 	focused := core.NewSignal(cx, false)
 	disabled := func() bool { return is(d.Disabled) }
+	shown := func() bool { return st.open() && !disabled() }
+	shownUntracked := func() bool { return core.Untracked(cx, shown) }
+	st.focusBackWhen(cx, shown, disabled, anchor, panel)
+	cx.Effect(func() {
+		if disabled() {
+			cx.Untrack(func() {
+				st.resetOwn()
+				if focused.GetUntracked() {
+					focused.Set(false)
+					anchor.Blur()
+				}
+			})
+		}
+	})
 	change := func(next bool, r Reason) {
-		if next && core.Untracked(cx, disabled) || core.Untracked(cx, st.open) == next {
+		if core.Untracked(cx, disabled) || core.Untracked(cx, st.open) == next {
 			return
 		}
 		st.asked = r
@@ -167,6 +182,9 @@ func (d DatePicker) Render(cx *core.Scope) core.Node {
 		}
 	}
 	report := func(next DateValue) {
+		if core.Untracked(cx, disabled) {
+			return
+		}
 		if d.Value == nil {
 			own.Set(next)
 		}
@@ -179,20 +197,29 @@ func (d DatePicker) Render(cx *core.Scope) core.Node {
 		return DateValue{Range: v.Range, Start: t[0].on(v.Start), End: t[1].on(v.End)}
 	}
 	clear := func() {
+		if core.Untracked(cx, disabled) {
+			return
+		}
 		setTimes(d.DefaultTime, d.DefaultTime)
 		report(DateValue{Range: d.Range})
 		change(false, ReasonSelect)
 	}
-	toggle := func() { change(!core.Untracked(cx, st.open), ReasonTriggerPress) }
+	toggle := func() {
+		if core.Untracked(cx, disabled) {
+			return
+		}
+		change(!shownUntracked(), ReasonTriggerPress)
+	}
+	// An empty picker has nothing to clear and reports nothing.
 	clearClosed := func() {
-		if !core.Untracked(cx, st.open) {
+		if !shownUntracked() && !core.Untracked(cx, disabled) && date.GetUntracked().IsSet() {
 			clear()
 		}
 	}
 	keys := bindWhile(func() bool { return focused.Get() && !disabled() }, core.KeyNotEditing, false,
 		controlKey{key: "enter", run: toggle}, controlKey{key: "delete", run: clearClosed}, controlKey{key: "backspace", run: clearClosed})
 	content := func(onSheet bool) []core.Node {
-		state := contentState{date: date, times: times, editsTime: editsTime, change: change, report: report, withTimes: withTimes, setTimes: setTimes}
+		state := contentState{date: date, times: times, editsTime: editsTime, disabled: disabled, change: change, report: report, withTimes: withTimes, setTimes: setTimes}
 		return []core.Node{core.Func(func(cx *core.Scope) core.Node { return d.content(cx, onSheet, state) })}
 	}
 	popup := dropdown{anchor: anchor, panel: panel, onContent: true, width: width, fit: true,
@@ -201,8 +228,11 @@ func (d DatePicker) Render(cx *core.Scope) core.Node {
 			starting: parts.Part{Class: d.StartingClass, Style: d.StartingStyle},
 			ending:   parts.Part{Class: d.EndingClass, Style: d.EndingStyle},
 			backdrop: parts.Part{Class: d.BackdropClass, Style: d.BackdropStyle}},
-		open: st.open, content: content,
+		open: shown, content: content,
 		dismiss: func(r Reason) {
+			if core.Untracked(cx, disabled) {
+				return
+			}
 			if d.OnCancel != nil {
 				d.OnCancel()
 			}
@@ -220,7 +250,7 @@ func (d DatePicker) Render(cx *core.Scope) core.Node {
 			}
 		}}
 	trigger := core.View{Ref: anchor, Class: d.Class, Style: d.Style, StyleFunc: d.StyleFunc, Label: d.Label, TestID: d.TestID, Role: core.RoleCombobox, Invalid: d.Invalid,
-		Disabled: d.Disabled, Focusable: func() bool { return !disabled() }, Expanded: st.open, ShowsExpanded: true,
+		Disabled: d.Disabled, Focusable: func() bool { return !disabled() }, Expanded: shown, ShowsExpanded: true,
 		AccessibilityValue: func() core.AccessibilityValue {
 			format := d.DateFormat
 			if format == "" {
@@ -234,7 +264,14 @@ func (d DatePicker) Render(cx *core.Scope) core.Node {
 				width.Set(b.Size.Width)
 			}
 		},
-		OnFocus: func() { focused.Set(true) }, OnBlur: func() { focused.Set(false) },
+		OnFocus: func() {
+			if core.Untracked(cx, disabled) {
+				anchor.Blur()
+				return
+			}
+			focused.Set(true)
+		},
+		OnBlur:   func() { focused.Set(false) },
 		OnPress:  func(core.PressEvent) { toggle() },
 		Children: []core.Node{d.Trigger}}
 	clearButton := core.Show{When: func() bool { return d.Cleanable && date.Get().IsSet() }, Then: func(*core.Scope) core.Node {
@@ -243,7 +280,7 @@ func (d DatePicker) Render(cx *core.Scope) core.Node {
 			OnPress:  func(core.PressEvent) { clear() },
 			Children: []core.Node{d.ClearButton}}
 	}}
-	return core.View{Class: d.RootClass, Style: d.RootStyle, Invalid: d.Invalid, OnLayout: d.OnLayout, Tooltip: d.Tooltip,
+	return core.View{Class: d.RootClass, Style: d.RootStyle, Disabled: d.Disabled, Invalid: d.Invalid, OnLayout: d.OnLayout, Tooltip: d.Tooltip,
 		Children: []core.Node{trigger, clearButton, keys, popup.node(cx)}}
 }
 
@@ -252,6 +289,7 @@ type contentState struct {
 	date      *core.Memo[DateValue]
 	times     *core.Memo[[2]TimeOfDay]
 	editsTime bool
+	disabled  func() bool
 	change    func(bool, Reason)
 	report    func(DateValue)
 	withTimes func(DateValue) DateValue
@@ -265,6 +303,9 @@ func (d DatePicker) content(cx *core.Scope, onSheet bool, s contentState) core.N
 		g.focusDays()
 	}
 	picked := func(v DateValue) {
+		if core.Untracked(cx, s.disabled) {
+			return
+		}
 		// On desktops the popup stays for the time, a press on the selected
 		// day again confirming it. A touch has no double click: a tap picks
 		// the day at its time and closes the sheet.
@@ -281,10 +322,17 @@ func (d DatePicker) content(cx *core.Scope, onSheet bool, s contentState) core.N
 	}
 	var children []core.Node
 	if len(d.Presets) > 0 {
-		buttons := make([]core.Node, len(d.Presets))
+		// The presets are one stop of Tab, as a toolbar's items are: Up and
+		// Down, Home and End move between them, Return or Space chooses.
+		group := makeRoving(cx, true)
+		group.toolbar, group.axis, group.hasAxis = true, Vertical, true
+		buttons := make([]core.Node, len(d.Presets)+1)
 		for i, p := range d.Presets {
-			buttons[i] = core.View{Role: core.RoleButton, Label: p.Label, NoFocus: true, Class: d.PresetClass, Style: d.PresetStyle, StyleFunc: d.PresetStyleFunc,
+			buttons[i] = rovingJoin(cx, group, core.View{Role: core.RoleButton, Label: p.Label, Disabled: d.Disabled, Class: d.PresetClass, Style: d.PresetStyle, StyleFunc: d.PresetStyleFunc,
 				OnPress: func(core.PressEvent) {
+					if core.Untracked(cx, s.disabled) {
+						return
+					}
 					start, end := d.DefaultTime, d.DefaultTime
 					if p.Value.IsSet() {
 						start = timeOf(p.Value.Start)
@@ -296,13 +344,17 @@ func (d DatePicker) content(cx *core.Scope, onSheet bool, s contentState) core.N
 					s.report(p.Value)
 					s.change(false, ReasonSelect)
 				},
-				Children: []core.Node{core.Text{Content: p.Label}}}
+				Children: []core.Node{core.Text{Content: p.Label}}}, nil, nil)
 		}
+		buttons[len(d.Presets)] = group.keys()
 		children = append(children, core.View{Class: d.PresetsClass, Style: d.PresetsStyle, Children: buttons})
 	}
 	column := []core.Node{core.View{Class: d.CalendarClass, Style: d.CalendarStyle, Children: g.nodes(picked)}}
 	if s.editsTime {
 		changed := func(t TimeOfDay) {
+			if core.Untracked(cx, s.disabled) {
+				return
+			}
 			s.setTimes(t, s.times.GetUntracked()[1])
 			if v := s.date.GetUntracked(); v.Complete() {
 				s.report(s.withTimes(v))

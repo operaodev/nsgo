@@ -160,6 +160,16 @@ const (
 	EventFirstFrame
 	// EventViewDrag marks an in-window drag source. A native drag interaction reports its source ID, gesture Phase and surface Point. The value never leaves the engine.
 	EventViewDrag
+	// EventAuxClick reports a click of a mouse button other than the
+	// primary one (Button, Count the platform's number of a
+	// MouseButtonOther), pressed and released within PressSlop with no
+	// action of the platform's taking either, after the release's
+	// EventMouseUp: ID is the innermost view under the release, Index the
+	// innermost view under the press, Page the release in the root view
+	// and Modifiers the keys held. Platforms send it while a view around
+	// the press has the bit (AuxClicks follows the press); the core hands
+	// it to the views that listen from the innermost one both share out.
+	EventAuxClick
 
 	// eventMaskEnd is one past the last view-subscribable EventKind; it
 	// must stay <= 64 so every maskable kind has its own bit in EventMask.
@@ -410,6 +420,23 @@ const (
 	// nsgo.LaunchData (Data, a []byte) on first launch and desktop
 	// single-instance handoffs. It names no view and has no EventMask bit.
 	EventLaunchData
+	// EventKeyScroll reports a scroll key on scroll view ID: Index is a
+	// KeyMoveKind (KeyMovePoints, KeyMovePages, KeyMoveStart, KeyMoveEnd) and
+	// Value is the signed distance in points or pages. Native desktops send
+	// vertical Home and End before moving a non-zooming scroll view so the core
+	// can mount the destination edge and move the offset in one batch; other
+	// keys and the web report after moving so lists can follow or release their
+	// target. It has no EventMask bit.
+	EventKeyScroll
+)
+
+// KeyMoveKind describes how a scroll key moves along a scroll view's axis
+// (EventKeyScroll.Index).
+const (
+	KeyMovePoints = iota
+	KeyMovePages
+	KeyMoveStart
+	KeyMoveEnd
 )
 
 // BackEdge values carried in Index of predictive back events
@@ -488,8 +515,9 @@ const (
 
 // What EventInputModality reports.
 const (
-	// ModalityKeyboard is a key pressed, not a modifier alone: Tab, an
-	// arrow, a shortcut or typing, from a hardware keyboard or a remote.
+	// ModalityKeyboard is a key pressed, not a modifier alone nor a
+	// shortcut (Modifiers.HoldsShortcut): Tab, an arrow or typing, from a
+	// hardware keyboard or a remote.
 	ModalityKeyboard uint32 = iota + 1
 	// ModalityPointer is a mouse button, a pen or a finger going down.
 	ModalityPointer
@@ -626,6 +654,16 @@ type Modifiers struct {
 	Platform bool
 }
 
+// HoldsShortcut reports whether a key pressed with m is a shortcut rather
+// than the keyboard navigating or typing: Control, Alt or Platform is held
+// and the key does not type from the layout's AltGr level (altGraph). Such
+// a key reports no ModalityKeyboard, so a shortcut leaves focus-visible as
+// the last pointer or key decided, as browsers' :focus-visible does. Shift
+// alone is navigation, as Shift+Tab and Shift+arrows are.
+func (m Modifiers) HoldsShortcut(altGraph bool) bool {
+	return (m.Control || m.Alt || m.Platform) && !altGraph
+}
+
 // MouseButton is a button of the mouse; the zero value is none.
 type MouseButton uint8
 
@@ -636,6 +674,9 @@ const (
 	MouseButtonMiddle
 	MouseButtonBack
 	MouseButtonForward
+	// MouseButtonOther is a button beyond those, which only an aux click
+	// reports (EventAuxClick), with the platform's number for it.
+	MouseButtonOther
 )
 
 // String names the mouse button for logs and diagnostics.
@@ -653,6 +694,8 @@ func (b MouseButton) String() string {
 		return "back"
 	case MouseButtonForward:
 		return "forward"
+	case MouseButtonOther:
+		return "other"
 	default:
 		return "unknown"
 	}

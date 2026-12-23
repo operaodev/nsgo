@@ -222,6 +222,7 @@ func (w *window) buildEnvironment(lazy bool) driver.Environment {
 	caps := w.windowCapabilities()
 	return driver.Environment{
 		LaunchedAtLogin:         w.opts.LaunchedAtLogin,
+		TreeOrder:               true,
 		DeviceName:              deviceName,
 		DeviceModel:             deviceModel,
 		HardwareConcurrency:     hardwareConcurrency,
@@ -240,9 +241,11 @@ func (w *window) buildEnvironment(lazy bool) driver.Environment {
 		Displays:                displays(),
 		DisplayID:               w.currentDisplayID(),
 		OS:                      driver.OSLinux,
+		AccessibilityDocuments:  true,
 		DisplayServer:           displayServer(),
 		CanLockPointer:          w.canLockPointer(),
 		CanRenderDrawings:       true,
+		CanvasBackend:           driver.CanvasBackendCairo,
 		HasWebView:              true,
 		HasIsolatedWebDataStore: true,
 		WebViewCapabilities: driver.WebViewCapabilities{
@@ -308,9 +311,8 @@ func (w *window) buildEnvironment(lazy bool) driver.Environment {
 		CustomCursor:        true,
 		HardwareKeyboard:    true,
 
-		// A window or panel cleared of its background shows through only while the display composites (look.go), and a window material only on a composited own window (material.go).
+		// A window or panel cleared of its background shows through only while the display composites (look.go).
 		WindowTransparent: w.transparent && displayComposites(),
-		WindowMaterial:    w.material,
 		Lazy:              lazyMask,
 	}
 }
@@ -713,6 +715,7 @@ func activityCallback(object, pspec, data uintptr) {
 			// Keys and mouse buttons held come up in another window once this one is no longer active: an embedded surface's is the host's.
 			if !windowActive(w.rootWindow()) {
 				w.releaseKeys()
+				w.aux.Cancel()
 				if !hasActiveValueDrag() {
 					w.releaseMouseButtons()
 					w.cancelPan()
@@ -812,8 +815,8 @@ func settingsChangedCallback(settings, pspec, data uintptr) {
 		uiFontChanged()
 	}
 	if w := windowOf(data); w != nil && !w.closing.Load() {
+		w.recoverBrokenTheme()
 		w.updateEnvironment()
-		w.refreshMaterial()
 	}
 }
 

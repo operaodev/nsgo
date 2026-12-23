@@ -83,6 +83,7 @@ import android.view.WindowManager;
 import android.view.WindowInsets;
 import android.view.WindowInsetsAnimation;
 import android.view.WindowInsetsController;
+import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityManager;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.accessibility.CaptioningManager;
@@ -156,6 +157,32 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
     private final SparseArray<Node> nodes = new SparseArray<>();
     /** The node each node's view is, for a group to find its children's hit slop and areas. */
     private final java.util.HashMap<View, Node> byView = new java.util.HashMap<>();
+    /** The native element whose component holds the keyboard focus; tabDirection is the direction of the Tab being handled, 0 for none. */
+    private final NativeFocusRoute<Node> nativeFocus = new NativeFocusRoute<>(new NativeFocusRoute.Host<Node>() {
+        @Override
+        public void focused(Node n) {
+            report(n, Protocol.EVENT_FOCUS);
+        }
+
+        @Override
+        public void blurred(Node n, boolean report) {
+            if (n.embedded != null) n.embedded.blur();
+            if (report) report(n, Protocol.EVENT_BLUR);
+        }
+
+        @Override
+        public void hand(Node n, int direction) {
+            post(() -> handNativeFocus(n, direction));
+        }
+
+        @Override
+        public void beside(Node n, boolean backward) {
+            focusBeside(n, backward);
+        }
+    });
+    private boolean followsNativeFocus;
+    private final ViewTreeObserver.OnGlobalFocusChangeListener nativeFocusMoves = this::nativeFocusMoved;
+    private int tabDirection;
     /**
      * The first view, which the engine serves, for an overlay's view: null for the first view itself. The first view receives every message and hands an overlay's batches and images on to its view, whose events name its surface.
      */
@@ -867,6 +894,7 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
         if (!effects.isEmpty()) getViewTreeObserver().addOnPreDrawListener(drawEffects);
         if (Build.VERSION.SDK_INT >= 31 && !backdropAncestors.isEmpty()) getViewTreeObserver().addOnPreDrawListener(backdropMoves);
         if (!unpainted.isEmpty()) getViewTreeObserver().addOnPreDrawListener(paintShown);
+        if (followsNativeFocus) getViewTreeObserver().addOnGlobalFocusChangeListener(nativeFocusMoves);
         displayManager = getContext().getSystemService(DisplayManager.class);
         if (displayManager != null) displayManager.registerDisplayListener(displayListener, ui);
         // Embedded hosts may already have a focused sibling; keep it there.
@@ -1037,6 +1065,7 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
         getViewTreeObserver().removeOnPreDrawListener(drawEffects);
         getViewTreeObserver().removeOnPreDrawListener(backdropMoves);
         getViewTreeObserver().removeOnPreDrawListener(paintShown);
+        getViewTreeObserver().removeOnGlobalFocusChangeListener(nativeFocusMoves);
         for (ShaderEffect effect : effects) effect.detach();
         if (displayManager != null) {
             displayManager.unregisterDisplayListener(displayListener);
@@ -1878,6 +1907,7 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
             if (n.web != null) n.web.destroy();
             if (n.video != null) n.video.destroy();
             if (n.gpu != null) n.gpu.destroy();
+            nativeGone(n);
             if (n.embedded != null) n.embedded.destroy();
             n.embedded = null;
         }
@@ -1912,6 +1942,7 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
                 n.gpu = null;
             }
             if (n.embedded != null) {
+                nativeGone(n);
                 n.embedded.destroy();
                 n.embedded = null;
             }
@@ -2486,9 +2517,9 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
                     | Protocol.CAP_DEVICE_CREDENTIAL
                     | Protocol.CAP_HEADER_SEARCH
                     | (hasPurchases ? Protocol.CAP_PURCHASES : 0));
-            // The sixth capability byte's bits are all taken: a seventh follows. Its bits: Protocol.CAP_FOLDER_WRITE, Protocol.CAP_NOTIFICATION_IMAGE, Protocol.CAP_PAN_SCROLL_HANDOFF, Protocol.CAP_ACTIVE_DESCENDANT, Protocol.CAP_IMAGE_FILE, Protocol.CAP_ALERT_INPUT.
+            // The sixth capability byte's bits are all taken: a seventh follows. Its bits: Protocol.CAP_FOLDER_WRITE, Protocol.CAP_NOTIFICATION_IMAGE, Protocol.CAP_PAN_SCROLL_HANDOFF, Protocol.CAP_ACTIVE_DESCENDANT, Protocol.CAP_IMAGE_FILE, Protocol.CAP_ALERT_INPUT, Protocol.CAP_ACCESSIBILITY_DOCUMENT, Protocol.CAP_SCROLL_FADING_AND_PIN.
             d.writeByte(Protocol.CAP_FOLDER_WRITE | Protocol.CAP_NOTIFICATION_IMAGE | Protocol.CAP_PAN_SCROLL_HANDOFF | Protocol.CAP_ACTIVE_DESCENDANT
-                    | Protocol.CAP_IMAGE_FILE | Protocol.CAP_ALERT_INPUT);
+                    | Protocol.CAP_IMAGE_FILE | Protocol.CAP_ALERT_INPUT | Protocol.CAP_ACCESSIBILITY_DOCUMENT | Protocol.CAP_SCROLL_FADING_AND_PIN);
             DynamicColors.write(getContext(), d);
             Protocol.writeString(d, first.shortDatePattern(formatLocale));
         } catch (IOException impossible) {
@@ -5046,6 +5077,7 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
                 }
                 if (n.video != null) n.video.destroy();
                 if (n.gpu != null) n.gpu.destroy();
+                nativeGone(n);
                 if (n.embedded != null) n.embedded.destroy();
                 if (n.modal >= 0) event(Protocol.EVENT_MODAL_DISMISSED, n.id, 0, 0, 0, "");
                 break;
@@ -5134,6 +5166,9 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
                 if (n.view instanceof ScrollEdges) ((ScrollEdges) n.view).setEdges(c.edges);
                 n.insetTop = c.insetTop;
                 n.headerInset = c.horizontal ? 0 : c.headerInset;
+                n.scrollFading = c.hasFadingEdge();
+                if (n.sticky != null) pinSticky(n);
+                if (n.scroller != null) n.scroller.invalidate();
                 break;
             }
             case Protocol.ITEM_SCROLL_CONTENT: {
@@ -5209,11 +5244,10 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
                 }
                 if (!(n.scroller instanceof Scrolling.Scroller)) break;
                 Scrolling.Scroller scroller = (Scrolling.Scroller) n.scroller;
-                // Scroll views clamp to their content, which takes its new
-                // size at the next layout. Counted as applied, the scroll
-                // reports carry it.
+                // Scroll views clamp to the native bounds, which take their
+                // new size at the next layout (or over an animation).
                 afterLayout(n.scroller, () -> {
-                    n.applied++;
+                    if (n.scroller != scroller || nodes.get(n.id) != n) return;
                     scroller.scrollToPoints(x, y, animated);
                 });
                 break;
@@ -5223,23 +5257,25 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
                 if (n == null || !(n.scroller instanceof Scrolling.Scroller)) break;
                 Scrolling.Scroller scroller = (Scrolling.Scroller) n.scroller;
                 afterLayout(n.scroller, () -> {
-                    n.applied++;
+                    if (n.scroller != scroller || nodes.get(n.id) != n) return;
                     scroller.scrollByPoints(x, y);
                 });
                 break;
             }
             case Protocol.ITEM_STICKY_CELLS: {
                 // Each cell: its id, start and end, the animated node its
-                // inset follows (0: none) and the inset start counts.
-                float[] cells = new float[in.readInt() * 5];
+                // inset follows (0: none), the inset start counts, and a
+                // pinned flag (1 for 2D viewport-pinned built-in bars).
+                float[] cells = new float[in.readInt() * 6];
                 boolean wasStickyBound = n.stickyBound;
                 n.stickyBound = false;
-                for (int i = 0; i < cells.length; i += 5) {
+                for (int i = 0; i < cells.length; i += 6) {
                     cells[i] = in.readInt();
                     cells[i + 1] = in.readFloat();
                     cells[i + 2] = in.readFloat();
                     cells[i + 3] = in.readInt();
                     cells[i + 4] = in.readFloat();
+                    cells[i + 5] = Protocol.flag(in.readUnsignedByte(), 0) ? 1f : 0f;
                     n.stickyBound |= cells[i + 3] != 0;
                 }
                 if (n.stickyBound != wasStickyBound) {
@@ -5247,7 +5283,32 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
                     else stickyBoundNodes.remove(n);
                 }
                 if (n.sticky != null) {
-                    for (int i = 0; i < n.sticky.length; i += 5) stick(nodes.get((int) n.sticky[i]), 0, false);
+                    for (int i = 0; i < n.sticky.length; i += 6) {
+                        Node prev = nodes.get((int) n.sticky[i]);
+                        if (prev != null && prev.pinnedBar && !hasPinnedSticky(cells, prev.id)) {
+                            prev.pinnedBar = false;
+                            if (prev.up == n && n.children != null && prev.view.getParent() != n.children) {
+                                detach(prev.view);
+                                n.children.addView(prev.view);
+                            }
+                        }
+                        stick(prev, 0, 0);
+                    }
+                }
+                // Lift pinned built-in scroll bars into n.view (the outer
+                // ScrollEdges frame) so they sit in viewport coordinates
+                // without drift under overscroll/insets and stay outside
+                // n.scroller's fading-edge layer.
+                for (int i = 0; i < cells.length; i += 6) {
+                    if (cells[i + 5] == 0f) continue;
+                    Node child = nodes.get((int) cells[i]);
+                    if (child != null && child.up == n && n.view instanceof ViewGroup) {
+                        child.pinnedBar = true;
+                        if (child.view.getParent() != n.view) {
+                            detach(child.view);
+                            ((ViewGroup) n.view).addView(child.view);
+                        }
+                    }
                 }
                 n.sticky = cells;
                 pinSticky(n);
@@ -5827,10 +5888,8 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
                 l.opacity *= p;
             }
         }
-        if (n.shift != 0) {
-            if (n.shiftAcross) l.translateX += n.shift * density;
-            else l.translateY += n.shift * density;
-        }
+        if (n.shiftX != 0) l.translateX += n.shiftX * density;
+        if (n.shiftY != 0) l.translateY += n.shiftY * density;
         // Whether the opacity moves, for Look.apply to keep the shadows a fade would cut off.
         boolean fading = n.fading
                 || (n.keyframer != null && n.keyframer.isRunning() && n.keyframes.fades())
@@ -5894,30 +5953,47 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
         }
     }
 
+    private static boolean hasPinnedSticky(float[] cells, int id) {
+        for (int i = 0; i < cells.length; i += 6) {
+            if ((int) cells[i] == id && cells[i + 5] != 0f) return true;
+        }
+        return false;
+    }
+
     /** Moves scroll node n's sticky cells within their signed travel from start to end. */
     private void pinSticky(Node n) {
         if (n.sticky == null || !(n.scroller instanceof Scrolling.Scroller)) return;
         Scrolling.Scroller s = (Scrolling.Scroller) n.scroller;
         boolean horizontal = n.scroller instanceof Scrolling.HScroll;
         float at = horizontal ? s.offsetX() : s.offsetY();
-        for (int i = 0; i < n.sticky.length; i += 5) {
+        for (int i = 0; i < n.sticky.length; i += 6) {
+            Node cell = nodes.get((int) n.sticky[i]);
+            if (n.sticky[i + 5] != 0f) {
+                if (cell != null && cell.pinnedBar) {
+                    stick(cell, 0, 0);
+                } else {
+                    float pull = n.scroller != null ? n.scroller.getTranslationY() / density : 0f;
+                    stick(cell, s.offsetX(), s.offsetY() - pull);
+                }
+                continue;
+            }
             int animatedNode = (int) n.sticky[i + 3];
             double inset = animatedNode == 0 ? Double.NaN : animator.valueOf(animatedNode);
             float shift = ScrollPhysics.stickyShift(n.sticky[i + 1], n.sticky[i + 2], at, inset, n.sticky[i + 4]);
-            stick(nodes.get((int) n.sticky[i]), shift, horizontal);
+            stick(cell, horizontal ? shift : 0f, horizontal ? 0f : shift);
         }
     }
 
-    /** Moves sticky cell c by d points along its list from its frame. */
-    private void stick(Node c, float d, boolean horizontal) {
-        if (c == null || c.shift == d && c.shiftAcross == horizontal) return;
-        c.shift = d;
-        c.shiftAcross = horizontal;
+    /** Moves sticky cell c by (dx, dy) points from its frame. */
+    private void stick(Node c, float dx, float dy) {
+        if (c == null || (c.shiftX == dx && c.shiftY == dy)) return;
+        c.shiftX = dx;
+        c.shiftY = dy;
         if (c.shown != null) {
             paint(c);
         } else {
-            c.view.setTranslationX(horizontal ? d * density : 0);
-            c.view.setTranslationY(horizontal ? 0 : d * density);
+            c.view.setTranslationX(dx * density);
+            c.view.setTranslationY(dy * density);
         }
     }
 
@@ -6143,7 +6219,7 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
                     continue;
                 }
                 if (n.motion != null) {
-                    boolean finished = n.motion.step(now);
+                    boolean finished = n.motion.stepFrame(now);
                     place(n, n.motion.shown.clone());
                     if (finished) n.motion = null;
                 }
@@ -6515,12 +6591,31 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
                             false);
             if (className.startsWith("host:")) {
                 // A component of the embedding app's own: it emits one value.
-                n.embedded = hostComponent(className.substring(5), (name, data) -> emit.emit(name, Host.json(data)));
+                n.embedded = hostComponent(className.substring(5), new NsgoComponent.Events() {
+                    @Override
+                    public void emit(String name, Object data) {
+                        emit.emit(name, Host.json(data));
+                    }
+
+                    @Override
+                    public void focusNext() {
+                        post(() -> focusBeside(n, false));
+                    }
+
+                    @Override
+                    public void focusPrevious() {
+                        post(() -> focusBeside(n, true));
+                    }
+                });
             } else {
                 n.embedded = Embedded.build(getContext(), className, emit);
             }
             if (n.embedded != null) {
                 n.children.addView(n.embedded.view, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
+                if (n.embedded.focuses() && !followsNativeFocus) {
+                    followsNativeFocus = true;
+                    if (isAttachedToWindow()) getViewTreeObserver().addOnGlobalFocusChangeListener(nativeFocusMoves);
+                }
             }
         }
         for (int i = 0, count = in.readInt(); i < count; i++) {
@@ -7436,9 +7531,14 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
     public boolean dispatchKeyEvent(KeyEvent e) {
         if (!inputGate.allowInput()) return true;
         if (gamepads != null && gamepads.onKeyEvent(e)) return true;
+        if (e.getKeyCode() == KeyEvent.KEYCODE_TAB && e.getAction() == KeyEvent.ACTION_DOWN && followsNativeFocus) {
+            // The focus moves this Tab makes, Android's own search after the key included, happen before the next turn.
+            tabDirection = e.isShiftPressed() ? View.FOCUS_BACKWARD : View.FOCUS_FORWARD;
+            post(() -> tabDirection = 0);
+        }
         mouse.keyEvent(e);
-        // A key the window delivers is the keyboard's input. An IME's action or committed Return, which a field offers to keyBinding, leaves the modality, as a software Return does on iOS.
-        if (e.getAction() == KeyEvent.ACTION_DOWN && !KeyEvent.isModifierKey(e.getKeyCode())) modality(Protocol.MODALITY_KEYBOARD);
+        // A key the window delivers is the keyboard's input, unless it is a shortcut (HardwareKeys.holdsShortcut). An IME's action or committed Return, which a field offers to keyBinding, leaves the modality, as a software Return does on iOS.
+        if (e.getAction() == KeyEvent.ACTION_DOWN && !KeyEvent.isModifierKey(e.getKeyCode()) && !HardwareKeys.holdsShortcut(e.getMetaState(), e.getUnicodeChar(e.getMetaState()), e.getUnicodeChar(0))) modality(Protocol.MODALITY_KEYBOARD);
         if (!deliveringHardwareContinuation && e.isFromSource(android.view.InputDevice.SOURCE_KEYBOARD)
                 && (e.getAction() == KeyEvent.ACTION_DOWN || e.getAction() == KeyEvent.ACTION_UP)) {
             int scan = e.getScanCode(), code = e.getKeyCode();
@@ -7470,11 +7570,116 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
                 if (focused != null && focused.isInTouchMode()) focused.requestFocusFromTouch();
                 View next = (focused == null ? this : focused).focusSearch(direction);
                 if (next != null && next != focused) {
-                    return next.isInTouchMode() ? next.requestFocusFromTouch() : next.requestFocus(direction);
+                    int was = tabDirection;
+                    if (event.getKeyCode() == KeyEvent.KEYCODE_TAB) tabDirection = direction;
+                    try {
+                        return next.isInTouchMode() ? next.requestFocusFromTouch() : next.requestFocus(direction);
+                    } finally {
+                        tabDirection = was;
+                    }
                 }
             }
         }
         return false;
+    }
+
+    /** The focusing native element whose view is or holds view, or null for one in another element's view. */
+    private Node nativeHolder(View view) {
+        for (View v = view; v != null; ) {
+            Node n = byView.get(v);
+            if (n != null) {
+                return nodes.get(n.id) == n && n.embedded != null && n.embedded.focuses() ? n : null;
+            }
+            ViewParent parent = v.getParent();
+            v = parent instanceof View ? (View) parent : null;
+        }
+        return null;
+    }
+
+    private static boolean isIn(View view, View ancestor) {
+        for (View v = view; v != null; ) {
+            if (v == ancestor) return true;
+            ViewParent parent = v.getParent();
+            v = parent instanceof View ? (View) parent : null;
+        }
+        return false;
+    }
+
+    /** The window's focus moved to newFocus: the native route follows it (NativeFocusRoute.moved). */
+    private void nativeFocusMoved(View oldFocus, View newFocus) {
+        Node to = nativeHolder(newFocus);
+        nativeFocus.moved(to, to != null && newFocus == to.view, tabDirection);
+    }
+
+    /** Asks n's component to move the focus into a view of its own, if the focus is still n's. */
+    private void handNativeFocus(Node n, int direction) {
+        View focused = findFocus();
+        if (nativeFocus.holder() != n || nodes.get(n.id) != n || n.embedded == null || focused == null || !isIn(focused, n.view)) return;
+        n.embedded.focus(direction);
+        // What has the focus now decides, whatever focus returned.
+        View now = findFocus();
+        nativeFocus.handedIn(n, now != null && now != n.view && isIn(now, n.view));
+    }
+
+    /** n's component goes: it blurs if it holds the focus. */
+    private void nativeGone(Node n) {
+        nativeFocus.gone(n);
+    }
+
+    /** Moves the focus to the stop after n's view, or with backward before it, past the views in it. */
+    private void focusBeside(Node n, boolean backward) {
+        if (nodes.get(n.id) != n) return;
+        int direction = backward ? View.FOCUS_BACKWARD : View.FOCUS_FORWARD;
+        // Search from the focused view in the component: in touch mode its view, having passed the focus in, is no
+        // longer a focusable, and a search from it would wrap to the window's last or first stop.
+        View from = findFocus();
+        if (from == null || !isIn(from, n.view)) from = n.view;
+        View next = from.focusSearch(direction);
+        for (int i = 0; next != null && isIn(next, n.view) && i < 256; i++) next = next.focusSearch(direction);
+        if (next == null || isIn(next, n.view)) {
+            View focused = findFocus();
+            if (focused != null && isIn(focused, n.view)) focused.clearFocus();
+            return;
+        }
+        int was = tabDirection;
+        tabDirection = direction;
+        try {
+            if (next.isInTouchMode()) {
+                next.requestFocusFromTouch();
+            } else {
+                next.requestFocus(direction);
+            }
+        } finally {
+            tabDirection = was;
+        }
+    }
+
+    /**
+     * Moves the keyboard focus to the stop after the native component whose view is or holds view, as Tab from it does:
+     * for an NsgoFocusable view, once its last control passes it on. Runs on the UI thread's next turn.
+     */
+    public static void focusNext(View view) {
+        focusBeside(view, false);
+    }
+
+    /** Moves the keyboard focus to the stop before the native component whose view is or holds view, as Shift+Tab does. */
+    public static void focusPrevious(View view) {
+        focusBeside(view, true);
+    }
+
+    private static void focusBeside(View view, boolean backward) {
+        view.post(() -> {
+            for (View v = view; v != null; ) {
+                ViewParent parent = v.getParent();
+                if (parent instanceof NsgoView) {
+                    NsgoView nsgo = (NsgoView) parent;
+                    Node n = nsgo.nativeHolder(view);
+                    if (n != null) nsgo.focusBeside(n, backward);
+                    return;
+                }
+                v = parent instanceof View ? (View) parent : null;
+            }
+        });
     }
 
     @Override
@@ -7858,10 +8063,24 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
         int[] buttons = count <= 3 && !sheet ? buttons(count, cancel) : null;
         android.widget.ArrayAdapter<String> list = null;
         if (buttons == null) {
-            // A message hides a list, so the title takes it.
-            String heading = title.isEmpty() || message.isEmpty() ? title + message : title + "\n\n" + message;
-            if (!heading.isEmpty()) b.setTitle(heading);
-            // An action sheet's cancel action is its dismissal.
+            if (sheet) {
+                // A list dialog has no message of its own: under a title it goes
+                // in a custom header with it, else it is the title.
+                if (!title.isEmpty() && !message.isEmpty()) {
+                    b.setCustomTitle(sheetHeader(b.getContext(), title, message));
+                } else if (!title.isEmpty()) {
+                    b.setTitle(title);
+                } else if (!message.isEmpty()) {
+                    b.setTitle(message);
+                }
+            } else {
+                // A message hides a list, so the title takes it.
+                String heading = title.isEmpty() || message.isEmpty() ? title + message : title + "\n\n" + message;
+                if (!heading.isEmpty()) b.setTitle(heading);
+            }
+            // The options are the list's items; on an action sheet the first
+            // cancel option is the negative button under them, as on iOS where
+            // it stands apart. Dismissing (a tap outside, back) cancels too.
             int[] indices = new int[count];
             int n = 0;
             for (int i = 0; i < count; i++) {
@@ -7887,6 +8106,10 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
                 b.setAdapter(list, (d, which) -> answer.accept(indices[which]));
             } else {
                 b.setItems(items, (d, which) -> answer.accept(indices[which]));
+            }
+            if (sheet && cancel >= 0) {
+                final int cancelIndex = cancel;
+                b.setNegativeButton(labels[cancelIndex], (d, w) -> answer.accept(cancelIndex));
             }
         } else {
             if (!title.isEmpty()) b.setTitle(title);
@@ -7924,11 +8147,42 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
             dialog.getWindow().setType(android.view.WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY);
         }
         dialog.show();
-        if (agent != null) alerts.put(id, new TestAgent.Alert(dialog, buttons, listIndices(count, sheet, roles), input));
+        if (agent != null) alerts.put(id, new TestAgent.Alert(dialog, buttons, listIndices(count, sheet, roles), sheet ? cancel : -1, input));
         for (int i = 0; buttons != null && i < count; i++) {
             if (roles[i] == Protocol.ALERT_DESTRUCTIVE) dialog.getButton(buttons[i]).setTextColor(DESTRUCTIVE);
         }
         if (input != null) alertField(dialog, input, buttons, list, roles, selectAll, required, answer);
+    }
+
+    /**
+     * Header of an action sheet with both a title and a description: a list
+     * dialog has no message of its own, and its title is a single line. Laid
+     * out like an alert's title and message with the theme's dialog padding.
+     */
+    private View sheetHeader(Context context, String title, String message) {
+        android.util.DisplayMetrics metrics = getResources().getDisplayMetrics();
+        android.util.TypedValue value = new android.util.TypedValue();
+        int side = context.getTheme().resolveAttribute(android.R.attr.dialogPreferredPadding, value, true)
+                ? android.util.TypedValue.complexToDimensionPixelSize(value.data, metrics)
+                : 0;
+        float dp = metrics.density;
+        android.widget.LinearLayout header = new android.widget.LinearLayout(context);
+        header.setOrientation(android.widget.LinearLayout.VERTICAL);
+        header.setPadding(side, Math.round(18 * dp), side, 0);
+        android.widget.TextView heading = new android.widget.TextView(context);
+        heading.setTextAppearance(android.R.style.TextAppearance_DeviceDefault_DialogWindowTitle);
+        heading.setText(title);
+        header.addView(heading);
+        android.widget.TextView body = new android.widget.TextView(context);
+        body.setTextAppearance(android.R.style.TextAppearance_Material_Subhead);
+        if (context.getTheme().resolveAttribute(android.R.attr.textColorSecondary, value, true)) {
+            if (value.resourceId != 0) body.setTextColor(context.getColorStateList(value.resourceId));
+            else body.setTextColor(value.data);
+        }
+        body.setText(message);
+        body.setPadding(0, Math.round(8 * dp), 0, 0);
+        header.addView(body);
+        return header;
     }
 
     /**
@@ -8057,6 +8311,8 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
         byView.put(view, n);
         view.setOnFocusChangeListener((v, focused) -> {
             if (!focused) v.setFocusableInTouchMode(false);
+            // A component that takes the focus into its own views reports it as it comes and goes (nativeFocusMoved).
+            if (n.embedded != null && n.embedded.focuses()) return;
             report(n, focused ? Protocol.EVENT_FOCUS : Protocol.EVENT_BLUR);
         });
         if (view instanceof Group) ((Group) view).node = n;
@@ -8164,6 +8420,15 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
             public void onInitializeAccessibilityNodeInfo(View host, AccessibilityNodeInfo info) {
                 super.onInitializeAccessibilityNodeInfo(host, info);
                 describe(n, info);
+            }
+
+            @Override
+            public void addExtraDataToAccessibilityNodeInfo(View host, AccessibilityNodeInfo info, String key, android.os.Bundle args) {
+                if (n.field != null && n.document != null && AccessibilityNodeInfo.EXTRA_DATA_TEXT_CHARACTER_LOCATION_KEY.equals(key)) {
+                    documentLocations(n, info, args);
+                    return;
+                }
+                super.addExtraDataToAccessibilityNodeInfo(host, info, key, args);
             }
 
             @Override
@@ -8752,6 +9017,7 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
         n.invalid = Protocol.flag(labelFlags, 0);
         n.labelPress = Protocol.flag(labelFlags, 1);
         n.wheelNotchesOnly = Protocol.flag(labelFlags, 2);
+        boolean continuesText = Protocol.flag(labelFlags, 3);
         n.labelFor = in.readInt();
         n.labelledBy = new int[in.readInt()];
         for (int i = 0; i < n.labelledBy.length; i++) n.labelledBy[i] = in.readInt();
@@ -8763,10 +9029,17 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
         int controlCount = in.readInt();
         n.controls = controlCount == 0 ? new int[0] : new int[controlCount];
         for (int i = 0; i < controlCount; i++) n.controls[i] = in.readInt();
+        Accessibility.Document document = Accessibility.Document.read(in);
+        Accessibility.Document previous = n.document;
+        n.document = document;
         if (n.activeDescendant != prevActiveDescendant && n.activeDescendant != 0) {
             batchActiveChanged.add(n);
         }
-        if (n.view instanceof TextNode) ((TextNode) n.view).selectable(selectable, Text.argb(selectionColor));
+        if (n.view instanceof TextNode) {
+            TextNode tn = (TextNode) n.view;
+            tn.selectable(selectable, Text.argb(selectionColor));
+            tn.continuesText = continuesText;
+        }
         View view = n.accessible();
         // A text field's ItemInput enables it.
         if (n.field == null) view.setEnabled(!n.disabled);
@@ -8778,6 +9051,8 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
         int live = n.liveRegion == 2 || n.role == Protocol.ROLE_ALERT ? View.ACCESSIBILITY_LIVE_REGION_ASSERTIVE
                 : n.liveRegion == 1 ? View.ACCESSIBILITY_LIVE_REGION_POLITE : View.ACCESSIBILITY_LIVE_REGION_NONE;
         view.setAccessibilityLiveRegion(live);
+        // A hidden canvas leaves its importance as set here, rather than make itself important for its parts.
+        if (n.canvas != null) n.canvas.setAccessibilityHidden(n.hidden);
         if (n.hidden) {
             view.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
         } else if (n.accessibleMode == Protocol.ACCESSIBLE_NO) {
@@ -8790,6 +9065,13 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
         // A group is one stop for TalkBack, which reads its label.
         view.setScreenReaderFocusable(n.accessibleMode == Protocol.ACCESSIBLE_YES);
         describe(n);
+        if (n.field != null && !Accessibility.Document.same(previous, document) && accessibility.isEnabled()) {
+            // The field's own events tell of the few characters it holds; this has TalkBack read the document again.
+            AccessibilityEvent changed = AccessibilityEvent.obtain(AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED);
+            changed.setContentChangeTypes(previous == null || document == null || !previous.text.equals(document.text)
+                    ? AccessibilityEvent.CONTENT_CHANGE_TYPE_TEXT : AccessibilityEvent.CONTENT_CHANGE_TYPE_UNDEFINED);
+            n.field.sendAccessibilityEventUnchecked(changed);
+        }
     }
 
     /**
@@ -8952,6 +9234,70 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
             String label = n.actionLabels[i].isEmpty() ? n.actionNames[i] : n.actionLabels[i];
             info.addAction(new AccessibilityNodeInfo.AccessibilityAction(n.actionIDs[i], label));
         }
+        if (n.field != null && n.document != null) describeDocument(n, info);
+    }
+
+    /**
+     * Reports a custom editor's document as its field's text and selection,
+     * in place of the few characters the field holds, and the editor's box
+     * as the field's, which is a point wide.
+     */
+    private void describeDocument(Node n, AccessibilityNodeInfo info) {
+        Accessibility.Document d = n.document;
+        info.setText(d.text);
+        int length = d.text.length();
+        int start = Math.min(Math.max(Math.min(d.start, d.end), 0), length);
+        int end = Math.min(Math.max(Math.max(d.start, d.end), start), length);
+        info.setTextSelection(start, end);
+        if (Build.VERSION.SDK_INT >= 26) {
+            info.setAvailableExtraData(Arrays.asList(AccessibilityNodeInfo.EXTRA_DATA_TEXT_CHARACTER_LOCATION_KEY));
+        }
+        Rect box = documentHost(n);
+        if (box != null) info.setBoundsInScreen(box);
+    }
+
+    /** The screen box of the view that holds a document's field: the editor's. */
+    private Rect documentHost(Node n) {
+        if (!(n.view.getParent() instanceof View)) return null;
+        View host = (View) n.view.getParent();
+        if (!host.isAttachedToWindow()) return null;
+        int[] at = new int[2];
+        host.getLocationOnScreen(at);
+        return new Rect(at[0], at[1], at[0] + host.getWidth(), at[1] + host.getHeight());
+    }
+
+    /**
+     * Answers TalkBack's request for where a document's characters show:
+     * each one's box on the screen where a run of the document places it,
+     * null where none does.
+     */
+    private void documentLocations(Node n, AccessibilityNodeInfo info, android.os.Bundle args) {
+        if (args == null) return;
+        Accessibility.Document d = n.document;
+        int start = args.getInt(AccessibilityNodeInfo.EXTRA_DATA_TEXT_CHARACTER_LOCATION_ARG_START_INDEX, -1);
+        int length = args.getInt(AccessibilityNodeInfo.EXTRA_DATA_TEXT_CHARACTER_LOCATION_ARG_LENGTH, -1);
+        if (start < 0 || length <= 0 || start >= d.text.length()) return;
+        length = Math.min(length, d.text.length() - start);
+        RectF[] boxes = new RectF[length];
+        RectF piece = new RectF();
+        int[] at = new int[2];
+        for (int i = 0; i < length; i++) {
+            int[] pieces = d.pieces(start + i, start + i + 1);
+            RectF box = null;
+            for (int p = 0; p + 2 < pieces.length; p += 3) {
+                Node t = nodes.get(pieces[p]);
+                if (t == null || t.view == null || !t.view.isAttachedToWindow()) continue;
+                if (!(t.view instanceof TextNode) || !((TextNode) t.view).rangeBox(pieces[p + 1], pieces[p + 2], piece)) {
+                    piece.set(0, 0, t.view.getWidth(), t.view.getHeight());
+                }
+                t.view.getLocationOnScreen(at);
+                piece.offset(at[0], at[1]);
+                if (box == null) box = new RectF(piece);
+                else box.union(piece);
+            }
+            boxes[i] = box;
+        }
+        info.getExtras().putParcelableArray(AccessibilityNodeInfo.EXTRA_DATA_TEXT_CHARACTER_LOCATION_KEY, boxes);
     }
 
     /**
@@ -10076,6 +10422,17 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
     private Scrolling.Host scrollHost(Node n) {
         return new Scrolling.Host() {
             @Override
+            public int scrollTargetHeight() {
+                float[] target = n.motion != null ? n.motion.target : n.frame;
+                return target == null ? Integer.MAX_VALUE : px(target[1] + target[3]) - px(target[1]);
+            }
+
+            @Override
+            public void scrollApplied(int count) {
+                n.applied += count;
+            }
+
+            @Override
             public void scrollEvent(int kind, float x, float y, float zoom) {
                 if (kind == Protocol.EVENT_SCROLL_END) {
                     // At rest: the values that snap as a scroll ends settle.
@@ -10103,6 +10460,7 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
                 }
                 if (moved) applyAnimated();
                 if (n.sticky != null) pinSticky(n);
+                if (n.scrollFading && n.scroller != null) n.scroller.invalidate();
                 if (n.view instanceof ScrollEdges && ((ScrollEdges) n.view).hasEdges()) n.view.invalidate();
                 if (!backdropAncestors.isEmpty()) {
                     // A backdrop filter inside or over the scroll view blurs what moved.
@@ -10349,6 +10707,8 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
         boolean panScrollHandoff;
         int[] labelledBy = new int[0];
         int[] controls = new int[0];
+        /** A custom editor's document its field reports, or null (core.Input.AccessibilityDocument). */
+        Accessibility.Document document;
         String label = "", text = "", testID = "";
         String described;
         /** Accessibility beyond the role, label and states, as core.ViewProps has it. */
@@ -10383,8 +10743,9 @@ public class NsgoView extends FrameLayout implements NsgoEngine.Listener {
         float[] sticky;
         // stickyBound says a sticky cell's inset follows an animated value.
         boolean stickyBound;
-        float shift;
-        boolean shiftAcross;
+        boolean pinnedBar;
+        boolean scrollFading;
+        float shiftX, shiftY;
         /** A layout animation's frame motion, preserving spring velocity across retargets. */
         LayoutTransition.Motion motion;
         /** A layout animation's appearance, and when it began. */

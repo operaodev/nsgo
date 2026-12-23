@@ -75,54 +75,106 @@ func (g *grid) put(x, y int, text string, width int, style driver.TextStyle) {
 }
 
 type view struct {
-	id                 driver.NodeID
-	kind               driver.ViewKind
-	parent             *view
-	children           []*view
-	frame              driver.Bounds
-	style              driver.ViewStyle
-	props              driver.ViewProps
+	id       driver.NodeID
+	kind     driver.ViewKind
+	parent   *view
+	children []*view
+	frame    driver.Bounds
+	// style, props, input and scroll are the batch's, shared rather than
+	// copied; nil stands for the zero value (viewStyle and the others), and
+	// ownProps copies them before a change in place.
+	style              *driver.ViewStyle
+	props              *driver.ViewProps
 	events             driver.EventMask
 	text               *driver.TextContent
-	input              driver.InputConfig
+	input              *driver.InputConfig
 	value              string
 	inputShift         driver.Points
 	selection          driver.TextRange
 	edits, scrollCount uint32
 	offset             driver.Point
 	content            driver.Size
-	scroll             driver.ScrollConfig
+	scroll             *driver.ScrollConfig
 	overflow           driver.Bounds
 	transformed        bool
 	sticky             []driver.StickyCell
 	presented          bool
 	// An image view's source, its pixels once decoded and its load; a
-	// canvas's drawing and its dots once played.
+	// canvas's drawing and its dots once played; a native view's component.
 	image    *driver.ImageConfig
 	pixels   *pixels
 	loading  context.CancelFunc
 	imageGen int
 	drawing  *driver.Drawing
 	dots     *dots
+	native   *component
+}
+
+var (
+	zeroInputConfig  driver.InputConfig
+	zeroScrollConfig driver.ScrollConfig
+)
+
+// viewStyle, viewProps, inputConfig and scrollConfig are v's style, props
+// and an input's and a scroll view's configurations, read-only.
+func (v *view) viewStyle() *driver.ViewStyle {
+	if v.style == nil {
+		return &driver.ZeroViewStyle
+	}
+	return v.style
+}
+
+func (v *view) viewProps() *driver.ViewProps {
+	if v.props == nil {
+		return &driver.ZeroViewProps
+	}
+	return v.props
+}
+
+func (v *view) inputConfig() *driver.InputConfig {
+	if v.input == nil {
+		return &zeroInputConfig
+	}
+	return v.input
+}
+
+func (v *view) scrollConfig() *driver.ScrollConfig {
+	if v.scroll == nil {
+		return &zeroScrollConfig
+	}
+	return v.scroll
+}
+
+// ownProps gives v props of their own to change in place.
+func (v *view) ownProps() *driver.ViewProps {
+	p := *v.viewProps()
+	v.props = &p
+	return v.props
 }
 
 type tree struct {
-	views                   map[driver.NodeID]*view
+	views map[driver.NodeID]*view
+	// treeOrders are the children's ids in the tree's order of the views whose children a ZIndex stacks in another (driver.ItemTreeOrder), kept off view, which most never need.
+	treeOrders              map[*view][]driver.NodeID
 	root                    driver.NodeID
 	focus, pressed, hovered *view
 	keys                    []driver.KeyBinding
 	keyMatcher              driver.KeyMatcher
-	heldKeys                bool
-	send                    func(driver.Event)
-	quit                    func()
-	title                   func(string)
-	clipboard               driver.MemoryClipboard
-	system                  systemClipboard
-	clipboardWaits          []func()
-	clipboardRound          int
-	covers                  []cover
-	alerts                  []*alert
-	menu                    *popup
+	// aux follows the right and middle buttons' presses toward an aux click.
+	aux            driver.AuxClicks
+	heldKeys       bool
+	send           func(driver.Event)
+	dispatchWheel  func(driver.Event) bool
+	quit           func()
+	title          func(string)
+	components     driver.NativeComponents
+	clipboard      driver.MemoryClipboard
+	system         systemClipboard
+	clipboardWaits []func()
+	clipboardRound int
+	covers         []cover
+	alerts         []*alert
+	menu           *popup
 	// width and height are the screen's in cells, as it last drew;
 	// locale the app's language, for a bare alert's dismissal.
 	width, height int
@@ -167,7 +219,7 @@ func (t *tree) apply(b *driver.MountBatch) {
 		v := t.views[it.ID]
 		switch it.Kind {
 		case driver.ItemCreate:
-			t.views[it.ID] = &view{id: it.ID, kind: it.View, style: driver.DefaultViewStyle}
+			t.views[it.ID] = &view{id: it.ID, kind: it.View, style: &driver.DefaultViewStyle}
 		case driver.ItemKeymap:
 			t.keys = slices.Clone(it.Keys())
 			t.keyMatcher.SetKeymap(t.keys)
@@ -233,6 +285,9 @@ func (t *tree) apply(b *driver.MountBatch) {
 		case driver.ItemPopupMenu:
 			t.openPopup(it.Count, it.Menu(), it.Point)
 		case driver.ItemTrayMenu:
+			if tm := it.TrayMenu(); tm != nil && tm.Update {
+				continue
+			}
 			// A terminal has no tray to show it at.
 			t.emit(driver.Event{Kind: driver.EventMenuClosed, Count: it.Count})
 		case driver.ItemCheckForUpdates:
@@ -277,6 +332,15 @@ func (t *tree) apply(b *driver.MountBatch) {
 					t.covers = append(t.covers, cover{modal: v, focus: t.focus})
 					presented = append(presented, v)
 				}
+			case driver.ItemTreeOrder:
+				if order := it.TreeOrder(); len(order) > 0 {
+					if t.treeOrders == nil {
+						t.treeOrders = map[*view][]driver.NodeID{}
+					}
+					t.treeOrders[v] = order
+				} else {
+					delete(t.treeOrders, v)
+				}
 			case driver.ItemRemove:
 				detached.Detach(&v.parent)
 			case driver.ItemDelete:
@@ -298,10 +362,12 @@ func (t *tree) apply(b *driver.MountBatch) {
 					v.text.Layout.Release()
 				}
 				t.stopImage(v)
+				t.closeNative(v)
 				v.drawing.Release()
 				v.drawing = nil
 				t.animator.Forget(v.id)
 				delete(t.views, it.ID)
+				delete(t.treeOrders, v)
 			case driver.ItemFrame:
 				if v.frame.Size != it.Frame.Size {
 					v.dots = nil
@@ -323,16 +389,20 @@ func (t *tree) apply(b *driver.MountBatch) {
 					slots = v.drawing.Slots
 				}
 				t.animator.BindCanvas(v.id, slots)
+			case driver.ItemNative:
+				t.configureNative(v, it.Native())
+			case driver.ItemNativeCommand:
+				t.commandNative(v, it.Value, it.Payload)
 			case driver.ItemViewStyle:
 				if it.ViewStyle != nil {
-					v.style = *it.ViewStyle
+					v.style = it.ViewStyle
 				}
 			case driver.ItemViewProps:
 				if it.ViewProps != nil {
-					v.props = *it.ViewProps
+					v.props = it.ViewProps
 				}
 			case driver.ItemAccessibilityLabel:
-				v.props.Label = it.Value
+				v.ownProps().Label = it.Value
 			case driver.ItemEvents:
 				v.events = it.Events
 			case driver.ItemText:
@@ -347,7 +417,7 @@ func (t *tree) apply(b *driver.MountBatch) {
 				}
 			case driver.ItemInput:
 				if it.Input() != nil {
-					v.input = *it.Input()
+					v.input = it.Input()
 				}
 			case driver.ItemInputValue:
 				if it.Count >= v.edits {
@@ -364,7 +434,7 @@ func (t *tree) apply(b *driver.MountBatch) {
 				}
 			case driver.ItemScrollConfig:
 				if it.Scroll() != nil {
-					v.scroll = *it.Scroll()
+					v.scroll = it.Scroll()
 				}
 			case driver.ItemScrollContent:
 				v.content = it.Size
@@ -403,29 +473,29 @@ func (t *tree) close() {
 			v.text.Layout.Release()
 		}
 		t.stopImage(v)
+		t.closeNative(v)
 		v.drawing.Release()
 	}
 	clear(t.views)
 }
 
 func (t *tree) scrollTo(v *view, p driver.Point) {
-	p.X = min(max(p.X, -v.scroll.Behavior.ContentInset.Left), max(-v.scroll.Behavior.ContentInset.Left, v.content.Width-v.frame.Size.Width+v.scroll.Behavior.ContentInset.Right))
-	p.Y = min(max(p.Y, -v.scroll.Behavior.ContentInset.Top), max(-v.scroll.Behavior.ContentInset.Top, v.content.Height-v.frame.Size.Height+v.scroll.Behavior.ContentInset.Bottom))
+	p = clampScroll(v, p)
 	v.offset = p
 	t.emit(driver.Event{Kind: driver.EventScroll, ID: v.id, Point: p, Count: v.scrollCount, Value: 1})
 }
 
-func visible(v *view) bool { return v != nil && !v.style.Hidden && v.style.Opacity > 0 }
+func visible(v *view) bool { return v != nil && !v.viewStyle().Hidden && v.viewStyle().Opacity > 0 }
 func enabled(v *view) bool {
 	for p := v; p != nil; p = p.parent {
-		if !visible(p) || p.props.Disabled {
+		if !visible(p) || p.viewProps().Disabled {
 			return false
 		}
 	}
-	return v != nil && !(v.kind == driver.KindInput && v.input.Disabled)
+	return v != nil && !(v.kind == driver.KindInput && v.inputConfig().Disabled)
 }
 func focusable(v *view) bool {
-	return enabled(v) && !v.props.NoFocus && (v.kind == driver.KindInput || v.props.Focusable || v.events.Has(driver.EventPress) && !v.props.LabelPress)
+	return enabled(v) && !v.viewProps().NoFocus && (v.kind == driver.KindInput || v.viewProps().Focusable || v.events.Has(driver.EventPress) && !v.viewProps().LabelPress)
 }
 
 func (t *tree) setFocus(v *view) {
@@ -461,7 +531,7 @@ func (t *tree) hit(p driver.Point, match func(*view) bool) *view {
 		if !ok {
 			return nil
 		}
-		self, children := driver.ReachView(v.frame.Size, &v.props, v.overflow, v.transformed, st.ClipPath(), local)
+		self, children := driver.ReachView(v.frame.Size, v.viewProps(), v.overflow, v.transformed, st.ClipPath(), local)
 		if (st.Clip || v.kind == driver.KindScroll) && !(driver.Bounds{Size: v.frame.Size}).Contains(local) {
 			children = false
 		}
@@ -509,6 +579,13 @@ func (t *tree) render(width, height int) *grid {
 			return
 		}
 		matrix := parent.Mul(driver.Translate3D(float64(v.frame.Origin.X), float64(v.frame.Origin.Y), 0)).Mul(st.Matrix(v.frame.Size))
+		if cp := st.ClipPath(); cp != nil {
+			// A clip path keeps the cells whose centers its inset
+			// rectangle holds, of the view and all it draws; cells cannot
+			// show its rounded corners.
+			box, _ := cp.Rect(v.frame.Size)
+			clips = append(slices.Clip(clips), clip{matrix, box})
+		}
 		for y := range g.height {
 			for x := range g.width {
 				p := driver.Point{X: (driver.Points(x) + 0.5) * cellWidth, Y: (driver.Points(y) + 0.5) * cellHeight}
@@ -555,7 +632,9 @@ func (t *tree) render(width, height int) *grid {
 		if v.kind == driver.KindCanvas && v.dots != nil {
 			drawCanvasTexts(g, v, matrix, clips)
 		}
-		if hosted(v) {
+		if v.kind == driver.KindNative && v.native != nil && v.native.renderer != nil {
+			drawNative(g, v, matrix, clips)
+		} else if hosted(v) {
 			drawAlternative(g, v, matrix, clips)
 		}
 		if st.Clip || v.kind == driver.KindScroll {
@@ -572,20 +651,20 @@ func (t *tree) render(width, height int) *grid {
 		}
 		if v.kind == driver.KindInput {
 			value := v.value
-			style := v.input.Style
+			style := v.inputConfig().Style
 			if value == "" {
-				value = v.input.Placeholder
-				if v.input.PlaceholderColor != 0 {
-					style.Color = v.input.PlaceholderColor
+				value = v.inputConfig().Placeholder
+				if v.inputConfig().PlaceholderColor != 0 {
+					style.Color = v.inputConfig().PlaceholderColor
 				}
 			}
 			layout = v.editLayout(value, style)
 			v.inputShift = 0
-			textMatrix = matrix.Mul(driver.Translate3D(float64(v.input.Content.Origin.X), float64(v.input.Content.Origin.Y), 0))
-			clips = append(slices.Clip(clips), clip{textMatrix, driver.Bounds{Size: v.input.Content.Size}})
-			if t.focus == v && !v.input.Multiline {
+			textMatrix = matrix.Mul(driver.Translate3D(float64(v.inputConfig().Content.Origin.X), float64(v.inputConfig().Content.Origin.Y), 0))
+			clips = append(slices.Clip(clips), clip{textMatrix, driver.Bounds{Size: v.inputConfig().Content.Size}})
+			if t.focus == v && !v.inputConfig().Multiline {
 				if box, ok := layout.CaretRect(driver.Caret{Offset: v.selection.End}); ok {
-					shift := max(0, box.Origin.X-v.input.Content.Size.Width+cellWidth)
+					shift := max(0, box.Origin.X-v.inputConfig().Content.Size.Width+cellWidth)
 					v.inputShift = shift
 					textMatrix = textMatrix.Mul(driver.Translate3D(-float64(shift), 0, 0))
 				}
@@ -606,10 +685,16 @@ func (t *tree) render(width, height int) *grid {
 				end := p
 				end.X += driver.Points(glyph.width-1) * cellWidth
 				if inside(clips, p) && inside(clips, end) {
-					if v.kind == driver.KindInput && glyph.units < max(v.selection.Start, v.selection.End) && glyph.units+driver.UTF16Len(glyph.text) > min(v.selection.Start, v.selection.End) {
-						for x := cx; x < cx+glyph.width; x++ {
-							if c := g.at(x, cy); c != nil {
-								c.bg = v.input.Highlight().Over(c.bg)
+					if v.kind == driver.KindInput {
+						ul := glyph.unitLen
+						if ul == 0 {
+							ul = driver.UTF16Len(glyph.text)
+						}
+						if glyph.units < max(v.selection.Start, v.selection.End) && glyph.units+ul > min(v.selection.Start, v.selection.End) {
+							for x := cx; x < cx+glyph.width; x++ {
+								if c := g.at(x, cy); c != nil {
+									c.bg = v.inputConfig().Highlight().Over(c.bg)
+								}
 							}
 						}
 					}
@@ -622,10 +707,15 @@ func (t *tree) render(width, height int) *grid {
 					}
 				}
 			}
-			if t.focus == v && v.kind == driver.KindInput && !v.input.HideCaret {
+			if t.focus == v && v.kind == driver.KindInput && !v.inputConfig().HideCaret {
 				if box, ok := layout.CaretRect(driver.Caret{Offset: v.selection.End}); ok {
 					x, y := textMatrix.Apply(float64(box.Origin.X), float64(box.Origin.Y))
-					g.cursorX, g.cursorY = int(x/float64(cellWidth)), int(y/float64(cellHeight))
+					cx, cy := int(x/float64(cellWidth)), int(y/float64(cellHeight))
+					if cx >= 0 && cx < g.width && cy >= 0 && cy < g.height {
+						g.cursorX, g.cursorY = cx, cy
+					} else {
+						g.cursorX, g.cursorY = -1, -1
+					}
 				}
 			}
 		}
@@ -637,4 +727,13 @@ func (t *tree) render(width, height int) *grid {
 	draw(t.views[t.root], driver.Identity3D, nil)
 	t.drawOverlays(g)
 	return g
+}
+
+// treeChildren returns v's children in the tree's order, which Tab
+// follows where a ZIndex stacks them in another.
+func (t *tree) treeChildren(v *view) []*view {
+	if len(t.treeOrders) == 0 {
+		return v.children
+	}
+	return driver.InTreeOrder(v.children, t.treeOrders[v], func(c *view) driver.NodeID { return c.id })
 }
