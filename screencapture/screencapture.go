@@ -1,19 +1,26 @@
 // Package screencapture lists displays and other apps' windows and captures
 // them as BGRA video frames or H.264/HEVC recordings, or opens the system
-// capture picker (PickFrames) on platforms that prompt the user interactively.
+// capture picker (PickFrames and PickStream) on platforms that prompt the user
+// interactively.
 //
 // Platform support:
-//   - macOS 14+: Displays, Windows, Frames, PickFrames (SCContentSharingPicker)
+//   - macOS 14+: Displays, Windows, Frames, PickFrames, PickStream (with
+//     ScreenCaptureKit float32 PCM system/app audio) via SCContentSharingPicker,
 //     and Record (H.264/HEVC .mov/.mp4 via AVAssetWriter). Enumerated calls
 //     check Screen Recording permission (core.PermissionScreenRecording) and
 //     answer ErrDenied without it.
 //   - Windows: Displays (matching core.Env.Displays IDs), Windows (top-level
-//     HWNDs), Frames and PickFrames (GraphicsCapturePicker) via
+//     HWNDs), Frames, PickFrames and PickStream (with WASAPI process-loopback or
+//     default-endpoint system audio on amd64/arm64) via
 //     Windows.Graphics.Capture.
-//   - Linux: PickFrames via the XDG org.freedesktop.portal.ScreenCast portal
-//     and PipeWire/GStreamer (using core.Env.PortalParent when available).
-//   - Web: PickFrames via navigator.mediaDevices.getDisplayMedia and
-//     MediaStreamTrackProcessor (with offscreen canvas fallback).
+//   - Linux: PickFrames and PickStream via the XDG
+//     org.freedesktop.portal.ScreenCast portal (including v4+ session
+//     persistence, restore tokens, and aspect-preserving MaxWidth/MaxHeight
+//     bounds), GStreamer video, and native PipeWire system audio.
+//   - Web: PickFrames and PickStream via
+//     navigator.mediaDevices.getDisplayMedia (video and optional source audio
+//     via MediaStreamTrackProcessor, with offscreen canvas and AudioContext
+//     fallbacks).
 //
 // Other targets (iOS, tvOS, watchOS, Android, terminal, mini programs, mini
 // games and HarmonyOS) report Supported == false and ErrUnsupported. Headless
@@ -155,19 +162,38 @@ func (k SourceKind) String() string {
 	}
 }
 
+// PersistMode controls selection persistence on XDG ScreenCast portal v4+.
+type PersistMode uint8
+
+const (
+	PersistNone        PersistMode = iota
+	PersistApplication             // Until the application exits.
+	PersistExplicit                // Until explicitly revoked.
+)
+
 // PickOptions configures PickFrames, which opens the platform's interactive
 // capture picker before streaming BGRA frames.
 //
 // Width and Height optionally set the output pixel dimensions; leaving both
-// zero uses the chosen source's native pixel size. FPS defaults to 30 when
-// zero.
+// zero uses the native size subject to MaxWidth and MaxHeight on Linux.
+// FPS defaults to 30 when zero.
 type PickOptions struct {
-	Sources     SourceKind
-	Width       int
-	Height      int
-	FPS         int
-	Cursor      bool
-	ExcludeSelf bool
+	Sources SourceKind
+	// Optional aspect-preserving limits in pixels. Never upscale.
+	MaxWidth, MaxHeight int
+	Persist             PersistMode
+	RestoreToken        string // Single-use XDG ScreenCast portal v4+ token.
+	// OnRestoreToken runs on the engine goroutine with the replacement token,
+	// or an empty string if the submitted token was consumed without replacement.
+	OnRestoreToken func(string)
+	Width          int
+	Height         int
+	FPS            int
+	Cursor         bool
+	ExcludeSelf    bool
+	// Audio requests system or source audio alongside video when using
+	// PickStream on a platform that supports it.
+	Audio bool
 }
 
 // Frame is one captured 32-bit BGRA frame delivered by Frames or PickFrames.
@@ -182,6 +208,18 @@ type Frame struct {
 	Timestamp time.Duration
 }
 
+// AudioFrame is one chunk of captured 32-bit float interleaved PCM audio
+// delivered alongside video frames by PickStream.
+//
+// Samples holds interleaved floats in [-1, 1] with Channels samples per audio
+// frame. The slice is owned by the caller once delivered.
+type AudioFrame struct {
+	Samples    []float32
+	SampleRate int
+	Channels   int
+	Timestamp  time.Duration
+}
+
 // Recording describes a video file written by Record.
 type Recording struct {
 	Path     string
@@ -191,7 +229,7 @@ type Recording struct {
 	Duration time.Duration
 }
 
-type testHost = driver.ScreenCaptureTest[Display, Window, Options, PickOptions, Frame, Recording]
+type testHost = driver.ScreenCaptureTest[Display, Window, Options, PickOptions, Frame, AudioFrame, Recording]
 
 const defaultFPS = 30
 
@@ -205,6 +243,22 @@ func Supported(cx *core.Scope) bool {
 		return true
 	}
 	return platformSupported()
+}
+
+// AudioSupported reports whether interactive screen capture can also deliver
+// audio frames on this platform (or in the headless nsgotest environment bound
+// to cx).
+func AudioSupported(cx *core.Scope) bool {
+	if h := boundHost(cx); h != nil {
+		if h.AudioSupported != nil {
+			return h.AudioSupported()
+		}
+		if h.Supported != nil {
+			return h.Supported()
+		}
+		return true
+	}
+	return platformAudioSupported()
 }
 
 // Displays lists the displays available for capture and calls done on cx's
@@ -385,6 +439,17 @@ func Frames(cx *core.Scope, o Options, frame func(Frame), done func(error)) (sto
 // triggers done(nil) on cx's engine goroutine. Disposing cx also stops an
 // active picker or stream.
 func PickFrames(cx *core.Scope, o PickOptions, frame func(Frame), done func(error)) (stop func()) {
+	return PickStream(cx, o, frame, nil, done)
+}
+
+// PickStream opens the platform's interactive capture picker and streams BGRA
+// video frames and, when o.Audio is true and the platform and chosen source
+// provide audio, interleaved float32 PCM audio frames.
+//
+// Both frame and audio run on capture goroutines (not the engine goroutine);
+// hop with cx.Post before touching reactive signals. audio may be nil when
+// o.Audio is false.
+func PickStream(cx *core.Scope, o PickOptions, frame func(Frame), audio func(AudioFrame), done func(error)) (stop func()) {
 	if cx != nil && cx.Disposed() {
 		return func() {}
 	}
@@ -416,7 +481,7 @@ func PickFrames(cx *core.Scope, o PickOptions, frame func(Frame), done func(erro
 			return func() {}
 		}
 		lc = newCaptureLifecycle(cx)
-		lc.bind(h.PickFrames(o, frame, finish))
+		lc.bind(h.PickFrames(o, frame, audio, finish))
 		return lc.stop
 	}
 	if !platformSupported() {
@@ -424,7 +489,7 @@ func PickFrames(cx *core.Scope, o PickOptions, frame func(Frame), done func(erro
 		return func() {}
 	}
 	lc = newCaptureLifecycle(cx)
-	lc.bind(platformPickFrames(cx, o, frame, finish))
+	lc.bind(platformPickFrames(cx, o, frame, audio, finish))
 	return lc.stop
 }
 
@@ -564,6 +629,15 @@ func validatePickOptions(o PickOptions) error {
 	}
 	if o.Width < 0 || o.Height < 0 || (o.Width == 0) != (o.Height == 0) {
 		return fmt.Errorf("%w: Width and Height must both be zero or both positive", ErrInvalidOptions)
+	}
+	if o.MaxWidth < 0 || o.MaxHeight < 0 {
+		return fmt.Errorf("%w: MaxWidth and MaxHeight must be non-negative", ErrInvalidOptions)
+	}
+	if (o.Width > 0 || o.Height > 0) && (o.MaxWidth > 0 || o.MaxHeight > 0) {
+		return fmt.Errorf("%w: fixed dimensions and maximum dimensions are mutually exclusive", ErrInvalidOptions)
+	}
+	if o.Persist > PersistExplicit {
+		return fmt.Errorf("%w: unsupported persistence mode %d", ErrInvalidOptions, o.Persist)
 	}
 	return nil
 }

@@ -39,6 +39,12 @@ type Reasoning struct {
 	TestID       string
 }
 
+var chatReasoningGroupStyle = core.GroupStyle{
+	Name:  "chat-reasoning",
+	Hover: &chatColorTextStyle,
+	Focus: &chatColorTextStyle,
+}
+
 // Render implements core.Node.
 func (r Reasoning) Render(cx *core.Scope) core.Node {
 	status := func() Status {
@@ -139,8 +145,7 @@ func (r Reasoning) Render(cx *core.Scope) core.Node {
 			Style: core.Style{Group: "chat-reasoning", Direction: core.Row, AlignItems: core.AlignCenter, Height: core.Pt(24), Gap: 5, MinWidth: core.Pt(0), FocusVisible: ui.FocusRing(2)},
 			Children: []core.Node{
 				core.Text{ContentFunc: label, MaxLines: 1, Style: core.Style{FontSize: 12.5, FontWeight: ui.Medium, MinWidth: core.Pt(0), FlexShrink: core.Shrink(1),
-					Color: chatSecondary, GroupStyle: &core.GroupStyle{Name: "chat-reasoning",
-						Hover: &core.Style{Color: core.ColorText}, Focus: &core.Style{Color: core.ColorText}}}},
+					Color: chatSecondary, GroupStyle: &chatReasoningGroupStyle}},
 				core.Icon{SVGFunc: chatDisclosure(open.Get), Style: core.Style{Width: core.Pt(10), Height: core.Pt(10), Color: core.ColorTextMuted}},
 			}},
 	}}
@@ -157,14 +162,30 @@ func (r Reasoning) Render(cx *core.Scope) core.Node {
 
 // plainDocument is text as one paragraph, its line breaks kept.
 func plainDocument(text string) textview.Document {
-	var content []textview.Inline
-	for i, line := range strings.Split(text, "\n") {
+	if text == "" {
+		return textview.Document{Blocks: []textview.Block{textview.Paragraph{}}}
+	}
+	breaks := strings.Count(text, "\n")
+	if breaks == 0 {
+		return textview.Document{Blocks: []textview.Block{textview.Paragraph{Content: []textview.Inline{textview.Text{Text: text}}}}}
+	}
+	content := make([]textview.Inline, 0, 2*breaks+1)
+	rest := text
+	for i := 0; ; i++ {
 		if i > 0 {
 			content = append(content, textview.Break{})
 		}
-		if line != "" {
-			content = append(content, textview.Text{Text: line})
+		idx := strings.IndexByte(rest, '\n')
+		if idx < 0 {
+			if rest != "" {
+				content = append(content, textview.Text{Text: rest})
+			}
+			break
 		}
+		if idx > 0 {
+			content = append(content, textview.Text{Text: rest[:idx]})
+		}
+		rest = rest[idx+1:]
 	}
 	return textview.Document{Blocks: []textview.Block{textview.Paragraph{Content: content}}}
 }

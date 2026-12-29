@@ -18,12 +18,14 @@ public final class CopySelectionCheck {
             node.copy = TextCopy.read(in);
             host.addView(node);
             String[] report = {""};
-            Selection selection = new Selection(host, host, (s, x, y, width, height) -> report[0] = s);
+            Selection selection = new Selection(host, host, r -> report[0] = r.text, new WindowPlaces(host), new TextMagnifier(host));
             for (int cases = in.readInt(); cases > 0; cases--) {
                 int from = in.readInt(), to = in.readInt();
                 selection.selectAll();
-                selection.moveHandle(0, from * 10, 5);
-                selection.moveHandle(1, to * 10, 5);
+                selection.beginDrag(0);
+                selection.drag(from * 10, 5);
+                selection.beginDrag(1);
+                selection.drag(to * 10, 5);
                 Protocol.writeString(out, selection.text());
                 Protocol.writeString(out, report[0]);
             }

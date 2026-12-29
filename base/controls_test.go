@@ -205,6 +205,33 @@ func TestCollapsibleRevealsMeasured(t *testing.T) {
 	}
 }
 
+func TestCollapsibleRevealKeepsContentUntilClosed(t *testing.T) {
+	var open *core.Signal[bool]
+	app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+		open = core.NewSignal(cx, false)
+		return core.View{Style: core.Style{Width: core.Pt(200)}, Children: []core.Node{
+			base.Collapsible{Open: open.Get, Reveal: func() bool { return true }, TestID: "more",
+				Content: core.View{TestID: "tall", Style: core.Style{Height: core.Pt(3000)}}},
+		}}
+	})
+	open.Set(true)
+	app.Settle()
+	app.Advance(time.Second)
+	open.Set(false)
+	app.Settle()
+	app.Advance(600 * time.Millisecond)
+	if len(app.QueryMounted("id:tall")) != 1 {
+		t.Fatal("content left before the region closed")
+	}
+	if h := app.FindMounted("id:more").ShownFrame.Size.Height; h <= 0 {
+		t.Fatalf("region shown height at 600ms = %v, want still closing", h)
+	}
+	app.Advance(300 * time.Millisecond)
+	if len(app.QueryMounted("id:tall")) != 0 {
+		t.Fatal("content stayed after the region closed")
+	}
+}
+
 // TestNumberInputSpinButtonAndLevels checks that NumberInput exposes RoleSpinButton with increment and decrement actions on phones too, and that AccordionHeader and Tree report their AccessibilityLevel (#1594).
 func TestNumberInputSpinButtonAndLevels(t *testing.T) {
 	start, minV, maxV := 5.0, 0.0, 20.0
@@ -392,4 +419,170 @@ func TestNumberInputStepperFocusesFieldWithHardwareKeyboard(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestBaseTextAndPartFuncTwinsUpdateInPlace(t *testing.T) {
+	env := core.Environment{OS: core.OSMacOS, Idiom: core.IdiomDesktop}
+	t.Run("combobox and color picker fields", func(t *testing.T) {
+		var comboLabel, comboPlaceholder, clearLabel *core.Signal[string]
+		var fieldLabel, fieldPlaceholder, areaLabel, swatchLabel *core.Signal[string]
+		app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+			comboLabel = core.NewSignal(cx, "Assignee")
+			comboPlaceholder = core.NewSignal(cx, "Pick someone")
+			clearLabel = core.NewSignal(cx, "Clear assignee")
+			fieldLabel = core.NewSignal(cx, "Hex color")
+			fieldPlaceholder = core.NewSignal(cx, "#RRGGBB")
+			areaLabel = core.NewSignal(cx, "Saturation and brightness")
+			swatchLabel = core.NewSignal(cx, "Current color")
+			chosen := []string{"a"}
+			return core.View{Style: core.Style{Gap: 8}, Children: []core.Node{
+				base.Combobox{
+					TestID:               "combo",
+					Items:                func() []base.SelectItem { return []base.SelectItem{{Value: "a", Title: "Ada"}} },
+					Value:                func() []string { return chosen },
+					Cleanable:            true,
+					ClearButton:          core.Text{Content: "×"},
+					LabelFunc:            comboLabel.Get,
+					PlaceholderFunc:      comboPlaceholder.Get,
+					ClearButtonLabelFunc: clearLabel.Get,
+				},
+				base.ColorPicker{
+					DefaultValue: core.RGB(0x336699),
+					Children: []core.Node{
+						base.ColorArea{TestID: "area", Style: core.Style{Width: core.Pt(60), Height: core.Pt(60)}, ThumbStyle: core.Style{Width: core.Pt(10), Height: core.Pt(10)}, LabelFunc: areaLabel.Get},
+						base.ColorField{TestID: "hex", Style: core.Style{Width: core.Pt(120), Height: core.Pt(24)}, LabelFunc: fieldLabel.Get, PlaceholderFunc: fieldPlaceholder.Get},
+						base.ColorSwatch{TestID: "swatch", Style: core.Style{Width: core.Pt(24), Height: core.Pt(24)}, LabelFunc: swatchLabel.Get},
+					},
+				},
+			}}
+		}, nsgotest.Size(400, 300), nsgotest.Environment(env))
+
+		inputBefore := app.Find("role:combobox Assignee")
+		clearBefore := app.Find("role:button Clear assignee")
+		hexBefore := app.Find("id:hex")
+		swatchBefore := app.Find("id:swatch")
+		app.Focus("id:hex")
+
+		app.Post(func() {
+			comboLabel.Set("Responsable")
+			comboPlaceholder.Set("Choisir")
+			clearLabel.Set("Effacer")
+			fieldLabel.Set("Couleur hex")
+			fieldPlaceholder.Set("#RVB")
+			areaLabel.Set("Saturation et luminosité")
+			swatchLabel.Set("Couleur actuelle")
+		})
+		app.Settle()
+
+		inputAfter := app.Find("role:combobox Responsable")
+		if inputAfter.ID != inputBefore.ID || inputAfter.Input.Placeholder != "Choisir" {
+			t.Fatalf("combobox input after update = %+v placeholder=%q on %v (was %v)", inputAfter.Props, inputAfter.Input.Placeholder, inputAfter.ID, inputBefore.ID)
+		}
+		if clearAfter := app.Find("role:button Effacer"); clearAfter.ID != clearBefore.ID {
+			t.Fatalf("combobox clear button remounted: %v -> %v", clearBefore.ID, clearAfter.ID)
+		}
+		hexAfter := app.Find("id:hex")
+		if hexAfter.ID != hexBefore.ID || !hexAfter.Focused || hexAfter.Props.Label != "Couleur hex" || hexAfter.Input.Placeholder != "#RVB" {
+			t.Fatalf("color field after update = %+v placeholder=%q focused=%v on %v (was %v)", hexAfter.Props, hexAfter.Input.Placeholder, hexAfter.Focused, hexAfter.ID, hexBefore.ID)
+		}
+		app.Find("label:Saturation et luminosité")
+		if swatchAfter := app.Find("id:swatch"); swatchAfter.ID != swatchBefore.ID || swatchAfter.Props.Label != "Couleur actuelle" {
+			t.Fatalf("color swatch after update = %+v on %v (was %v)", swatchAfter.Props, swatchAfter.ID, swatchBefore.ID)
+		}
+	})
+
+	t.Run("accordion, controls, calendar, pagination, and date presets", func(t *testing.T) {
+		var accLabel, trigLabel, trigHint, panelLabel *core.Signal[string]
+		var swHint, linkLabel, linkHint, incLabel, decLabel *core.Signal[string]
+		var prevLabel, nextLabel, pageLabel, presetLabel, handleLabel *core.Signal[string]
+		app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+			accLabel = core.NewSignal(cx, "FAQ")
+			trigLabel = core.NewSignal(cx, "Billing")
+			trigHint = core.NewSignal(cx, "Expand billing")
+			panelLabel = core.NewSignal(cx, "Billing details")
+			swHint = core.NewSignal(cx, "Toggles notifications")
+			linkLabel = core.NewSignal(cx, "Docs")
+			linkHint = core.NewSignal(cx, "Opens guide")
+			incLabel = core.NewSignal(cx, "More")
+			decLabel = core.NewSignal(cx, "Less")
+			prevLabel = core.NewSignal(cx, "Prev")
+			nextLabel = core.NewSignal(cx, "Next")
+			pageLabel = core.NewSignal(cx, "Pages")
+			presetLabel = core.NewSignal(cx, "Today")
+			handleLabel = core.NewSignal(cx, "Resize panes")
+			start := 2.0
+			return core.View{Style: core.Style{Gap: 6}, Children: []core.Node{
+				base.Accordion{TestID: "acc", Value: func() []string { return []string{"a"} }, LabelFunc: accLabel.Get, Children: []core.Node{
+					base.AccordionItem{Value: "a", Children: []core.Node{
+						base.AccordionHeader{Children: []core.Node{
+							base.AccordionTrigger{TestID: "trig", LabelFunc: trigLabel.Get, HintFunc: trigHint.Get, Children: []core.Node{core.Text{Content: "Trigger"}}},
+						}},
+						base.AccordionPanel{TestID: "panel", LabelFunc: panelLabel.Get, Children: []core.Node{core.Text{Content: "Body"}}},
+					}},
+				}},
+				base.Switch{TestID: "sw", Style: core.Style{Width: core.Pt(36), Height: core.Pt(20)}, Label: "Alerts", HintFunc: swHint.Get},
+				base.Link{TestID: "lnk", Href: "https://nsgo.dev", LabelFunc: linkLabel.Get, HintFunc: linkHint.Get, Children: []core.Node{core.Text{Content: "Docs"}}},
+				base.NumberInput{TestID: "num", Value: func() *float64 { return &start }, IncrementLabelFunc: incLabel.Get, DecrementLabelFunc: decLabel.Get, IncrementButton: core.Text{Content: "+"}, DecrementButton: core.Text{Content: "-"}},
+				base.Pagination{TestID: "pager", Page: func() int { return 2 }, TotalPages: func() int { return 5 }, LabelFunc: pageLabel.Get, PreviousLabelFunc: prevLabel.Get, NextLabelFunc: nextLabel.Get},
+				base.Calendar{TestID: "cal", PreviousLabelFunc: prevLabel.Get, NextLabelFunc: nextLabel.Get},
+				base.DatePicker{TestID: "dp", DefaultOpen: true, Presets: []base.DatePreset{{LabelFunc: presetLabel.Get, Value: base.DateValue{Start: base.NewDate(2026, 5, 1, base.TimeOfDay{})}}}},
+				base.ResizablePanelGroup{TestID: "split", Style: core.Style{Width: core.Pt(200), Height: core.Pt(40)}, HandleLabelFunc: handleLabel.Get, Panels: []base.ResizablePanel{{Children: []core.Node{core.Text{Content: "L"}}}, {Children: []core.Node{core.Text{Content: "R"}}}}},
+			}}
+		}, nsgotest.Size(600, 700), nsgotest.Environment(env))
+
+		trigID := app.Find("id:trig").ID
+		panelID := app.Find("id:panel").ID
+		swID := app.Find("id:sw").ID
+		lnkID := app.Find("id:lnk").ID
+		handleID := app.Find("id:split-handle-0").ID
+		app.Focus("id:trig")
+
+		app.Post(func() {
+			accLabel.Set("Questions")
+			trigLabel.Set("Facturation")
+			trigHint.Set("Ouvrir la facturation")
+			panelLabel.Set("Détails")
+			swHint.Set("Active les alertes")
+			linkLabel.Set("Documentation")
+			linkHint.Set("Ouvre le guide")
+			incLabel.Set("Plus")
+			decLabel.Set("Moins")
+			prevLabel.Set("Précédent")
+			nextLabel.Set("Suivant")
+			pageLabel.Set("Pagination")
+			presetLabel.Set("Aujourd'hui")
+			handleLabel.Set("Redimensionner")
+		})
+		app.Settle()
+
+		if got := app.Find("id:acc"); got.Props.Label != "Questions" {
+			t.Fatalf("accordion label = %q, want Questions", got.Props.Label)
+		}
+		if trig := app.Find("id:trig"); trig.ID != trigID || !trig.Focused || trig.Props.Label != "Facturation" || trig.Props.Hint != "Ouvrir la facturation" {
+			t.Fatalf("accordion trigger = %+v focused=%v id=%v (was %v)", trig.Props, trig.Focused, trig.ID, trigID)
+		}
+		if panel := app.Find("id:panel"); panel.ID != panelID || panel.Props.Label != "Détails" {
+			t.Fatalf("accordion panel = %+v id=%v (was %v)", panel.Props, panel.ID, panelID)
+		}
+		if sw := app.Find("id:sw"); sw.ID != swID || sw.Props.Hint != "Active les alertes" {
+			t.Fatalf("switch = %+v id=%v (was %v)", sw.Props, sw.ID, swID)
+		}
+		if lnk := app.Find("id:lnk"); lnk.ID != lnkID || lnk.Props.Label != "Documentation" || lnk.Props.Hint != "Ouvre le guide" {
+			t.Fatalf("link = %+v id=%v (was %v)", lnk.Props, lnk.ID, lnkID)
+		}
+		app.Find("role:button Plus")
+		app.Find("role:button Moins")
+		if got := app.Find("id:pager"); got.Props.Label != "Pagination" {
+			t.Fatalf("pagination label = %q, want Pagination", got.Props.Label)
+		}
+		app.Find("id:pager >> text:Précédent")
+		app.Find("id:pager >> text:Suivant")
+		app.Find("id:cal >> text:Précédent")
+		app.Find("id:cal >> text:Suivant")
+		app.Find("role:button Aujourd'hui")
+		app.Find("text:Aujourd'hui")
+		if h := app.Find("id:split-handle-0"); h.ID != handleID || h.Props.Label != "Redimensionner" {
+			t.Fatalf("resize handle = %+v id=%v (was %v)", h.Props, h.ID, handleID)
+		}
+	})
 }

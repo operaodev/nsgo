@@ -19,6 +19,11 @@ import (
 // applies them. Byte sources follow as paths so a large player source never
 // fills the pipe or holds up the batch's mount.
 func writeAudio(w *writer, id uint32, r *driver.AudioRequest) {
+	writeAudioWith(w, id, r, true)
+}
+
+// writeAudioWith writes AudioPlay's offset and loop region only for a runtime that negotiated featSoundRegion: an older one would read them as the batch's next item.
+func writeAudioWith(w *writer, id uint32, r *driver.AudioRequest, sendSoundRegion bool) {
 	w.u32(id)
 	w.byte(byte(r.Command))
 	w.u32(r.Playback)
@@ -31,13 +36,19 @@ func writeAudio(w *writer, id uint32, r *driver.AudioRequest) {
 		// SoundPool takes a volume per channel, so the pan splits the voice's volume between them.
 		left, right := driver.AudioPanGains(r.Pan)
 		// Keep the gains separate so changing a muted voice's volume preserves its pan.
-		w.float(r.Volume)
+		w.float(soundPoolVolume(r.Volume))
 		w.float(left)
 		w.float(right)
 		w.float(r.Rate)
 		w.flags(r.Loop)
+		// In nanoseconds, so the runtime finds the frame driver.AudioStartFrame and driver.AudioLoopFrames would: SoundPool cannot start inside a sound or loop part of it, so a voice with an offset or a loop region plays through a static AudioTrack.
+		if sendSoundRegion {
+			w.u64(uint64(r.Position))
+			w.u64(uint64(r.LoopStart))
+			w.u64(uint64(r.LoopEnd))
+		}
 	case driver.AudioPlaybackSet:
-		w.float(r.Volume)
+		w.float(soundPoolVolume(r.Volume))
 		left, right := driver.AudioPanGains(r.Pan)
 		w.float(left)
 		w.float(right)
@@ -56,17 +67,29 @@ func writeAudio(w *writer, id uint32, r *driver.AudioRequest) {
 		w.flags(r.Loop)
 		w.byte(byte(r.Session))
 		w.u64(uint64(r.ProgressInterval.Milliseconds()))
-		w.u64(uint64(r.Position.Milliseconds()))
-		w.u64(uint64(r.LoopStart.Milliseconds()))
-		w.u64(uint64(r.LoopEnd.Milliseconds()))
+		writeAudioTime(w, r.Position)
+		writeAudioTime(w, r.LoopStart)
+		writeAudioTime(w, r.LoopEnd)
 	case driver.AudioSeek:
-		w.u64(uint64(r.Position.Milliseconds()))
+		writeAudioTime(w, r.Position)
 	case driver.AudioSet:
 		w.float(r.Volume)
 		w.float(r.Rate)
 		w.flags(r.Loop)
 	}
 }
+
+// writeAudioTime writes a player's position or loop point, rounded to the nearest microsecond, or millisecond for a runtime without featAudioMicros.
+func writeAudioTime(w *writer, d time.Duration) {
+	unit := time.Millisecond
+	if w.audioMicros {
+		unit = time.Microsecond
+	}
+	w.u64(uint64(d.Round(unit) / unit))
+}
+
+// soundPoolVolume is a sound playback's volume as SoundPool plays it, at most 1: SoundPool hands its streams' volumes to the native AudioTrack::setVolume, which refuses a gain above 1 and leaves the stream at its earlier gain, so a louder playback plays at 1 rather than at whatever gain the stream had.
+func soundPoolVolume(v float32) float32 { return min(v, 1) }
 
 func audioNeedsFile(src driver.ImageSource) bool {
 	return len(src.Data) > 0 || strings.HasPrefix(src.URI, "data:")

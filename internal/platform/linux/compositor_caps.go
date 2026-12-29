@@ -20,8 +20,10 @@ const (
 	MinVersionExtIdleNotifier           = uint32(1)
 	ProtoWPColorManager                 = "wp_color_manager_v1"
 	MinVersionWPColorManager            = uint32(1)
-	ProtoExtBackgroundEffect            = "ext_background_effect_v1"
+	ProtoExtBackgroundEffect            = "ext_background_effect_manager_v1"
 	MinVersionExtBackgroundEffect       = uint32(1)
+	ProtoKDEKWinBlurManager             = "org_kde_kwin_blur_manager"
+	MinVersionKDEKWinBlurManager        = uint32(1)
 	ProtoWlrLayerShell                  = "zwlr_layer_shell_v1"
 	MinVersionWlrLayerShell             = uint32(1)
 	ProtoRelativePointerManager         = "zwp_relative_pointer_manager_v1"
@@ -33,6 +35,7 @@ const (
 	ProtoXdgExporterV1                  = "zxdg_exporter_v1"
 	MinVersionXdgExporterV1             = uint32(1)
 	minGTKMinorForBackdropFilter        = uint32(22)
+	minGTKMinorForBackdropEffect        = uint32(24)
 )
 
 // DisplayBackend identifies the active GDK display server and session pairing.
@@ -162,6 +165,7 @@ type CompositorProbe struct {
 	DesktopSession    string // DESKTOP_SESSION
 	SwaySock          string // SWAYSOCK
 	HyprlandSignature string // HYPRLAND_INSTANCE_SIGNATURE
+	GDKWaylandDisable string // GDK_WAYLAND_DISABLE
 
 	// GTK and display facts
 	GTKMinorVersion   uint32
@@ -169,16 +173,18 @@ type CompositorProbe struct {
 	LayerShellLoaded  bool // libgtk4-layer-shell loaded before libwayland and gtk_layer_is_supported
 
 	// Advertised Wayland registry globals (interface -> max advertised version)
-	WaylandGlobals map[string]uint32
+	WaylandGlobals            map[string]uint32
+	ExtBackgroundEffectNoBlur bool // ext_background_effect_manager_v1 capabilities omitted blur
 
 	// X11 / EWMH / extension facts (only relevant when GDKBackend == "x11")
-	X11NetActiveWindow bool // _NET_ACTIVE_WINDOW listed in _NET_SUPPORTED
-	X11NetWMDesktop    bool // _NET_WM_DESKTOP listed in _NET_SUPPORTED
-	X11FrameControl    bool // libX11 frame move/translate bindings available
-	X11SkipTaskbarHint bool // gdk_x11_surface_set_skip_taskbar_hint available
-	X11ScreenSaverExt  bool // MIT-SCREEN-SAVER (libXss) available
-	X11Input2Ext       bool // XInput2 extension available
-	X11GrabKeyReady    bool // libX11 XGrabKey bindings available
+	X11NetActiveWindow     bool // _NET_ACTIVE_WINDOW listed in _NET_SUPPORTED
+	X11NetWMDesktop        bool // _NET_WM_DESKTOP listed in _NET_SUPPORTED
+	X11KDEBlurBehindRegion bool // _KDE_NET_WM_BLUR_BEHIND_REGION listed in _NET_SUPPORTED
+	X11FrameControl        bool // libX11 frame move/translate bindings available
+	X11SkipTaskbarHint     bool // gdk_x11_surface_set_skip_taskbar_hint available
+	X11ScreenSaverExt      bool // MIT-SCREEN-SAVER (libXss) available
+	X11Input2Ext           bool // XInput2 extension available
+	X11GrabKeyReady        bool // libX11 XGrabKey bindings available
 
 	// D-Bus session services & XDG Desktop Portals
 	DBusMutterIdleMonitor bool   // org.gnome.Mutter.IdleMonitor owned
@@ -205,6 +211,7 @@ type CompositorCapabilities struct {
 	PanelDock         CapabilityStatus
 	TransparentWindow CapabilityStatus
 	BackdropBlur      CapabilityStatus
+	PopupBlur         CapabilityStatus
 	HDR               CapabilityStatus
 	GlobalShortcuts   CapabilityStatus
 	PointerLock       CapabilityStatus
@@ -260,6 +267,7 @@ func (c CompositorCapabilities) Summary() map[string]CapabilityStatus {
 		"panel_dock":         c.PanelDock,
 		"transparent_window": c.TransparentWindow,
 		"backdrop_blur":      c.BackdropBlur,
+		"popup_blur":         c.PopupBlur,
 		"hdr":                c.HDR,
 		"global_shortcuts":   c.GlobalShortcuts,
 		"pointer_lock":       c.PointerLock,
@@ -348,6 +356,7 @@ func DeriveCompositorCapabilities(p CompositorProbe) CompositorCapabilities {
 		PanelDock:         derivePanelDockCap(p, backend),
 		TransparentWindow: deriveTransparentCap(p, backend),
 		BackdropBlur:      deriveBackdropBlurCap(p, backend),
+		PopupBlur:         derivePopupBlurCap(p, backend),
 		HDR:               deriveHDRCap(p, backend),
 		GlobalShortcuts:   deriveGlobalShortcutsCap(p, backend),
 		PointerLock:       derivePointerLockCap(p, backend),
@@ -653,6 +662,33 @@ func deriveTransparentCap(p CompositorProbe, backend DisplayBackend) CapabilityS
 	}
 }
 
+// waylandProtocolDisabled reports whether GDK_WAYLAND_DISABLE disables proto
+// (either explicitly or via "all").
+func waylandProtocolDisabled(disableEnv, proto string) bool {
+	if disableEnv == "" || proto == "" {
+		return false
+	}
+	for _, tok := range strings.FieldsFunc(disableEnv, func(r rune) bool {
+		return r == ',' || r == ' ' || r == '\t' || r == '\n' || r == '\r'
+	}) {
+		if tok == "all" || tok == proto {
+			return true
+		}
+	}
+	return false
+}
+
+// supportsBackdropBlur reports whether the display can blur behind a window:
+// a composited Wayland display advertising ext_background_effect_manager_v1
+// v1+ under GTK 4.24+ (which forwards CSS backdrop-filter blur regions to the
+// Wayland compositor), unless GDK_WAYLAND_DISABLE disables that protocol.
+func supportsBackdropBlur(backend DisplayBackend, composited bool, gtkMinor, effectVersion uint32, gdkWaylandDisable string) bool {
+	return backend == DisplayBackendWayland && composited &&
+		gtkMinor >= minGTKMinorForBackdropEffect &&
+		effectVersion >= MinVersionExtBackgroundEffect &&
+		!waylandProtocolDisabled(gdkWaylandDisable, ProtoExtBackgroundEffect)
+}
+
 func deriveBackdropBlurCap(p CompositorProbe, backend DisplayBackend) CapabilityStatus {
 	switch backend {
 	case DisplayBackendWayland:
@@ -662,8 +698,20 @@ func deriveBackdropBlurCap(p CompositorProbe, backend DisplayBackend) Capability
 				Reason: "display is not composited",
 			}
 		}
+		if waylandProtocolDisabled(p.GDKWaylandDisable, ProtoExtBackgroundEffect) {
+			return CapabilityStatus{
+				State:  CapabilityUnsupported,
+				Reason: fmt.Sprintf("GDK_WAYLAND_DISABLE disables %s (window material stays opaque)", ProtoExtBackgroundEffect),
+			}
+		}
 		v := p.WaylandGlobals[ProtoExtBackgroundEffect]
-		if v >= MinVersionExtBackgroundEffect && p.GTKMinorVersion >= minGTKMinorForBackdropFilter {
+		if v >= MinVersionExtBackgroundEffect && p.ExtBackgroundEffectNoBlur {
+			return CapabilityStatus{
+				State:  CapabilityUnsupported,
+				Reason: "ext_background_effect_manager_v1 does not advertise the blur capability (window material stays opaque)",
+			}
+		}
+		if supportsBackdropBlur(backend, p.DisplayComposited, p.GTKMinorVersion, v, p.GDKWaylandDisable) {
 			return CapabilityStatus{
 				State:    CapabilitySupported,
 				Protocol: ProtoExtBackgroundEffect,
@@ -673,17 +721,91 @@ func deriveBackdropBlurCap(p CompositorProbe, backend DisplayBackend) Capability
 		if v >= MinVersionExtBackgroundEffect {
 			return CapabilityStatus{
 				State:  CapabilityUnsupported,
-				Reason: fmt.Sprintf("compositor advertises %s v%d, but GTK 4.%d+ is required for CSS backdrop-filter forwarding", ProtoExtBackgroundEffect, v, minGTKMinorForBackdropFilter),
+				Reason: fmt.Sprintf("compositor advertises %s v%d, but GTK 4.%d+ is required for CSS backdrop-filter forwarding", ProtoExtBackgroundEffect, v, minGTKMinorForBackdropEffect),
 			}
 		}
 		return CapabilityStatus{
 			State:  CapabilityUnsupported,
-			Reason: "compositor does not advertise ext_background_effect_v1 (window material degrades to translucent tint without behind-window blur)",
+			Reason: "compositor does not advertise ext_background_effect_manager_v1 (window material stays opaque without behind-window blur)",
 		}
 	case DisplayBackendX11, DisplayBackendXWayland:
 		return CapabilityStatus{
 			State:  CapabilityUnsupported,
-			Reason: "X11 has no compositor backdrop-blur protocol wired (window material degrades to translucent tint when composited)",
+			Reason: "X11 has no compositor backdrop-blur protocol wired (window material stays opaque)",
+		}
+	default:
+		return CapabilityStatus{
+			State:  CapabilityUnsupported,
+			Reason: "no supported display server is active",
+		}
+	}
+}
+
+func derivePopupBlurCap(p CompositorProbe, backend DisplayBackend) CapabilityStatus {
+	switch backend {
+	case DisplayBackendWayland:
+		if !p.DisplayComposited {
+			return CapabilityStatus{
+				State:  CapabilityUnsupported,
+				Reason: "display is not composited",
+			}
+		}
+		extVer := p.WaylandGlobals[ProtoExtBackgroundEffect]
+		extDisabled := waylandProtocolDisabled(p.GDKWaylandDisable, ProtoExtBackgroundEffect)
+		if !extDisabled && extVer >= MinVersionExtBackgroundEffect && !p.ExtBackgroundEffectNoBlur {
+			return CapabilityStatus{
+				State:    CapabilitySupported,
+				Protocol: ProtoExtBackgroundEffect,
+				Version:  extVer,
+			}
+		}
+		kwinVer := p.WaylandGlobals[ProtoKDEKWinBlurManager]
+		kwinDisabled := waylandProtocolDisabled(p.GDKWaylandDisable, ProtoKDEKWinBlurManager)
+		if !kwinDisabled && kwinVer >= MinVersionKDEKWinBlurManager {
+			return CapabilityStatus{
+				State:    CapabilitySupported,
+				Protocol: ProtoKDEKWinBlurManager,
+				Version:  kwinVer,
+			}
+		}
+		if extDisabled && extVer >= MinVersionExtBackgroundEffect {
+			return CapabilityStatus{
+				State:  CapabilityUnsupported,
+				Reason: fmt.Sprintf("GDK_WAYLAND_DISABLE disables %s and %s is unavailable", ProtoExtBackgroundEffect, ProtoKDEKWinBlurManager),
+			}
+		}
+		if kwinDisabled && kwinVer >= MinVersionKDEKWinBlurManager {
+			return CapabilityStatus{
+				State:  CapabilityUnsupported,
+				Reason: fmt.Sprintf("GDK_WAYLAND_DISABLE disables %s", ProtoKDEKWinBlurManager),
+			}
+		}
+		if extVer >= MinVersionExtBackgroundEffect && p.ExtBackgroundEffectNoBlur {
+			return CapabilityStatus{
+				State:  CapabilityUnsupported,
+				Reason: fmt.Sprintf("%s does not advertise the blur capability and %s is unavailable", ProtoExtBackgroundEffect, ProtoKDEKWinBlurManager),
+			}
+		}
+		return CapabilityStatus{
+			State:  CapabilityUnsupported,
+			Reason: fmt.Sprintf("compositor advertises neither %s nor %s", ProtoExtBackgroundEffect, ProtoKDEKWinBlurManager),
+		}
+	case DisplayBackendX11, DisplayBackendXWayland:
+		if !p.DisplayComposited {
+			return CapabilityStatus{
+				State:  CapabilityUnsupported,
+				Reason: "X11 display is not composited or lacks an RGBA visual",
+			}
+		}
+		if p.X11KDEBlurBehindRegion {
+			return CapabilityStatus{
+				State:    CapabilitySupported,
+				Protocol: "x11:" + x11AtomNameKDEBlurBehindRegion,
+			}
+		}
+		return CapabilityStatus{
+			State:  CapabilityUnsupported,
+			Reason: fmt.Sprintf("X11 compositor does not advertise %s in _NET_SUPPORTED", x11AtomNameKDEBlurBehindRegion),
 		}
 	default:
 		return CapabilityStatus{

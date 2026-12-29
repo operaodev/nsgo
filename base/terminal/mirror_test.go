@@ -2,6 +2,7 @@ package terminal
 
 import (
 	"fmt"
+	"image"
 	"math/rand/v2"
 	"os"
 	"slices"
@@ -432,6 +433,71 @@ func TestMirrorClearScreen(t *testing.T) {
 	x.feed("output after", "\r\n"+lines(0, 9, "out "))
 	x.src.ClearScrollback()
 	x.frame("scrollback cleared")
+}
+
+// Sixel and iTerm2 pictures reach a mirror as the images they became.
+func TestMirrorPicture(t *testing.T) {
+	loadLib(t)
+	x := newMirrored(t, 20, 6, Options{})
+	x.feed("picture", "ab\x1bPq\"1;1;16;32#1;2;100;0;0#1!16~\x1b\\\r\nend")
+	images := func(term *Terminal) (n int) {
+		term.mu.Lock()
+		defer term.mu.Unlock()
+		term.term.Placements(func(p vt.Placement) {
+			if img, ok := term.term.Image(p.ImageID); ok && p.Virtual && img.Width == 16 && img.Height == 32 && img.Pixels[0] == 255 {
+				n++
+			}
+		})
+		return n
+	}
+	if a, b := images(x.src), images(x.dst); a != 1 || b != 1 {
+		t.Errorf("%d pictures, %d mirrored, want 1", a, b)
+	}
+}
+
+// Images relative to a virtual placement reach a mirror where its placeholder cells put them, and follow those.
+func TestMirrorRelativeToPlaceholders(t *testing.T) {
+	loadLib(t)
+	x := newMirrored(t, 20, 6, Options{})
+	placeholders := func(row, col int) string {
+		return fmt.Sprintf("\x1b[%d;%dH\x1b[38;5;1m%c\x1b[0m", row+1, col+1, vt.ImagePlaceholder)
+	}
+	want := func(want ...image.Point) {
+		t.Helper()
+		for _, term := range []*Terminal{x.src, x.dst} {
+			term.mu.Lock()
+			// One of its own, as Mirror.frame reads.
+			rs, err := vt.NewRenderState()
+			if err != nil {
+				t.Fatal(err)
+			}
+			rs.Update(term.term)
+			var got []image.Point
+			for _, p := range rs.Placements(term.term) {
+				if !p.Virtual && p.Visible {
+					got = append(got, image.Pt(p.Col, p.Row))
+				}
+			}
+			rs.Free()
+			term.mu.Unlock()
+			if !slices.Equal(got, want) {
+				t.Errorf("placements at %v, want %v (mirror %v)", got, want, term == x.dst)
+			}
+		}
+	}
+	x.feed("images", kittyImage(1, ",U=1,p=1,c=1,r=1", redImage...)+
+		kittyImage(2, ",p=1,P=1,Q=1,H=2,V=-1,c=2,r=2", greenImage...)+placeholders(2, 3))
+	want(image.Pt(5, 1))
+	x.feed("moved", "\x1b[2J"+placeholders(4, 6))
+	want(image.Pt(8, 3))
+	x.feed("scrolled", "\x1b[6;1H\r\n")
+	want(image.Pt(8, 2))
+	// Starting over reads the scrollback too.
+	x.m.Reset()
+	x.frame("started over")
+	want(image.Pt(8, 2))
+	x.feed("erased", "\x1b[2J")
+	want()
 }
 
 func TestMirrorScrollbackLimit(t *testing.T) {
@@ -883,4 +949,182 @@ func loadLib(t *testing.T) {
 	if err := Load(); err != nil {
 		t.Skip(err)
 	}
+}
+
+func TestMirrorFrameParityAndEdgeCases(t *testing.T) {
+	loadLib(t)
+
+	// Build a row with >12 distinct SGR styles (exercising both the inline
+	// small style cache and the overflow map), plus background-only cells,
+	// hyperlinks, soft wraps, CJK wide chars, emoji graphemes, cursor redraws,
+	// scrollback, and resizes.
+	var manyStyles strings.Builder
+	for i := range 16 {
+		fmt.Fprintf(&manyStyles, "\x1b[1;38;5;%dm%c\x1b[0m", 16+i*10, 'A'+rune(i))
+	}
+	// Repeat earlier style IDs in the same row to exercise cache hits.
+	for i := range 8 {
+		fmt.Fprintf(&manyStyles, "\x1b[1;38;5;%dm%c\x1b[0m", 16+i*10, 'a'+rune(i))
+	}
+	manyStyles.WriteString("\r\n")
+
+	steps := []struct {
+		label string
+		out   string
+		cols  int
+		rows  int
+	}{
+		{label: "ascii", out: lines(0, 4, "ascii ")},
+		{label: "many styles in one row", out: manyStyles.String()},
+		{label: "bg-only palette and rgb", out: "\x1b[48;5;21m\x1b[K\x1b[0m\r\n\x1b[48;2;12;34;56m   \x1b[0m tail\r\n"},
+		{label: "hyperlinks", out: "\x1b]8;;https://nsgo.dev\x1b\\NSGo\x1b]8;;\x1b\\ plain\r\n"},
+		{label: "wrapped ascii and wide edge", out: strings.Repeat("abcdefghij", 4) + "\r\n" + strings.Repeat("x", 29) + "世界\r\n"},
+		{label: "cjk and graphemes", out: "你好世界 テスト 👍🏽 cafe\u0301 🚀\r\n"},
+		{label: "scrollback burst", out: lines(0, 40, "scroll ")},
+		{label: "cursor redraw partial", out: "\x1b[2;1Hupdated row 2\x1b[K\x1b[5;4Hmid\x1b[6;1H"},
+		{label: "unchanged frame", out: ""},
+		{label: "resize larger", cols: 40, rows: 10},
+		{label: "after grow", out: "\x1b]2;mirror-title\x07title set\r\n"},
+		{label: "resize smaller", cols: 18, rows: 6},
+		{label: "after shrink", out: lines(0, 12, "small ")},
+		{label: "alt screen roundtrip", out: "\x1b[?1049h\x1b[H\x1b[2Jalt content\x1b[?1049l"},
+		{label: "post alt", out: "back on main\r\n"},
+	}
+
+	// Run two independent source/mirror pairs through the exact same sequence
+	// and assert both cell-for-cell dst parity AND byte-identical Frame() output.
+	a := newMirrored(t, 30, 8, Options{})
+	b := newMirrored(t, 30, 8, Options{})
+
+	for _, st := range steps {
+		if st.cols > 0 {
+			a.src.Resize(st.cols, st.rows)
+			a.dst.Resize(st.cols, st.rows)
+			b.src.Resize(st.cols, st.rows)
+			b.dst.Resize(st.cols, st.rows)
+		}
+		if st.out != "" {
+			a.src.Feed([]byte(st.out))
+			b.src.Feed([]byte(st.out))
+		}
+		fa, dueA := a.m.Frame()
+		fb, dueB := b.m.Frame()
+		if dueA || dueB {
+			t.Fatalf("%s: unexpected due (%v, %v)", st.label, dueA, dueB)
+		}
+		if string(fa) != string(fb) {
+			t.Fatalf("%s: non-deterministic Mirror.Frame() output:\n  a=%q\n  b=%q", st.label, fa, fb)
+		}
+		a.dst.Feed(fa)
+		b.dst.Feed(fb)
+		a.frames++
+		b.frames++
+		a.same(st.label + " (a)")
+		b.same(st.label + " (b)")
+	}
+}
+
+func TestMirrorCloseAndUnclosedLifecycle(t *testing.T) {
+	loadLib(t)
+	src, err := New(Options{Conn: newPipe()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m1, err := src.NewMirror()
+	if err != nil {
+		src.Close()
+		t.Fatal(err)
+	}
+	// m2 is intentionally never closed before src.Close() to verify no
+	// resource leaks or panics occur when a terminal closes with live mirrors.
+	m2, err := src.NewMirror()
+	if err != nil {
+		m1.Close()
+		src.Close()
+		t.Fatal(err)
+	}
+
+	src.Feed([]byte("hello world\r\n"))
+	if f, due := m1.Frame(); due || len(f) == 0 {
+		t.Fatalf("m1 initial frame = (%d bytes, due=%v), want non-empty", len(f), due)
+	}
+	if f, due := m2.Frame(); due || len(f) == 0 {
+		t.Fatalf("m2 initial frame = (%d bytes, due=%v), want non-empty", len(f), due)
+	}
+
+	// Closing m1 twice must be safe, and subsequent Frame() calls return nil.
+	m1.Close()
+	m1.Close()
+	if f, due := m1.Frame(); f != nil || due {
+		t.Fatalf("closed m1.Frame() = (%q, %v), want (nil, false)", f, due)
+	}
+
+	// m2 still works after m1 closes.
+	src.Feed([]byte("second line\r\n"))
+	if f, due := m2.Frame(); due || len(f) == 0 {
+		t.Fatalf("m2 after m1 close = (%d bytes, due=%v), want non-empty", len(f), due)
+	}
+
+	// Closing the terminal cleanly handles still-open m2.
+	if err := src.Close(); err != nil {
+		t.Fatal(err)
+	}
+	<-src.Done()
+	// Wait for the Close cleanup goroutine to nil out term/rs safely.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		f, due := m2.Frame()
+		if f == nil && !due {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func TestMirrorCoexistsWithCleanRenderState(t *testing.T) {
+	loadLib(t)
+	x := newMirrored(t, 30, 8, Options{})
+	other, err := New(Options{Conn: newPipe()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	other.Resize(30, 8)
+	m2, err := x.src.NewMirror()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m2.Close()
+	second := &mirrored{t: t, src: x.src, dst: other, m: m2}
+	second.frame("start")
+
+	// Simulate an attached View updating and cleaning t.rs between Mirror frames.
+	simulateViewPaint := func() {
+		x.src.rsMu.Lock()
+		x.src.mu.Lock()
+		_ = x.src.rs.BeginUpdate(x.src.term)
+		x.src.mu.Unlock()
+		x.src.rs.EndUpdate()
+		x.src.rs.Clean()
+		x.src.rsMu.Unlock()
+	}
+
+	x.src.Feed([]byte("row 1\r\nrow 2\r\n"))
+	simulateViewPaint()
+	x.frame("after view clean m1")
+	second.frame("after view clean m2")
+
+	// In-place edit after View cleaned t.rs.
+	x.src.Feed([]byte("\x1b[1;1HEDITED\x1b[K"))
+	simulateViewPaint()
+	x.frame("in-place edit m1")
+	second.frame("in-place edit m2")
+
+	// Scroll past screen, interleave History(), then edit again.
+	x.src.Feed([]byte(lines(0, 20, "hist ")))
+	if h := x.src.History(); len(h) == 0 {
+		t.Fatal("History() returned empty")
+	}
+	x.frame("after history m1")
+	second.frame("after history m2")
 }

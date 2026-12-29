@@ -14,13 +14,13 @@ import (
 func assertGraphLinksConsistent(t *testing.T, comps []*computation, srcs []source) {
 	t.Helper()
 	for _, c := range comps {
-		seen := make(map[source]bool, len(c.sources))
+		seen := make(map[*subscribers]bool, len(c.sources))
 		for i, link := range c.sources {
-			if seen[link.src] {
-				t.Fatalf("duplicate source %T in computation.sources at index %d", link.src, i)
+			if seen[link.subs] {
+				t.Fatalf("duplicate source %p in computation.sources at index %d", link.subs, i)
 			}
-			seen[link.src] = true
-			subs := link.src.readers()
+			seen[link.subs] = true
+			subs := link.subs
 			if link.at < 0 || link.at >= len(subs.list) {
 				t.Fatalf("sourceLink[%d].at = %d out of bounds (len=%d)", i, link.at, len(subs.list))
 			}
@@ -41,9 +41,9 @@ func assertGraphLinksConsistent(t *testing.T, comps []*computation, srcs []sourc
 				t.Fatalf("readerLink[%d].at = %d out of bounds (len=%d)", j, rl.at, len(rl.c.sources))
 			}
 			sl := rl.c.sources[rl.at]
-			if sl.src != src || sl.at != j {
-				t.Fatalf("forward-index mismatch: subs[%d] -> sources[%d] = {%T, %d}, want {%T, %d}",
-					j, rl.at, sl.src, sl.at, src, j)
+			if sl.subs != subs || sl.at != j {
+				t.Fatalf("forward-index mismatch: subs[%d] -> sources[%d] = {%p, %d}, want {%p, %d}",
+					j, rl.at, sl.subs, sl.at, subs, j)
 			}
 		}
 	}

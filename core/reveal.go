@@ -30,7 +30,7 @@ type RevealOptions struct {
 	Margin Edges
 }
 
-// reveal is a Reveal waiting for its commit's layout: of n's whole box, or of box in n's frame.
+// reveal is a Reveal waiting for its commit's layout: of n's whole box, or of box in n's frame. n is nil once the list row it was in went.
 type reveal struct {
 	n    *node
 	opts RevealOptions
@@ -63,7 +63,7 @@ func (r *Ref) RevealBox(box Bounds, opts RevealOptions) {
 // views around each view, from this commit's layout.
 func (t *Tree) revealViews() {
 	for _, rv := range t.reveals {
-		if !rv.n.deleted && !t.detached(rv.n) {
+		if rv.n != nil && !rv.n.deleted && !t.detached(rv.n) {
 			box := Bounds{Size: rv.n.frame.Size}
 			if rv.box != nil {
 				box = *rv.box
@@ -71,8 +71,6 @@ func (t *Tree) revealViews() {
 			t.revealNode(rv.n, box, rv.opts)
 		}
 	}
-	clear(t.reveals)
-	t.reveals = t.reveals[:0]
 }
 
 // revealNode scrolls the scroll views around n so box, in n's frame, shows: the box, in each one's content, goes where opts say, and on to the next one out as that scroll leaves it. The outermost one, up to an overlay, a modal or a fixed view, keeps opts.Margin clear around it.

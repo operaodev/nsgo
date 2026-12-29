@@ -20,6 +20,7 @@ import (
 	"syscall"
 	"unsafe"
 
+	"github.com/nsgo-dev/nsgo/internal/driver"
 	"github.com/nsgo-dev/nsgo/internal/logging"
 )
 
@@ -71,6 +72,8 @@ var (
 	iidWeb2                           = parseGUID("9e8f0cf8-e670-4b5e-b2bc-73e061e3184c")
 	iidWeb4                           = parseGUID("20d02d59-6df2-42dc-bd06-f98a694b1302")
 	iidWeb8                           = parseGUID("e9632730-6e1e-43ab-b7b8-7b2c9e62e094")
+	iidWeb14                          = parseGUID("6daa4f10-4a90-4753-8898-77c5df534165")
+	iidServerCertificateErrorDetected = parseGUID("969b3a26-d85e-4795-8199-fef57344da22")
 	iidWeb22                          = parseGUID("db75dfc7-a857-4632-a398-6969dde26c0a")
 	iidDownloadStarting               = parseGUID("efedc989-c396-41ca-83f7-07f845a55724")
 	iidDownloadStateChanged           = parseGUID("81336594-7ede-4ba9-bf71-acf0a95b58dd")
@@ -160,8 +163,19 @@ const (
 	// ICoreWebView2_8, after ICoreWebView2_7's methods.
 	web8GetIsMuted = 83
 	web8PutIsMuted = 84
+	// ICoreWebView2_14, after ICoreWebView2_13's methods.
+	web14AddServerCertificateErrorDetected = 106
 	// ICoreWebView2_22, after ICoreWebView2_21's methods.
 	web22AddWebResourceRequestedFilterWithRequestSourceKinds = 123
+
+	// ICoreWebView2ServerCertificateErrorDetectedEventArgs.
+	certificateArgsGetRequestURI  = 4
+	certificateArgsGetCertificate = 5
+	certificateArgsPutAction      = 7
+	certificateActionAlwaysAllow  = 0
+
+	// ICoreWebView2Certificate.
+	certificateToPEM = 9
 
 	// ICoreWebView2DownloadStartingEventArgs.
 	downloadArgsGetOperation  = 3
@@ -169,10 +183,16 @@ const (
 	downloadArgsGetResultPath = 6
 	downloadArgsPutResultPath = 7
 	downloadArgsPutHandled    = 9
+	downloadArgsGetDeferral   = 10
+
+	// ICoreWebView2Deferral.
+	deferralComplete = 3
 
 	// ICoreWebView2DownloadOperation.
 	downloadAddStateChanged = 7
 	downloadGetURI          = 9
+	downloadGetMIMEType     = 11
+	downloadGetTotalBytes   = 12
 	downloadGetBytes        = 13
 	downloadGetState        = 16
 	downloadGetInterrupt    = 17
@@ -181,6 +201,7 @@ const (
 	// ICoreWebView2Settings, then ICoreWebView2Settings2 and 6
 	settingsPutIsScriptEnabled          = 4
 	settingsPutIsStatusBarEnabled       = 10
+	settingsPutAreDevToolsEnabled       = 12
 	settingsPutIsZoomControlEnabled     = 18
 	settingsGetUserAgent                = 21
 	settingsPutUserAgent                = 22
@@ -476,7 +497,7 @@ func (o *comObject) subscribe(method int, h *comHandler) {
 	h.release()
 }
 
-var errNoWebView2 = errors.New("the WebView2 runtime is not installed")
+var errNoWebView2 = driver.WebEngineMissing(errors.New("the WebView2 runtime is not installed"))
 
 // evergreenClient is the WebView2 Evergreen runtime's EdgeUpdate client.
 const evergreenClient = `{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}`

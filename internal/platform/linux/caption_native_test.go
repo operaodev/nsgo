@@ -525,3 +525,224 @@ func TestWindowConstraintsCaptionFade(t *testing.T) {
 		t.Errorf("settled pill pixel %v never reached hover target %v (±1 per channel)", settled[:3], hoverWant)
 	}
 }
+
+// TestWindowControlsOffsetMovesCaptionButtons verifies that WindowControls.Offset
+// moves Linux's hidden-title-bar caption buttons inward from each populated edge
+// and into a vertical band Y in from top and bottom across drawing, hit testing
+// and TitleBar's Left and Right, while leaving empty edges at 0 (#5086).
+func TestWindowControlsOffsetMovesCaptionButtons(t *testing.T) {
+	if testing.Short() {
+		t.Skip("opens a window")
+	}
+	if err := openLibs(); err != nil {
+		t.Skip(err)
+	}
+	var setString func(uintptr, *byte, *byte, uintptr)
+	purego.RegisterLibFunc(&setString, gobjectLib, "g_object_set")
+
+	const barHeight driver.Points = 44
+	w := startTestWindow(t, func(*core.Scope) core.Node {
+		return core.View{Style: core.Style{Width: core.Pt(380), Height: core.Pt(240), Background: driver.RGB(0xffffff)}}
+	}, Options{Title: "nsgo-caption-offset", Width: 380, Height: 240, TitleBar: driver.TitleBarHidden, TitleBarHeight: barHeight})
+
+	var prevLayout string
+	w.onLoop(t, func() {
+		prevLayout = settingString(gtkSettingsGetDefault(), "gtk-decoration-layout")
+	})
+	t.Cleanup(func() {
+		w.onLoop(t, func() {
+			if settings := gtkSettingsGetDefault(); settings != 0 {
+				setString(settings, cstr("gtk-decoration-layout"), cstr(prevLayout), 0)
+			}
+		})
+	})
+
+	var width driver.Points
+	for end := time.Now().Add(5 * time.Second); width < 240; time.Sleep(10 * time.Millisecond) {
+		w.onLoop(t, func() { width = driver.Points(gtkWidgetGetWidth(w.surface)) })
+		if time.Now().After(end) {
+			t.Fatalf("the surface is %v wide", width)
+		}
+	}
+
+	sampleAt := func(x, y float32) [4]int {
+		var px [4]int
+		w.onLoop(t, func() {
+			paintable := gtkWidgetPaintableNew(w.surface)
+			defer gObjectUnref(paintable)
+			snap := gtkSnapshotNew()
+			gtkSnapshotTranslate(snap, &graphenePoint{-x, -y})
+			gdkPaintableSnapshot(paintable, snap, float64(gtkWidgetGetWidth(w.surface)), float64(gtkWidgetGetHeight(w.surface)))
+			node := gtkSnapshotFreeToNode(snap)
+			if node == 0 {
+				return
+			}
+			defer gskRenderNodeUnref(node)
+			pixels, _ := renderNodePixels(t, node, 4, 4)
+			px = [4]int{int(pixels[2]), int(pixels[1]), int(pixels[0]), int(pixels[3])}
+		})
+		return px
+	}
+
+	// 1. Right-only layout: Left stays 0 (no Offset.X added to an empty side), Right grows by Offset.X.
+	w.onLoop(t, func() {
+		width = driver.Points(gtkWidgetGetWidth(w.surface))
+		setString(gtkSettingsGetDefault(), cstr("gtk-decoration-layout"), cstr(":minimize,maximize,close"), 0)
+		w.windowCommand(&driver.WindowCommand{
+			Action:   driver.WindowSetControls,
+			Controls: driver.WindowControls{Offset: driver.Point{X: 12, Y: 6}},
+		})
+		want := driver.Edges{Top: barHeight, Left: 0, Right: caption.Right(driver.WindowControlsDefault) + 12}
+		if got := w.titleBarArea(); got != want {
+			t.Errorf("right-only titleBarArea = %+v, want %+v", got, want)
+		}
+		if got := w.environment().TitleBar; got != want {
+			t.Errorf("right-only env.TitleBar = %+v, want %+v", got, want)
+		}
+		movedCloseX := width - caption.Margin - 12 - caption.ButtonSize/2
+		oldCloseOuterX := width - caption.Margin - 4
+		if got := w.captionAt(driver.Point{X: movedCloseX, Y: barHeight / 2}); got != caption.Close {
+			t.Errorf("moved right Close hit = %v, want Close", got)
+		}
+		if got := w.captionAt(driver.Point{X: oldCloseOuterX, Y: barHeight / 2}); got != caption.None {
+			t.Errorf("vacated right Close margin hit = %v, want None", got)
+		}
+		if got := w.captionAt(driver.Point{X: movedCloseX, Y: 4}); got != caption.None {
+			t.Errorf("above Y band hit = %v, want None", got)
+		}
+		if got := w.captionAt(driver.Point{X: movedCloseX, Y: barHeight - 4}); got != caption.None {
+			t.Errorf("below Y band hit = %v, want None", got)
+		}
+	})
+
+	// Wait for GTK snapshot to draw the shifted pill at the moved Close center+9pt and leave the vacated outer spot white.
+	for deadline := time.Now().Add(3 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		var movedX, vacatedX float32
+		w.onLoop(t, func() {
+			wd := driver.Points(gtkWidgetGetWidth(w.surface))
+			movedX = float32(wd - caption.Margin - 12 - caption.ButtonSize/2)
+			vacatedX = float32(wd - caption.Margin - 2)
+		})
+		movedPx := sampleAt(movedX, float32(barHeight/2)+9)
+		vacatedPx := sampleAt(vacatedX, float32(barHeight/2)+9)
+		movedDrawn := movedPx[3] > 0 && (movedPx[0] < 254 || movedPx[1] < 254 || movedPx[2] < 254)
+		vacatedWhite := vacatedPx[3] > 0 && vacatedPx[0] >= 254 && vacatedPx[1] >= 254 && vacatedPx[2] >= 254
+		if movedDrawn && vacatedWhite {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("shifted pill drawing mismatch: moved=%v vacated=%v", movedPx, vacatedPx)
+		}
+	}
+
+	// 2. Left-only layout ("close:"): Left grows by Offset.X, Right stays 0.
+	w.onLoop(t, func() {
+		setString(gtkSettingsGetDefault(), cstr("gtk-decoration-layout"), cstr("close:"), 0)
+		want := driver.Edges{Top: barHeight, Left: caption.Span(driver.WindowControlsDefault, 1) + 12, Right: 0}
+		if got := w.environment().TitleBar; got != want {
+			t.Errorf("left-only TitleBar = %+v, want %+v", got, want)
+		}
+		if got := w.captionAt(driver.Point{X: caption.Margin + 12 + caption.ButtonSize/2, Y: barHeight / 2}); got != caption.Close {
+			t.Errorf("moved left Close hit = %v, want Close", got)
+		}
+		if got := w.captionAt(driver.Point{X: caption.Margin + 4, Y: barHeight / 2}); got != caption.None {
+			t.Errorf("vacated left Close margin hit = %v, want None", got)
+		}
+	})
+
+	// 3. Both-sides layout ("close:minimize,maximize") in default and system styles.
+	w.onLoop(t, func() {
+		width = driver.Points(gtkWidgetGetWidth(w.surface))
+		setString(gtkSettingsGetDefault(), cstr("gtk-decoration-layout"), cstr("close:minimize,maximize"), 0)
+		want := driver.Edges{
+			Top:   barHeight,
+			Left:  caption.Span(driver.WindowControlsDefault, 1) + 12,
+			Right: caption.Span(driver.WindowControlsDefault, 2) + 12,
+		}
+		if got := w.environment().TitleBar; got != want {
+			t.Errorf("both-sides default TitleBar = %+v, want %+v", got, want)
+		}
+		if got := w.captionAt(driver.Point{X: caption.Margin + 12 + caption.ButtonSize/2, Y: barHeight / 2}); got != caption.Close {
+			t.Errorf("both-sides left Close hit = %v, want Close", got)
+		}
+		if got := w.captionAt(driver.Point{X: width - caption.Margin - 12 - caption.ButtonSize/2, Y: barHeight / 2}); got != caption.Maximize {
+			t.Errorf("both-sides right Maximize hit = %v, want Maximize", got)
+		}
+
+		// System style with Offset{X: 9, Y: 6} fills [6, 38).
+		w.windowCommand(&driver.WindowCommand{
+			Action:   driver.WindowSetControls,
+			Controls: driver.WindowControls{Style: driver.WindowControlsSystem, Offset: driver.Point{X: 9, Y: 6}},
+		})
+		sysWant := driver.Edges{
+			Top:   barHeight,
+			Left:  caption.SystemWidth + 9,
+			Right: 2*caption.SystemWidth + 9,
+		}
+		if got := w.environment().TitleBar; got != sysWant {
+			t.Errorf("both-sides system TitleBar = %+v, want %+v", got, sysWant)
+		}
+		if got := w.captionAt(driver.Point{X: 9, Y: 6}); got != caption.Close {
+			t.Errorf("system left top-inside hit = %v, want Close", got)
+		}
+		if got := w.captionAt(driver.Point{X: 8, Y: 22}); got != caption.None {
+			t.Errorf("system left outer margin hit = %v, want None", got)
+		}
+		if got := w.captionAt(driver.Point{X: width - 9 - 1, Y: barHeight - 6 - 1}); got != caption.Maximize {
+			t.Errorf("system right bottom-inside hit = %v, want Maximize", got)
+		}
+		if got := w.captionAt(driver.Point{X: width - 9 - 1, Y: barHeight - 6}); got != caption.None {
+			t.Errorf("system right below-band hit = %v, want None", got)
+		}
+
+		// Explicit empty layout ":" keeps both sides at 0 even with an offset.
+		setString(gtkSettingsGetDefault(), cstr("gtk-decoration-layout"), cstr(":"), 0)
+		if got := w.environment().TitleBar; got != (driver.Edges{Top: barHeight}) {
+			t.Errorf("empty layout TitleBar = %+v, want Top=%v only", got, barHeight)
+		}
+
+		// Zero WindowControls restores unshifted default geometry.
+		setString(gtkSettingsGetDefault(), cstr("gtk-decoration-layout"), cstr(":minimize,maximize,close"), 0)
+		w.windowCommand(&driver.WindowCommand{Action: driver.WindowSetControls, Controls: driver.WindowControls{}})
+		restored := driver.Edges{Top: barHeight, Right: caption.Right(driver.WindowControlsDefault)}
+		if got := w.environment().TitleBar; got != restored {
+			t.Errorf("restored TitleBar = %+v, want %+v", got, restored)
+		}
+	})
+}
+
+// TestHiddenServerDecoratedWindowAsksForItsTitleBarAgain hides and shows a window twice where a Wayland compositor draws its title bar: each hide gives up the GdkSurface, so that the next show makes one that asks the compositor for the title bar again, and the window shows again as decorated by the compositor, its new surface's state watched. A window GTK decorates itself, as on X11 or where the compositor offers no title bar, keeps its surface.
+func TestHiddenServerDecoratedWindowAsksForItsTitleBarAgain(t *testing.T) {
+	if testing.Short() {
+		t.Skip("opens a window")
+	}
+	app := func(*core.Scope) core.Node {
+		return core.View{Style: core.Style{Width: core.Pt(240), Height: core.Pt(160), Background: driver.RGB(0xffffff)}}
+	}
+	w := startTestWindow(t, core.AppRoot(func(cx *core.Scope) { cx.SetMainView(app) }), Options{Title: "nsgo-server-decorations", Width: 240, Height: 160})
+	mapped := func() (ok bool) {
+		w.onLoop(t, func() { ok = gtkWidgetGetMapped(w.win) != 0 })
+		return
+	}
+	waitFrameCondition(t, "the window did not show", mapped)
+	var server bool
+	w.onLoop(t, func() { server = w.serverDecorated() })
+	for round := range 2 {
+		w.onLoop(t, func() {
+			w.windowCommand(&driver.WindowCommand{Action: driver.WindowHide})
+			if realized := gtkWidgetGetRealized(w.win) != 0; realized == server {
+				t.Errorf("round %d: hidden, realized = %v with server decorations %v", round, realized, server)
+			}
+			w.windowCommand(&driver.WindowCommand{Action: driver.WindowOrderFront})
+		})
+		waitFrameCondition(t, "the window did not show again", mapped)
+		w.onLoop(t, func() {
+			if again := w.serverDecorated(); again != server {
+				t.Errorf("round %d: shown again, server decorations %v, want %v", round, again, server)
+			}
+			if w.limits.rewatchState {
+				t.Errorf("round %d: the new surface's state is not watched", round)
+			}
+		})
+	}
+}

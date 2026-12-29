@@ -585,7 +585,12 @@ final class CanvasDamage {
                     skipBytes(a, faLen);
                     float aSize = a.getFloat();
                     short aWeight = a.getShort();
-                    byte aItalic = a.get(), aVariant = a.get();
+                    int aFlags = a.get() & 0xff, aVariant = a.get() & 0xff;
+                    int aOptStart = a.position();
+                    if ((aFlags & 2) != 0) skipBytes(a, a.getInt());
+                    if ((aFlags & 4) != 0) skipBytes(a, a.getInt());
+                    if ((aFlags & 16) != 0) skipBytes(a, a.getInt());
+                    int aOptLen = a.position() - aOptStart;
 
                     int tbLen = b.getInt(), tbStart = b.position();
                     skipBytes(b, tbLen);
@@ -594,13 +599,19 @@ final class CanvasDamage {
                     skipBytes(b, fbLen);
                     float bSize = b.getFloat();
                     short bWeight = b.getShort();
-                    byte bItalic = b.get(), bVariant = b.get();
+                    int bFlags = b.get() & 0xff, bVariant = b.get() & 0xff;
+                    int bOptStart = b.position();
+                    if ((bFlags & 2) != 0) skipBytes(b, b.getInt());
+                    if ((bFlags & 4) != 0) skipBytes(b, b.getInt());
+                    if ((bFlags & 16) != 0) skipBytes(b, b.getInt());
+                    int bOptLen = b.position() - bOptStart;
 
                     boolean changed = ax != bx || ay != by || aSize != bSize || aWeight != bWeight
-                            || aItalic != bItalic || aVariant != bVariant
-                            || taLen != tbLen || faLen != fbLen
+                            || aFlags != bFlags || aVariant != bVariant
+                            || taLen != tbLen || faLen != fbLen || aOptLen != bOptLen
                             || !bytesEqual(rawA, taStart, rawB, tbStart, taLen)
-                            || !bytesEqual(rawA, faStart, rawB, fbStart, faLen);
+                            || !bytesEqual(rawA, faStart, rawB, fbStart, faLen)
+                            || !bytesEqual(rawA, aOptStart, rawB, bOptStart, aOptLen);
                     if (!changed && !cur1.painted && !cur1.moved && !cur1.composed) {
                         return true;
                     }

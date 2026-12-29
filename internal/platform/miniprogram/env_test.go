@@ -91,6 +91,9 @@ func TestBuildEnvironmentCapabilities(t *testing.T) {
 		if env.Camera != tc.wantCamera {
 			t.Errorf("%s: Camera = %v, want %v", tc.name, env.Camera, tc.wantCamera)
 		}
+		if !env.ClipboardWriteResult {
+			t.Errorf("%s: ClipboardWriteResult = false, want true", tc.name)
+		}
 		if env.CanvasBackend != driver.CanvasBackendCanvas2D {
 			t.Errorf("%s: CanvasBackend = %q, want %q", tc.name, env.CanvasBackend, driver.CanvasBackendCanvas2D)
 		}

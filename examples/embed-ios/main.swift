@@ -66,6 +66,7 @@ final class HostController: UIViewController {
                 return true
             }
             app.onError = { message in print("the app failed:", message) }
+            app.onStopped = { reason in print("the app stopped:", reason ?? "no reason") }
             app.register(component: "host.badge") { context in Badge(context) }
             views.append(app)
         }

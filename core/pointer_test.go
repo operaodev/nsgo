@@ -198,11 +198,130 @@ func TestPointerEventsCarryPositionsAndModifiers(t *testing.T) {
 		t.Fatalf("moves = %+v", moves)
 	}
 	h.tree.Dispatch(driver.Event{Kind: driver.EventContextMenu, ID: n.id, Point: Point{X: 7, Y: 8}, Page: Point{X: 7, Y: 48}, Modifiers: Modifiers{Control: true}})
-	if len(menus) != 1 || menus[0] != (ContextMenuEvent{Point{X: 7, Y: 8}, Point{X: 7, Y: 48}, Modifiers{Control: true}}) {
+	if len(menus) != 1 || menus[0].Position != (Point{X: 7, Y: 8}) || menus[0].PagePosition != (Point{X: 7, Y: 48}) || menus[0].Modifiers != (Modifiers{Control: true}) || menus[0].Anchor != (Bounds{}) {
 		t.Fatalf("menus = %+v", menus)
 	}
 	if !(driver.Event{Kind: driver.EventMouseMove}).Mergeable() {
 		t.Fatal("mouse moves do not merge")
+	}
+}
+
+func TestContextMenuDeclineBubblesToEnclosingViews(t *testing.T) {
+	// Zero-value ContextMenuEvent.Decline is a safe no-op.
+	(ContextMenuEvent{}).Decline()
+
+	type hit struct {
+		who string
+		pos Point
+		pg  Point
+		mod Modifiers
+	}
+	var hits []hit
+	declineInner := true
+	declineMid := true
+	declineSpan := true
+	declineText := true
+	h := newHost(t, Size{Width: 200, Height: 200}, func(cx *Scope) Node {
+		record := func(who string, decline *bool) func(ContextMenuEvent) {
+			return func(e ContextMenuEvent) {
+				hits = append(hits, hit{who: who, pos: e.Position, pg: e.PagePosition, mod: e.Modifiers})
+				if decline != nil && *decline {
+					e.Decline()
+				}
+			}
+		}
+		return View{
+			TestID:        "outer",
+			Style:         Style{Padding: All(10)},
+			OnContextMenu: record("outer", nil),
+			Children: []Node{
+				View{
+					TestID:        "mid",
+					Style:         Style{Padding: All(15)},
+					OnContextMenu: record("mid", &declineMid),
+					Children: []Node{
+						View{
+							TestID:   "disabled-mid",
+							Disabled: func() bool { return true },
+							// Disabled intermediate ancestor is skipped when bubbling from an enabled child if ever reached;
+							// here we place a sibling enabled view below to test disabled skip separately.
+						},
+						View{
+							TestID:        "inner",
+							Style:         Style{Height: Pt(40)},
+							OnContextMenu: record("inner", &declineInner),
+						},
+					},
+				},
+				Text{
+					TestID:        "para",
+					OnContextMenu: record("text", &declineText),
+					Spans: []Span{
+						{Content: "see "},
+						{Content: "link", OnContextMenu: record("span", &declineSpan)},
+					},
+				},
+				Overlay{
+					Children: []Node{
+						View{
+							TestID:        "overlay-inner",
+							Style:         Style{Width: Pt(50), Height: Pt(50)},
+							OnContextMenu: record("overlay-inner", &declineInner),
+						},
+					},
+				},
+			},
+		}
+	})
+	h.commit()
+
+	// Inner declines -> mid declines -> outer handles, converting Position to each ancestor's space.
+	inner := h.find("inner")
+	mods := Modifiers{Shift: true}
+	h.tree.Dispatch(driver.Event{Kind: driver.EventContextMenu, ID: inner.id, Point: Point{X: 5, Y: 6}, Page: Point{X: 30, Y: 31}, Modifiers: mods})
+	if len(hits) != 3 || hits[0].who != "inner" || hits[1].who != "mid" || hits[2].who != "outer" {
+		t.Fatalf("decline chain hits = %+v, want inner -> mid -> outer", hits)
+	}
+	if hits[0].pos != (Point{X: 5, Y: 6}) || hits[1].pos != (Point{X: 20, Y: 21}) || hits[2].pos != (Point{X: 30, Y: 31}) {
+		t.Fatalf("converted local positions = %+v", hits)
+	}
+	for _, h := range hits {
+		if h.pg != (Point{X: 30, Y: 31}) || h.mod != mods {
+			t.Fatalf("bubbled event lost page/modifiers: %+v", h)
+		}
+	}
+
+	// Mid handles without declining -> stops before outer.
+	hits = nil
+	declineMid = false
+	h.tree.Dispatch(driver.Event{Kind: driver.EventContextMenu, ID: inner.id, Point: Point{X: 5, Y: 6}, Page: Point{X: 30, Y: 31}, Modifiers: mods})
+	if len(hits) != 2 || hits[0].who != "inner" || hits[1].who != "mid" {
+		t.Fatalf("mid-handled hits = %+v, want inner -> mid", hits)
+	}
+
+	// Inner handles without declining -> stops immediately.
+	hits = nil
+	declineInner = false
+	h.tree.Dispatch(driver.Event{Kind: driver.EventContextMenu, ID: inner.id, Point: Point{X: 5, Y: 6}, Page: Point{X: 30, Y: 31}})
+	if len(hits) != 1 || hits[0].who != "inner" {
+		t.Fatalf("inner-handled hits = %+v, want inner only", hits)
+	}
+
+	// Span declines -> Text.OnContextMenu -> declines -> outer handles.
+	hits = nil
+	para := h.find("para")
+	h.tree.Dispatch(driver.Event{Kind: driver.EventContextMenu, ID: para.id, Index: 5, Point: Point{X: 12, Y: 4}, Page: Point{X: 22, Y: 54}})
+	if len(hits) != 3 || hits[0].who != "span" || hits[1].who != "text" || hits[2].who != "outer" {
+		t.Fatalf("span decline chain hits = %+v, want span -> text -> outer", hits)
+	}
+
+	// Declining inside a hoisted overlay does not leak to outer views behind the overlay.
+	hits = nil
+	declineInner = true
+	overlayInner := h.find("overlay-inner")
+	h.tree.Dispatch(driver.Event{Kind: driver.EventContextMenu, ID: overlayInner.id, Point: Point{X: 4, Y: 4}, Page: Point{X: 4, Y: 4}})
+	if len(hits) != 1 || hits[0].who != "overlay-inner" {
+		t.Fatalf("overlay decline leaked to background: %+v", hits)
 	}
 }
 
@@ -517,5 +636,335 @@ func TestMouseEventsNameTheirPointerAndCarryAPensState(t *testing.T) {
 	}
 	if moves[1].PointerState != (PointerState{Pointer: PointerMouse}) || moves[1].Coalesced() != nil || moves[1] != (MouseEvent{Pointer: PointerMouse}) {
 		t.Fatalf("a hovering mouse = %+v", moves[1])
+	}
+}
+
+func TestPressAtRespectsSiblingOcclusionPointerEventsModalHoistAndZeroOpacity(t *testing.T) {
+	t.Run("foreground sibling occludes lower button and bubbles to pressable parent", func(t *testing.T) {
+		var presses []string
+		var parentPressable *Signal[bool]
+		var coverPE *Signal[PointerEvents]
+		var coverOpacity *Signal[float32]
+		var coverRef, underRef Ref
+		h := newHost(t, Size{Width: 200, Height: 200}, func(cx *Scope) Node {
+			parentPressable = NewSignal(cx, false)
+			coverPE = NewSignal(cx, PointerEventsAuto)
+			coverOpacity = NewSignal(cx, float32(1))
+			fill := Style{Position: Absolute, Left: Pt(0), Top: Pt(0), Width: Pt(100), Height: Pt(100)}
+			return Dynamic(func(*Scope) Node {
+				parent := View{
+					TestID: "parent",
+					Style:  Style{Width: Pt(100), Height: Pt(100)},
+					Children: []Node{
+						View{
+							Ref:     &underRef,
+							TestID:  "under",
+							Style:   fill,
+							OnPress: func(PressEvent) { presses = append(presses, "under") },
+						},
+						View{
+							Ref:           &coverRef,
+							TestID:        "cover",
+							PointerEvents: coverPE.Get(),
+							Style:         fill.Merge(Style{Opacity: Alpha(coverOpacity.Get())}),
+							Children: []Node{
+								View{
+									TestID:  "cover-child",
+									Style:   Style{Width: Pt(40), Height: Pt(40)},
+									OnPress: func(PressEvent) { presses = append(presses, "cover-child") },
+								},
+							},
+						},
+					},
+				}
+				if parentPressable.Get() {
+					parent.OnPress = func(PressEvent) { presses = append(presses, "parent") }
+				}
+				return parent
+			})
+		})
+		h.commit()
+		at := Point{X: 70, Y: 70}
+		// Plain foreground sibling (PointerEventsAuto) occludes "under".
+		if got := h.tree.HitTest(at); got != 0 {
+			t.Fatalf("HitTest over occluding sibling = %d, want 0", got)
+		}
+		h.tree.PressAt(driver.Event{Page: at})
+		if len(presses) != 0 {
+			t.Fatalf("PressAt punched through occluding sibling: %v", presses)
+		}
+		// When parent is pressable, cover still occludes "under" and bubbles to parent.
+		parentPressable.Set(true)
+		h.commit()
+		h.tree.PressAt(driver.Event{Page: at})
+		if !slices.Equal(presses, []string{"parent"}) {
+			t.Fatalf("PressAt with pressable parent = %v, want [parent]", presses)
+		}
+		// PointerEventsNone lets presses pass through to "under".
+		presses = nil
+		coverPE.Set(PointerEventsNone)
+		h.commit()
+		h.tree.PressAt(driver.Event{Page: at})
+		if !slices.Equal(presses, []string{"under"}) {
+			t.Fatalf("PressAt through PointerEventsNone = %v, want [under]", presses)
+		}
+		// PointerEventsBoxNone passes through outside its child, and hits child inside.
+		presses = nil
+		coverPE.Set(PointerEventsBoxNone)
+		h.commit()
+		h.tree.PressAt(driver.Event{Page: at})
+		h.tree.PressAt(driver.Event{Page: Point{X: 20, Y: 20}})
+		if !slices.Equal(presses, []string{"under", "cover-child"}) {
+			t.Fatalf("PressAt through PointerEventsBoxNone = %v, want [under cover-child]", presses)
+		}
+		// PointerEventsBoxOnly blocks cover-child and occludes under (bubbling to parent).
+		presses = nil
+		coverPE.Set(PointerEventsBoxOnly)
+		h.commit()
+		h.tree.PressAt(driver.Event{Page: Point{X: 20, Y: 20}})
+		if !slices.Equal(presses, []string{"parent"}) {
+			t.Fatalf("PressAt on PointerEventsBoxOnly = %v, want [parent]", presses)
+		}
+		// Opacity: 0 passes through to "under" in PressAt, HitTest, and Ref.HitTest.
+		presses = nil
+		coverPE.Set(PointerEventsAuto)
+		coverOpacity.Set(0)
+		h.commit()
+		if _, ok := coverRef.HitTest(at); ok {
+			t.Fatal("zero-opacity cover matched Ref.HitTest")
+		}
+		if _, ok := underRef.HitTest(at); !ok {
+			t.Fatal("under did not match Ref.HitTest behind zero-opacity cover")
+		}
+		h.tree.PressAt(driver.Event{Page: at})
+		if !slices.Equal(presses, []string{"under"}) {
+			t.Fatalf("PressAt through Opacity: 0 = %v, want [under]", presses)
+		}
+	})
+
+	t.Run("modal and hoist boundaries stop PressAt", func(t *testing.T) {
+		var presses []string
+		var showModal *Signal[bool]
+		h := newHost(t, Size{Width: 200, Height: 200}, func(cx *Scope) Node {
+			showModal = NewSignal(cx, false)
+			return View{
+				OnPress: func(PressEvent) { presses = append(presses, "root") },
+				Children: []Node{
+					View{
+						TestID:  "behind",
+						Style:   Style{Position: Absolute, Left: Pt(0), Top: Pt(0), Width: Pt(200), Height: Pt(200)},
+						OnPress: func(PressEvent) { presses = append(presses, "behind") },
+					},
+					Overlay{
+						Style: Style{Position: Absolute, Left: Pt(10), Top: Pt(10), Width: Pt(60), Height: Pt(60)},
+						Children: []Node{
+							View{TestID: "popover-panel", Style: Style{Width: Pt(60), Height: Pt(60)}},
+						},
+					},
+					Show{When: showModal.Get, Then: func(*Scope) Node {
+						return Modal{
+							Children: []Node{
+								View{
+									TestID: "modal-card",
+									Style:  Style{Position: Absolute, Left: Pt(20), Top: Pt(20), Width: Pt(80), Height: Pt(80)},
+									Children: []Node{
+										View{
+											TestID:  "modal-btn",
+											Style:   Style{Width: Pt(40), Height: Pt(40)},
+											OnPress: func(PressEvent) { presses = append(presses, "modal-btn") },
+										},
+									},
+								},
+							},
+						}
+					}},
+				},
+			}
+		})
+		h.commit()
+		// Pressing a non-pressable panel inside a hoisted Overlay must not bubble to root.OnPress or punch through to "behind".
+		h.tree.PressAt(driver.Event{Page: Point{X: 30, Y: 30}})
+		if len(presses) != 0 {
+			t.Fatalf("PressAt on non-pressable Overlay leaked to %v, want none", presses)
+		}
+		// With a Modal open, pressing behind the modal card or on the modal backdrop does not reach "behind" or "root".
+		showModal.Set(true)
+		h.commit()
+		h.tree.PressAt(driver.Event{Page: Point{X: 150, Y: 150}})
+		h.tree.PressAt(driver.Event{Page: Point{X: 80, Y: 80}})
+		if len(presses) != 0 {
+			t.Fatalf("PressAt outside/on-backdrop of Modal leaked to %v, want none", presses)
+		}
+		// Pressing the button inside the Modal succeeds.
+		h.tree.PressAt(driver.Event{Page: Point{X: 30, Y: 30}})
+		if !slices.Equal(presses, []string{"modal-btn"}) {
+			t.Fatalf("PressAt inside Modal = %v, want [modal-btn]", presses)
+		}
+	})
+}
+
+func TestAuxClickStopPropagation(t *testing.T) {
+	// Zero-value StopPropagation is a safe no-op.
+	(AuxClickEvent{}).StopPropagation()
+
+	var log []string
+	stopInner, stopMid := false, false
+	h := newHost(t, Size{Width: 200, Height: 200}, func(*Scope) Node {
+		return View{
+			TestID: "outer",
+			Style:  Style{Padding: All(10)},
+			OnAuxClick: func(e AuxClickEvent) {
+				log = append(log, "outer:"+e.Button.String())
+			},
+			Children: []Node{
+				View{
+					TestID: "mid",
+					Style:  Style{Padding: All(10)},
+					OnAuxClick: func(e AuxClickEvent) {
+						log = append(log, "mid:"+e.Button.String())
+						if stopMid {
+							e.StopPropagation()
+						}
+					},
+					Children: []Node{
+						View{
+							TestID: "inner",
+							Style:  Style{Height: Pt(40)},
+							OnAuxClick: func(e AuxClickEvent) {
+								log = append(log, "inner:"+e.Button.String())
+								if stopInner {
+									e.StopPropagation()
+								}
+							},
+						},
+					},
+				},
+			},
+		}
+	})
+	h.commit()
+	inner := h.find("inner")
+	click := func(btn MouseButton) {
+		h.tree.Dispatch(driver.Event{
+			Kind:   driver.EventAuxClick,
+			ID:     inner.id,
+			Index:  int(inner.id),
+			Page:   Point{X: 30, Y: 30},
+			Button: btn,
+		})
+		h.commit()
+	}
+
+	// Unstopped click bubbles inner -> mid -> outer.
+	click(MouseButtonMiddle)
+	if want := []string{"inner:middle", "mid:middle", "outer:middle"}; !slices.Equal(log, want) {
+		t.Fatalf("unstopped auxclick = %v, want %v", log, want)
+	}
+
+	// Inner calls StopPropagation -> mid and outer do not hear it.
+	log = nil
+	stopInner = true
+	click(MouseButtonRight)
+	if want := []string{"inner:right"}; !slices.Equal(log, want) {
+		t.Fatalf("inner-stopped auxclick = %v, want %v", log, want)
+	}
+
+	// Mid calls StopPropagation -> inner and mid hear it, outer does not.
+	log = nil
+	stopInner = false
+	stopMid = true
+	click(MouseButtonBack)
+	if want := []string{"inner:back", "mid:back"}; !slices.Equal(log, want) {
+		t.Fatalf("mid-stopped auxclick = %v, want %v", log, want)
+	}
+
+	// Stopping one queued click does not suppress a second queued click in the same commit.
+	log = nil
+	stopInner = true
+	stopMid = false
+	h.tree.Dispatch(driver.Event{Kind: driver.EventAuxClick, ID: inner.id, Index: int(inner.id), Page: Point{X: 30, Y: 30}, Button: MouseButtonMiddle})
+	h.tree.Dispatch(driver.Event{Kind: driver.EventAuxClick, ID: inner.id, Index: int(inner.id), Page: Point{X: 30, Y: 30}, Button: MouseButtonForward})
+	h.commit()
+	if want := []string{"inner:middle", "inner:forward"}; !slices.Equal(log, want) {
+		t.Fatalf("two queued stopped auxclicks = %v, want %v", log, want)
+	}
+}
+
+func TestPressEventPointerAndContextMenuAnchorDecline(t *testing.T) {
+	var down, up, press, long, spanPress, labelTarget PressEvent
+	var outerMenu ContextMenuEvent
+	var targetRef Ref
+	h := newHost(t, Size{Width: 200, Height: 200}, func(*Scope) Node {
+		return View{
+			OnContextMenu: func(e ContextMenuEvent) { outerMenu = e },
+			Children: []Node{
+				View{
+					TestID:      "btn",
+					OnPressDown: func(e PressEvent) { down = e },
+					OnPressUp:   func(e PressEvent) { up = e },
+					OnPress:     func(e PressEvent) { press = e },
+					OnLongPress: func(e PressEvent) { long = e },
+				},
+				Text{
+					TestID: "txt",
+					Spans: []Span{
+						{Content: "open "},
+						{Content: "link", OnPress: func(e PressEvent) { spanPress = e }},
+					},
+				},
+				View{TestID: "lbl", LabelFor: &targetRef},
+				View{TestID: "ctrl", Ref: &targetRef, OnPress: func(e PressEvent) { labelTarget = e }},
+				Input{
+					TestID: "in",
+					Style:  Style{Height: Pt(30)},
+					OnContextMenu: func(e ContextMenuEvent) {
+						e.Decline()
+					},
+				},
+			},
+		}
+	})
+	h.commit()
+
+	btn := h.find("btn")
+	for _, tc := range []struct {
+		kind driver.EventKind
+		ptr  PointerKind
+		slot *PressEvent
+	}{
+		{driver.EventPressDown, PointerTouch, &down},
+		{driver.EventPressUp, PointerTouch, &up},
+		{driver.EventPress, PointerPen, &press},
+		{driver.EventLongPress, PointerMouse, &long},
+	} {
+		h.tree.Dispatch(driver.Event{Kind: tc.kind, ID: btn.id, Pointer: tc.ptr, Count: 1})
+		if tc.slot.Pointer != tc.ptr {
+			t.Fatalf("%v Pointer = %v, want %v", tc.kind, tc.slot.Pointer, tc.ptr)
+		}
+	}
+
+	txt := h.find("txt")
+	h.tree.Dispatch(driver.Event{Kind: driver.EventPress, ID: txt.id, Index: 6, Pointer: PointerTouch, Count: 1})
+	if spanPress.Pointer != PointerTouch {
+		t.Fatalf("span OnPress Pointer = %v, want PointerTouch", spanPress.Pointer)
+	}
+
+	lbl := h.find("lbl")
+	h.tree.Dispatch(driver.Event{Kind: driver.EventPress, ID: lbl.id, Pointer: PointerMouse, Count: 1})
+	if labelTarget.Pointer != PointerMouse {
+		t.Fatalf("LabelFor target OnPress Pointer = %v, want PointerMouse", labelTarget.Pointer)
+	}
+
+	in := h.find("in")
+	inBounds := h.tree.surfaceBounds(in)
+	h.tree.Dispatch(driver.Event{
+		Kind:   driver.EventContextMenu,
+		ID:     in.id,
+		Page:   Point{X: 25, Y: inBounds.Origin.Y + 8},
+		Bounds: Bounds{Origin: Point{X: 10, Y: inBounds.Origin.Y + 4}, Size: Size{Width: 40, Height: 14}},
+	})
+	wantAnchor := Bounds{Origin: Point{X: 25, Y: inBounds.Origin.Y + 4}, Size: Size{Height: 14}}
+	if outerMenu.Anchor != wantAnchor {
+		t.Fatalf("declined input ContextMenu Anchor = %+v, want %+v", outerMenu.Anchor, wantAnchor)
 	}
 }

@@ -146,7 +146,10 @@ func (p *popup) resetOwn() {
 // focusBack gives the keyboard focus inside the popup back to the
 // trigger as the popup starts to close, not once it is gone, so a key
 // pressed while it goes is the trigger's: Return opens it again. A press
-// outside leaves the focus where it went.
+// outside leaves the focus where it went. It goes before the popup's
+// motion, which without an exit takes the popup, and the focus in it, out
+// of the tree at once. Without a trigger, as a ContextMenu, what had the
+// focus as the popup opened gets it back.
 func (p *popup) focusBack(cx *core.Scope, trigger, popup *core.Ref) {
 	p.focusBackWhen(cx, p.open, nil, trigger, popup)
 }
@@ -154,11 +157,15 @@ func (p *popup) focusBack(cx *core.Scope, trigger, popup *core.Ref) {
 // focusBackWhen is focusBack following open and skipping disabled triggers.
 func (p *popup) focusBackWhen(cx *core.Scope, open, disabled func() bool, trigger, popup *core.Ref) {
 	var was bool
+	back := trigger
 	cx.Effect(func() {
 		isOpen := open()
+		if trigger == nil && isOpen && !was {
+			back = core.FocusedRef(cx)
+		}
 		if was && !isOpen {
 			if p.asked != ReasonPressOutside && !core.Untracked(cx, func() bool { return is(disabled) }) && popup.HoldsFocus() {
-				trigger.Focus()
+				back.Focus()
 			}
 		}
 		was, p.asked = isOpen, 0
@@ -221,14 +228,15 @@ func (m *popupMotion) follow(cx *core.Scope, open bool) {
 	if open {
 		// Opened again on its way out: back from where it is.
 		m.closing.Set(false)
-		if m.shown.GetUntracked() {
-			return
+		if !m.shown.GetUntracked() {
+			m.entered.Set(still || !m.starting.Set())
+			m.shown.Set(true)
 		}
-		m.entered.Set(still || !m.starting.Set())
-		m.shown.Set(true)
 		if !m.entered.GetUntracked() {
 			// Past its first frame: the next display frame, or a frame's
-			// time where none comes, whichever is first.
+			// time where none comes, whichever is first. The effect that
+			// follows open owns both waits, so running again before that
+			// frame drops them, and an open popup waits anew.
 			enter := func() { m.entered.Set(true) }
 			cx.RequestAnimationFrame(func(time.Time) { enter() })
 			cx.AfterFunc(parts.FirstFrame, enter)
@@ -310,11 +318,10 @@ func modalLayer(st *popup, motion *popupMotion, m core.Modal, d Dialog) core.Nod
 		var nodes []core.Node
 		if backdrop.Set() {
 			startingClass, endingClass := parts.Important(d.BackdropStartingClass), parts.Important(d.BackdropEndingClass)
-			nodes = append(nodes, core.View{Class: backdrop.Class, Style: parts.Fill.Merge(backdrop.Style),
+			nodes = append(nodes, parts.Backdrop(core.View{Class: backdrop.Class, Style: parts.Fill.Merge(backdrop.Style),
 				ClassFunc: func() string { return motion.classed(startingClass, endingClass) },
 				StyleFunc: motion.styled(backdrop.Fn, d.BackdropStartingStyle, d.BackdropEndingStyle),
-				OnPress:   func(core.PressEvent) { st.cancel(ReasonBackdropPress, d.NoCloseOnBackdropPress) }, NoFocus: true,
-				TestID: d.BackdropTestID})
+				TestID:    d.BackdropTestID}, func() { st.cancel(ReasonBackdropPress, d.NoCloseOnBackdropPress) }))
 		}
 		nodes = append(nodes, d.Before...)
 		// Its blank space takes presses, which would reach the backdrop.
@@ -325,13 +332,13 @@ func modalLayer(st *popup, motion *popupMotion, m core.Modal, d Dialog) core.Nod
 		nodes = append(nodes, core.View{Class: popup.Class, ClassFunc: motion.class, Style: popup.Style, StyleFunc: motion.style(popup.Fn), Role: role,
 			OnPress: func(core.PressEvent) {}, NoFocus: true,
 			OnTransitionEnd: motion.transitionEnd, Label: d.Label, LabelFunc: d.LabelFunc, AccessibilityDescription: d.AccessibilityDescription,
-			AccessibilityDescriptionFunc: d.AccessibilityDescriptionFunc, TestID: d.TestID, Children: d.Children})
+			AccessibilityDescriptionFunc: d.AccessibilityDescriptionFunc, Busy: d.Busy, TestID: d.TestID, TestIDFunc: d.TestIDFunc, Children: d.Children})
 		nodes = append(nodes, d.After...)
 		// What is going takes no more presses.
 		nodes = append(nodes, core.Show{When: motion.closing.Get, Then: func(*core.Scope) core.Node {
 			return core.View{Style: parts.Fill, OnPress: func(core.PressEvent) {}, NoFocus: true}
 		}})
-		m.Children = nodes
+		m.Children, m.Closing = nodes, motion.closing.Get
 		// This owner shows only the modal, so its binding rests while another modal covers it (core.Scope.OnKey).
 		if confirm := st.confirm(d.OnConfirm); confirm != nil {
 			cx.OnKey("enter", confirm)

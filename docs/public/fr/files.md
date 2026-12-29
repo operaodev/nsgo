@@ -22,6 +22,7 @@ cx.PickImages(core.PickOptions{Limit: 1, MaxDimension: 2048}, func(files []core.
 - `cx.PickFiles` choisit des fichiers, `cx.PickDirectories` des dossiers, et `cx.SaveFile` affiche un dialogue d'enregistrement. `SaveOptions.Accept` peut refuser une destination avant l'écriture.
 - `PickDirectoriesOptions.Persist` garde l'accès à un dossier entre les lancements : enregistrez son `Token`, puis rouvrez-le avec `cx.OpenDirectory`.
 - `PickDirectoriesOptions.Write` permet à l'app d'écrire dans le dossier avec `Create`, `Mkdir`, `Rename` et `Remove` du `Directory`, y compris sur Android, où le dossier n'a pas de `Path` ; là, appelez-les hors de la goroutine de l'app et ne renommez qu'à l'intérieur d'un même dossier. Sans `Write`, elles échouent avec `fs.ErrPermission`, et le web ne peut pas écrire dans un dossier.
+- Sur Android, un dossier peut contenir des fichiers dont le fournisseur n'indique pas la taille, comme certains dans le cloud : `Size()` de leur `fs.FileInfo` vaut -1, et 0 seulement pour un fichier vide. Laissez un tel fichier hors d'un total, ou affichez sa progression sans total.
 - `cx.PickScreenColor` choisit une couleur n'importe où à l'écran.
 
 Les tests répondent aux sélecteurs à la place de l'interface système, via `app.PickImages`, `app.PickFiles` et similaires.

@@ -18,7 +18,8 @@ type ScrollView struct {
 	BottomBar  []core.Node
 	// TopBarLabel and BottomBarLabel name the bars for assistive
 	// technology.
-	TopBarLabel, BottomBarLabel string
+	TopBarLabel, BottomBarLabel         string
+	TopBarLabelFunc, BottomBarLabelFunc func() string
 	// EdgeColor is what the content scrolls over: the page's background
 	// when nil.
 	EdgeColor func() core.Color
@@ -103,23 +104,24 @@ func (v ScrollView) Render(cx *core.Scope) core.Node {
 		}}
 	}
 	children := []core.Node{scroll, fade(false, top), fade(true, bottom)}
-	float := func(items []core.Node, label string, end bool) core.Node {
+	float := func(items []core.Node, label string, labelFunc func() string, end bool) core.Node {
 		s := core.Style{Position: core.Absolute, Left: core.Pt(0), Right: core.Pt(0), AlignItems: core.AlignCenter, Padding: core.Symmetric(0, 8)}
 		if end {
 			s.Bottom = core.Pt(8)
 		} else {
 			s.Top = core.Pt(8)
 		}
-		return core.View{PointerEvents: core.PointerEventsBoxNone, Style: s, Children: []core.Node{core.View{Label: label,
+		lbl, lblFunc := textPair(label, labelFunc)
+		return core.View{PointerEvents: core.PointerEventsBoxNone, Style: s, Children: []core.Node{core.View{Label: lbl, LabelFunc: lblFunc,
 			Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 4, Padding: core.All(4), MaxWidth: core.Pct(100),
 				CornerRadius: RadiusFull, BorderWidth: 1},
 			StyleFunc: func() core.Style { return FinOf(cx).Glass().Over(core.Style{Color: core.ColorText}) }, Children: items}}}
 	}
 	if bars && v.TopBar != nil {
-		children = append(children, float(v.TopBar, v.TopBarLabel, false))
+		children = append(children, float(v.TopBar, v.TopBarLabel, v.TopBarLabelFunc, false))
 	}
 	if bars && v.BottomBar != nil {
-		children = append(children, float(v.BottomBar, v.BottomBarLabel, true))
+		children = append(children, float(v.BottomBar, v.BottomBarLabel, v.BottomBarLabelFunc, true))
 	}
 	return core.View{Style: core.Style{FlexShrink: core.Shrink(1), MinHeight: core.Pt(0), MinWidth: core.Pt(0), Overflow: core.Hidden}.Merge(v.Style),
 		Children: children}

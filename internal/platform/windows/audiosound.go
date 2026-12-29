@@ -66,6 +66,8 @@ type soundVoice struct {
 	restricted bool
 	// matrix is XAudio2's default output matrix into a mastering voice of two or more channels, one row of format.channels levels per output channel, which Voice.Pan scales; nil for a mono output, which takes no pan.
 	matrix []float32
+	// head is the native copy of a FadeIn's first frames that the playback submitted before its sound, freed once the voice has played it or goes.
+	head unsafe.Pointer
 }
 
 // xaBuffer is XAUDIO2_BUFFER. The zeroed tail represents the optional
@@ -76,16 +78,30 @@ type xaBuffer struct {
 	tail        [20 + unsafe.Sizeof(uintptr(0))]byte
 }
 
-// loop has the buffer of sound repeat from start to end until its voice stops, as driver.AudioLoopFrames keeps them inside it. The tail is PlayBegin, PlayLength, LoopBegin, LoopLength and LoopCount, in frames: the first pass plays from PlayBegin to the loop's end and each after it from LoopBegin, and a LoopLength of 0 loops on to the end of the buffer. The buffer stays queued until the voice stops, so the voice never goes idle on its own.
-func (b *xaBuffer) loop(sound *winSound, start, end time.Duration) {
+// region sets where the buffer of sound plays for request: from its offset, driver.AudioStartFrame's, and for a looping request over and over from LoopStart to LoopEnd, as driver.AudioLoopFrames keeps them inside it, until its voice stops. The tail is PlayBegin, PlayLength, LoopBegin, LoopLength and LoopCount, in frames: the first pass plays from PlayBegin, which AudioStartFrame keeps before the loop's end as XAudio2 requires, to the loop's end and each after it from LoopBegin. Zero lengths play and loop the whole buffer, which XAudio2 takes only from a PlayBegin of 0, so a buffer played from an offset names both lengths. A looping buffer stays queued until the voice stops, so the voice never goes idle on its own. ok is false for a request that starts past the end of a buffer it does not loop.
+func (b *xaBuffer) region(sound *winSound, request *driver.AudioRequest) (ok bool) {
 	const loopInfinite = 255 // XAUDIO2_LOOP_INFINITE
-	total := int(sound.size) / (4 * max(1, int(sound.format.channels)))
-	from, to := driver.AudioLoopFrames(start, end, total, int(sound.format.rate))
-	binary.LittleEndian.PutUint32(b.tail[8:], uint32(from))
-	if to < total {
-		binary.LittleEndian.PutUint32(b.tail[12:], uint32(to-from))
+	total, rate := int(sound.size)/(4*max(1, int(sound.format.channels))), int(sound.format.rate)
+	from, to := 0, total
+	if request.Loop {
+		from, to = driver.AudioLoopFrames(request.LoopStart, request.LoopEnd, total, rate)
 	}
-	binary.LittleEndian.PutUint32(b.tail[16:], loopInfinite)
+	start, ok := driver.AudioStartFrame(request.Position, request.Loop, from, to, total, rate)
+	if !ok {
+		return false
+	}
+	if start > 0 {
+		binary.LittleEndian.PutUint32(b.tail[0:], uint32(start))
+		binary.LittleEndian.PutUint32(b.tail[4:], uint32(total-start))
+	}
+	if request.Loop {
+		binary.LittleEndian.PutUint32(b.tail[8:], uint32(from))
+		if start > 0 || to < total {
+			binary.LittleEndian.PutUint32(b.tail[12:], uint32(to-from))
+		}
+		binary.LittleEndian.PutUint32(b.tail[16:], loopInfinite)
+	}
+	return true
 }
 
 func openSoundOutput() (_ *soundOutput, err error) {
@@ -244,18 +260,85 @@ func (s *soundOutput) play(id uint32, sound *winSound, request *driver.AudioRequ
 		}
 	}
 	voice := v.voice
-	buffer := xaBuffer{flags: xaEndOfStream, size: sound.size, data: sound.data}
+	// An idle voice has played its last head.
+	v.freeHead()
+	total := int(sound.size) / (4 * max(1, int(sound.format.channels)))
+	from, to := 0, total
 	if request.Loop {
-		buffer.loop(sound, request.LoopStart, request.LoopEnd)
+		from, to = driver.AudioLoopFrames(request.LoopStart, request.LoopEnd, total, int(sound.format.rate))
 	}
-	if failed(voice.callF(xaVoiceVolume, 1, f32(request.Volume), 0)) || failed(voice.callF(xaVoiceRate, 1, f32(request.Rate), 0)) || failed(s.pan(v, request.Pan)) ||
-		failed(voice.call(xaVoiceSubmit, uintptr(unsafe.Pointer(&buffer)), 0)) || failed(voice.call(xaVoiceStart, 0, 0)) {
+	buffers, ok := v.fadeIn(sound, request, from, to)
+	if !ok {
 		voice.call(xaVoiceDestroy)
+		return false
+	}
+	buffer := xaBuffer{flags: xaEndOfStream, size: sound.size, data: sound.data}
+	if len(buffers) == 0 {
+		buffer.region(sound, request)
+		buffers = append(buffers, buffer)
+	} else if request.Loop {
+		// After a fade's head and the rest of its first pass, the loop goes on at its region rather than where the playback starts: PlayBegin is LoopBegin.
+		buffer.region(sound, request)
+		binary.LittleEndian.PutUint32(buffer.tail[0:], uint32(from))
+		binary.LittleEndian.PutUint32(buffer.tail[4:], uint32(total-from))
+		binary.LittleEndian.PutUint32(buffer.tail[12:], uint32(to-from))
+		buffers = append(buffers, buffer)
+	}
+	ready := !failed(voice.callF(xaVoiceVolume, 1, f32(request.Volume), 0)) && !failed(voice.callF(xaVoiceRate, 1, f32(request.Rate), 0)) && !failed(s.pan(v, request.Pan))
+	for i := range buffers {
+		ready = ready && !failed(voice.call(xaVoiceSubmit, uintptr(unsafe.Pointer(&buffers[i])), 0))
+	}
+	if !ready || failed(voice.call(xaVoiceStart, 0, 0)) {
+		voice.call(xaVoiceDestroy)
+		v.freeHead()
 		return false
 	}
 	v.sound, v.playback, v.pan, v.paused, v.restricted = id, request.Playback, request.Pan, false, request.Restricted
 	s.voices = append(s.voices, v)
 	return true
+}
+
+// fadeIn is what a playback with a FadeIn submits ahead of the sound, which loops its region from loopFrom to loopTo after them: a native copy of the frames it plays first faded in (driver.SoundFadeHead), which v keeps as its head, and the rest of the sound, or of a loop's first pass or of the region the head ended in (driver.SoundFadeTail), which ends the stream for a playback that does not loop. It is empty without a FadeIn, and false when there is no memory for the head.
+func (v *soundVoice) fadeIn(sound *winSound, request *driver.AudioRequest, loopFrom, loopTo int) ([]xaBuffer, bool) {
+	channels := int(sound.format.channels)
+	n := driver.SoundFadeFrames(request.FadeIn, float64(sound.format.rate), request.Rate)
+	if n <= 0 || channels == 0 || sound.size == 0 {
+		return nil, true
+	}
+	total := int(sound.size) / (4 * channels)
+	start, ok := driver.AudioStartFrame(request.Position, request.Loop, loopFrom, loopTo, total, int(sound.format.rate))
+	if !ok {
+		return nil, true
+	}
+	head, rest := driver.SoundFadeHead(unsafe.Slice((*float32)(sound.data), sound.size/4), channels, start, n, request.Loop, loopFrom, loopTo)
+	v.head = coAlloc(uintptr(len(head) * 4))
+	if v.head == nil {
+		return nil, false
+	}
+	copy(unsafe.Slice((*float32)(v.head), len(head)), head)
+	buffers := []xaBuffer{{size: uint32(len(head) * 4), data: v.head}}
+	from, to := driver.SoundFadeTail(rest, total, request.Loop, loopFrom, loopTo)
+	if from == to {
+		if !request.Loop {
+			buffers[0].flags = xaEndOfStream
+		}
+		return buffers, true
+	}
+	// PlayBegin and PlayLength, in frames, play the sound from where the head leaves it.
+	tail := xaBuffer{size: sound.size, data: sound.data}
+	if !request.Loop {
+		tail.flags = xaEndOfStream
+	}
+	binary.LittleEndian.PutUint32(tail.tail[0:], uint32(from))
+	binary.LittleEndian.PutUint32(tail.tail[4:], uint32(to-from))
+	return append(buffers, tail), true
+}
+
+func (v *soundVoice) freeHead() {
+	if v.head != nil {
+		coTaskMemFree.Call(uintptr(v.head))
+		v.head = nil
+	}
 }
 
 // finish removes a voice's identity before reporting its completion, so a
@@ -270,6 +353,7 @@ func (s *soundOutput) finish(v *soundVoice) {
 
 func (s *soundOutput) retire(v soundVoice) {
 	v.voice.call(xaVoiceDestroy)
+	v.freeHead()
 	s.finish(&v)
 }
 
@@ -305,7 +389,7 @@ func (a *windowAudio) setMono(on bool) {
 
 func (a *windowAudio) play(id uint32, r *driver.AudioRequest) {
 	sound := a.sounds[id]
-	if sound == nil {
+	if sound == nil || !(&xaBuffer{}).region(sound, r) {
 		a.playbackEnded(id, r.Playback)
 		return
 	}

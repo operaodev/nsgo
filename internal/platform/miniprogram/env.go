@@ -58,6 +58,8 @@ func buildEnvironment(env driver.Environment, d deviceInfo) driver.Environment {
 	}
 	// Mobile mini programs open the camera through chooseMedia / chooseImage (ItemTakePhoto); desktop mini program hosts do not.
 	env.Camera = d.HasCameraAPI && (env.OS == driver.OSIOS || env.OS == driver.OSAndroid)
+	// setClipboardData reports success and fail across WeChat, QQ, Douyin and Alipay (and fails cleanly if absent).
+	env.ClipboardWriteResult = true
 	env.Audio = d.Audio
 	env.AudioSchedule = d.Audio && d.WebAudio
 	env.AudioPlaybackControls = d.Audio && d.WebAudio

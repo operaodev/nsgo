@@ -126,6 +126,78 @@ func TestKeyedListPrependKeepsRowBelowHeaderInPlace(t *testing.T) {
 	}
 }
 
+// Rows that come before the viewport as others go after it leave the content's size alone, so a list at its end stays there rather than scroll past it.
+func TestKeyedListAtItsEndStaysWithinItsContent(t *testing.T) {
+	var ids *core.Signal[[]int]
+	a := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+		ids = core.NewSignalFunc(cx, makeIDs(30, 0), nil)
+		return core.List{TestID: "list", Style: core.Style{Height: core.Pt(400)},
+			Count: func() int { return len(ids.Get()) }, Key: func(i int) any { return ids.Get()[i] },
+			EstimatedSize: 40, Row: func(cx *core.Scope, r core.ListRow) core.Node {
+				return core.Text{ContentFunc: func() string { return rowText(ids.Get()[r.Index()]) }, Style: core.Style{Height: core.Pt(40)}}
+			}}
+	})
+	a.Scroll("id:list", 800)
+	ids.Set(append(makeIDs(3, 100), makeIDs(27, 0)...))
+	a.Settle()
+	list := a.Find("id:list")
+	if list.Offset.Y != 800 {
+		t.Errorf("offset %v, want the end, 800", list.Offset.Y)
+	}
+	if got := onScreen(t, a, list, 26); got != 360 {
+		t.Errorf("the last row is %v from the viewport's start, want 360", got)
+	}
+}
+
+// Rows that go before the ones in view, at the start, leave no gap there as others come at the end and the content's size stays.
+func TestKeyedListNearItsStartStaysWithinItsContent(t *testing.T) {
+	var ids *core.Signal[[]int]
+	a := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+		ids = core.NewSignalFunc(cx, makeIDs(30, 0), nil)
+		return core.List{TestID: "list", Style: core.Style{Height: core.Pt(400)},
+			Count: func() int { return len(ids.Get()) }, Key: func(i int) any { return ids.Get()[i] },
+			EstimatedSize: 40, Row: func(cx *core.Scope, r core.ListRow) core.Node {
+				return core.Text{ContentFunc: func() string { return rowText(ids.Get()[r.Index()]) }, Style: core.Style{Height: core.Pt(40)}}
+			}}
+	})
+	a.Scroll("id:list", 20)
+	ids.Set(makeIDs(30, 2))
+	a.Settle()
+	list := a.Find("id:list")
+	if list.Offset.Y != 0 {
+		t.Errorf("offset %v, want the start, 0", list.Offset.Y)
+	}
+	if got := onScreen(t, a, list, 2); got != 0 {
+		t.Errorf("the first row is %v from the viewport's start, want 0", got)
+	}
+}
+
+// A list pulled past its end, as in a rubber band, keeps what it shows in place as rows come before it.
+func TestKeyedListPastItsEndKeepsItsRowsInPlace(t *testing.T) {
+	var ids *core.Signal[[]int]
+	a := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+		ids = core.NewSignalFunc(cx, makeIDs(30, 0), nil)
+		return core.List{TestID: "list", Style: core.Style{Height: core.Pt(400)},
+			Count: func() int { return len(ids.Get()) }, Key: func(i int) any { return ids.Get()[i] },
+			EstimatedSize: 40, Row: func(cx *core.Scope, r core.ListRow) core.Node {
+				return core.Text{ContentFunc: func() string { return rowText(ids.Get()[r.Index()]) }, Style: core.Style{Height: core.Pt(40)}}
+			}}
+	})
+	a.ScrollTo("id:list", core.Point{Y: 830})
+	before := len(a.Find("id:list").Scrolls)
+	ids.Set(append(makeIDs(1, 100), makeIDs(30, 0)...))
+	a.Settle()
+	var by core.Points
+	for _, s := range a.Find("id:list").Scrolls[before:] {
+		if s.By {
+			by += s.Point.Y
+		}
+	}
+	if by != 40 {
+		t.Errorf("scrolled by %v, want the 40 points prepended", by)
+	}
+}
+
 // A jump to a row the same batch inserts above the viewport lands on that row, animated or not: the jump replaces the offset the inserted row would have kept.
 func TestKeyedListJumpsToARowInsertedAboveTheViewport(t *testing.T) {
 	for _, animated := range []bool{false, true} {
@@ -713,5 +785,131 @@ func TestListFitCross(t *testing.T) {
 	}
 	if got := a.Find("id:row").Frame.Size.Width; got != 292 {
 		t.Fatalf("clamped row width = %v, want 292 (MaxWidth - padding)", got)
+	}
+}
+
+// Lists one below the other in a page's viewport bind only the rows near it, also as they open.
+func TestListsInOnePageBindRowsNearItsViewport(t *testing.T) {
+	built := map[string]int{}
+	a := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+		page := core.Scroll{TestID: "page", Style: core.Style{FlexGrow: 1}}
+		for l := range 20 {
+			page.Children = append(page.Children, core.View{Style: core.Style{Height: core.Pt(30)}}, core.List{
+				Viewport: core.ListViewportParent, EstimatedSize: 40, Count: func() int { return 50 },
+				Row: func(cx *core.Scope, r core.ListRow) core.Node {
+					built[fmt.Sprint("list", l)]++
+					return core.View{TestID: fmt.Sprintf("row-%d-%d", l, core.Untracked(cx, r.Index)), Style: core.Style{Height: core.Pt(40)}}
+				},
+			})
+		}
+		return page
+	}, nsgotest.Size(300, 400))
+	if len(built) != 1 || built["list0"] > 40 {
+		t.Fatalf("rows built as the page opens: %v", built)
+	}
+	a.ScrollTo("id:page", core.Point{Y: 2030})
+	a.Settle()
+	if !a.Exists("id:row-1-0") || len(built) != 2 {
+		t.Fatalf("rows built at the second list: %v", built)
+	}
+}
+
+// Reordering rows while a non-inverted keyed list rests at the top keeps offset
+// at 0 instead of drifting downward, and promoting the first visible row while
+// scrolled down anchors on a visible neighbor that stayed in place (#5468).
+func TestKeyedListReorderDoesNotDriftOrChasePromotedAnchor(t *testing.T) {
+	t.Run("AtTopOffset0", func(t *testing.T) {
+		var items *core.Signal[[]string]
+		a := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+			items = core.NewSignalFunc(cx, []string{"A", "B", "C", "D", "E", "F", "G", "H", "I", "J"}, nil)
+			return core.List{
+				TestID:        "list",
+				Style:         core.Style{Height: core.Pt(400)},
+				Count:         func() int { return len(items.Get()) },
+				Key:           func(i int) any { return items.Get()[i] },
+				EstimatedSize: 60,
+				Row: func(cx *core.Scope, r core.ListRow) core.Node {
+					return core.View{
+						Style:    core.Style{Height: core.Pt(60)},
+						Children: []core.Node{core.Text{ContentFunc: func() string { return items.Get()[r.Index()] }}},
+					}
+				},
+			}
+		}, nsgotest.Size(300, 400))
+
+		items.Set([]string{"B", "A", "C", "D", "E", "F", "G", "H", "I", "J"})
+		a.Settle()
+		if got := a.Find("id:list").Offset.Y; got != 0 {
+			t.Fatalf("after swap 1: offset.Y = %v, want 0", got)
+		}
+
+		items.Set([]string{"C", "B", "A", "D", "E", "F", "G", "H", "I", "J"})
+		a.Settle()
+		if got := a.Find("id:list").Offset.Y; got != 0 {
+			t.Fatalf("after swap 2: offset.Y = %v, want 0", got)
+		}
+	})
+
+	t.Run("AnchorPromotedToTop", func(t *testing.T) {
+		base := []string{"A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P", "Q", "R", "S", "T"}
+		var items *core.Signal[[]string]
+		a := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+			items = core.NewSignalFunc(cx, base, nil)
+			return core.List{
+				TestID:        "list",
+				Style:         core.Style{Height: core.Pt(400)},
+				Count:         func() int { return len(items.Get()) },
+				Key:           func(i int) any { return items.Get()[i] },
+				EstimatedSize: 60,
+				Row: func(cx *core.Scope, r core.ListRow) core.Node {
+					return core.View{
+						Style:    core.Style{Height: core.Pt(60)},
+						Children: []core.Node{core.Text{ContentFunc: func() string { return items.Get()[r.Index()] }}},
+					}
+				},
+			}
+		}, nsgotest.Size(300, 400))
+
+		a.ScrollTo("id:list", core.Point{Y: 300})
+		a.Settle()
+		// Promote first visible row "F" (index 5) to index 0; neighbor "G" stays at index 6.
+		items.Set([]string{"F", "A", "B", "C", "D", "E", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P", "Q", "R", "S", "T"})
+		a.Settle()
+		list := a.Find("id:list")
+		if list.Offset.Y != 300 {
+			t.Fatalf("after promoting F to 0: offset.Y = %v, want 300", list.Offset.Y)
+		}
+	})
+}
+
+// A page of earlier rows that arrives once the list is at its start, as from a network, keeps the rows in view in place, as NSH's splice does: shown at the top instead, it would leave the list there to ask for the next, and the next. A window that drops as many rows at the end goes another way past 4,096 rows.
+func TestListLoadingAtItsStartKeepsTheVisibleRowsAtIt(t *testing.T) {
+	for _, c := range []struct{ count, dropped int }{{100, 0}, {100, 20}, {5000, 20}} {
+		count := c.count
+		var ids *core.Signal[[]int]
+		ref, loads := new(core.Ref), 0
+		a := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+			ids = core.NewSignalFunc(cx, makeIDs(count, 1000), nil)
+			return core.List{TestID: "list", Ref: ref, Style: core.Style{Height: core.Pt(200)},
+				Count: func() int { return len(ids.Get()) }, Key: func(i int) any { return ids.Get()[i] },
+				EstimatedSize: 50, OnLoadMoreAtStart: func() { loads++ },
+				Row: func(_ *core.Scope, r core.ListRow) core.Node {
+					return core.Text{ContentFunc: func() string { return rowText(ids.Get()[r.Index()]) }, Style: core.Style{Height: core.Pt(50)}}
+				}}
+		})
+		ref.ScrollToIndex(50, false)
+		a.Settle()
+		ref.ScrollToIndex(0, false)
+		a.Settle()
+		list := a.Find("id:list")
+		ids.Set(append(makeIDs(20, 0), ids.Get()[:count-c.dropped]...))
+		a.Settle()
+		a.Settle()
+		if got := onScreen(t, a, list, 1000); got != 0 {
+			t.Errorf("%+v: the first row in view moved to %v on screen as earlier ones arrived", c, got)
+		}
+		if loads != 1 {
+			t.Errorf("%+v: one approach asked %d times", c, loads)
+		}
 	}
 }

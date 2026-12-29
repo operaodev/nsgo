@@ -7,6 +7,26 @@ type fullScreenRequest struct {
 	displayID string
 }
 
+// isMinimized reports whether w's GDK toplevel is minimized.
+func (w *window) isMinimized() bool {
+	if w.win == 0 || gtkNativeGetSurface == nil || gdkToplevelGetState == nil {
+		return false
+	}
+	top := gtkNativeGetSurface(w.win)
+	return top != 0 && gdkToplevelGetState(top)&toplevelMinimized != 0
+}
+
+// canGoFullScreen reports whether F11 and the menu's full screen item act on the window: one of the app's own (CanFullScreen: not a panel, an embedded view or the hidden main window) that shows and is not minimized, or one in full screen that shows, which can always come back.
+func (w *window) canGoFullScreen() bool {
+	if !w.ownWindow() || w.closing.Load() {
+		return false
+	}
+	if gtkWidgetGetVisible == nil || gtkWidgetGetVisible(w.win) == 0 {
+		return false
+	}
+	return w.chrome.fullScreen || w.chrome.fullScreenRequest != nil && w.chrome.fullScreenRequest.on || !w.isMinimized()
+}
+
 func (w *window) toggleFullScreen() {
 	on := w.chrome.fullScreen
 	if requested := w.chrome.fullScreenRequest; requested != nil {
@@ -37,6 +57,7 @@ func (w *window) setFullScreen(on bool, displayID string) {
 	if displayID == "" {
 		if !c.fullScreen || pending != nil {
 			c.fullScreenRequest = &request
+			w.releaseHeldContentRequest()
 			gtkWindowFullscreen(w.win)
 		}
 		return
@@ -56,6 +77,7 @@ func (w *window) setFullScreen(on bool, displayID string) {
 		}
 	}
 	c.fullScreenRequest = &request
+	w.releaseHeldContentRequest()
 	gtkWindowFullscreenOnMonitor(w.win, monitor)
 }
 

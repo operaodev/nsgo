@@ -40,9 +40,10 @@ type Collapsible struct {
 	StyleFunc func() core.Style
 	Children  []core.Node
 	TestID    string
-	// OnLayout and Tooltip are its view's, as a core.View's.
-	OnLayout func(core.Bounds)
-	Tooltip  core.Node
+	// OnLayout, OnFocusIn, OnFocusOut and Tooltip are its view's, as a core.View's.
+	OnLayout              func(core.Bounds)
+	OnFocusIn, OnFocusOut func()
+	Tooltip               core.Node
 }
 
 // Render implements core.Node.
@@ -75,7 +76,7 @@ func (c Collapsible) Render(cx *core.Scope) core.Node {
 				Children: []core.Node{c.Content}}
 		}}
 	}
-	return core.View{Class: c.Class, Style: c.Style, StyleFunc: c.StyleFunc, TestID: c.TestID, OnLayout: c.OnLayout, Tooltip: c.Tooltip,
+	return core.View{Class: c.Class, Style: c.Style, StyleFunc: c.StyleFunc, TestID: c.TestID, OnLayout: c.OnLayout, OnFocusIn: c.OnFocusIn, OnFocusOut: c.OnFocusOut, Tooltip: c.Tooltip,
 		Children: append(append([]core.Node(nil), c.Children...), content)}
 }
 
@@ -121,7 +122,7 @@ func (c Collapsible) reveal(cx *core.Scope, open func() bool) (shown, mounted fu
 			case animated():
 				show(false)
 				spring := revealSpringFor(height)
-				stop = cx.AfterFunc(spring.End(), func() { isMounted.Set(false) })
+				stop = cx.AfterFunc(spring.EndFor(height), func() { isMounted.Set(false) })
 			default:
 				show(false)
 				isMounted.Set(false)
@@ -142,8 +143,9 @@ func (c Collapsible) reveal(cx *core.Scope, open func() bool) (shown, mounted fu
 // revealed while reveal holds and motion is not reduced: each change
 // animates the commit that makes it, and what it returns says whether the
 // content is in the tree, turning off with open, or once a closing reveal
-// has had its time, as the platform runs it and reports no end.
-func followOpen(cx *core.Scope, open, reveal func() bool) func() bool {
+// has had its time, as the platform runs it and reports no end. height
+// reports the region's open height for the closing spring's travel.
+func followOpen(cx *core.Scope, open, reveal func() bool, height func() core.Points) func() bool {
 	shown := core.Untracked(cx, open)
 	mounted := core.NewSignal(cx, shown)
 	env := cx.Env()
@@ -167,7 +169,7 @@ func followOpen(cx *core.Scope, open, reveal func() bool) func() bool {
 				mounted.Set(now)
 				return
 			}
-			stop = cx.AfterFunc(revealTransition.End(), func() { mounted.Set(false) })
+			stop = cx.AfterFunc(revealTransition.EndFor(height()), func() { mounted.Set(false) })
 		})
 	})
 	return mounted.Get

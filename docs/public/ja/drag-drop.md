@@ -42,7 +42,7 @@ dragdrop.Area{Children: []core.Node{
 
 ドラッグは近道です。同じ操作のメニュー項目かボタンも用意してください。`app.DragTo("id:poster", "id:playlist")` でテストします（[テスト](testing.md)）。
 
-ほかのアプリからドロップされたファイルは `OnFileDrop` に届きます。
+ほかのアプリからドロップされたファイルは `OnFileDrop` に届きます。`core.FileFromURL` はファイルの URL を `core.File` として開き、デスクトップでは `core.DirectoryFromURL` がフォルダの URL を `core.Directory` として開きます。選択したフォルダと同じように読めます。
 
 ## アプリの外へファイルを
 
@@ -61,6 +61,7 @@ core.View{
 
 - 相手のアプリはファイルをコピーし、`DragFilesMove` を付けると移動も許可します。
 - `OnDragFilesEnd` は `core.DragCopied`、`DragMoved`、`DragLinked`、`DragCancelled` を報告します。
-- スマートフォンと Web では無視されます。
+- iOS ではビューを長押ししてから動かすとドラッグが始まり、相手のアプリは常にコピーします。`IOS.LoadDragFile` は相手がファイルを求めたときに初めてそれを書き込みます。
+- Android と Web では無視されます。
 
 `app.DragFilesOut("id:recording", core.DragCopied)` でテストします。

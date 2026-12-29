@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -153,6 +155,45 @@ func TestBrowserLaunchArgs(t *testing.T) {
 		if got := slices.Contains(args, clone); got != (goos == "darwin") {
 			t.Errorf("%s arguments include %s: %v", goos, clone, got)
 		}
+	}
+}
+
+// TestWebGPUAdapterIsAskedFor checks that the browser starts with webGPUArgs only for tests that link gputest, and that they give it an adapter on any machine (#6701).
+func TestWebGPUAdapterIsAskedFor(t *testing.T) {
+	if args := browserArgs("linux", "profile", webGPUArgs...); !slices.Contains(args, "--use-webgpu-adapter=swiftshader") || args[len(args)-1] != "about:blank" {
+		t.Errorf("arguments with webGPUArgs: %v", args)
+	}
+	if args := browserArgs("linux", "profile"); slices.Contains(args, "--use-webgpu-adapter=swiftshader") {
+		t.Errorf("arguments of an ordinary run: %v", args)
+	}
+	if testing.Short() {
+		t.Skip("lists dependencies and starts a browser")
+	}
+	for dir, want := range map[string]bool{"../../internal/platform/web": true, "../../internal/testhost/testdata/press": false} {
+		p, err := loadForTest(dir, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if links, err := testLinks(t.Context(), p, "web"); err != nil || links.gputest != want {
+			t.Errorf("testLinks(%s).gputest = %v, %v; want %v", dir, links.gputest, err, want)
+		}
+	}
+	if _, err := findBrowser(); err != nil {
+		t.Skip(err)
+	}
+	srv := httptest.NewServer(http.NotFoundHandler())
+	defer srv.Close()
+	b, err := startBrowser(t.Context(), webGPUArgs...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.close()
+	if adapter, err := webGPUAdapter(b, srv.URL); err != nil || !strings.Contains(adapter, "swiftshader") {
+		t.Errorf("adapter %q, %v; want SwiftShader", adapter, err)
+	}
+	// A page that is no secure context has no navigator.gpu.
+	if adapter, err := webGPUAdapter(b, "about:blank"); err == nil || !strings.Contains(err.Error(), "navigator.gpu") {
+		t.Errorf("adapter %q, %v on about:blank; want an error that names navigator.gpu", adapter, err)
 	}
 }
 

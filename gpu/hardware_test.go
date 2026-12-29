@@ -229,6 +229,134 @@ func TestHardwareRendererCompositesOffscreenLikeSoftware(t *testing.T) {
 	}
 }
 
+// discardWGSL cuts away the left half in the entry point, in a helper or in a helper's helper, and colors the rest from a helper both stages call.
+const discardWGSL = `
+var<private> tone: f32;
+
+fn scale(x: f32) -> f32 {
+	return x * 0.5 + 0.5;
+}
+
+fn cut(x: f32) -> f32 {
+	if (x < 32.0) {
+		discard;
+	}
+	return scale(tone);
+}
+
+fn nested(x: f32) -> vec4<f32> {
+	return vec4<f32>(cut(x), 0.0, 0.0, 1.0);
+}
+
+@vertex
+fn vs_main(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+	let x = f32((i << 1u) & 2u) * 2.0 - 1.0;
+	let y = f32(i & 2u) * 2.0 - 1.0;
+	return vec4<f32>(x, y, scale(0.0), 1.0);
+}
+
+@fragment
+fn fs_entry(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+	if (pos.x < 32.0) {
+		discard;
+	}
+	return vec4<f32>(1.0, 0.0, 0.0, 1.0);
+}
+
+@fragment
+fn fs_helper(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+	tone = 1.0;
+	let red = cut(pos.x);
+	return vec4<f32>(red, 0.0, 0.0, 1.0);
+}
+
+@fragment
+fn fs_nested(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+	tone = 1.0;
+	return nested(pos.x);
+}
+`
+
+func TestSoftwareRendererDiscard(t *testing.T) {
+	r := gpu.NewSoftwareRenderer(8, 8, gpu.FormatUndefined)
+	defer r.Close()
+	testDiscard(t, r.Device(), r.WaitIdle, r.LastError)
+}
+
+func TestHardwareRendererDiscard(t *testing.T) {
+	r := newHardwareRenderer(t, 8, 8)
+	testDiscard(t, r.Device(), r.WaitIdle, r.LastError)
+}
+
+func testDiscard(t *testing.T, dev *gpu.Device, wait func(), lastError func() error) {
+	const width, height = 64, 8
+	mod := gpu.MustCompileWGSL(discardWGSL)
+	for _, entry := range []string{"fs_entry", "fs_helper", "fs_nested"} {
+		t.Run(entry, func(t *testing.T) {
+			pipe, err := dev.CreatePipeline(nil, gpu.PipelineDesc{
+				Vertex:   gpu.ShaderStage{Module: mod, EntryPoint: "vs_main"},
+				Fragment: gpu.ShaderStage{Module: mod, EntryPoint: entry},
+				Targets:  []gpu.ColorTargetState{{Format: gpu.FormatRGBA8Unorm}},
+			})
+			if err != nil {
+				t.Fatalf("CreatePipeline: %v", err)
+			}
+			target, err := dev.CreateRenderTarget(nil, gpu.RenderTargetDesc{Width: width, Height: height, ColorFormat: gpu.FormatRGBA8Unorm})
+			if err != nil {
+				t.Fatalf("CreateRenderTarget: %v", err)
+			}
+			enc := dev.BeginEncoder()
+			p := enc.BeginRenderPass(gpu.RenderPassDesc{ColorAttachments: []gpu.ColorAttachment{{Texture: target.Color, LoadOp: gpu.LoadClear, StoreOp: gpu.StoreStore, ClearColor: core.RGB(0x0000ff)}}})
+			p.SetPipeline(pipe)
+			p.Draw(3, 0)
+			p.End()
+			dev.Submit(enc.Finish())
+			var pixels []byte
+			dev.ReadTexture(target.Color, gpu.TextureRegion{}, func(rgba []byte, e error) { pixels, err = rgba, e })
+			wait()
+			if err := errors.Join(err, lastError()); err != nil {
+				t.Fatalf("draw: %v", err)
+			}
+			if len(pixels) != width*height*4 {
+				t.Fatalf("ReadTexture read %d bytes, want %d", len(pixels), width*height*4)
+			}
+			for i := range width * height {
+				want := color.RGBA{0, 0, 255, 255}
+				if i%width >= width/2 {
+					want = color.RGBA{255, 0, 0, 255}
+				}
+				if got := (color.RGBA{pixels[i*4], pixels[i*4+1], pixels[i*4+2], pixels[i*4+3]}); got != want {
+					t.Fatalf("pixel (%d, %d) = %v, want %v", i%width, i/width, got, want)
+				}
+			}
+		})
+	}
+}
+
+func TestHardwareRendererMRTFourColorTargets(t *testing.T) {
+	r := newHardwareRenderer(t, 8, 8)
+	if n := r.Device().Limits().MaxColorAttachments; n < 4 && runtime.GOOS != "darwin" {
+		t.Skipf("this backend reports MaxColorAttachments %d", n)
+	}
+	finish := func() error {
+		r.WaitIdle()
+		return r.LastError()
+	}
+	testMRTFourColorTargets(t, r.Device(), finish)
+	testMRTPerTargetState(t, r.Device(), finish)
+}
+
+func TestHardwareRendererFloatDataTextureLoad(t *testing.T) {
+	r := newHardwareRenderer(t, 8, 8)
+	if runtime.GOOS != "darwin" && !r.Device().SupportsFormatUsage(gpu.FormatRGBA32F, gpu.FormatUsageSampled|gpu.FormatUsageRenderable) {
+		t.Skip("this device does not draw to RGBA32F")
+	}
+	testFloatDataTextureLoad(t, r.Device(), func() error {
+		r.WaitIdle()
+		return r.LastError()
+	})
+}
+
 func TestHardwareRendererSurfaceImage(t *testing.T) {
 	r := newHardwareRenderer(t, 8, 4)
 	dev := r.Device()
@@ -859,9 +987,13 @@ func TestHardwareRendererFirstFromGoroutine(t *testing.T) {
 // failingHeadless reports what Metal does with a pipeline whose shader does not compile: the compile error when the pipeline is made, then a missing pipeline for each pass that sets it.
 type failingHeadless struct{ emit func(*driver.GPUEvent) }
 
-func (h *failingHeadless) NewGPUHeadless(cfg driver.GPUViewConfig, width, height int, emit func(*driver.GPUEvent)) (driver.GPUHeadless, error) {
+func (h *failingHeadless) NewGPUHeadless(cfg driver.GPUViewConfig, width, height int, _ bool, emit func(*driver.GPUEvent)) (driver.GPUHeadless, error) {
 	h.emit = emit
 	return h, nil
+}
+
+func (h *failingHeadless) NewGPUHeadlessCompute(cfg driver.GPUViewConfig, software bool, emit func(*driver.GPUEvent)) (driver.GPUHeadless, error) {
+	return h.NewGPUHeadless(cfg, 1, 1, software, emit)
 }
 
 func (h *failingHeadless) Ready() *driver.GPUEvent {
@@ -917,5 +1049,94 @@ func TestHardwareRendererLastErrorKeepsTheCause(t *testing.T) {
 	}
 	if !errors.Is(err, gpu.ErrShaderCompile) || !errors.Is(err, gpu.ErrInvalidDescriptor) {
 		t.Errorf("LastError = %v, want ErrShaderCompile and ErrInvalidDescriptor", err)
+	}
+}
+
+// TestHardwareRendererDrawsAtAnySize checks that a surface of one pixel, all a program that draws only into its own targets needs, does not turn the device into one that cannot draw (#5487).
+func TestHardwareRendererDrawsAtAnySize(t *testing.T) {
+	r := newHardwareRenderer(t, 1, 1)
+	dev := r.Device()
+	if !dev.SupportsRenderPasses() {
+		t.Fatalf("%s device made for a 1x1 surface runs no render passes", dev.Adapter().API)
+	}
+	enc := dev.BeginEncoder()
+	p := enc.BeginRenderPass(gpu.RenderPassDesc{})
+	p.ClearColor(core.RGB(0x336699))
+	p.End()
+	dev.Submit(enc.Finish())
+	img, err := r.Image()
+	if err != nil {
+		t.Fatalf("Image: %v", err)
+	}
+	if got := img.RGBAAt(0, 0); got != (color.RGBA{0x33, 0x66, 0x99, 0xff}) {
+		t.Errorf("surface pixel = %v, want {51 102 153 255}", got)
+	}
+	if err := r.LastError(); err != nil {
+		t.Errorf("LastError: %v", err)
+	}
+}
+
+// TestComputeOnlyDeviceRefusesDrawing checks that a device without render passes says so where a pipeline is made and a pass begins, not once a frame came out empty (#5487).
+func TestComputeOnlyDeviceRefusesDrawing(t *testing.T) {
+	check := func(t *testing.T, dev *gpu.Device, lastError func() error) {
+		if dev.SupportsRenderPasses() || !dev.Capabilities().Features.ComputeOnly {
+			t.Fatalf("SupportsRenderPasses() = %v, Features.ComputeOnly = %v, want false and true", dev.SupportsRenderPasses(), dev.Capabilities().Features.ComputeOnly)
+		}
+		mod := gpu.MustCompileWGSL(`
+@vertex fn vs() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0, 0.0, 0.0, 1.0); }
+@fragment fn fs() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }
+`)
+		desc := gpu.PipelineDesc{
+			Vertex:   gpu.ShaderStage{Module: mod, EntryPoint: "vs"},
+			Fragment: gpu.ShaderStage{Module: mod, EntryPoint: "fs"},
+			Targets:  []gpu.ColorTargetState{{Format: gpu.FormatRGBA8Unorm}},
+		}
+		if p, err := dev.CreatePipeline(nil, desc); p != nil || !errors.Is(err, gpu.ErrUnsupported) {
+			t.Errorf("CreatePipeline = %v, %v, want ErrUnsupported", p, err)
+		}
+		called := false
+		dev.CreatePipelineAsync(nil, desc, func(p *gpu.Pipeline, err error) {
+			called = true
+			if p != nil || !errors.Is(err, gpu.ErrUnsupported) {
+				t.Errorf("CreatePipelineAsync = %v, %v, want ErrUnsupported", p, err)
+			}
+		})
+		if !called {
+			t.Error("CreatePipelineAsync did not report its refusal")
+		}
+		if err := lastError(); err != nil {
+			t.Fatalf("LastError before any pass = %v", err)
+		}
+		enc := dev.BeginEncoder()
+		enc.BeginRenderPass(gpu.RenderPassDesc{}).End()
+		if err := lastError(); !errors.Is(err, gpu.ErrUnsupported) {
+			t.Errorf("LastError after BeginRenderPass = %v, want ErrUnsupported", err)
+		}
+	}
+	t.Run("software", func(t *testing.T) {
+		sr := gpu.NewSoftwareRendererFromConfig(1, 1, gpu.SoftwareRendererConfig{Features: &gpu.Features{Compute: true, StorageBuffers: true, ComputeOnly: true}})
+		t.Cleanup(sr.Close)
+		check(t, sr.Device(), sr.LastError)
+	})
+	t.Run("hardware", func(t *testing.T) {
+		ct, ok := computeRendererTarget(t)
+		if !ok || ct.dev.SupportsRenderPasses() {
+			t.Skip("no hardware GPU device for compute alone")
+		}
+		check(t, ct.dev, ct.lastError)
+	})
+}
+
+// TestComputeRendererWithoutCompute checks that a host whose device runs no compute passes is refused rather than handed over.
+func TestComputeRendererWithoutCompute(t *testing.T) {
+	saved := driver.GPUHeadlessHost
+	t.Cleanup(func() { driver.GPUHeadlessHost = saved })
+	driver.GPUHeadlessHost = &failingHeadless{}
+	if r, err := gpu.NewComputeRenderer(); r != nil || !errors.Is(err, gpu.ErrUnsupported) {
+		t.Errorf("NewComputeRenderer on a device without compute = %v, %v, want ErrUnsupported", r, err)
+	}
+	driver.GPUHeadlessHost = nil
+	if r, err := gpu.NewComputeRenderer(); r != nil || !errors.Is(err, gpu.ErrUnsupported) {
+		t.Errorf("NewComputeRenderer without a backend = %v, %v, want ErrUnsupported", r, err)
 	}
 }

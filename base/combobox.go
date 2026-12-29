@@ -47,9 +47,10 @@ type Combobox struct {
 	Loading func() bool
 	// Query makes the typed text the app's, nil for the field's own, which
 	// each opening starts at DefaultQuery.
-	Query        func() *string
-	DefaultQuery string
-	Placeholder  string
+	Query           func() *string
+	DefaultQuery    string
+	Placeholder     string
+	PlaceholderFunc func() string
 	// Cleanable shows a button while a value is chosen, which clears it.
 	Cleanable bool
 
@@ -90,10 +91,11 @@ type Combobox struct {
 	FooterClass    string
 	FooterStyle    core.Style
 
-	ClearButtonClass string
-	ClearButtonStyle core.Style
-	ClearButton      core.Node
-	ClearButtonLabel string
+	ClearButtonClass     string
+	ClearButtonStyle     core.Style
+	ClearButton          core.Node
+	ClearButtonLabel     string
+	ClearButtonLabelFunc func() string
 
 	// Prefix and Suffix go before the input and after its buttons.
 	Prefix, Suffix core.Node
@@ -113,10 +115,12 @@ type Combobox struct {
 	OnClose       func()
 	OnCancel      func()
 	Label         string
+	LabelFunc     func() string
 	TestID        string
-	// OnLayout and Tooltip are its view's, as a core.View's.
-	OnLayout func(core.Bounds)
-	Tooltip  core.Node
+	// OnLayout, OnFocusIn, OnFocusOut and Tooltip are its view's, as a core.View's.
+	OnLayout              func(core.Bounds)
+	OnFocusIn, OnFocusOut func()
+	Tooltip               core.Node
 }
 
 // Render implements core.Node.
@@ -146,9 +150,8 @@ func (c Combobox) Render(cx *core.Scope) core.Node {
 	var latest []string
 	cx.Effect(func() { latest = current.Get() })
 	searching := func() bool { return true }
-	lb := newListbox(cx, c.Items, searching, listQuery{controlled: c.Query, def: func() string { return c.DefaultQuery }})
+	lb := newListbox(cx, c.Items, searching, listQuery{controlled: c.Query, def: func() string { return c.DefaultQuery }}, c.NoFilter)
 	lb.announce = true
-	lb.noFilter = c.NoFilter
 	anchor, field, panel := new(core.Ref), new(core.Ref), new(core.Ref)
 	// typed: something was typed since the list opened, so the input shows
 	// the query, else one value's title. pending is what was typed while
@@ -266,18 +269,27 @@ func (c Combobox) Render(cx *core.Scope) core.Node {
 			selected := current.GetUntracked()
 			selSet := selectedSet.GetUntracked()
 			lb.opened(func(shown *listShown, items []SelectItem) int {
-				for i, it := range items {
-					if it.Disabled {
-						continue
+				if selSet != nil {
+					for _, e := range shown.enabled {
+						if _, match := selSet[items[e.item].Value]; match {
+							return e.item
+						}
 					}
-					var match bool
-					if selSet != nil {
-						_, match = selSet[it.Value]
-					} else {
-						match = len(selected) == 1 && selected[0] == it.Value
-					}
-					if match && shown.rowOf(i) >= 0 {
-						return i
+					return asked.initial(shown)
+				}
+				if len(selected) != 1 {
+					return asked.initial(shown)
+				}
+				x := lb.index.GetUntracked()
+				if i := x.findEnabledValue(selected[0]); i >= 0 && shown.rowOf(i) >= 0 {
+					return i
+				}
+				if x.byValue != nil && !x.hasDupValues {
+					return asked.initial(shown)
+				}
+				for _, e := range shown.enabled {
+					if items[e.item].Value == selected[0] {
+						return e.item
 					}
 				}
 				return asked.initial(shown)
@@ -302,6 +314,10 @@ func (c Combobox) Render(cx *core.Scope) core.Node {
 	closedKeys := bindWhile(func() bool { return focused.Get() && !shown() && !disabled() }, core.KeyAlways, false,
 		controlKey{key: "down", run: opener(openedByDown)}, controlKey{key: "up", run: opener(openedByUp)})
 	confirmKey := bindWhile(shown, core.KeyAlways, false, controlKey{key: "mod+enter", run: func() { change(false, ReasonSelect) }})
+	// Escape closes the list as its layer's does, taken here first, as the platform takes the focus off an input whose Escape nothing binds; an input method composing keeps it.
+	composing := core.NewSignal(cx, false)
+	escapeKey := bindWhile(func() bool { return shown() && !composing.Get() }, core.KeyAlways, false,
+		controlKey{key: "escape", run: func() { dismiss(ReasonCancel) }})
 	hooks := listHooks{open: shown, choose: pick, dismiss: dismiss,
 		selected: func(v string) bool {
 			if set := selectedSet.Get(); set != nil {
@@ -336,15 +352,10 @@ func (c Combobox) Render(cx *core.Scope) core.Node {
 		if len(v) == 0 {
 			return ""
 		}
-		for _, it := range c.Items() {
-			if it.Value == v[0] {
-				return it.Title
-			}
-		}
-		return ""
+		return lb.index.Get().titleOf(v[0])
 	}
-	text := core.Input{Ref: field, Placeholder: c.Placeholder, AutoFocus: c.AutoFocus, NoAutoCorrect: true, ReadonlyFunc: disabled, Disabled: c.Disabled,
-		Role: core.RoleCombobox, Invalid: c.Invalid, Label: c.Label, Expanded: shown, Class: c.InputClass, Style: c.InputStyle,
+	text := core.Input{Ref: field, Placeholder: c.Placeholder, PlaceholderFunc: c.PlaceholderFunc, AutoFocus: c.AutoFocus, NoAutoCorrect: true, ReadonlyFunc: disabled, Disabled: c.Disabled,
+		Role: core.RoleCombobox, Invalid: c.Invalid, Label: c.Label, LabelFunc: c.LabelFunc, Expanded: shown, Class: c.InputClass, Style: c.InputStyle,
 		ActiveDescendantFunc: lb.activeDescendant, Controls: []*core.Ref{lb.listboxRef},
 		Value: func() string {
 			if typed.Get() || c.Multiple {
@@ -352,7 +363,7 @@ func (c Combobox) Render(cx *core.Scope) core.Node {
 			}
 			return chosenTitle()
 		},
-		AccessibilityValue: func() core.AccessibilityValue { return selectedTitles(c.Items(), current.Get()) },
+		AccessibilityValue: func() core.AccessibilityValue { return lb.index.Get().selectedTitles(current.Get()) },
 		OnFocus: func() {
 			if core.Untracked(cx, disabled) {
 				byApp = false
@@ -379,7 +390,9 @@ func (c Combobox) Render(cx *core.Scope) core.Node {
 		OnBlur: func() {
 			byApp = false
 			focused.Set(false)
+			composing.Set(false)
 		},
+		OnCompositionChange: func(e core.Composition) { composing.Set(e.Composing) },
 		OnChange: func(text string) {
 			if core.Untracked(cx, disabled) {
 				return
@@ -414,12 +427,12 @@ func (c Combobox) Render(cx *core.Scope) core.Node {
 				c.OnQueryChange(text)
 			}
 		}}
-	children := []core.Node{}
+	children := make([]core.Node, 0, 10)
 	if c.Prefix != nil {
 		children = append(children, withDisabled(c.Prefix, c.Disabled))
 	}
 	children = append(children, drawnField(c.Field, text), core.Show{When: func() bool { return c.Cleanable && len(current.Get()) > 0 }, Then: func(*core.Scope) core.Node {
-		return core.View{Role: core.RoleButton, Label: c.ClearButtonLabel, NoFocus: true, Disabled: c.Disabled,
+		return core.View{Role: core.RoleButton, Label: c.ClearButtonLabel, LabelFunc: c.ClearButtonLabelFunc, NoFocus: true, Disabled: c.Disabled,
 			Class: c.ClearButtonClass, Style: c.ClearButtonStyle,
 			OnPress: func(core.PressEvent) {
 				if core.Untracked(cx, disabled) {
@@ -453,9 +466,10 @@ func (c Combobox) Render(cx *core.Scope) core.Node {
 	if c.Suffix != nil {
 		children = append(children, withDisabled(c.Suffix, c.Disabled))
 	}
-	children = append(children, lb.keys(shown, pick), closedKeys, confirmKey, lb.present(cx, anchor, panel, width, false, false, list, hooks))
+	children = append(children, lb.keys(shown, pick), closedKeys, confirmKey, escapeKey, lb.present(cx, anchor, panel, width, false, false, list, hooks))
 	return core.View{Ref: anchor, Class: c.Class, Style: core.Style{Direction: core.Row}.Merge(c.Style), StyleFunc: c.StyleFunc,
 		Disabled: c.Disabled, TestID: c.TestID, Tooltip: c.Tooltip, Invalid: c.Invalid,
+		OnFocusIn: c.OnFocusIn, OnFocusOut: c.OnFocusOut,
 		OnLayout: func(b core.Bounds) {
 			width.Set(b.Size.Width)
 			if c.OnLayout != nil {

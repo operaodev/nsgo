@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"cmp"
 	"slices"
 	"strconv"
 
@@ -30,19 +31,24 @@ type Combobox[T comparable] struct {
 	// while a search is under way.
 	Loading func() bool
 	// Query, DefaultQuery and OnQueryChange are the search's, as base.Combobox's.
-	Query         func() *string
-	DefaultQuery  string
-	OnQueryChange func(query string)
-	Placeholder   string
+	Query           func() *string
+	DefaultQuery    string
+	OnQueryChange   func(query string)
+	Placeholder     string
+	PlaceholderFunc func() string
 	// Empty shows while none matches.
-	Empty    string
-	Disabled func() bool
+	Empty     string
+	EmptyFunc func() string
+	Disabled  func() bool
 	// Label names the field for assistive technology.
-	Label string
+	Label     string
+	LabelFunc func() string
 	// TestID names the box around the field.
 	TestID string
 	// Style merges over the box's.
 	Style core.Style
+	// OnFocusIn and OnFocusOut are base.Combobox's.
+	OnFocusIn, OnFocusOut func()
 }
 
 // Render implements core.Node.
@@ -76,13 +82,15 @@ func (c Combobox[T]) render(cx *core.Scope, compact bool) core.Node {
 		}
 		return out
 	}, slices.Equal[[]string])
-	empty := c.Empty
-	if empty == "" {
-		empty = locales.ListNothingFound(cx)
+	empty := emptyList(cx, "")
+	empty.ContentFunc = func() string {
+		return cmp.Or(textValue(c.Empty, c.EmptyFunc), locales.ListNothingFound(cx))
 	}
-	return base.Combobox{Ref: c.Ref, Items: optionItemsFunc(options), Multiple: c.Multiple, Value: indexes.Get, Disabled: c.Disabled,
+	placeholder, placeholderFunc := textPair(c.Placeholder, c.PlaceholderFunc)
+	label, labelFunc := textPair(c.Label, c.LabelFunc)
+	return base.Combobox{OnFocusIn: c.OnFocusIn, OnFocusOut: c.OnFocusOut, Ref: c.Ref, Items: optionItemsFunc(options), Multiple: c.Multiple, Value: indexes.Get, Disabled: c.Disabled,
 		AutoFocus: c.AutoFocus, NoFilter: c.NoFilter, Loading: c.Loading, Query: c.Query, DefaultQuery: c.DefaultQuery, OnQueryChange: c.OnQueryChange,
-		Presentation: present, Placeholder: c.Placeholder,
+		Presentation: present, Placeholder: placeholder, PlaceholderFunc: placeholderFunc,
 		OnChange: func(v []string) {
 			if c.OnChange == nil {
 				return
@@ -96,15 +104,15 @@ func (c Combobox[T]) render(cx *core.Scope, compact bool) core.Node {
 			}
 			c.OnChange(out)
 		},
-		Offset: 4, Margin: 8, Label: c.Label, TestID: c.TestID, Style: core.Style{Position: core.Relative, AlignItems: core.AlignCenter}.Merge(c.Style),
+		Offset: 4, Margin: 8, Label: label, LabelFunc: labelFunc, TestID: c.TestID, Style: core.Style{Position: core.Relative, AlignItems: core.AlignCenter, Disabled: disabledFade()}.Merge(c.Style),
 		Field: func(in core.Input) core.Node {
-			in.Style = in.Style.Merge(core.Style{FlexGrow: 1, FlexShrink: core.Shrink(1), Padding: core.Edges{Left: 10, Right: 28}})
+			in.Style = in.Style.Merge(core.Style{FlexGrow: 1, FlexShrink: core.Shrink(1), Padding: core.Edges{Left: 10, Right: 28}, Disabled: disabledFill()})
 			return Input(in)
 		},
 		TriggerButton: core.Icon{SVGFunc: lucide.ChevronDown, Style: core.Style{Width: core.Pt(iconSize - 2), Height: core.Pt(iconSize - 2), Color: core.ColorTextMuted}},
 		TriggerButtonStyle: core.Style{Position: core.Absolute, Top: core.Pt(0), Bottom: core.Pt(0), Right: core.Pt(0), Width: core.Pt(28),
 			AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter},
-		PopupStyleFunc: popup, BackdropStyle: backdrop, EndingStyle: end, ListStyle: core.Style{MaxHeight: core.Pt(320)}, Empty: emptyList(cx, empty),
+		PopupStyleFunc: popup, BackdropStyle: backdrop, EndingStyle: end, ListStyle: core.Style{MaxHeight: core.Pt(320)}, Empty: empty,
 		ItemStyle: row, GroupStyle: group,
 		RenderItem: func(e base.SelectEntry) core.Node {
 			opts := core.Untracked(cx, options)

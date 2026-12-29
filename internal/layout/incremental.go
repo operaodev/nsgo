@@ -15,7 +15,8 @@ import "slices"
 // so everything the flex algorithm takes from it follows from that size.
 // Its flex basis is auto, its main size (a percentage basis against a
 // parent of no definite size, or another length under a content-based
-// minimum, would follow its content); it does not shrink (its automatic
+// minimum, would follow its content), nor has it a minimum that is a
+// sizing keyword, which would too; it does not shrink (its automatic
 // minimum, its content's, only matters to shrinking); growing takes the
 // free space its parent and siblings leave; it is not aligned by its
 // baseline. And its parent laid it out before. What it gives back that
@@ -42,7 +43,7 @@ func Boundary(n Node, parent *Style) bool {
 			limit(s.MaxSize.Width) && limit(s.MaxSize.Height))
 	return s.Display != DisplayNone && s.Position == PositionRelative &&
 		s.Size.Width.Unit == UnitPx && s.Size.Height.Unit == UnitPx &&
-		noAutoMin && s.FlexBasis.IsAuto() &&
+		noAutoMin && !s.MinSize.Width.isSizingKeyword() && !s.MinSize.Height.isSizingKeyword() && s.FlexBasis.IsAuto() &&
 		s.AlignSelf.Keyword != AlignBaseline
 }
 
@@ -93,7 +94,7 @@ func MeasuresAsBefore(n Node) bool {
 	if st.askedOver {
 		return false
 	}
-	if st.extra == nil || len(st.extra.asked) == 0 {
+	if st.asked == nil || len(st.asked.list) == 0 {
 		return true
 	}
 	past := func(sz Size[float32], r Rect[float32]) Rect[float32] {
@@ -102,9 +103,9 @@ func MeasuresAsBefore(n Node) bool {
 	}
 	style := n.Style()
 	isScroll := style.Overflow.X.isScrollContainer() || style.Overflow.Y.isScrollContainer()
-	for i := range st.extra.asked {
-		a := &st.extra.asked[i]
-		out := computeLeafLayout(a.in, style, n)
+	for i := range st.asked.list {
+		a := &st.asked.list[i]
+		out := computeLeafLayout(a.in.unpack(), style, n)
 		if out.size != a.out.size || out.marginsCanCollapseThrough != a.out.marginsCanCollapseThrough {
 			return false
 		}
@@ -112,7 +113,9 @@ func MeasuresAsBefore(n Node) bool {
 			if out.scrollableOverflow != a.out.scrollableOverflow {
 				return false
 			}
-		} else if past(out.size, out.scrollableOverflow) != past(a.out.size, a.out.scrollableOverflow) {
+			continue
+		}
+		if past(out.size, out.scrollableOverflow) != past(a.out.size, a.out.scrollableOverflow) {
 			return false
 		}
 	}

@@ -1,9 +1,9 @@
-<h1 align="center">
+<p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="../../.github/banner/zh-dark.webp">
     <img src="../../.github/banner/zh-light.webp" alt="NSGo：每个平台的原生 UI，用 Go 编写" width="100%">
   </picture>
-</h1>
+</p>
 
 <p align="center">
   <a href="../../README.md">English</a> | <strong>简体中文</strong> | <a href="README.zh-TW.md">繁體中文</a> | <a href="README.ja.md">日本語</a> | <a href="README.ko.md">한국어</a> | <a href="README.es.md">Español</a> | <a href="README.fr.md">Français</a> | <a href="README.de.md">Deutsch</a> | <a href="README.pt.md">Português</a> | <a href="README.ru.md">Русский</a> | <a href="README.it.md">Italiano</a> | <a href="README.vi.md">Tiếng Việt</a> | <a href="README.id.md">Bahasa Indonesia</a> | <a href="README.tr.md">Türkçe</a>
@@ -57,7 +57,7 @@ func main() { nsgo.Run(Root) }
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="../../docs/assets/screens/desktop-zh-dark.jpg">
-    <img src="../../docs/assets/screens/desktop-zh-light.jpg" alt="macOS 上 gallery 的 Stocks 示例" width="75%">
+    <img src="../../docs/assets/screens/desktop-zh-light.jpg" alt="桌面上 gallery 的欢迎页" width="75%">
   </picture>
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="../../docs/assets/screens/phone-zh-dark.jpg">
@@ -96,7 +96,7 @@ func TestClick(t *testing.T) {
 
 ## 状态
 
-NSGo 处于早期阶段，API 尚未稳定。每个版本的变更见 [Releases](https://github.com/nsgo-dev/nsgo/releases)，仍缺少的部分见[路线图](../../docs/roadmap.md)。
+NSGo 处于早期阶段，API 尚未稳定。每个版本的变更见 [Releases](https://github.com/nsgo-dev/nsgo/releases)，仍缺少的部分见 [issues](https://github.com/nsgo-dev/nsgo/issues)。
 
 ## 文档
 
@@ -116,7 +116,7 @@ go tool nsgo test                   # 运行所有包的测试
 
 ## 社区
 
-欢迎到 Telegram 群组 [@nsgo_dev](https://t.me/nsgo_dev) 提问、交流想法，或分享你用 NSGo 做的东西；Bug 和改动建议请提到 [issues](https://github.com/nsgo-dev/nsgo/issues)。在 [GitHub](https://github.com/oneo-me)、[博客](https://oneo.me)和 [X](https://x.com/oneo666) 关注作者，或在 [GitHub 赞助](https://github.com/sponsors/oneo-me)支持开发。
+欢迎到 Telegram 群组 [@nsgo_dev](https://t.me/nsgo_dev) 提问、交流想法，或分享你用 NSGo 做的东西；Bug 和改动建议请提到 [issues](https://github.com/nsgo-dev/nsgo/issues)。访问官网 [nsgo.dev](https://nsgo.dev)，或在 [nsgo.dev/sponsors](https://nsgo.dev/sponsors/) 支持开发。
 
 ## 赞助
 

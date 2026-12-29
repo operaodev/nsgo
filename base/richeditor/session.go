@@ -39,30 +39,37 @@ type Session struct {
 	views               []*viewHandle
 	killParts           []*Slice
 	killAppend          bool
+	// showing is set while showSelection moves the selection.
+	showing bool
 }
 
 // viewHandle is what a mounted view gives its session.
 type viewHandle struct {
 	focus, blur func()
 	geometry    Geometry
+	caretAt     func(pos int) (Rect2, bool)
 	page        pageGeometry
 	dragBlock   func(pos int, x, y float64) bool
 	dragTo      func(x, y float64)
 	endDrag     func() bool
+	cancelDrag  func()
 	nextWord    func(text string, offset, dir int) int
+	hidden      func() hiddenRanges
+	unfold      func(from, to int)
 }
 
 // pageGeometry answers Geometry's questions in surface points.
 type pageGeometry interface {
-	PageCoordsAtPos(pos int) (Rect2, bool)
+	PageCoordsAtPos(pos, side int) (Rect2, bool)
 	PosAtPageCoords(x, y float64) (int, bool)
 }
 
 // Geometry answers where positions are, from the last view mounted.
 type Geometry interface {
-	// CoordsAtPos is the caret's box at pos in the content box, the box
-	// that scrolls.
-	CoordsAtPos(pos int) (Rect2, bool)
+	// CoordsAtPos is the box of a caret at pos in the content box, the box
+	// that scrolls. Where pos falls on a soft line break, a side below 0 is
+	// the end of the line before, else the start of the line after.
+	CoordsAtPos(pos, side int) (Rect2, bool)
 	// PosAtCoords is the position nearest a point of the content box.
 	PosAtCoords(x, y float64) (int, bool)
 	// SelectionRect is the box over the selection's lines.
@@ -154,6 +161,7 @@ func (v *Session) Apply(tr *Transaction) error {
 		v.killAppend = killed
 		v.state = n
 		v.notify(trs)
+		v.showSelection()
 	}
 	return nil
 }
@@ -164,6 +172,7 @@ func (v *Session) UpdateState(s *State) {
 		v.killAppend = false
 		v.state = s
 		v.notify(nil)
+		v.showSelection()
 	}
 }
 
@@ -246,12 +255,14 @@ func (v *Session) geometry() Geometry {
 	return nil
 }
 
-// CoordsAtPos is the caret's box at pos in the view's content box, false
+// CoordsAtPos is the box of a caret at pos in the view's content box, false
 // with no view; it panics on a position outside the document, as Resolve.
-func (v *Session) CoordsAtPos(pos int) (Rect2, bool) {
+// Where pos falls on a soft line break, a side below 0 is the end of the
+// line before, else the start of the line after, as ProseMirror's.
+func (v *Session) CoordsAtPos(pos, side int) (Rect2, bool) {
 	v.state.Doc.Resolve(pos)
 	if g := v.geometry(); g != nil {
-		return g.CoordsAtPos(pos)
+		return g.CoordsAtPos(pos, side)
 	}
 	return Rect2{}, false
 }
@@ -281,10 +292,10 @@ func (v *Session) view() *viewHandle {
 
 // PageCoordsAtPos is CoordsAtPos in the surface's points, for what the app
 // places outside the editor, such as a block's handle.
-func (v *Session) PageCoordsAtPos(pos int) (Rect2, bool) {
+func (v *Session) PageCoordsAtPos(pos, side int) (Rect2, bool) {
 	v.state.Doc.Resolve(pos)
 	if h := v.view(); h != nil {
-		return h.page.PageCoordsAtPos(pos)
+		return h.page.PageCoordsAtPos(pos, side)
 	}
 	return Rect2{}, false
 }
@@ -297,11 +308,12 @@ func (v *Session) PosAtPageCoords(x, y float64) (int, bool) {
 	return 0, false
 }
 
-// DragBlock starts a handle's drag at a point of the surface: it selects
-// the block at pos, a table too, and carries it, or the siblings a
-// selection over several covers when pos is in it, and says whether it
-// did. DragTo moves the drop cursor, and EndDrag drops them there, as one
-// undo step.
+// DragBlock starts a drag of the app's own handle at a point of the surface,
+// and says whether it did, as View.BlockHandle's does: it carries the block at
+// pos, a table too, or the siblings a selection over several covers when pos
+// is in it. DragTo moves it, the drop cursor showing where the blocks would
+// land, EndDrag drops them there as one undo step, and CancelDrag leaves them
+// where they are, as Escape does.
 func (v *Session) DragBlock(pos int, x, y float64) bool {
 	v.state.Doc.Resolve(pos)
 	h := v.view()
@@ -316,10 +328,18 @@ func (v *Session) DragTo(x, y float64) {
 }
 
 // EndDrag drops what a handle carries where its drop cursor is, and says
-// whether the blocks moved.
+// whether the blocks moved: they stay where no drop cursor shows.
 func (v *Session) EndDrag() bool {
 	h := v.view()
 	return h != nil && h.endDrag()
+}
+
+// CancelDrag ends a handle's drag with the document and the selection as they
+// were, for a drag the system takes away (core.Responder.OnTerminate).
+func (v *Session) CancelDrag() {
+	if h := v.view(); h != nil {
+		h.cancelDrag()
+	}
 }
 
 // TypeText types text as a user does: input rules first, then the stored
@@ -361,6 +381,32 @@ func (v *Session) HandleKey(name string) bool {
 	return false
 }
 
+// takesEscape says whether a plugin has a use for Escape now.
+func (v *Session) takesEscape() bool {
+	return v.editable && slices.ContainsFunc(v.state.Plugins, func(p *Plugin) bool {
+		return p.TakesEscape != nil && p.TakesEscape(v.state)
+	})
+}
+
+// bindsKey says whether a keymap plugin in the session claims name.
+func (v *Session) bindsKey(name string) bool {
+	for _, p := range v.state.Plugins {
+		if p.boundKeys == nil {
+			continue
+		}
+		if _, ok := p.boundKeys[name]; ok {
+			return true
+		}
+		mods, char, ok := splitChar(name)
+		if ok && strings.Contains(mods, "Shift-") {
+			if _, ok := p.boundKeys[strings.Replace(mods, "Shift-", "", 1)+char]; ok {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // Paste pastes text, HTML when html is not empty, as the plugins allow.
 func (v *Session) Paste(text, html string) {
 	st := v.state
@@ -372,7 +418,9 @@ func (v *Session) Paste(text, html string) {
 	}
 	var slice *Slice
 	if html != "" && !r.Parent().Type.Spec.Code {
-		if doc, err := ParseHTML(st.Schema, html); err == nil && doc.Content.Size > 0 {
+		if s, ok := clipboardSlice(st.Schema, html); ok {
+			slice = s
+		} else if doc, err := ParseHTML(st.Schema, html); err == nil && doc.Content.Size > 0 {
 			slice = MaxOpen(doc.Content, false)
 		}
 	}
@@ -415,7 +463,9 @@ var markdownHint = regexp.MustCompile("(?m)^(#{1,6} |> |[-*+] |\\d+\\. | {0,3}(`
 
 func looksLikeMarkdown(text string) bool { return markdownHint.MatchString(text) }
 
-// Copy is the selection as text and HTML, as it goes to the clipboard.
+// Copy is the selection as text and HTML, as it goes to the clipboard. The
+// HTML also holds the slice itself, in an attribute other apps leave alone,
+// so that pasting it in an editor of the same nodes and marks keeps them all.
 func (v *Session) Copy() (text, html string) {
 	slice := v.state.Selection.Content()
 	serialize := SliceToText
@@ -425,7 +475,7 @@ func (v *Session) Copy() (text, html string) {
 			break
 		}
 	}
-	return serialize(slice), WriteHTML(&Node{Type: v.state.Schema.TopNode, Content: slice.Content})
+	return serialize(slice), clipboardHTML(v.state.Schema, slice)
 }
 
 // Cut copies and deletes the selection.
@@ -461,13 +511,13 @@ func (v *Session) charFrom(r *ResolvedPos, dir int, extend bool) int {
 	}
 	if dir < 0 {
 		if r.ParentOffset == 0 {
-			return SelectionPosNext(r, -1)
+			return v.nextTextPos(r, -1)
 		}
 		text := r.Parent().TextBetween(0, r.ParentOffset, "", "￼")
 		return r.Pos - clusterBefore(text, utf16Len(text))
 	}
 	if r.ParentOffset == r.Parent().Content.Size {
-		return SelectionPosNext(r, 1)
+		return v.nextTextPos(r, 1)
 	}
 	text := r.Parent().TextBetween(r.ParentOffset, r.Parent().Content.Size, "", "￼")
 	return r.Pos + clusterAfter(text)
@@ -532,11 +582,11 @@ func (v *Session) MoveWord(dir int, extend bool) {
 	}
 	parent := r.Parent()
 	if dir < 0 && r.ParentOffset == 0 {
-		v.setHead(SelectionPosNext(r, -1), extend, dir)
+		v.setHead(v.nextTextPos(r, -1), extend, dir)
 		return
 	}
 	if dir > 0 && r.ParentOffset == parent.Content.Size {
-		v.setHead(SelectionPosNext(r, 1), extend, dir)
+		v.setHead(v.nextTextPos(r, 1), extend, dir)
 		return
 	}
 	text, atoms := wordText(parent)

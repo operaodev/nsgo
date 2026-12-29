@@ -5,6 +5,7 @@ import (
 	"image"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -32,6 +33,9 @@ func RunBackendContract(t *testing.T, opts ...Option) {
 	})
 	t.Run("GesturesAndInput", func(t *testing.T) {
 		ContractGesturesAndInput(t, opts...)
+	})
+	t.Run("ReturnInAReadonlyInput", func(t *testing.T) {
+		ContractReturnInAReadonlyInput(t, opts...)
 	})
 	t.Run("AccessibilityParity", func(t *testing.T) {
 		ContractAccessibilityParity(t, opts...)
@@ -544,6 +548,115 @@ func ContractGesturesAndInput(t *testing.T, opts ...Option) {
 	}
 }
 
+// ContractReturnInAReadonlyInput verifies that Return submits a read-only
+// input as it does an editable one, the focus afterwards included, that every
+// other key and a Return that would break a line stay silent there, and that a
+// disabled input and a default action bound to Return hear nothing meant for
+// the input.
+func ContractReturnInAReadonlyInput(t *testing.T, opts ...Option) {
+	t.Helper()
+
+	type field struct {
+		name  string
+		input core.Input
+		ref   *core.Ref
+		want  []string // what Return reports
+	}
+	fields := []*field{
+		{name: "editable", input: core.Input{}, want: []string{"key Enter", "submit text", "blur"}},
+		{name: "one line", input: core.Input{Readonly: true}, want: []string{"submit text", "blur"}},
+		{name: "one line that stays", input: core.Input{Readonly: true, SubmitBehavior: core.SubmitBehaviorSubmit}, want: []string{"submit text"}},
+		{name: "lines that submit", input: core.Input{Readonly: true, Multiline: true, SubmitBehavior: core.SubmitBehaviorSubmit}, want: []string{"submit text"}},
+		{name: "lines that blur", input: core.Input{Readonly: true, Multiline: true, SubmitBehavior: core.SubmitBehaviorBlurAndSubmit}, want: []string{"submit text", "blur"}},
+		{name: "lines", input: core.Input{Readonly: true, Multiline: true}},
+		{name: "disabled", input: core.Input{Readonly: true, Disabled: func() bool { return true }}},
+	}
+	var (
+		mu  sync.Mutex
+		log []string
+	)
+	add := func(s string) {
+		mu.Lock()
+		log = append(log, s)
+		mu.Unlock()
+	}
+	heard := func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		got := log
+		log = nil
+		return got
+	}
+
+	app := Start(t, func(cx *core.Scope) core.Node {
+
+		cx.OnKey("enter", func() { add("default action") })
+		column := core.View{Style: core.Style{Padding: core.All(4), Gap: 4}}
+		for _, f := range fields {
+			f.ref = &core.Ref{}
+			in := f.input
+			in.TestID, in.Ref, in.DefaultValue = f.name, f.ref, "text"
+			in.Style = core.Style{Width: core.Pt(200), Height: core.Pt(32)}
+			in.OnKeyPress = func(key string) { add("key " + key) }
+			in.OnChange = func(text string) { add("change " + text) }
+			in.OnSubmit = func(text string) { add("submit " + text) }
+			in.OnBlur = func() { add("blur") }
+			column.Children = append(column.Children, in)
+		}
+		return column
+	}, contractOpts(opts, Size(320, 320))...)
+	if Target() == "watchos_simulator" {
+		t.Skip("a watch has no Return key, and its read-only fields take no focus")
+	}
+
+	for _, f := range fields {
+		if f.name == "disabled" {
+			// Asked while the field before it has the focus, which a disabled field does not take.
+			app.Post(f.ref.Focus)
+			app.Settle()
+			if app.Find("id:" + f.name).Focused {
+				t.Errorf("%s: the field took the focus", f.name)
+			}
+			heard()
+			app.Key("enter")
+			for _, got := range heard() {
+				if strings.HasPrefix(got, "submit") || strings.HasPrefix(got, "key") {
+					t.Errorf("%s: Return reported %q", f.name, got)
+				}
+			}
+			continue
+		}
+		app.Post(f.ref.Focus)
+		app.Settle()
+		if !app.Find("id:" + f.name).Focused {
+			t.Errorf("%s: the field did not take the focus", f.name)
+			continue
+		}
+		heard()
+		if f.input.Readonly {
+			app.Key("x")
+			app.Key("backspace")
+			if f.input.Multiline {
+				app.Key("shift+enter")
+			}
+			if got := heard(); len(got) != 0 {
+				t.Errorf("%s: typing reported %q", f.name, got)
+			}
+		}
+		app.Key("enter")
+		if got := heard(); !slices.Equal(got, f.want) {
+			t.Errorf("%s: Return reported %q, want %q", f.name, got, f.want)
+		}
+		v := app.Find("id:" + f.name)
+		if want := !slices.Contains(f.want, "blur"); v.Focused != want {
+			t.Errorf("%s: focused = %v after Return, want %v", f.name, v.Focused, want)
+		}
+		if v.Text != "text" {
+			t.Errorf("%s: the field holds %q after Return", f.name, v.Text)
+		}
+	}
+}
+
 // ContractAccessibilityParity verifies semantic roles, reactive labels, hints,
 // values, states, live regions, and custom accessibility action dispatch.
 func ContractAccessibilityParity(t *testing.T, opts ...Option) {
@@ -689,22 +802,26 @@ func ContractDeterministicFallbacks(t *testing.T, opts ...Option) {
 	t.Helper()
 
 	var (
-		scope        *core.Scope
-		envSnap      *core.Env
-		diskDone     atomic.Bool
-		diskErr      error
-		renderDone   atomic.Bool
-		renderErr    error
-		webErrs      []error
-		evalDone     atomic.Bool
-		evalErr      error
-		webRef       core.Ref
-		hasWebView   bool
-		supportsGPU  bool
-		canRender    bool
-		canSignApple bool
-		appleDone    atomic.Bool
-		appleErr     error
+		scope            *core.Scope
+		envSnap          *core.Env
+		diskDone         atomic.Bool
+		diskErr          error
+		renderDone       atomic.Bool
+		renderErr        error
+		webErrs          []error
+		evalDone         atomic.Bool
+		evalErr          error
+		webRef           core.Ref
+		hasWebView       bool
+		supportsGPU      bool
+		canRender        bool
+		canSignApple     bool
+		primarySelection bool
+		primaryPaste     bool
+		primaryText      string
+		primaryDone      atomic.Bool
+		appleDone        atomic.Bool
+		appleErr         error
 	)
 
 	startOpts := contractOpts(opts, Size(320, 320))
@@ -730,6 +847,8 @@ func ContractDeterministicFallbacks(t *testing.T, opts ...Option) {
 		supportsGPU = envSnap.SupportsGPU()
 		canRender = envSnap.CanRenderDrawings()
 		canSignApple = envSnap.CanSignInWithApple()
+		primarySelection = envSnap.PrimarySelection()
+		primaryPaste = envSnap.PrimaryPaste()
 
 		// Probe additional capability getters to ensure none panic on any target.
 		_ = envSnap.CanPlayAudio()
@@ -758,6 +877,25 @@ func ContractDeterministicFallbacks(t *testing.T, opts ...Option) {
 
 	if !app.Exists("id:fallback-marker") {
 		t.Fatal("fallback contract view did not mount")
+	}
+
+	if primaryPaste && !primarySelection {
+		t.Fatal("Env.PrimaryPaste is true where Env.PrimarySelection is false")
+	}
+
+	// Primary selection reads complete deterministically, empty where unsupported.
+	app.Post(func() {
+		scope.ReadPrimarySelection(func(text string) {
+			primaryText = text
+			primaryDone.Store(true)
+		})
+	})
+	app.WaitUntil(2*time.Second, primaryDone.Load)
+	if !primaryDone.Load() {
+		t.Fatal("ReadPrimarySelection did not complete")
+	}
+	if !primarySelection && primaryText != "" {
+		t.Fatalf("unsupported primary selection read %q, want empty", primaryText)
 	}
 
 	// DiskSpace must always complete deterministically (ErrDiskSpaceUnavailable when unconfigured headless).

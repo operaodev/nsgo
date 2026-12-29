@@ -6,6 +6,7 @@ import (
 	"image"
 	imagecolor "image/color"
 	"image/draw"
+	"math"
 	"slices"
 	"strings"
 	"sync"
@@ -19,7 +20,7 @@ import (
 )
 
 // allTerminalCanvases returns all canvas views under id:term in mount order:
-// index 0 is the main terminal screen canvas, index 1 is the selection overlay.
+// the screen, the row past the viewport and, last, the selection overlay.
 func allTerminalCanvases(t *testing.T, app *nsgotest.App) []*nsgotest.View {
 	t.Helper()
 	var out []*nsgotest.View
@@ -33,47 +34,75 @@ func allTerminalCanvases(t *testing.T, app *nsgotest.App) []*nsgotest.View {
 		}
 	}
 	walk(app.Find("id:term"))
-	if len(out) < 2 {
-		t.Fatalf("found %d terminal canvases, want at least 2 (main + selection overlay)", len(out))
+	if len(out) < 3 {
+		t.Fatalf("found %d terminal canvases, want at least 3 (screen, next row, selection overlay)", len(out))
 	}
 	return out
 }
 
 func selectionOverlayCanvas(t *testing.T, app *nsgotest.App) *nsgotest.View {
 	t.Helper()
-	return allTerminalCanvases(t, app)[1]
+	canvases := allTerminalCanvases(t, app)
+	return canvases[len(canvases)-1]
 }
 
-// compositeTerminalPixels renders the main canvas and selection overlay (if
-// drawn) using nsgotest.Render and composites the overlay over the main image.
-// Any live animation slots are detached on a shallow copy so blinking cursors
-// render at their current alpha snapshot.
+// compositeTerminalPixels renders what the terminal shows: its views' colors
+// and canvases where their frames, transforms and clips put them. Any live
+// animation slots are detached on a shallow copy so blinking cursors render at
+// their current alpha snapshot.
 func compositeTerminalPixels(t *testing.T, app *nsgotest.App, size core.Size, scale float64) (*image.RGBA, bool) {
 	t.Helper()
-	staticDrawing := func(d *driver.Drawing) *driver.Drawing {
-		if d == nil || len(d.Slots) == 0 {
-			return d
+	px := func(p core.Points) int { return int(math.Round(float64(p) * scale)) }
+	out := image.NewRGBA(image.Rect(0, 0, px(size.Width), px(size.Height)))
+	var paint func(v *nsgotest.View, x, y core.Points, clip image.Rectangle) error
+	paint = func(v *nsgotest.View, x, y core.Points, clip image.Rectangle) error {
+		if v.Style.Hidden || v.Kind == nsgotest.KindScroll || v.Kind == nsgotest.KindInput {
+			return nil
 		}
-		cp := *d
-		cp.Slots = nil
-		return &cp
+		x += v.Frame.Origin.X + v.Style.Transform.TranslateX
+		y += v.Frame.Origin.Y + v.Style.Transform.TranslateY
+		box := image.Rect(px(x), px(y), px(x+v.Frame.Size.Width), px(y+v.Frame.Size.Height))
+		if c := v.Style.Background; c != 0 {
+			fill := image.NewUniform(imagecolor.NRGBA{R: uint8(c >> 24), G: uint8(c >> 16), B: uint8(c >> 8), A: uint8(c)})
+			draw.Draw(out, box.Intersect(clip), fill, image.Point{}, draw.Over)
+		}
+		if v.Drawing != nil && len(v.Drawing.Ops) > 0 {
+			d := *v.Drawing
+			d.Slots = nil
+			img, err := nsgotest.Render(&d, v.Frame.Size, scale)
+			if err != nil {
+				return err
+			}
+			at := box.Intersect(clip)
+			draw.Draw(out, at, img, at.Min.Sub(box.Min), draw.Over)
+		}
+		if v.Style.Clip {
+			clip = clip.Intersect(box)
+		}
+		for _, c := range v.Children {
+			if err := paint(c, x, y, clip); err != nil {
+				return err
+			}
+		}
+		return nil
 	}
-	canvases := allTerminalCanvases(t, app)
-	mainImg, err := nsgotest.Render(staticDrawing(canvases[0].Drawing), size, scale)
+	root := app.Find("id:term")
+	err := paint(root, -root.Frame.Origin.X, -root.Frame.Origin.Y, out.Bounds())
 	if errors.Is(err, nsgotest.ErrNoPlayer) {
 		return nil, false
 	}
 	if err != nil {
-		t.Fatalf("render main canvas: %v", err)
+		t.Fatalf("render the terminal: %v", err)
 	}
-	if canvases[1].Drawing != nil && len(canvases[1].Drawing.Ops) > 0 {
-		selImg, err := nsgotest.Render(staticDrawing(canvases[1].Drawing), size, scale)
-		if err != nil {
-			t.Fatalf("render selection canvas: %v", err)
-		}
-		draw.Draw(mainImg, mainImg.Bounds(), selImg, image.Point{}, draw.Over)
-	}
-	return mainImg, true
+	return out, true
+}
+
+// hostRendersDrawings reports whether the app's platform plays drawings into pixels off the screen, which the selection's cached offscreen image needs.
+func hostRendersDrawings(app *nsgotest.App, ref *Ref) bool {
+	var renders bool
+	app.Post(func() { renders = ref.v.cx.Env().CanRenderDrawings() })
+	app.Settle()
+	return renders
 }
 
 func TestCoalesceSelectionSpans(t *testing.T) {
@@ -481,6 +510,9 @@ func TestSelectionDragGhosttyThemeAndMinimumContrastZeroTextCanvasRedraws(t *tes
 				}
 			}, nsgotest.Size(640, 320))
 			app.WaitUntil(5*time.Second, func() bool { return ref.v != nil && ref.v.rows > 6 })
+			if !hostRendersDrawings(app, ref) {
+				t.Skip("this host renders no drawings off the screen, so the selection has no offscreen image; TestSelectionOverlayFallbackWithoutOffscreen covers that path")
+			}
 			populateDenseCJK(term, ref.v.rows)
 			app.Settle()
 
@@ -569,15 +601,17 @@ func TestSelectionDragGhosttyThemeAndMinimumContrastZeroTextCanvasRedraws(t *tes
 				expectedBg := compositeColor(selCol, tc.theme.Background)
 				var fill core.Color
 				checked := 0
-				for _, op := range selSrc.Offscreen.Drawing.Ops {
+				selDrawing := selSrc.Offscreen.Drawing
+				for i := range selDrawing.Ops {
+					op := &selDrawing.Ops[i]
 					if op.Kind == driver.DrawFillColor {
 						fill = op.Color
 					}
-					if op.Kind == driver.DrawFillText && strings.Contains(op.Text, "Row") {
+					if op.Kind == driver.DrawFillText && strings.Contains(selDrawing.OpText(op), "Row") {
 						checked++
 						if contrastRatio(fill, expectedBg)+1e-3 < tc.minContrast {
 							t.Fatalf("selected text %q color %#x contrast %.2f against %#x, want >= %g",
-								op.Text, fill, contrastRatio(fill, expectedBg), expectedBg, tc.minContrast)
+								selDrawing.OpText(op), fill, contrastRatio(fill, expectedBg), expectedBg, tc.minContrast)
 						}
 					}
 				}
@@ -614,6 +648,9 @@ func TestSelectionOverlayFallbackWithoutOffscreen(t *testing.T) {
 	}, nsgotest.Size(480, 240))
 	app.SetEnvironment(core.Environment{OS: core.OSAndroid, CanRenderDrawings: false})
 	app.WaitUntil(5*time.Second, func() bool { return ref.v != nil && ref.v.rows > 4 })
+	if nsgotest.Target() != "" && hostRendersDrawings(app, ref) {
+		t.Skip("this platform renders drawings off the screen, whatever the environment says")
+	}
 	term.Feed([]byte("\x1b[?25l\x1b[2J\x1b[Hhello world\r\nsecond line\r\nthird line"))
 	app.Settle()
 
@@ -637,7 +674,8 @@ func TestSelectionOverlayFallbackWithoutOffscreen(t *testing.T) {
 	selCanvas := selectionOverlayCanvas(t, app)
 	hasSelBg, hasSelText, hasOffscreen := false, false, false
 	var fill core.Color
-	for _, op := range selCanvas.Drawing.Ops {
+	for i := range selCanvas.Drawing.Ops {
+		op := &selCanvas.Drawing.Ops[i]
 		switch op.Kind {
 		case driver.DrawFillColor:
 			fill = op.Color
@@ -646,11 +684,11 @@ func TestSelectionOverlayFallbackWithoutOffscreen(t *testing.T) {
 				hasSelBg = true
 			}
 		case driver.DrawFillText:
-			if fill == dracula.SelectionText && strings.Contains(op.Text, "hello") {
+			if fill == dracula.SelectionText && strings.Contains(selCanvas.Drawing.OpText(op), "hello") {
 				hasSelText = true
 			}
 		case driver.DrawImage:
-			if img := selCanvas.Drawing.Image(&op); img != nil && img.Offscreen != nil {
+			if img := selCanvas.Drawing.Image(op); img != nil && img.Offscreen != nil {
 				hasOffscreen = true
 			}
 		}
@@ -809,73 +847,101 @@ func TestSelectionCorrectnessScenarios(t *testing.T) {
 	})
 
 	t.Run("search-and-selection-and-clear-on-reset", func(t *testing.T) {
-		catppuccin, err := GhosttyTheme("Catppuccin Mocha")
-		if err != nil {
-			t.Fatal(err)
-		}
-		catppuccin.Search = core.RGB(0xffee55)
-		catppuccin.SearchText = core.RGB(0x111111)
-		catppuccin.SearchSelected = core.RGB(0xff8844)
-		catppuccin.SearchSelectedText = core.RGB(0x000000)
+		// Platforms without offscreen rendering, such as Android, paint the selected screen into the overlay instead.
+		for _, tc := range []struct {
+			name string
+			env  *core.Environment
+		}{
+			{"host", nil},
+			{"without-offscreen", &core.Environment{OS: core.OSAndroid, CanRenderDrawings: false}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				catppuccin, err := GhosttyTheme("Catppuccin Mocha")
+				if err != nil {
+					t.Fatal(err)
+				}
+				catppuccin.Search = core.RGB(0xffee55)
+				catppuccin.SearchText = core.RGB(0x111111)
+				catppuccin.SearchSelected = core.RGB(0xff8844)
+				catppuccin.SearchSelectedText = core.RGB(0x000000)
 
-		term := protocolTerminal(t, Options{Conn: newRecordingConn()})
-		ref := &Ref{}
-		app := nsgotest.Start(t, func(*core.Scope) core.Node {
-			return View{
-				Terminal:  term,
-				Ref:       ref,
-				TestID:    "term",
-				NoKeyBar:  true,
-				Theme:     catppuccin,
-				DarkTheme: catppuccin,
-				Style:     core.Style{Width: core.Pct(100), Height: core.Pct(100)},
-			}
-		}, nsgotest.Size(320, 160))
-		term.Feed([]byte("\x1b[?25lalpha target beta\r\nsecond target line"))
-		app.Settle()
+				term := protocolTerminal(t, Options{Conn: newRecordingConn()})
+				ref := &Ref{}
+				app := nsgotest.Start(t, func(*core.Scope) core.Node {
+					return View{
+						Terminal:  term,
+						Ref:       ref,
+						TestID:    "term",
+						NoKeyBar:  true,
+						Theme:     catppuccin,
+						DarkTheme: catppuccin,
+						Style:     core.Style{Width: core.Pct(100), Height: core.Pct(100)},
+					}
+				}, nsgotest.Size(320, 160))
+				if tc.env != nil {
+					app.SetEnvironment(*tc.env)
+				}
+				term.Feed([]byte("\x1b[?25lalpha target beta\r\nsecond target line"))
+				app.Settle()
 
-		term.Search("target")
-		app.WaitUntil(time.Second, func() bool { return term.SearchStatus().Total == 2 && !term.SearchStatus().Searching })
-		app.Settle()
+				term.Search("target")
+				app.WaitUntil(time.Second, func() bool { return term.SearchStatus().Total == 2 && !term.SearchStatus().Searching })
+				app.Settle()
 
-		app.Post(func() { ref.SelectAll() })
-		app.Settle()
+				app.Post(func() { ref.SelectAll() })
+				app.Settle()
 
-		// Offscreen selected layer must include search highlights and keep search text colors.
-		selDrawing := ref.v.selOffscreen.Source().Offscreen.Drawing
-		foundSearchRect, foundSearchText := false, false
-		var fill core.Color
-		for _, op := range selDrawing.Ops {
-			if op.Kind == driver.DrawFillColor {
-				fill = op.Color
-			}
-			if op.Kind == driver.DrawRect && (fill == catppuccin.Search || fill == catppuccin.SearchSelected) {
-				foundSearchRect = true
-			}
-			if op.Kind == driver.DrawFillText && strings.Contains(op.Text, "target") &&
-				(fill == catppuccin.SearchText || fill == catppuccin.SearchSelectedText) {
-				foundSearchText = true
-			}
-		}
-		if !foundSearchRect || !foundSearchText {
-			t.Fatalf("selected offscreen missing search highlight: rect=%v text=%v", foundSearchRect, foundSearchText)
-		}
+				// The selected layer must include search highlights and keep search text colors: the offscreen image where the platform renders drawings, else the overlay that paints the selected screen itself.
+				var selDrawing *driver.Drawing
+				if hostRendersDrawings(app, ref) {
+					src := ref.v.selOffscreen.Source()
+					if src.Offscreen == nil || src.Offscreen.Drawing == nil {
+						t.Fatal("selection offscreen image has no drawing where the platform renders drawings")
+					}
+					selDrawing = src.Offscreen.Drawing
+				} else {
+					overlay := selectionOverlayCanvas(t, app).Drawing
+					if overlay == nil {
+						t.Fatal("selection overlay has no drawing")
+					}
+					selDrawing = overlay
+				}
+				foundSearchRect, foundSearchText := false, false
+				var fill core.Color
+				for i := range selDrawing.Ops {
+					op := &selDrawing.Ops[i]
+					if op.Kind == driver.DrawFillColor {
+						fill = op.Color
+					}
+					if op.Kind == driver.DrawRect && (fill == catppuccin.Search || fill == catppuccin.SearchSelected) {
+						foundSearchRect = true
+					}
+					if op.Kind == driver.DrawFillText && strings.Contains(selDrawing.OpText(op), "target") &&
+						(fill == catppuccin.SearchText || fill == catppuccin.SearchSelectedText) {
+						foundSearchText = true
+					}
+				}
+				if !foundSearchRect || !foundSearchText {
+					t.Fatalf("selected layer missing search highlight: rect=%v text=%v", foundSearchRect, foundSearchText)
+				}
 
-		// Copy puts the selected text on the clipboard.
-		app.Post(func() { ref.Copy() })
-		app.Settle()
-		if got := app.Clipboard; !strings.Contains(got, "alpha target beta") || !strings.Contains(got, "second target line") {
-			t.Fatalf("Copy clipboard = %q", got)
-		}
+				// Copy puts the selected text on the clipboard.
+				app.Post(func() { ref.Copy() })
+				app.Settle()
+				if got := app.Clipboard; !strings.Contains(got, "alpha target beta") || !strings.Contains(got, "second target line") {
+					t.Fatalf("Copy clipboard = %q", got)
+				}
 
-		// Terminal.Reset clears selection and empties the selection overlay canvas.
-		term.Reset()
-		app.Settle()
-		if ref.Selected() {
-			t.Fatal("Ref.Selected() = true after Terminal.Reset")
-		}
-		if selCanvas := selectionOverlayCanvas(t, app); selCanvas.Drawing != nil && len(selCanvas.Drawing.Ops) != 0 {
-			t.Fatalf("selection overlay still has %d ops after Terminal.Reset", len(selCanvas.Drawing.Ops))
+				// Terminal.Reset clears selection and empties the selection overlay canvas.
+				term.Reset()
+				app.Settle()
+				if ref.Selected() {
+					t.Fatal("Ref.Selected() = true after Terminal.Reset")
+				}
+				if selCanvas := selectionOverlayCanvas(t, app); selCanvas.Drawing != nil && len(selCanvas.Drawing.Ops) != 0 {
+					t.Fatalf("selection overlay still has %d ops after Terminal.Reset", len(selCanvas.Drawing.Ops))
+				}
+			})
 		}
 	})
 
@@ -907,7 +973,8 @@ func TestSelectionCorrectnessScenarios(t *testing.T) {
 		v.mouseMove(core.MouseEvent{Position: h.cellPoint(10, 2, 0.8, 0.5)})
 		h.drain()
 
-		// Sub-row scroll that stays on the same row must emit 0 redraws.
+		// A scroll that stays on the row moves the rows' layer and draws no
+		// canvas again.
 		mainBefore := v.mainDraws
 		curY := v.scrollY
 		v.scrolled(core.ScrollEvent{
@@ -915,9 +982,12 @@ func TestSelectionCorrectnessScenarios(t *testing.T) {
 			Size:        core.Size{Width: 480, Height: 240},
 			ContentSize: core.Size{Width: 480, Height: v.content.GetUntracked()},
 		})
-		h.drain()
-		if v.mainDraws != mainBefore {
-			t.Fatalf("sub-row scroll with unchanged row redrew main canvas %d times, want 0", v.mainDraws-mainBefore)
+		commits, _ := h.drain()
+		if canvases, _ := countCanvasItems(commits); v.mainDraws != mainBefore || canvases != 0 {
+			t.Fatalf("a scroll within a row drew the screen %d times and sent %d canvases, want none", v.mainDraws-mainBefore, canvases)
+		}
+		if past := v.layer.past.GetUntracked(); past != 1 {
+			t.Fatalf("a scroll by a point within a row moved the rows by %v", past)
 		}
 
 		// Scrolling up by 5 rows with pointer near the top of the new viewport

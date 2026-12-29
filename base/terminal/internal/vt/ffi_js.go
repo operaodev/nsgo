@@ -125,12 +125,20 @@ func call(fn uintptr, args ...uintptr) uintptr {
 	return uintptr(uint32(result.Int()))
 }
 
+func callSlice(fn uintptr, args []uintptr) uintptr {
+	return call(fn, args...)
+}
+
 func registerFunc(pointer any, fn uintptr) {
 	switch f := pointer.(type) {
 	case *func(uintptr, scrollViewport):
 		*f = func(t uintptr, value scrollViewport) { call(fn, t, uintptr(unsafe.Pointer(&value))) }
 	case *func(uintptr, point, *GridRef) int32:
 		*f = func(t uintptr, value point, out *GridRef) int32 {
+			return int32(call(fn, t, uintptr(unsafe.Pointer(&value)), uintptr(unsafe.Pointer(out))))
+		}
+	case *func(uintptr, point, *uintptr) int32:
+		*f = func(t uintptr, value point, out *uintptr) int32 {
 			return int32(call(fn, t, uintptr(unsafe.Pointer(&value)), uintptr(unsafe.Pointer(out))))
 		}
 	case *func(uintptr, cString) int32:

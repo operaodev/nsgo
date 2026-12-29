@@ -39,12 +39,15 @@ type pasteboardWrite struct {
 
 var generalWrite pasteboardWrite
 
-// setClipboard answers an ItemSetClipboard. A sensitive write stays on this device, kept from Universal Clipboard (UIPasteboardOptionLocalOnly), and an expiring one carries its expiration (UIPasteboardOptionExpirationDate), which UIKit honors even once the app is suspended or gone.
-func (w *pasteboardWrite) setClipboard(pb objc.ID, text string, sensitive bool, expire time.Duration) {
-	if !sensitive && expire <= 0 {
+// setClipboard answers an ItemSetClipboard: the text, and its HTML unless "". A sensitive write stays on this device, kept from Universal Clipboard (UIPasteboardOptionLocalOnly), and an expiring one carries its expiration (UIPasteboardOptionExpirationDate), which UIKit honors even once the app is suspended or gone.
+func (w *pasteboardWrite) setClipboard(pb objc.ID, text, html string, sensitive bool, expire time.Duration) {
+	if !sensitive && expire <= 0 && html == "" {
 		pb.Send(sel("setString:"), apple.NSString(text))
 	} else {
-		item := objc.ID(apple.Class("NSDictionary")).Send(sel("dictionaryWithObject:forKey:"), apple.NSString(text), apple.NSString("public.utf8-plain-text"))
+		item := objc.ID(apple.Class("NSMutableDictionary")).Send(sel("dictionaryWithObject:forKey:"), apple.NSString(text), apple.NSString("public.utf8-plain-text"))
+		if html != "" {
+			item.Send(sel("setObject:forKey:"), apple.NSData([]byte(html)), apple.NSString("public.html"))
+		}
 		items := objc.ID(apple.Class("NSArray")).Send(sel("arrayWithObject:"), item)
 		options := objc.ID(apple.Class("NSMutableDictionary")).Send(sel("dictionary"))
 		if key := apple.Global(uikitPath, "UIPasteboardOptionLocalOnly"); sensitive && key != 0 {
@@ -148,7 +151,7 @@ func (s *surface) notifyNotification(it *driver.MountItem) {
 	case driver.ItemNotificationPermission, driver.ItemShowNotification, driver.ItemCloseNotification, driver.ItemBadge:
 		dispatchIOSNotification(onTV(), it, iosNotificationBackend{
 			permission: apple.NotificationPermission,
-			show:       apple.ShowNotification,
+			show:       showNotification,
 			close:      apple.CloseNotification,
 			badge: func(count uint32) {
 				if !apple.SetCenterBadge(count) {
@@ -159,6 +162,15 @@ func (s *surface) notifyNotification(it *driver.MountItem) {
 	case driver.ItemTaskProgress:
 		// iOS has no app-icon progress surface.
 	}
+}
+
+// showNotification is apple.ShowNotification, keeping the app running until the center took n: the app may show it in the background and end its background time (HoldBackgroundTime) in the same commit.
+func showNotification(n driver.Notification, answer func(bool)) {
+	task := apple.BeginBackgroundTask("NSGo notification", nil)
+	apple.ShowNotification(n, func(shown bool) {
+		answer(shown)
+		task.End()
+	})
 }
 
 // openURL opens u in the app that handles it and reports whether one did.
@@ -237,18 +249,13 @@ var (
 )
 
 type pickRequest struct {
-	r  driver.PickRequest
-	id uint32
+	s     *surface
+	r     driver.PickRequest
+	media *driver.MediaRequest
+	id    uint32
 }
 
-// pickImages presents PHPickerViewController for the images r asks for;
-// picking needs no permission. The picked images load and are prepared
-// off the main thread, in the order picked.
-func (s *surface) pickImages(r driver.PickRequest, id uint32) {
-	if onTV() {
-		s.engine.Dispatch(driver.Event{Kind: driver.EventPick, Count: id})
-		return // PHPickerViewController is unavailable on tvOS.
-	}
+func ensurePickerClass() {
 	pickerOnce.Do(func() {
 		if _, err := purego.Dlopen("/System/Library/Frameworks/PhotosUI.framework/PhotosUI", purego.RTLD_NOW|purego.RTLD_GLOBAL); err != nil {
 			return
@@ -267,10 +274,25 @@ func (s *surface) pickImages(r driver.PickRequest, id uint32) {
 				}
 				delete(pickerRequests, self)
 				defer self.Send(selRelease)
-				s.picked(req, results)
+				if req.media != nil {
+					req.s.pickedMedia(req, results)
+				} else {
+					req.s.picked(req, results)
+				}
 			},
 		}})
 	})
+}
+
+// pickImages presents PHPickerViewController for the images r asks for;
+// picking needs no permission. The picked images load and are prepared
+// off the main thread, in the order picked.
+func (s *surface) pickImages(r driver.PickRequest, id uint32) {
+	if onTV() {
+		s.engine.Dispatch(driver.Event{Kind: driver.EventPick, Count: id})
+		return // PHPickerViewController is unavailable on tvOS.
+	}
+	ensurePickerClass()
 	if classPicker == 0 {
 		s.engine.Dispatch(driver.Event{Kind: driver.EventPick, Count: id})
 		return
@@ -286,9 +308,108 @@ func (s *surface) pickImages(r driver.PickRequest, id uint32) {
 	picker := objc.ID(apple.Class("PHPickerViewController")).Send(selAlloc).Send(sel("initWithConfiguration:"), config)
 	defer picker.Send(selRelease)
 	delegate := objc.ID(classPicker).Send(selNew)
-	pickerRequests[delegate] = pickRequest{r, id}
+	pickerRequests[delegate] = pickRequest{s: s, r: r, id: id}
 	picker.Send(sel("setDelegate:"), delegate)
 	s.topController().Send(sel("presentViewController:animated:completion:"), picker, true, objc.ID(0))
+}
+
+// pickMedia presents PHPickerViewController for photos, videos, or both,
+// copying each selected asset to a temporary file on disk rather than
+// buffering it in RAM.
+func (s *surface) pickMedia(r driver.MediaRequest, id uint32) {
+	if onTV() {
+		s.engine.Dispatch(driver.Event{Kind: driver.EventFiles, Count: id})
+		return // PHPickerViewController is unavailable on tvOS.
+	}
+	ensurePickerClass()
+	if classPicker == 0 {
+		s.engine.Dispatch(driver.Event{Kind: driver.EventFiles, Count: id})
+		return
+	}
+	config := objc.ID(apple.Class("PHPickerConfiguration")).Send(selAlloc).Send(sel("init"))
+	defer config.Send(selRelease)
+	config.Send(sel("setSelectionLimit:"), max(r.Limit, 1))
+	filterClass := objc.ID(apple.Class("PHPickerFilter"))
+	switch r.Kind {
+	case driver.MediaImages:
+		config.Send(sel("setFilter:"), filterClass.Send(sel("imagesFilter")))
+	case driver.MediaVideos:
+		config.Send(sel("setFilter:"), filterClass.Send(sel("videosFilter")))
+	default:
+		subfilters := objc.ID(apple.Class("NSMutableArray")).Send(sel("array"))
+		subfilters.Send(sel("addObject:"), filterClass.Send(sel("imagesFilter")))
+		subfilters.Send(sel("addObject:"), filterClass.Send(sel("videosFilter")))
+		config.Send(sel("setFilter:"), filterClass.Send(sel("anyFilterMatchingSubfilters:"), subfilters))
+	}
+	if objc.Send[bool](config, sel("respondsToSelector:"), sel("setSelection:")) {
+		const ordered = 1
+		config.Send(sel("setSelection:"), ordered)
+	}
+	picker := objc.ID(apple.Class("PHPickerViewController")).Send(selAlloc).Send(sel("initWithConfiguration:"), config)
+	defer picker.Send(selRelease)
+	delegate := objc.ID(classPicker).Send(selNew)
+	reqCopy := r
+	pickerRequests[delegate] = pickRequest{s: s, media: &reqCopy, id: id}
+	picker.Send(sel("setDelegate:"), delegate)
+	s.topController().Send(sel("presentViewController:animated:completion:"), picker, true, objc.ID(0))
+}
+
+// pickedMedia copies each picked media item from PHPicker's temporary file
+// representation into a batch directory under os.TempDir() so the files remain
+// readable after the completion handler returns.
+func (s *surface) pickedMedia(req pickRequest, results objc.ID) {
+	limit := max(req.media.Limit, 1)
+	var providers []objc.ID
+	apple.ForEach(results, func(res objc.ID) {
+		if len(providers) < limit {
+			providers = append(providers, res.Send(sel("itemProvider")))
+		}
+	})
+	if len(providers) == 0 {
+		s.engine.Dispatch(driver.Event{Kind: driver.EventFiles, Count: req.id})
+		return
+	}
+	mediaRoot := filepath.Join(os.TempDir(), "nsgo-media")
+	_ = os.MkdirAll(mediaRoot, 0o700)
+	batchDir, err := os.MkdirTemp(mediaRoot, "pick-*")
+	if err != nil {
+		s.engine.Dispatch(driver.Event{Kind: driver.EventFiles, Count: req.id, Text: err.Error()})
+		return
+	}
+	files := make([]driver.File, len(providers))
+	usedNames := map[string]bool{}
+	var usedMu sync.Mutex
+	var wg sync.WaitGroup
+	for i, p := range providers {
+		suggested := apple.GoString(p.Send(sel("suggestedName")))
+		var registered []string
+		apple.ForEach(p.Send(sel("registeredTypeIdentifiers")), func(id objc.ID) {
+			if t := apple.GoString(id); t != "" {
+				registered = append(registered, t)
+			}
+		})
+		uti := selectMediaTypeIdentifier(req.media.Kind, func(candidate string) bool {
+			return objc.Send[bool](p, sel("hasItemConformingToTypeIdentifier:"), apple.NSString(candidate))
+		}, registered)
+		idx := i
+		wg.Add(1)
+		done := objcblock.New(func(_ objc.Block, url, _ objc.ID) {
+			defer wg.Done()
+			if url == 0 {
+				return
+			}
+			src := apple.GoString(url.Send(sel("path")))
+			if staged, name, copyErr := stagePickedMediaFile(batchDir, src, suggested, idx, usedNames, &usedMu); copyErr == nil {
+				files[idx] = driver.File{Name: name, Path: staged, Temporary: true}
+			}
+		})
+		p.Send(sel("loadFileRepresentationForTypeIdentifier:completionHandler:"), apple.NSString(uti), done)
+		done.Release()
+	}
+	go func() {
+		wg.Wait()
+		s.engine.Dispatch(driver.Event{Kind: driver.EventFiles, Count: req.id, Data: compactPickedMedia(files)})
+	}()
 }
 
 // picked loads the data of the picker's results and answers with them
@@ -458,17 +579,35 @@ func (s *surface) saveFile(r driver.SaveRequest, id uint32) {
 		s.engine.Dispatch(driver.Event{Kind: driver.EventFiles, Count: id, Text: driver.NoSavePreflight})
 		return
 	}
-	path, err := r.Stage(filepath.Join(os.TempDir(), "nsgo-save"))
-	if err != nil {
-		s.engine.Dispatch(driver.Event{Kind: driver.EventFiles, Count: id, Text: err.Error()})
+	present := func(path string, err error) {
+		if err != nil {
+			s.engine.Dispatch(driver.Event{Kind: driver.EventFiles, Count: id, Text: err.Error()})
+			return
+		}
+		urls := objc.ID(apple.Class("NSMutableArray")).Send(sel("array"))
+		urls.Send(sel("addObject:"), objc.ID(apple.Class("NSURL")).Send(sel("fileURLWithPath:"), apple.NSString(path)))
+		picker := objc.ID(apple.Class("UIDocumentPickerViewController")).Send(selAlloc).
+			Send(sel("initForExportingURLs:asCopy:"), urls, true)
+		setDocumentStart(picker, r.Start)
+		s.presentDocuments(picker, documentRequest{id: id, staged: filepath.Dir(path)})
+	}
+	if r.Opener != nil {
+		go func() {
+			path, err := r.Stage(filepath.Join(os.TempDir(), "nsgo-save"))
+			apple.OnMain(func() {
+				if s.window == 0 {
+					if path != "" {
+						os.RemoveAll(filepath.Dir(path))
+					}
+					return
+				}
+				present(path, err)
+			})
+		}()
 		return
 	}
-	urls := objc.ID(apple.Class("NSMutableArray")).Send(sel("array"))
-	urls.Send(sel("addObject:"), objc.ID(apple.Class("NSURL")).Send(sel("fileURLWithPath:"), apple.NSString(path)))
-	picker := objc.ID(apple.Class("UIDocumentPickerViewController")).Send(selAlloc).
-		Send(sel("initForExportingURLs:asCopy:"), urls, true)
-	setDocumentStart(picker, r.Start)
-	s.presentDocuments(picker, documentRequest{id: id, staged: filepath.Dir(path)})
+	path, err := r.Stage(filepath.Join(os.TempDir(), "nsgo-save"))
+	present(path, err)
 }
 
 // setAppearance shows a standalone app's windows, one a scene, and the system views in them, in a, or in the system's appearance: the app forces one for all its scenes.

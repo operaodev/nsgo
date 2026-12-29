@@ -25,7 +25,13 @@ func focusMethods() []objc.MethodDef {
 		// Only the view itself takes the focus: the holder of its children (an effect's or a clip's container) is no second Tab stop.
 		{Cmd: sel("acceptsFirstResponder"), Fn: func(self objc.ID, _ objc.SEL) bool {
 			v := views[self]
-			return v != nil && v.native == self && v.focusable() && (v.surface.focusRequest || !v.surface.clicking())
+			if v == nil || v.native != self || !v.focusable() {
+				return false
+			}
+			if v.surface.suppressImplicitFocus && self.Send(selWindow) == v.surface.window {
+				return false
+			}
+			return v.surface.focusRequest || !v.surface.clicking()
 		}},
 		{Cmd: sel("canBecomeKeyView"), Fn: func(self objc.ID, _ objc.SEL) bool {
 			v := views[self]
@@ -81,7 +87,91 @@ func focusMethods() []objc.MethodDef {
 				apple.Super(self, cmd, event)
 			}
 		}},
+		// AppKit gives a view Control+Return here first, from macOS 15. A pressable view keeps it, as Return presses it with any modifiers.
+		{Cmd: sel("contextMenuKeyDown:"), Fn: func(self objc.ID, cmd objc.SEL, event objc.ID) {
+			if v := views[self]; v != nil && v.pressable() && activates(event) {
+				self.Send(sel("keyDown:"), event)
+				return
+			}
+			apple.Super(self, cmd, event)
+		}},
+		{Cmd: selShowContextMenu, Fn: func(self objc.ID, cmd objc.SEL, sender objc.ID) {
+			if !contextMenuKey(self, currentKeyDown()) {
+				apple.Super(self, cmd, sender)
+			}
+		}},
 	}
+}
+
+// selShowContextMenu is what AppKit asks of the first responder for the context menu key, Control+Return from macOS 15, before it sends the key itself. AppKit's own answer looks for a menu around the view and, finding none, lets the key go on as keyDown:.
+var selShowContextMenu = sel("showContextMenuForSelection:")
+
+// contextMenuKey opens the menu of the view or input whose native view first has the focus, or of the nearest view around it that has one, once per press, and reports whether it took event, the key press asking for it, 0 when something else asks. App bindings and OnKeyDown have had the key by now (filterEvent).
+func contextMenuKey(first, event objc.ID) bool {
+	v := views[first]
+	switch {
+	case v != nil && v.input != nil:
+		return v.input.reportMenuKey(event)
+	case v == nil && objc.Send[bool](first, sel("isKindOfClass:"), apple.Class("NSTextView")):
+		return pasteInput(first).reportMenuKey(event)
+	}
+	if v == nil || v.native != first || !v.focusable() {
+		return false
+	}
+	if !v.contextMenuNear() {
+		return false
+	}
+	if event == 0 || !objc.Send[bool](event, sel("isARepeat")) {
+		v.surface.engine.Dispatch(driver.Event{Kind: driver.EventContextMenu, ID: v.id, Modifiers: keyModifiers(event), Keyboard: true})
+	}
+	return true
+}
+
+// passContextMenuKey is contextMenuKey for a key event that goes straight to first rather than through NSApplication, which would ask for the menu.
+func passContextMenuKey(first, event objc.ID) bool {
+	const returnKey, held = 36, flagShift | flagControl | flagOption | flagCommand
+	if v := views[first]; v != nil && v.pressable() {
+		return false // it presses the view
+	}
+	return objc.Send[bool](objc.ID(apple.Class("NSView")), sel("instancesRespondToSelector:"), selShowContextMenu) &&
+		objc.Send[uint16](event, sel("keyCode")) == returnKey && objc.Send[uint](event, sel("modifierFlags"))&held == flagControl &&
+		contextMenuKey(first, event)
+}
+
+// currentKeyDown is the key press AppKit is handling, 0 for none.
+func currentKeyDown() objc.ID {
+	event := nsApp().Send(sel("currentEvent"))
+	if event == 0 || objc.Send[uint](event, sel("type")) != evKeyDown {
+		return 0
+	}
+	return event
+}
+
+// keyModifiers are the modifiers held with key event event, none for 0.
+func keyModifiers(event objc.ID) driver.Modifiers {
+	if event == 0 {
+		return driver.Modifiers{}
+	}
+	return apple.Modifiers(objc.Send[uint](event, sel("modifierFlags")))
+}
+
+// contextMenuNear reports whether v, a view around it or one in it, such as a list's active row, listens for context menus.
+func (v *view) contextMenuNear() bool {
+	for p := v; p != nil; p = p.up {
+		if p.events.Has(driver.EventContextMenu) {
+			return true
+		}
+	}
+	var within func(*view) bool
+	within = func(p *view) bool {
+		for _, c := range p.treeChildren() {
+			if c.events.Has(driver.EventContextMenu) || within(c) {
+				return true
+			}
+		}
+		return false
+	}
+	return within(v)
 }
 
 // activates reports whether a key event is Return, the keypad's Enter or Space, with any modifiers: the keymap has already had the key.
@@ -92,16 +182,15 @@ func activates(event objc.ID) bool {
 
 // focusable reports whether v may take the keyboard focus.
 func (v *view) focusable() bool {
-	return v.kind != driver.KindInput && v.viewProps().FocusStop(v.events) && v.inFocusScope()
+	return v.kind != driver.KindInput && v.viewProps().FocusStop(v.events) && !v.isDisabledInTree() && v.inFocusScope()
 }
 
 func (v *view) inFocusScope() bool {
 	if v.native == 0 || objc.Send[bool](v.native, sel("isHiddenOrHasHiddenAncestor")) || v.native.Send(selWindow) == 0 {
 		return false
 	}
-	if n := len(v.surface.modals); n > 0 {
-		top := v.surface.modals[n-1]
-		return v.isLogicalDescendantOf(top)
+	if top := v.surface.newestModal(); top != nil {
+		return v.isLogicalDescendantOf(top) || v.above(top)
 	}
 	return true
 }
@@ -120,8 +209,8 @@ func (v *view) isLogicalDescendantOf(ancestor *view) bool {
 	return false
 }
 
-// nsViewInLogicalScope reports whether native view n lies inside scope
-// logically (handling views in overlay panels whose logical parent is in the
+// nsViewInLogicalScope reports whether native view n lies inside scope or above
+// it logically (handling views in overlay panels whose logical parent is in the
 // owner window).
 func (s *surface) nsViewInLogicalScope(n objc.ID, scope *view) bool {
 	if n == 0 || scope == nil || scope.native == 0 {
@@ -132,7 +221,7 @@ func (s *surface) nsViewInLogicalScope(n objc.ID, scope *view) bool {
 	}
 	for cur := n; cur != 0; cur = cur.Send(selSuperview) {
 		if v := views[cur]; v != nil && v.surface == s {
-			return v.isLogicalDescendantOf(scope)
+			return v.isLogicalDescendantOf(scope) || v.above(scope)
 		}
 	}
 	return false
@@ -150,19 +239,19 @@ func (v *view) isDisabledInTree() bool {
 
 func (v *view) isTabStop() bool {
 	if v.input != nil {
-		return !v.viewProps().Disabled && !v.input.fs.Config.Disabled && !v.input.fs.Config.Readonly && v.inFocusScope()
+		return !v.input.fs.Config.Disabled && !v.isDisabledInTree() && v.inFocusScope()
 	}
 	return v.focusable()
 }
 
-// focusScopeOf returns the innermost visible FocusScope ancestor of v within the topmost modal (or surface root), along with whether any ancestor above that scope is disabled, or nil when v is not inside one or is outside the topmost modal.
+// focusScopeOf returns the innermost visible FocusScope ancestor of v within the topmost modal or an overlay above it (or within the surface root), along with whether any ancestor above that scope is disabled, or nil when v is not inside one or is under the topmost modal.
 func (s *surface) focusScopeOf(v *view) (*view, bool) {
 	if v == nil || v.native == 0 {
 		return nil, false
 	}
-	var modal *view
-	if n := len(s.modals); n > 0 {
-		modal = s.modals[n-1]
+	modal := s.newestModal()
+	if modal != nil && !v.isLogicalDescendantOf(modal) && !v.above(modal) {
+		return nil, false
 	}
 	var scope *view
 	ancestorDisabled := false
@@ -176,23 +265,22 @@ func (s *surface) focusScopeOf(v *view) (*view, bool) {
 		if scope == nil && p.viewProps().FocusScope {
 			scope = p
 		}
-		if modal != nil && p == modal {
-			return scope, ancestorDisabled
+		// What is around the modal confines nothing.
+		if modal != nil && modal.isLogicalDescendantOf(p.up) {
+			break
 		}
-	}
-	if modal != nil {
-		return nil, false
 	}
 	return scope, ancestorDisabled
 }
 
-// tabInFocusScope confines Tab and Shift+Tab to the innermost enclosing FocusScope around current when one exists, returning false to leave Tab to the joined key view loop otherwise.
-func (s *surface) tabInFocusScope(current *view, backward bool) bool {
+// tabInFocusScope confines Tab and Shift+Tab to the innermost enclosing FocusScope around current when one exists, returning false to leave Tab to the joined key view loop otherwise. start, when set, is the view in it Tab goes on after, as no view of it has the focus.
+func (s *surface) tabInFocusScope(current, start *view, backward bool) bool {
 	scope, ancestorDisabled := s.focusScopeOf(current)
 	if scope == nil {
 		return false
 	}
 	var stops []*view
+	from := -1 // the stops before start's place
 	var collect func(v *view, disabled bool)
 	collect = func(v *view, disabled bool) {
 		if v == nil || v.native == 0 || objc.Send[bool](v.native, sel("isHidden")) {
@@ -205,23 +293,11 @@ func (s *surface) tabInFocusScope(current *view, backward bool) bool {
 		if !dis && v.isTabStop() {
 			stops = append(stops, v)
 		}
-		// Collect native children plus any adopted overlay panels whose logical
-		// parent is v, splicing TabAfter overlays immediately after their trigger.
-		var kids []*view
-		subs := v.childHost().Send(selSubviews)
-		n := objc.Send[uint](subs, sel("count"))
-		for i := range n {
-			sub := subs.Send(sel("objectAtIndex:"), i)
-			if c := views[sub]; c != nil && c.native == sub && c.up == v {
-				kids = append(kids, c)
-			}
+		if v == start {
+			from = len(stops)
 		}
-		for _, p := range overlayPanels {
-			if p.s == s && p.v != nil && p.v.up == v && !slices.Contains(kids, p.v) {
-				kids = append(kids, p.v)
-			}
-		}
-		for _, c := range kids {
+		// The subviews stack; Tab follows the tree's order.
+		for _, c := range v.treeChildren() {
 			collect(c, dis)
 		}
 	}
@@ -233,14 +309,17 @@ func (s *surface) tabInFocusScope(current *view, backward bool) bool {
 	if backward {
 		next = len(stops) - 1
 	}
-	if i := slices.Index(stops, current); i >= 0 {
-		if backward {
-			next = (i + len(stops) - 1) % len(stops)
-		} else {
-			next = (i + 1) % len(stops)
-		}
+	switch i := slices.Index(stops, current); {
+	case from >= 0 && backward:
+		next = (from + len(stops) - 1) % len(stops)
+	case from >= 0:
+		next = from % len(stops)
+	case i >= 0 && backward:
+		next = (i + len(stops) - 1) % len(stops)
+	case i >= 0:
+		next = (i + 1) % len(stops)
 	}
-	stops[next].focus()
+	stops[next].tabTo()
 	return true
 }
 
@@ -270,21 +349,23 @@ func (s *surface) buildKeyLoop(activeWindow objc.ID) *keyLoop[objc.ID] {
 	}
 	order := &keyLoop[objc.ID]{rawNext: rawKeyViewNext}
 	// Collect visible overlays with TabAfter: both in-window overlays under root
-	// (or topmost modal) and overlays adopted into overlay panels.
+	// (or in or above the topmost modal) and overlays adopted into overlay panels.
 	scope := root
-	if n := len(s.modals); n > 0 {
-		scope = s.modals[n-1]
+	if modal := s.newestModal(); modal != nil {
+		scope = modal
 	}
 	var overlays []*view
-	subs := scope.childHost().Send(selSubviews)
-	for i := range objc.Send[uint](subs, sel("count")) {
-		sub := subs.Send(sel("objectAtIndex:"), i)
-		if v := views[sub]; v != nil && v.native == sub && v.up == scope && v.viewProps().TabAfter != 0 && !v.viewStyle().Hidden {
-			overlays = append(overlays, v)
+	for host := scope; host != nil; host = host.up {
+		subs := host.childHost().Send(selSubviews)
+		for i := range objc.Send[uint](subs, sel("count")) {
+			sub := subs.Send(sel("objectAtIndex:"), i)
+			if v := views[sub]; v != nil && v.native == sub && v.up == host && v.viewProps().TabAfter != 0 && !v.viewStyle().Hidden && (host == scope || v.above(scope)) {
+				overlays = append(overlays, v)
+			}
 		}
 	}
 	for _, v := range panels {
-		if v.isLogicalDescendantOf(scope) && v.viewProps().TabAfter != 0 && !v.viewStyle().Hidden && !slices.Contains(overlays, v) {
+		if (v.isLogicalDescendantOf(scope) || v.above(scope)) && v.viewProps().TabAfter != 0 && !v.viewStyle().Hidden && !slices.Contains(overlays, v) {
 			overlays = append(overlays, v)
 		}
 	}
@@ -358,17 +439,22 @@ func (s *surface) tab(from objc.ID, backward bool) bool {
 		}
 	}
 	if cur := views[start]; cur != nil && cur.surface == s {
-		if s.tabInFocusScope(cur, backward) {
+		if s.tabInFocusScope(cur, nil, backward) {
 			return true
 		}
 	}
+	return s.tabInKeyLoop(from, start, backward)
+}
+
+// tabInKeyLoop is tab outside a FocusScope, from start in the joined key view loop, which is from or the field from edits.
+func (s *surface) tabInKeyLoop(from, start objc.ID, backward bool) bool {
 	w := start.Send(selWindow)
 	if w == 0 {
 		return false
 	}
 	scope := s.rootView()
-	if n := len(s.modals); n > 0 {
-		scope = s.modals[n-1]
+	if modal := s.newestModal(); modal != nil {
+		scope = modal
 	}
 	if scope == nil {
 		return false
@@ -389,13 +475,13 @@ func (s *surface) tab(from objc.ID, backward bool) bool {
 		}
 		if v := views[next]; v != nil && v.surface == s {
 			if v.input != nil {
-				if next != v.input.field || v.isDisabledInTree() || !v.isTabStop() {
+				if next != v.input.field || !v.isTabStop() {
 					continue
 				}
-				v.focus()
+				v.tabTo()
 				return true
 			}
-			if next != v.native || v.isDisabledInTree() || !v.focusable() {
+			if next != v.native || !v.focusable() {
 				continue
 			}
 			v.focus()
@@ -407,6 +493,37 @@ func (s *surface) tab(from objc.ID, backward bool) bool {
 		}
 	}
 	return false
+}
+
+// tabFromFocusStart has Tab and Shift+Tab go on from where the view with the focus was as it left the tree (driver.ItemFocusStart), while nothing has the focus and AppKit would start at the window's first key view. It reports whether it moved the focus.
+func (s *surface) tabFromFocusStart(event objc.ID) bool {
+	const tab = 48
+	flags := apple.Modifiers(objc.Send[uint](event, sel("modifierFlags")))
+	if s.focusStart == 0 || objc.Send[uint16](event, sel("keyCode")) != tab || flags.Platform || flags.Control || flags.Alt {
+		return false
+	}
+	if first := s.firstResponder(); first != 0 && first != s.native && first != s.focusWindow() {
+		return false
+	}
+	var start, in *view
+	if int(s.focusStart) < len(s.views) && int(s.focusStartIn) < len(s.views) {
+		start, in = s.views[s.focusStart], s.views[s.focusStartIn]
+	}
+	if start == nil || start.native == 0 || in == nil {
+		return false
+	}
+	if s.tabInFocusScope(in, start, flags.Shift) {
+		return true
+	}
+	if flags.Shift && start.isTabStop() {
+		start.tabTo()
+		return true
+	}
+	from := start.native
+	if start.input != nil && start.input.field != 0 {
+		from = start.input.field
+	}
+	return s.tabInKeyLoop(from, from, flags.Shift)
 }
 
 // tabFromSurface enters the key view loop from the app's root. The content view
@@ -439,8 +556,14 @@ func (v *view) focus() {
 		return
 	}
 	if v.input != nil {
-		if !v.viewProps().Disabled && !v.input.fs.Config.Disabled {
+		if !v.input.fs.Config.Disabled && !v.isDisabledInTree() {
 			v.input.focus()
+		}
+		return
+	}
+	if v.web != nil {
+		if !v.isDisabledInTree() {
+			v.surface.makeFirstResponder(v.web.View())
 		}
 		return
 	}
@@ -465,6 +588,16 @@ func (v *view) focus() {
 	w.Send(selMakeFirstResponer, v.native)
 }
 
+// tabTo focuses v as Tab reaches it, which selects a single-line field's whole text, as in any AppKit window, unless a selection set before waits for the focus.
+func (v *view) tabTo() {
+	in := v.input
+	all := in != nil && !in.multiline && in.pendingSelection == nil
+	v.focus()
+	if all && in.editor() != 0 {
+		in.selectRange(driver.TextRange{End: int(objc.Send[uint](in.editor().Send(selString), selLength))})
+	}
+}
+
 // blur takes focus only from this view, leaving another responder alone.
 func (v *view) blur() {
 	if v.input != nil {
@@ -475,6 +608,14 @@ func (v *view) blur() {
 			// The keyboard focus goes back to the window.
 			p.focused = false
 		}
+	}
+}
+
+// blurWithin takes the focus from v and from the views and inputs in it, as it is disabled.
+func (v *view) blurWithin() {
+	v.unfocusLeavingInputs()
+	if f := views[v.surface.firstResponder()]; f != nil && f.surface == v.surface && f.input == nil && f.isLogicalDescendantOf(v) {
+		f.blur()
 	}
 }
 
@@ -500,6 +641,21 @@ func (s *surface) focusKeyUse() driver.KeyUse {
 		return 0
 	}
 	return driver.FocusKeyUse(v.kind, v.viewProps().Role, v.pressable())
+}
+
+// focusOnTyping gives the focus to the field that takes typed text (driver.MountItem.Field) as key event event starts some while nothing has it. AppKit then sends the event to the field's editor, so an input method composes there from the first key.
+func (s *surface) focusOnTyping(event objc.ID) {
+	v := s.viewOf(s.typing)
+	if v == nil || v.input == nil || objc.Send[bool](event, sel("isARepeat")) {
+		return
+	}
+	if first := s.firstResponder(); first != 0 && first != s.native && first != s.focusWindow() {
+		return
+	}
+	code := driver.AppKitKeyCode(objc.Send[uint16](event, sel("keyCode")))
+	if driver.KeyTypes(keyName(event), code, apple.Modifiers(objc.Send[uint](event, sel("modifierFlags"))), true) {
+		v.focus()
+	}
 }
 
 // observeResponder follows NSWindow's KVO-compliant firstResponder, including WebKit's descendants, native components' own views and windows belonging to an embedding host.
@@ -544,8 +700,21 @@ func (s *surface) reportWebFocus() {
 	}
 }
 
-// modalCame remembers what had the focus as modal v came: a field's
-// NSTextField rather than the shared field editor it edits in.
+// newestModal returns the last modal that shows, or nil: one hidden with the page it is in covers nothing.
+func (s *surface) newestModal() *view { return newestShown(s.modals) }
+
+func newestShown(modals []*view) *view {
+	for _, m := range slices.Backward(modals) {
+		if !objc.Send[bool](m.native, sel("isHiddenOrHasHiddenAncestor")) {
+			return m
+		}
+	}
+	return nil
+}
+
+// modalCame remembers what had the focus as modal v came, a field's
+// NSTextField rather than the shared field editor it edits in, and takes
+// the focus off it.
 func (s *surface) modalCame(v *view) {
 	first := s.firstResponder()
 	if objc.Send[bool](first, sel("isKindOfClass:"), apple.Class("NSTextView")) &&
@@ -557,10 +726,15 @@ func (s *surface) modalCame(v *view) {
 		v.focusBefore = first.Send(sel("retain"))
 	}
 	s.modals = append(s.modals, v)
+	// What the modal covers no longer hears the keys. The focus stays where it is in an embedding host's own views and in what shows above the modal, such as a Topmost overlay or an overlay's panel.
+	if back := v.focusBefore; back != 0 && back != s.native && s.newestModal() == v && objc.Send[bool](back, sel("isDescendantOf:"), s.native) && !views[back].above(v) {
+		s.makeFirstResponder(0)
+	}
 }
 
 // modalGone gives the focus back to what had it as modal v came, if it
 // fell to the window or the surface meanwhile and that can still take it.
+// While a newer modal still covers that, the modal remembers it instead.
 func (s *surface) modalGone(v *view) {
 	i := slices.Index(s.modals, v)
 	if i < 0 {
@@ -581,12 +755,22 @@ func (s *surface) modalGone(v *view) {
 			return
 		}
 	}
+	if m := newestShown(s.modals[i:]); m != nil {
+		if m.focusBefore == 0 || m.focusBefore == s.native {
+			m.focusBefore.Send(selRelease)
+			m.focusBefore = back.Send(sel("retain"))
+		}
+		return
+	}
 	first := s.firstResponder()
 	if first != 0 && first != s.window && first != s.native && first != s.focusWindow() {
 		return
 	}
 	if back.Send(selWindow) != s.window || !objc.Send[bool](back, sel("acceptsFirstResponder")) {
 		return
+	}
+	if b := views[back]; b != nil && b.isDisabledInTree() {
+		return // disabled while the modal covered it
 	}
 	s.makeFirstResponder(back)
 	// A field comes back with the caret at the end, its text unselected.

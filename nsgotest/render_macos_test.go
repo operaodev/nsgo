@@ -17,6 +17,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"unicode/utf16"
 
@@ -39,10 +40,7 @@ func TestWindowlessCanvasSamples(t *testing.T) {
 		t.Run(sample.Name, func(t *testing.T) {
 			d := &core.Drawing{}
 			d.SetFillColor(core.RGB(0xffffff)).FillRect(0, 0, float32(sample.Width), float32(sample.Height))
-			d.Ops = append(d.Ops, sample.Drawing.Ops...)
-			d.Images = sample.Drawing.Images
-			d.Sprites = sample.Drawing.Sprites
-			d.Vertices = sample.Drawing.Vertices
+			d.AppendDrawing(sample.Drawing)
 			img, err := Render(d, core.Size{Width: core.Points(sample.Width), Height: core.Points(sample.Height)}, canvastest.Scale)
 			if err != nil {
 				t.Fatal(err)
@@ -450,6 +448,9 @@ func buildTestTTC(faces ...[]byte) []byte {
 	return out
 }
 
+// signalFallback is what TestWindowlessRegisterFontWOFF2 draws before its first run in this process registers the font. A font stays registered for the process, and on Linux it then stands in for the glyphs any other family lacks, so a later run (-count) cannot draw the fallback again.
+var signalFallback []byte
+
 func TestWindowlessRegisterFontWOFF2(t *testing.T) {
 	requireWindowlessHost(t)
 	woff, err := os.ReadFile("../internal/platform/web/testdata/a17.woff2")
@@ -496,9 +497,12 @@ func TestWindowlessRegisterFontWOFF2(t *testing.T) {
 		return img.Pix, d.TextMetrics(glyphs, f)
 	}
 	before, _ := render(family)
+	if signalFallback == nil {
+		signalFallback = before
+	}
 	register(woff, family)
 	got, metrics := render(family)
-	if bytes.Equal(before, got) {
+	if bytes.Equal(signalFallback, got) {
 		t.Fatal("WOFF2 did not replace the fallback glyphs")
 	}
 	register(ttf, reference)
@@ -517,6 +521,9 @@ func TestWindowlessRegisterFontWOFF2(t *testing.T) {
 		t.Fatal("invalid WOFF2 replaced the working face")
 	}
 }
+
+// parityRuns counts the runs of TestWindowlessRegisterFontWOFFAndFamilyParity in this process.
+var parityRuns atomic.Int32
 
 func TestWindowlessRegisterFontWOFFAndFamilyParity(t *testing.T) {
 	requireWindowlessHost(t)
@@ -540,11 +547,11 @@ func TestWindowlessRegisterFontWOFFAndFamilyParity(t *testing.T) {
 		t.Fatal("fixture has no PUA glyph")
 	}
 
-	const (
-		ttfFamily       = "NSGo Parity TTF"
-		woffFamily      = "NSGo Parity WOFF"
-		unrelatedFamily = "NSGo Parity Unrelated"
-	)
+	// Families of this run's own: a font stays registered for the process, and another run (-count) must start from the fallback too.
+	run := parityRuns.Add(1)
+	ttfFamily := fmt.Sprintf("NSGo Parity TTF %d", run)
+	woffFamily := fmt.Sprintf("NSGo Parity WOFF %d", run)
+	const unrelatedFamily = "NSGo Parity Unrelated"
 	ttfBytes := cloneTestTTFWithFamily(t, baseTTF, ttfFamily)
 	woffBytes := wrapTestWOFF1(t, cloneTestTTFWithFamily(t, baseTTF, woffFamily))
 
@@ -821,6 +828,56 @@ func TestWindowlessTextAlignsRightAndLeft(t *testing.T) {
 	}
 }
 
+// TestWindowlessScopeNewDrawingCentersText exports centered text recorded with Scope.NewDrawing: it records the offset a canvas records, and RenderDrawing puts its ink on its x, which the approximation misses by tens of points (#5384).
+func TestWindowlessScopeNewDrawingCentersText(t *testing.T) {
+	requireWindowlessHost(t)
+	const w, h, x = 600, 100, 300
+	record := func(d *core.Drawing) *core.Drawing {
+		return d.SetFillColor(core.RGB(0)).SetTextAlign(core.TextAlignCenter).FillText("WIiiiil 1200", x, 60, core.Font{Size: 32})
+	}
+	var scope *core.Scope
+	var canvasX1 float32
+	app := Start(t, func(cx *core.Scope) core.Node {
+		scope = cx
+		return core.Canvas{Style: core.Style{Width: core.Pt(w), Height: core.Pt(h)}, Draw: func(d *core.Drawing, _ core.Size) {
+			ops := record(d).Ops
+			canvasX1 = ops[len(ops)-1].X1
+		}}
+	}, TextEngine(PlatformTextEngine()))
+	app.Advance(0)
+	var got image.Image
+	var gotErr error
+	var x1 float32
+	app.Post(func() {
+		d := record(scope.NewDrawing())
+		x1 = d.Ops[len(d.Ops)-1].X1
+		scope.RenderDrawing(d, core.Size{Width: w, Height: h}, 1, func(img image.Image, err error) {
+			got, gotErr = img, err
+		})
+	})
+	app.Advance(0)
+	if canvasX1 == 0 || x1 != canvasX1 {
+		t.Fatalf("Scope.NewDrawing recorded X1 %v, a canvas %v", x1, canvasX1)
+	}
+	if gotErr != nil || got == nil {
+		t.Fatalf("RenderDrawing failed: img=%v err=%v", got, gotErr)
+	}
+	minX, maxX := w, -1
+	for py := range h {
+		for px := range w {
+			if _, _, _, a := got.At(px, py).RGBA(); a != 0 {
+				minX, maxX = min(minX, px), max(maxX, px)
+			}
+		}
+	}
+	if maxX < 0 {
+		t.Fatal("the text drew no pixels")
+	}
+	if center := float64(minX+maxX+1) / 2; math.Abs(center-x) > 3 {
+		t.Fatalf("ink spans x %d–%d, centered on %v, want it centered on %d", minX, maxX, center, x)
+	}
+}
+
 // TestWindowlessGeometricTextMovesSmoothly moves text a quarter pixel a
 // frame both ways: its ink follows evenly, and its fill stays on its
 // stroke, where glyphs snapped to the pixel grid would jump. Small text at
@@ -878,6 +935,66 @@ func TestWindowlessGeometricTextMovesSmoothly(t *testing.T) {
 				lastX, lastY = x, y
 			}
 		})
+	}
+}
+
+// TestWindowlessGeometricTextBesideEmojiMovesSmoothly draws "Go" and "Go 👍🏽"
+// at 32 points and 2x scale, moving both axes by 1/16 point (0.125 px) per
+// frame, and checks that the ink center of "Go" moves smoothly and matches
+// "Go" drawn without the emoji (#6230).
+func TestWindowlessGeometricTextBesideEmojiMovesSmoothly(t *testing.T) {
+	requireWindowlessHost(t)
+	const (
+		w, h   = 160, 80
+		scale  = 2
+		stepPx = 0.125
+		steps  = 9
+	)
+	font := core.Font{Size: 32}
+	probe := core.NewDrawing(PlatformTextEngine())
+	goBoxMaxX := int(math.Ceil(float64(12+2+probe.MeasureText("Go", font)))) + 2
+
+	centroid := func(text string, at float32) (float64, float64) {
+		t.Helper()
+		d := core.NewDrawing(PlatformTextEngine())
+		d.SetFillColor(core.RGB(0xffffff)).FillRect(0, 0, w, h)
+		d.SetTextRendering(core.TextRenderingGeometricPrecision)
+		d.SetFillColor(core.RGB(0x000000)).FillText(text, 12+at, 52+at, font)
+		img, err := Render(d, core.Size{Width: w, Height: h}, scale)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var sum, sx, sy float64
+		maxX := min(goBoxMaxX*scale, w*scale)
+		for y := range h * scale {
+			for x := range maxX {
+				c := img.RGBAAt(x, y)
+				ink := (255 - float64(int(c.R)+int(c.G)+int(c.B))/3) / 255
+				sum, sx, sy = sum+ink, sx+ink*float64(x), sy+ink*float64(y)
+			}
+		}
+		if sum == 0 {
+			t.Fatalf("%q at +%v drew no ink", text, at)
+		}
+		return sx / sum, sy / sum
+	}
+
+	var prevX, prevY float64
+	for i := range steps {
+		at := float32(i) * stepPx / scale
+		px, py := centroid("Go", at)
+		mx, my := centroid("Go \U0001F44D\U0001F3FD", at)
+		if math.Abs(mx-px) > 0.06 || math.Abs(my-py) > 0.06 {
+			t.Errorf("frame %d (+%v px): \"Go 👍🏽\" ink center (%.3f, %.3f) drifted from \"Go\" (%.3f, %.3f)",
+				i, float64(i)*stepPx, mx, my, px, py)
+		}
+		if i > 0 {
+			if dx, dy := mx-prevX, my-prevY; math.Abs(dx-stepPx) > 0.06 || math.Abs(dy-stepPx) > 0.06 {
+				t.Errorf("frame %d moved \"Go\" in \"Go 👍🏽\" by (%.3f, %.3f) pixels, want (%v, %v)",
+					i, dx, dy, stepPx, stepPx)
+			}
+		}
+		prevX, prevY = mx, my
 	}
 }
 

@@ -111,8 +111,15 @@ func registerInput() {
 	editorPress := objc.MethodDef{Cmd: sel("pressesBegan:withEvent:"), Fn: func(self objc.ID, cmd objc.SEL, presses, event objc.ID) {
 		in := inputOf(self)
 		if in != nil {
-			if v := views[self]; v != nil && v.surface != nil && !iosInputAllowed(v.surface.window, event) {
-				return
+			if v := views[self]; v != nil && v.surface != nil {
+				if !iosInputAllowed(v.surface.window, event) {
+					return
+				}
+				v.surface.noteModifiers(presses, true)
+				if v.surface.engine != nil && v.surface.fieldKeys(v, presses) {
+					v.surface.keyMatcher.Reset()
+					return
+				}
 			}
 			if in.fs.Config.ReportTextCommands && !in.fs.Config.Disabled {
 				consumed := false
@@ -160,7 +167,7 @@ func registerInput() {
 		slices.Concat([]objc.MethodDef{caretRect, deleteBackward, editorPress, returnEnd, returnCancel, editorKeys, textCmdAction}, pasteMethods(), editorAccess(), documentAccess(), floating))
 	classTextView = register("NsgoTextView", apple.Class("UITextView"), nil, append(slices.Concat(pasteMethods(), editorAccess(), documentAccess(), floating), caretRect, deleteBackward, editorPress, returnEnd, returnCancel, editorKeys, textCmdAction,
 		objc.MethodDef{Cmd: sel("nsgoInsertLineBreak:"), Fn: func(self objc.ID, _ objc.SEL, _ objc.ID) {
-			if in := inputOf(self); in != nil {
+			if in := inputOf(self); in != nil && !in.fs.Config.Readonly {
 				in.lineBreak = true
 				self.Send(sel("insertText:"), apple.NSString("\n"))
 				in.lineBreak = false
@@ -335,7 +342,7 @@ func inputAt(native objc.ID) *input { return inputOf(native) }
 
 func (v *view) newInput() {
 	v.native = objc.ID(classInput).Send(selNew)
-	v.input = &input{fs: field.State{ID: v.id, Dispatch: v.surface.engine.Dispatch}}
+	v.input = &input{fs: field.State{ID: v.id, Dispatch: v.surface.engine.Dispatch, Inline: true}}
 	v.setEditor(false)
 }
 
@@ -365,8 +372,12 @@ func (v *view) setEditor(multiline bool) {
 		tv.Send(sel("setTextContainerInset:"), edgeInsets{})
 		tv.Send(sel("textContainer")).Send(sel("setLineFragmentPadding:"), 0.0)
 		tv.Send(selSetDeleg, v.native)
+		if d := textDropDelegate(); d != 0 && objc.Send[bool](tv, sel("respondsToSelector:"), sel("setTextDropDelegate:")) {
+			tv.Send(sel("setTextDropDelegate:"), d)
+		}
 		label := objc.ID(apple.Class("UILabel")).Send(selNew)
 		label.Send(sel("setNumberOfLines:"), 0)
+		label.Send(sel("setLineBreakMode:"), nsLineBreakByTruncatingTail)
 		label.Send(selSetHidden, true)
 		// The placeholder is exposed on the text view itself (editorAccess), so its drawn label is not a separate VoiceOver stop.
 		label.Send(selSetIsAccessibilityElement, false)
@@ -375,6 +386,9 @@ func (v *view) setEditor(multiline bool) {
 	} else {
 		f := objc.ID(classField).Send(selNew)
 		f.Send(selSetDeleg, v.native)
+		if d := textDropDelegate(); d != 0 && objc.Send[bool](f, sel("respondsToSelector:"), sel("setTextDropDelegate:")) {
+			f.Send(sel("setTextDropDelegate:"), d)
+		}
 		const editingChanged = 1 << 17
 		f.Send(sel("addTarget:action:forControlEvents:"), v.native, selChanged, uint(editingChanged))
 		in.field = f
@@ -401,14 +415,55 @@ func (v *view) setEditor(multiline bool) {
 
 func (in *input) text() string { return apple.GoString(in.field.Send(selText)) }
 
+// hasMarkedText reports whether UIKit's UITextInput currently has a non-nil markedTextRange (active IME composition).
+func (in *input) hasMarkedText() bool {
+	return in != nil && in.field != 0 && in.field.Send(sel("markedTextRange")) != 0
+}
+
+// hasKeyAncestor reports whether a live mounted view around v hears keys (View.OnKeyDown or OnKeyUp).
+func (v *view) hasKeyAncestor() bool {
+	if v == nil || v.surface == nil {
+		return false
+	}
+	return iosAncestorHearsKeys(v, nil, func(cur *view) (*view, driver.EventMask, bool) {
+		p := cur.up
+		if p == nil {
+			return nil, 0, false
+		}
+		alive := int(p.id) < len(v.surface.views) && v.surface.views[p.id] == p
+		return p, p.events, alive
+	})
+}
+
 // markedText is what an input method composes in the editor, if it does.
 func (in *input) markedText() (string, bool) {
-	r := in.field.Send(sel("markedTextRange"))
+	marked, _, ok := in.markedState()
+	return marked, ok
+}
+
+// markedState returns what an input method composes in the editor, its
+// selection relative to the marked range in UTF-16 units (if available), and
+// whether a composition is active.
+func (in *input) markedState() (string, *driver.TextRange, bool) {
+	f := in.field
+	r := f.Send(sel("markedTextRange"))
 	if r == 0 {
-		return "", false
+		return "", nil, false
 	}
-	t := apple.GoString(in.field.Send(sel("textInRange:"), r))
-	return t, t != ""
+	t := apple.GoString(f.Send(sel("textInRange:"), r))
+	if t == "" {
+		return "", nil, false
+	}
+	var selRange *driver.TextRange
+	if sr := f.Send(sel("selectedTextRange")); sr != 0 {
+		mStart := r.Send(sel("start"))
+		n := driver.UTF16Len(t)
+		start := min(max(objc.Send[int](f, sel("offsetFromPosition:toPosition:"), mStart, sr.Send(sel("start"))), 0), n)
+		end := min(max(objc.Send[int](f, sel("offsetFromPosition:toPosition:"), mStart, sr.Send(sel("end"))), start), n)
+		tr := driver.TextRange{Start: start, End: end}
+		selRange = &tr
+	}
+	return t, selRange, true
 }
 
 // selection is the editor's selection in UTF-16 units.
@@ -440,10 +495,9 @@ func (in *input) selectRange(r driver.TextRange) {
 	f.Send(sel("setSelectedTextRange:"), f.Send(sel("textRangeFromPosition:toPosition:"), from, to))
 }
 
-// replaceText sets the text without reporting it, keeping the caret where it was, at the end if it was there. A focused editor replaces only what changed, through UITextInput, and tells the keyboard (programmatic).
+// replaceText sets the text without reporting it, keeping the caret where driver.CaretAfter puts it. A focused editor replaces only what changed, through UITextInput, and tells the keyboard (programmatic).
 func (in *input) replaceText(text string) {
 	current := in.text()
-	old := driver.UTF16Len(current)
 	caret, ok := in.selection()
 	in.applying = true
 	if in.focused {
@@ -452,11 +506,7 @@ func (in *input) replaceText(text string) {
 				in.field.Send(selSetText, apple.NSString(text))
 			}
 			if ok {
-				n := driver.UTF16Len(text)
-				at := min(caret.End, n)
-				if caret.End >= old {
-					at = n
-				}
+				at := driver.CaretAfter(current, caret.End, text)
 				in.selectRange(driver.TextRange{Start: at, End: at})
 			}
 		})
@@ -548,21 +598,35 @@ func (in *input) changed() {
 	if in.applying {
 		return
 	}
-	marked, composing := in.markedText()
+	marked, selRange, composing := in.markedState()
 	if composing {
-		in.compose(true, marked)
+		in.compose(true, marked, selRange)
 	}
 	in.fs.Edited(in.text())
 	if !composing {
-		in.compose(false, "")
+		in.compose(false, "", nil)
 	}
 	in.selectionMoved()
 }
 
-func (in *input) compose(composing bool, marked string) {
-	if value, apply := in.fs.Compose(composing, marked, nil, in.text()); apply {
+func (in *input) compose(composing bool, marked string, selRange *driver.TextRange) {
+	cancelled := in.fs.Known() != in.text()
+	if value, apply := in.fs.Compose(composing, marked, selRange, nil, in.text()); apply && cancelled {
+		in.replaceLater(value)
+	} else if apply {
 		in.replaceText(value)
 	}
+}
+
+// replaceLater puts the app's text in the field once UIKit is done with the edit that cancelled a composition: it goes on to change the text by the ranges it had before. An edit or a value that comes first wins.
+func (in *input) replaceLater(text string) {
+	count := in.fs.Count
+	apple.OnMain(func() {
+		if v := views[in.field]; v == nil || v.input != in || in.fs.Composing() || in.fs.Count != count || in.fs.Known() != text {
+			return
+		}
+		in.replaceText(text)
+	})
 }
 
 // selectionMoved reports the user's selection, and a composition the
@@ -575,8 +639,8 @@ func (in *input) selectionMoved() {
 	if in.text() != in.fs.Known() {
 		return
 	}
-	marked, composing := in.markedText()
-	in.compose(composing, marked)
+	marked, selRange, composing := in.markedState()
+	in.compose(composing, marked, selRange)
 	if r, ok := in.selection(); ok && in.fs.Events.Has(driver.EventSelectionChange) {
 		in.fs.Selected(r)
 	}
@@ -596,7 +660,7 @@ func (in *input) focusChanged(focused bool) {
 		v.surface.keepFocusedClear()
 	} else {
 		in.closeEditMenu()
-		in.compose(false, "")
+		in.compose(false, "", nil)
 		v.dispatch(driver.EventBlur)
 	}
 	v.surface.refreshKeyCommands()
@@ -604,7 +668,7 @@ func (in *input) focusChanged(focused bool) {
 
 // takeSoftwareReturn offers one complete software-keyboard action to the surface's current keymap, without changing input modality or starting a hardware repeat timer. Native editing and composition keep their keys.
 func (in *input) takeSoftwareReturn() bool {
-	if in.hardwareReturn || in.applying || in.clipping || in.lineBreak || in.fs.Config.Readonly {
+	if in.hardwareReturn || in.applying || in.clipping || in.lineBreak {
 		return false
 	}
 	v := views[in.field]
@@ -618,11 +682,8 @@ func (in *input) takeSoftwareReturn() bool {
 	return ok
 }
 
-// returnPressed is UITextFieldDelegate's Return action. A Return that commits marked text belongs to the input method, before shortcuts too.
+// returnPressed is Return in a single line (UITextFieldDelegate's action) and in a read-only text view, which breaks no line. A Return that commits marked text belongs to the input method, before shortcuts too.
 func (in *input) returnPressed() {
-	if in.fs.Config.Readonly {
-		return
-	}
 	if _, composing := in.markedText(); composing {
 		return
 	}
@@ -634,6 +695,29 @@ func (in *input) returnPressed() {
 	}
 }
 
+// readonlyReturn answers a hardware Return in a read-only text view, which UIKit gives no delegate call as it edits nothing, after the keymap: it submits as an editable one does, and Shift or Option with it, which would break a line, does nothing. It reports whether the key is taken; a text field's Return reaches returnPressed.
+func (in *input) readonlyReturn(presses objc.ID) bool {
+	if in == nil || !in.multiline || !in.hardwareReturn || !in.fs.Config.Readonly || in.fs.Config.Disabled {
+		return false
+	}
+	taken := false
+	apple.ForEach(presses, func(p objc.ID) {
+		key := p.Send(sel("key"))
+		if key == 0 || taken || pressesKey(key) != "enter" {
+			return
+		}
+		mods := apple.Modifiers(objc.Send[uint](key, sel("modifierFlags")))
+		if mods.Control || mods.Platform {
+			return
+		}
+		taken = true
+		if !mods.Shift && !mods.Alt {
+			in.returnPressed()
+		}
+	})
+	return taken
+}
+
 // shouldChange answers whether the editor may replace r with repl: Return
 // in a text view does what SubmitBehavior says, and an insertion is cut
 // to maxLength, the cut edit made here.
@@ -642,6 +726,9 @@ func (in *input) shouldChange(r apple.NSRange, repl string) bool {
 		return true
 	}
 	if in.fs.Config.Readonly {
+		if in.multiline && repl == "\n" && !in.lineBreak {
+			in.returnPressed()
+		}
 		return false
 	}
 	if in.multiline && repl == "\n" && !in.lineBreak {
@@ -711,7 +798,7 @@ func (in *input) commitComposition() {
 	in.applying = false
 	in.updatePlaceholder()
 	in.fs.Edited(in.text())
-	in.compose(false, "")
+	in.compose(false, "", nil)
 }
 
 // insertText is ItemInsertText: replaces the current selection (or inserts at
@@ -963,6 +1050,10 @@ func (v *view) configure(c *driver.InputConfig) {
 	in := v.input
 	if inputConfigContentOnly(in.configured, in.fs.Config, *c) {
 		in.fs.Config = *c
+		if in.multiline {
+			fontLineHeight := objc.Send[float64](in.label.Send(sel("font")), sel("lineHeight"))
+			in.label.Send(sel("setNumberOfLines:"), placeholderLineLimit(c, fontLineHeight))
+		}
 		v.inset = c.Content
 		v.native.Send(selSetNeedsLayout)
 		return
@@ -996,6 +1087,8 @@ func (v *view) configure(c *driver.InputConfig) {
 		in.label.Send(selSetFont, objc.ID(font))
 		in.label.Send(selSetTextColor, uiColor(placeholder))
 		in.label.Send(selSetTextAlignment, align)
+		// The placeholder wraps over the lines the box shows and ends the last in an ellipsis, rather than showing the top of a line cut by the box.
+		in.label.Send(sel("setNumberOfLines:"), placeholderLineLimit(c, objc.Send[float64](objc.ID(font), sel("lineHeight"))))
 		setPlaceholderLabel(in.label, c.Placeholder, objc.ID(font), placeholder, c.Style.LineHeight, align, lang, c.Style.LetterSpacing, c.Style.RTL)
 		styleLines(f, objc.ID(font), uiColor(c.Style.Color), c.Style.LineHeight, align, lang, c.Style.LetterSpacing, c.Style.RTL)
 		f.Send(sel("setEditable:"), !c.Readonly && !c.Disabled)
@@ -1039,8 +1132,12 @@ func (v *view) configure(c *driver.InputConfig) {
 		correction = 1
 	}
 	f.Send(sel("setAutocorrectionType:"), correction)
+	// Smart quotes and dashes, and the spaces around a word cut or pasted, change text whatever the autocorrection. Their types number default and no as its do.
+	f.Send(sel("setSmartQuotesType:"), correction)
+	f.Send(sel("setSmartDashesType:"), correction)
+	f.Send(sel("setSmartInsertDeleteType:"), correction)
 	f.Send(sel("setSpellCheckingType:"), inputSpellCheckingType(*c))
-	f.Send(sel("setKeyboardAppearance:"), int(c.KeyboardAppearance))
+	f.Send(sel("setKeyboardAppearance:"), uiKeyboardAppearance(c.KeyboardAppearance))
 	var contentType objc.ID
 	if name := contentTypes[c.AutoComplete]; name != "" {
 		contentType = apple.Global(uikitPath, name)

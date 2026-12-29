@@ -156,7 +156,8 @@ type SplitView struct {
 
 	// HandleStyle styles the lines between the columns, and
 	// HandleThumbStyle a grip on them, as a ResizablePanelGroup's;
-	// HandleLabel names their handles for assistive technology.
+	// HandleLabel names their handles for assistive technology, by
+	// default with base's own word for resizing.
 	HandleClass          string
 	HandleStyle          core.Style
 	HandleStyleFunc      func() core.Style
@@ -164,6 +165,7 @@ type SplitView struct {
 	HandleThumbStyle     core.Style
 	HandleThumbStyleFunc func() core.Style
 	HandleLabel          string
+	HandleLabelFunc      func() string
 
 	Class     string
 	Style     core.Style
@@ -317,7 +319,7 @@ func (s SplitView) Render(cx *core.Scope) core.Node {
 	group := func(id string, panels []ResizablePanel) ResizablePanelGroup {
 		return ResizablePanelGroup{Panels: panels, Disabled: compact.Get, TestID: id, HandleClass: s.HandleClass,
 			HandleStyle: s.HandleStyle, HandleStyleFunc: s.HandleStyleFunc, HandleThumbClass: s.HandleThumbClass,
-			HandleThumbStyle: s.HandleThumbStyle, HandleThumbStyleFunc: s.HandleThumbStyleFunc, HandleLabel: s.HandleLabel}
+			HandleThumbStyle: s.HandleThumbStyle, HandleThumbStyleFunc: s.HandleThumbStyleFunc, HandleLabel: s.HandleLabel, HandleLabelFunc: s.HandleLabelFunc}
 	}
 	outer := group(s.TestID, []ResizablePanel{
 		sized("sidebar", s.SidebarWidth, SplitSidebarWidth, s.Sidebar, splitSidebar, s.SidebarClass, s.SidebarStyle),

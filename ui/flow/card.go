@@ -34,7 +34,14 @@ type Card struct {
 }
 
 // The card's small type, at 0.85 of the body's size.
-var cardSmall = core.Style{FontSize: 11, LineHeight: 15}
+var (
+	cardSmall       = core.Style{FontSize: 11, LineHeight: 15}
+	cardShadows     = []core.BoxShadow{ui.Shadow(0, 2, 12, 0, ui.Black(.05))}
+	cardTitleStyle  = core.Style{FontSize: ui.TypeBody.FontSize, LineHeight: ui.TypeBody.LineHeight, FontWeight: ui.Semibold, Color: core.ColorText}
+	cardDescStyle   = core.Style{FontSize: cardSmall.FontSize, LineHeight: cardSmall.LineHeight, Color: core.ColorTextMuted}
+	cardHeaderStyle = core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 6, FontSize: cardSmall.FontSize, LineHeight: cardSmall.LineHeight}
+	cardFooterStyle = core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 12, Color: core.ColorTextMuted, FontSize: cardSmall.FontSize, LineHeight: cardSmall.LineHeight}
+)
 
 // Render implements core.Node.
 func (c Card) Render(_ *core.Scope) core.Node {
@@ -44,23 +51,21 @@ func (c Card) Render(_ *core.Scope) core.Node {
 	}
 	body := c.Body
 	if body == nil && (c.Title != "" || c.Description != "") {
-		var lines core.Group
+		lines := make(core.Group, 0, 2)
 		if c.Title != "" {
-			lines = append(lines, core.Text{Content: c.Title, MaxLines: 1,
-				Style: ui.TypeBody.Merge(core.Style{FontWeight: ui.Semibold, Color: core.ColorText})})
+			lines = append(lines, core.Text{Content: c.Title, MaxLines: 1, Style: cardTitleStyle})
 		}
 		if c.Description != "" {
-			lines = append(lines, core.Text{Content: c.Description, MaxLines: 1, Style: cardSmall.Merge(core.Style{Color: core.ColorTextMuted})})
+			lines = append(lines, core.Text{Content: c.Description, MaxLines: 1, Style: cardDescStyle})
 		}
 		body = lines
 	}
-	var rows []core.Node
+	rows := make([]core.Node, 0, 3)
 	if c.Header != nil {
-		rows = append(rows, core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 6}.Merge(cardSmall),
-			Children: []core.Node{c.Header}})
+		rows = append(rows, core.View{Style: cardHeaderStyle, Children: []core.Node{c.Header}})
 	}
 	if c.Leading != nil || body != nil || c.Trailing != nil {
-		var main []core.Node
+		main := make([]core.Node, 0, 3)
 		if c.Leading != nil {
 			main = append(main, c.Leading)
 		}
@@ -75,8 +80,7 @@ func (c Card) Render(_ *core.Scope) core.Node {
 		rows = append(rows, core.View{Style: core.Style{Direction: core.Row, Gap: 10}, Children: main})
 	}
 	if c.Footer != nil {
-		rows = append(rows, core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 12, Color: core.ColorTextMuted}.Merge(cardSmall),
-			Children: []core.Node{c.Footer}})
+		rows = append(rows, core.View{Style: cardFooterStyle, Children: []core.Node{c.Footer}})
 	}
 	border := core.ColorBorder.Faded(.7)
 	if c.Variant == CardAccent {
@@ -84,6 +88,6 @@ func (c Card) Render(_ *core.Scope) core.Node {
 	}
 	return core.View{Style: core.Style{Width: core.Pt(width), Padding: core.All(12), Gap: 10, CornerRadius: CardRadius, BorderWidth: 1,
 		Background: core.ColorSurface, BorderColor: border,
-		Shadows: []core.BoxShadow{ui.Shadow(0, 2, 12, 0, ui.Black(.05))}},
+		Shadows: cardShadows},
 		Children: rows}
 }

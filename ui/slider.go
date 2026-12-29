@@ -55,6 +55,8 @@ type Slider struct {
 	// "-high" in a range.
 	TestID string
 	Style  core.Style
+	// OnFocusIn and OnFocusOut are base.Slider's.
+	OnFocusIn, OnFocusOut func()
 }
 
 // bounds are the slider's range.
@@ -108,15 +110,22 @@ func (s Slider) Render(cx *core.Scope) core.Node {
 	}
 	const height = sliderKnobH + 4
 	vertical := s.Axis == base.Vertical
+	hasStyle := !s.Style.IsZero()
 	sizeStyle := func() core.Style {
 		tall := core.Points(height)
 		if step := s.step(); step > 0 && !math.IsInf(step, 0) {
 			tall += 8
 		}
+		var out core.Style
 		if vertical {
-			return core.Style{Width: core.Pt(tall)}.Merge(s.Style)
+			out.Width = core.Pt(tall)
+		} else {
+			out.Height = core.Pt(tall)
 		}
-		return core.Style{Height: core.Pt(tall)}.Merge(s.Style)
+		if hasStyle {
+			return out.Merge(s.Style)
+		}
+		return out
 	}
 	marks := core.Dynamic(func(*core.Scope) core.Node {
 		lo, hi := s.bounds()
@@ -164,33 +173,52 @@ func (s Slider) Render(cx *core.Scope) core.Node {
 		}
 	}
 	// A vertical slider turns the track and the knob a quarter.
-	box := core.Style{MinWidth: core.Pt(80)}
+	box := core.Style{MinWidth: core.Pt(80), Disabled: Dimmed()}
 	track := core.Style{Height: core.Pct(100)}
 	rail := core.Style{Height: core.Pt(sliderTrack), Margin: core.Edges{Top: (height - sliderTrack) / 2, Left: sliderKnobW / 2, Right: sliderKnobW / 2}}
 	knobW, knobH := sliderKnobW, sliderKnobH
 	if vertical {
-		box = core.Style{MinHeight: core.Pt(80)}
+		box = core.Style{MinHeight: core.Pt(80), Disabled: Dimmed()}
 		track = core.Style{FlexGrow: 1, Direction: core.Row}
 		rail = core.Style{Width: core.Pt(sliderTrack), Margin: core.Edges{Left: (height - sliderTrack) / 2, Top: sliderKnobW / 2, Bottom: sliderKnobW / 2}}
 		knobW, knobH = sliderKnobH, sliderKnobW
 	}
 	rail.CornerRadius, rail.Background = sliderTrack/2, ColorLine
-	return base.Slider{Value: value, OnChange: change, Axis: s.Axis, Inverted: s.Inverted,
+	if hasStyle {
+		box = box.Merge(s.Style)
+	}
+	return base.Slider{OnFocusIn: s.OnFocusIn, OnFocusOut: s.OnFocusOut, Value: value, OnChange: change, Axis: s.Axis, Inverted: s.Inverted,
 		Min: func() float64 { lo, _ := s.bounds(); return lo }, Max: func() float64 { _, hi := s.bounds(); return hi }, Step: s.step, Disabled: s.Disabled,
 		ThumbRef: s.ThumbRef, StartThumbRef: s.StartThumbRef, LabelledBy: s.LabelledBy, Invalid: s.Invalid, Label: label, LabelFunc: labelFunc, StartLabel: startLabel, StartLabelFunc: startLabelFunc, ValueText: s.ValueText, TestID: s.TestID, ThumbTestID: thumb, StartThumbTestID: startThumb, Marks: []core.Node{marks},
-		Style:          box.Merge(core.Style{Disabled: Dimmed()}).Merge(s.Style),
+		Style:          box,
 		StyleFunc:      sizeStyle,
 		TrackStyle:     track,
 		IndicatorStyle: rail,
-		RangeStyle:     core.Style{CornerRadius: sliderTrack / 2, Background: ColorAccentFill},
+		RangeStyle:     core.Style{CornerRadius: sliderTrack / 2, Background: ColorAccentFill, AriaInvalid: &sliderRangeInvalidStyle},
 		ThumbStyle: core.Style{Width: core.Pt(knobW), Height: core.Pt(knobH), CornerRadius: sliderKnobH / 2,
-			Background: ColorKnob, BorderWidth: 1, BorderColor: core.ColorBorder, FocusVisible: FocusRing(2),
-			Active:     &core.Style{Transform: core.Transform{Scale: 1.3, TranslateXPercent: -50, TranslateYPercent: -50}, Shadows: []core.BoxShadow{Shadow(0, 6, 14, -3, Black(0.18))}},
+			Background: ColorKnob, BorderWidth: 1, BorderColor: core.ColorBorder, FocusVisible: FocusRing(2), AriaInvalid: invalidRim(),
+			Active:     &sliderThumbActiveStyle,
 			Transition: core.Transition{Duration: quick.Duration, Easing: core.EaseOut, Properties: core.TransitionTransform}},
-		ThumbStyleFunc: func() core.Style { return FinOf(cx).Knob().Style() }}
+		ThumbStyleFunc: func() core.Style {
+			if cx.Dark() {
+				return sliderKnobDarkStyle
+			}
+			return sliderKnobLightStyle
+		}}
 }
 
 // sliderThumbLabel combines a range's name and each thumb's suffix.
+
+var (
+	sliderRangeInvalidStyle = core.Style{Background: core.ColorDanger}
+	sliderThumbActiveStyle  = core.Style{
+		Transform: core.Transform{Scale: 1.3, TranslateXPercent: -50, TranslateYPercent: -50},
+		Shadows:   []core.BoxShadow{Shadow(0, 6, 14, -3, Black(0.18))},
+	}
+	sliderKnobLightStyle = lightFinishes.knob.Style()
+	sliderKnobDarkStyle  = darkFinishes.knob.Style()
+)
+
 func sliderThumbLabel(label string, readLabel func() string, suffix string, readSuffix func() string) (string, func() string) {
 	if readLabel == nil && readSuffix == nil {
 		return label + " " + suffix, nil

@@ -29,6 +29,8 @@ func TestOffscreenInput(t *testing.T) {
 func TestOffscreenBatches(t *testing.T) {
 	window := driver.NewOpenSurfaceItem(&driver.SurfaceConfig{Kind: driver.SurfaceWindow, Main: true})
 	closeWindow := driver.NewWindowItem(&driver.WindowCommand{Action: driver.WindowDestroy})
+	hideBar := driver.NewWindowItem(&driver.WindowCommand{Action: driver.WindowSetTitleBar, TitleBar: driver.TitleBarHidden, Height: 40})
+	moveControls := driver.NewWindowItem(&driver.WindowCommand{Action: driver.WindowSetControls})
 	view := driver.MountItem{Kind: driver.ItemCreate, View: driver.KindView, ID: 1}
 	// The responder requests the drag, and its preview takes back until
 	// the cancellable overlay is dismissed.
@@ -37,12 +39,13 @@ func TestOffscreenBatches(t *testing.T) {
 	endDrag := []driver.MountItem{{Kind: driver.ItemHistory}, {Kind: driver.ItemBlockNative}}
 	for _, it := range []driver.MountItem{
 		driver.NewAlertItem(&driver.AlertConfig{}),
-		{Kind: driver.ItemSaveFile}, {Kind: driver.ItemPickFiles}, {Kind: driver.ItemPopupMenu},
+		{Kind: driver.ItemSaveFile}, {Kind: driver.ItemPickMedia}, {Kind: driver.ItemPickFiles}, {Kind: driver.ItemPopupMenu},
 		{Kind: driver.ItemTray}, {Kind: driver.ItemSetClipboard}, {Kind: driver.ItemOpenURL},
 		{Kind: driver.ItemCreate, View: driver.KindNative},
 		driver.NewViewPropsItem(1, &driver.ViewProps{BeyondWindow: true}),
 		driver.NewOpenSurfaceItem(&driver.SurfaceConfig{Kind: driver.SurfacePanel}),
 		driver.NewWindowItem(&driver.WindowCommand{Action: driver.WindowShow}),
+		driver.NewWindowItem(&driver.WindowCommand{Action: driver.WindowToggleFullScreen}),
 		{Kind: 255},
 	} {
 		var message string
@@ -52,8 +55,8 @@ func TestOffscreenBatches(t *testing.T) {
 		accept := func(items ...driver.MountItem) bool {
 			return guard(&driver.MountBatch{Items: items})
 		}
-		if !accept(window) || !accept(view, takeBack, block) || !accept(endDrag...) || message != "" {
-			t.Fatalf("refused window or in-window drag: %s", message)
+		if !accept(window) || !accept(hideBar, moveControls) || !accept(view, takeBack, block) || !accept(endDrag...) || message != "" {
+			t.Fatalf("refused window, title bar or in-window drag: %s", message)
 		}
 		if accept(view, takeBack, block, it) || !strings.Contains(message, "-offscreen") || !strings.Contains(message, it.Kind.String()) {
 			t.Errorf("did not reject %s with a diagnostic: %s", it.Kind, message)
@@ -100,7 +103,6 @@ func TestOffscreenViewPropertyDiagnostic(t *testing.T) {
 	}{
 		{"BeyondWindow", driver.ViewProps{BeyondWindow: true}},
 		{"SelectionArea", driver.ViewProps{SelectionArea: true}},
-		{"WindowDragOn", driver.ViewProps{WindowDrag: driver.WindowDragOn}},
 		{"DragFiles", driver.ViewProps{DragFiles: &paths}},
 		{"AcceptsValueDrop", driver.ViewProps{AcceptsValueDrop: true}},
 	} {
@@ -112,8 +114,10 @@ func TestOffscreenViewPropertyDiagnostic(t *testing.T) {
 			apply := func(p *driver.ViewProps) bool {
 				return guard(&driver.MountBatch{Items: []driver.MountItem{driver.NewViewPropsItem(1, p)}})
 			}
-			if !apply(&driver.ViewProps{WindowDrag: driver.WindowDragOff}) {
-				t.Fatalf("ordinary view refused: %s", message)
+			for _, drag := range []driver.WindowDrag{driver.WindowDragOff, driver.WindowDragOn} {
+				if !apply(&driver.ViewProps{WindowDrag: drag}) {
+					t.Fatalf("view with WindowDrag %d refused: %s", drag, message)
+				}
 			}
 			tc.props.Label = "private-label"
 			if apply(&tc.props) || !strings.Contains(message, "ItemViewProps") || !strings.Contains(message, tc.property) ||

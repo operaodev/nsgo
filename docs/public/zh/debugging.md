@@ -131,8 +131,10 @@ DevTools 在浏览器中打开，适用于任何目标，包括手机：
 - **State**：你的 signal 和它们的值，可以编辑。
 - **Profiler**：每次更新的耗时，以及引起更新的代码行。
 - **Causal**：哪些写入运行了哪些计算。
-- **Recorder**：把你的操作变成 `nsgotest` 测试。
+- **Recorder**：把你的操作变成 `nsgotest` 测试。在 `Masked` 输入框中输入的内容会留成占位符，由你填写。
 - **Highlight updates** 和 **Layout**：与下面的 `-highlight` 和 `-layout` 相同。
+
+DevTools 的元素、`-trace` 和自动化把 `Masked` 输入框的文本显示为八个圆点，与长度无关。**State** 按原样显示你的 signal，包括保存密码的。
 
 DevTools 需要 `nsgo dev` 打印的地址中的令牌，所以网络上的其他人无法访问。
 
@@ -253,6 +255,8 @@ func TestRecorded(t *testing.T) {
 	app.WaitFor(`text:"Hello, Ada"`, 5*time.Second)
 }
 ```
+
+在 `Masked` 输入框中输入的文本会导出为 `<masked text>`，由你替换。
 
 ### 应用定义的 MCP 工具
 

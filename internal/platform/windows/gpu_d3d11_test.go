@@ -220,12 +220,21 @@ func TestD3D11InputLayoutSamplerAndPipelineStates(t *testing.T) {
 				{Location: 3, Offset: 0, Format: driver.GPUVertexFloat32x4},
 			},
 		},
+		{
+			Stride:     4,
+			StepMode:   driver.GPUStepInstance,
+			StepRate:   3,
+			Attributes: []driver.GPUVertexAttribute{{Location: 4, Format: driver.GPUVertexFloat32}},
+		},
 	})
-	if len(strides) != 2 || strides[0] != 32 || strides[1] != 16 {
-		t.Fatalf("strides = %v, want [32 16]", strides)
+	if len(strides) != 3 || strides[0] != 32 || strides[1] != 16 || strides[2] != 4 {
+		t.Fatalf("strides = %v, want [32 16 4]", strides)
 	}
-	if len(elems) != 4 {
-		t.Fatalf("elements = %d, want 4", len(elems))
+	if len(elems) != 5 {
+		t.Fatalf("elements = %d, want 5", len(elems))
+	}
+	if elems[4].inputSlotClass != d3d11InputPerInstanceData || elems[4].instanceDataStepRate != 3 {
+		t.Errorf("elem[4] = %+v, want a step rate of 3", elems[4])
 	}
 	if elems[0].semanticName != "TEXCOORD" || elems[0].semanticIndex != 0 || elems[0].format != dxgiFmtR32G32B32Float || elems[0].inputSlotClass != d3d11InputPerVertexData || elems[0].instanceDataStepRate != 0 {
 		t.Errorf("elem[0] = %+v", elems[0])
@@ -357,7 +366,19 @@ type fakeD3D11Ops struct {
 	keyedMutexBusy      bool
 	keyedMutexLog       []string
 	featureLevel        uint32
+	refuse4x            bool // swap targets have 1 sample, whatever cfg asks for
+	swapAsked           int  // the last swap targets' cfg.SampleCount
 }
+
+// fakeSwapTargets are swap targets that say how many samples they have.
+type fakeSwapTargets struct {
+	*fakeD3DHandle
+	samples int
+}
+
+func (s *fakeSwapTargets) SurfaceFormat() driver.GPUTextureFormat  { return driver.GPUFormatBGRA8Unorm }
+func (s *fakeSwapTargets) SurfaceColorSpace() driver.GPUColorSpace { return driver.GPUColorSpaceSRGB }
+func (s *fakeSwapTargets) SurfaceSamples() int                     { return s.samples }
 
 func (f *fakeD3D11Ops) alloc(kind string) *fakeD3DHandle {
 	f.created++
@@ -371,7 +392,12 @@ func (f *fakeD3D11Ops) CreateSwapTargets(w, h uint32, cfg driver.GPUViewConfig) 
 		f.failNextCreateHR = 0
 		return nil, hr, errors.New("simulated swap creation failure")
 	}
-	return f.alloc("swap"), 0, nil
+	f.swapAsked = cfg.SampleCount
+	swap := &fakeSwapTargets{fakeD3DHandle: f.alloc("swap"), samples: max(cfg.SampleCount, 1)}
+	if f.refuse4x {
+		swap.samples = 1
+	}
+	return swap, 0, nil
 }
 
 func (f *fakeD3D11Ops) CreateBuffer(mainDesc d3d11BufferDesc, hasCB bool, cbDesc d3d11BufferDesc, initData, cbShadow []byte) (d3dReleaser, uint32, error) {
@@ -864,6 +890,56 @@ func TestD3D11ControllerImportsTexturesAndHoldsKeyedMutexWhileDrawing(t *testing
 	}
 }
 
+// fakeD3DCUDAOps reports a CUDA device driving the device and records the imports it is handed.
+type fakeD3DCUDAOps struct {
+	fakeD3D11Ops
+	cuda         bool
+	handled      []driver.GPUExternalTextureDesc
+	poolReleases int
+}
+
+func (f *fakeD3DCUDAOps) SupportsCUDAImport() bool { return f.cuda }
+func (f *fakeD3DCUDAOps) ReleaseCUDAPool()         { f.poolReleases++ }
+
+func (f *fakeD3DCUDAOps) ImportTexture(desc driver.GPUExternalTextureDesc) (d3dReleaser, d3d11Texture2DDesc, uint32, error) {
+	f.handled = append(f.handled, desc)
+	return f.fakeD3D11Ops.ImportTexture(desc)
+}
+
+func TestD3D11ControllerReportsAndImportsCUDAPlanes(t *testing.T) {
+	for _, driven := range []bool{false, true} {
+		ops := &fakeD3DCUDAOps{cuda: driven}
+		var ready *driver.GPUEvent
+		ctrl := newD3DGPUController(ops, func(ev *driver.GPUEvent) {
+			if ev.Kind == driver.GPUEventDeviceReady {
+				ready = ev
+			}
+		})
+		if !ctrl.MountOrResize(16, 16) || ready == nil {
+			t.Fatal("mount failed")
+		}
+		if ready.Features.ImportCUDA != driven || !ready.Features.ImportD3D11Shared {
+			t.Fatalf("CUDA driving the device = %v: features %+v", driven, ready.Features)
+		}
+		if !driven {
+			ctrl.Release()
+			continue
+		}
+		plane := &driver.GPUExternalTextureDesc{Kind: driver.GPUExternalCUDA, Width: 8, Height: 4, Format: driver.GPUFormatRG8Unorm, CUDAContext: 0xc0, DevicePtr: 0x7000_0000, Pitch: 256}
+		ctrl.Submit(driver.GPUFrame{Generation: 1, Ops: []driver.GPUResourceOp{{Kind: driver.GPUOpImportTexture, ID: 1, External: plane}}})
+		if len(ops.handled) != 1 || ops.handled[0].DevicePtr != plane.DevicePtr || ops.handled[0].Pitch != 256 || ops.handled[0].CUDAContext != 0xc0 {
+			t.Fatalf("imports handed to the device = %+v", ops.handled)
+		}
+		if tex := ctrl.textures[1]; tex == nil || tex.external == nil || tex.external.KeyedMutex || tex.desc.Format != driver.GPUFormatRG8Unorm {
+			t.Fatalf("texture = %+v", ctrl.textures[1])
+		}
+		ctrl.Release()
+		if ops.alive != 0 || ops.poolReleases != 1 {
+			t.Fatalf("leak: alive = %d, pool released %d times", ops.alive, ops.poolReleases)
+		}
+	}
+}
+
 // TestD3D11ImportedTextureRecycledHandleOpensFreshResource verifies that shared-handle deduplication is scoped to one Submit: when a frame destroys the previous imports and imports a new shared texture whose Windows NT handle value was recycled, phase 1 opens a fresh resource rather than reusing the old texture's cached entry (which is only destroyed in phase 5), and keyed-mutex acquisition does not alias distinct import batches.
 func TestD3D11ImportedTextureRecycledHandleOpensFreshResource(t *testing.T) {
 	ops := &fakeD3D11Ops{}
@@ -1194,6 +1270,10 @@ func TestD3D11CompressedTextureFormatsAndFeatures(t *testing.T) {
 		{driver.GPUFormatBC3RGBAUnormSRGB, dxgiFmtBC3UnormSRGB},
 		{driver.GPUFormatBC7RGBAUnorm, dxgiFmtBC7Unorm},
 		{driver.GPUFormatBC7RGBAUnormSRGB, dxgiFmtBC7UnormSRGB},
+		{driver.GPUFormatBC6HRGBUfloat, dxgiFmtBC6HUF16},
+		{driver.GPUFormatBC6HRGBFloat, dxgiFmtBC6HSF16},
+		{driver.GPUFormatBC4RUnorm, dxgiFmtBC4Unorm},
+		{driver.GPUFormatBC5RGUnorm, dxgiFmtBC5Unorm},
 	}
 	for _, tc := range cases {
 		td, srv, rtv, dsv := d3dTexture2DDescriptor(driver.GPUTextureDesc{
@@ -1646,6 +1726,144 @@ func TestD3D11ComputeFeatureLevelLimitsAndDescriptors(t *testing.T) {
 	if uav != (d3d11UAVDesc{format: dxgiFmtR8G8B8A8Unorm, viewDimension: d3d11UAVDimTexture2D, u0: 0}) {
 		t.Fatalf("storage tex uav = %+v", uav)
 	}
+
+	// A Dim3D storage texture sets D3D11_BIND_UNORDERED_ACCESS and builds a Texture3D UAV over every depth slice (#5317).
+	vol := driver.GPUTextureDesc{
+		Dimension: driver.GPUDim3D,
+		Width:     16,
+		Height:    16,
+		Depth:     8,
+		Format:    driver.GPUFormatRGBA16Float,
+		Usage:     driver.GPUTextureStorage | driver.GPUTextureSampled,
+	}
+	td3, srv3, _ := d3dTexture3DDescriptor(vol)
+	if td3.bindFlags != (d3d11BindShaderResource|d3d11BindUnorderedAccess) || srv3.viewDimension != d3d11SRVDimTexture3D {
+		t.Fatalf("3D storage tex td=%+v srv=%+v", td3, srv3)
+	}
+	if uav3 := d3dTexture3DUAVDescriptor(vol); uav3 != (d3d11UAVDesc{format: dxgiFmtR16G16B16A16Float, viewDimension: d3d11UAVDimTexture3D, u2: 8}) {
+		t.Fatalf("3D storage tex uav = %+v", uav3)
+	}
+
+	// A storage binding of one mip level and array layer narrows the texture's UAV to that mip slice and array slice (#6023).
+	arr := driver.GPUTextureDesc{Dimension: driver.GPUDim2DArray, Width: 16, Height: 16, Layers: 3, MipLevels: 5, Format: driver.GPUFormatRGBA8Unorm, Usage: driver.GPUTextureStorage}
+	tdArr, _, _, _ := d3dTexture2DDescriptor(arr)
+	if got := d3dStorageUAVDescriptor(d3dTexture2DUAVDescriptor(arr, tdArr), 2, 1); got != (d3d11UAVDesc{format: dxgiFmtR8G8B8A8Unorm, viewDimension: d3d11UAVDimTexture2DArray, u0: 2, u1: 1, u2: 1}) {
+		t.Fatalf("2D-array storage uav at mip 2, layer 1 = %+v", got)
+	}
+	if got := d3dStorageUAVDescriptor(uav, 3, 0); got != (d3d11UAVDesc{format: dxgiFmtR8G8B8A8Unorm, viewDimension: d3d11UAVDimTexture2D, u0: 3}) {
+		t.Fatalf("2D storage uav at mip 3 = %+v", got)
+	}
+	if got := d3dStorageUAVDescriptor(d3dTexture3DUAVDescriptor(vol), 1, 0); got != (d3d11UAVDesc{format: dxgiFmtR16G16B16A16Float, viewDimension: d3d11UAVDimTexture3D, u0: 1, u2: ^uint32(0)}) {
+		t.Fatalf("3D storage uav at mip 1 = %+v", got)
+	}
+	// Level 0 of layer 0 leaves the array's other layers to other UAVs, while a 2D texture's and a volume's own UAVs already cover level 0 alone.
+	if got := d3dStorageUAVDescriptor(d3dTexture2DUAVDescriptor(arr, tdArr), 0, 0); got != (d3d11UAVDesc{format: dxgiFmtR8G8B8A8Unorm, viewDimension: d3d11UAVDimTexture2DArray, u2: 1}) {
+		t.Fatalf("2D-array storage uav at mip 0, layer 0 = %+v", got)
+	}
+	for _, full := range []d3d11UAVDesc{uav, d3dTexture3DUAVDescriptor(vol)} {
+		if got := d3dStorageUAVDescriptor(full, 0, 0); got != full {
+			t.Fatalf("storage uav at mip 0 = %+v, want the texture's own %+v", got, full)
+		}
+	}
+}
+
+// A sampled binding of a texture whose later levels storage bindings write covers only the levels before the lowest of them, whatever group each is in, since Direct3D 11 unbinds an SRV that overlaps a bound UAV (#6023).
+func TestD3D11StorageMipFloor(t *testing.T) {
+	regs := []d3dRegisterBinding{
+		{Group: 0, Binding: 0, Kind: shaderir.BindingTexture},
+		{Group: 0, Binding: 1, Kind: shaderir.BindingStorageTexture},
+		{Group: 1, Binding: 0, Kind: shaderir.BindingStorageTexture},
+	}
+	for _, tc := range []struct {
+		name string
+		a, b driver.GPUBindGroupEntry
+		want uint32
+	}{
+		{"next level", driver.GPUBindGroupEntry{Texture: 7, MipLevel: 2}, driver.GPUBindGroupEntry{Texture: 8, MipLevel: 1}, 2},
+		{"lowest of two", driver.GPUBindGroupEntry{Texture: 7, MipLevel: 3}, driver.GPUBindGroupEntry{Texture: 7, MipLevel: 2}, 2},
+		{"level 0", driver.GPUBindGroupEntry{Texture: 7}, driver.GPUBindGroupEntry{Texture: 7, MipLevel: 2}, 0},
+		{"other textures", driver.GPUBindGroupEntry{Texture: 8, MipLevel: 2}, driver.GPUBindGroupEntry{Texture: 9, MipLevel: 1}, 0},
+	} {
+		bound := [8]*d3dTrackedBindGroup{
+			{entries: map[uint32]driver.GPUBindGroupEntry{0: {Texture: 7}, 1: tc.a}},
+			{entries: map[uint32]driver.GPUBindGroupEntry{0: tc.b}},
+		}
+		if got := d3dStorageMipFloor(regs, bound, 7); got != tc.want {
+			t.Errorf("%s: d3dStorageMipFloor = %d, want %d", tc.name, got, tc.want)
+		}
+	}
+}
+
+// A render pipeline whose storage writes the device cannot bind is refused as unsupported rather than drawn without them (#6156).
+func TestD3D11RefusesGraphicsStorageTheDeviceCannotBind(t *testing.T) {
+	const vertex = `@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> { %s return vec4<f32>(0.0); }
+`
+	const fragment = `@fragment fn fs(@builtin(position) at: vec4<f32>) -> @location(0) vec4<f32> { %s return vec4<f32>(1.0); }
+`
+	const buffer = "@group(0) @binding(%d) var<storage, read_write> b%[1]d: array<u32>;\n"
+	plainVertex, plainFragment := fmt.Sprintf(vertex, ""), fmt.Sprintf(fragment, "")
+	var many, manyStores strings.Builder
+	for i := range 8 {
+		fmt.Fprintf(&many, buffer, i)
+		fmt.Fprintf(&manyStores, "b%d[0] = 1u; ", i)
+	}
+	seven := strings.Replace(manyStores.String(), "b7[0] = 1u; ", "", 1)
+	one := fmt.Sprintf(buffer, 0)
+	for _, tc := range []struct {
+		name             string
+		vertex, fragment string // fragment is empty where vertex holds both
+		level            uint32
+		targets          int
+		refused          bool
+	}{
+		{"fragment write at 11_0", one + plainVertex + fmt.Sprintf(fragment, "b0[0] = 1u;"), "", d3dFeatureLevel11_0, 1, false},
+		{"fragment write at 10_1", one + plainVertex + fmt.Sprintf(fragment, "b0[0] = 1u;"), "", 0xa100, 1, true},
+		{"seven beside one target", many.String() + plainVertex + fmt.Sprintf(fragment, seven), "", d3dFeatureLevel11_0, 1, false},
+		{"eight beside one target", many.String() + plainVertex + fmt.Sprintf(fragment, manyStores.String()), "", d3dFeatureLevel11_0, 1, true},
+		{"fragment write beside eight targets", one + plainVertex + fmt.Sprintf(fragment, "b0[0] = 1u;"), "", d3dFeatureLevel11_1, 8, true},
+		{"unused binding at 10_1", one + plainVertex + plainFragment, "", 0xa100, 1, false},
+		{"vertex write at 11_0", one + fmt.Sprintf(vertex, "b0[i] = 1u;") + plainFragment, "", d3dFeatureLevel11_0, 1, true},
+		{"vertex write at 11_1", one + fmt.Sprintf(vertex, "b0[i] = 1u;") + plainFragment, "", d3dFeatureLevel11_1, 8, false},
+		{"both stages of one module", one + fmt.Sprintf(vertex, "b0[i] = 1u;") + fmt.Sprintf(fragment, "b0[0] = 1u;"), "", d3dFeatureLevel11_1, 1, false},
+		{"both stages of two modules", one + fmt.Sprintf(vertex, "b0[i] = 1u;"), one + fmt.Sprintf(fragment, "b0[0] = 1u;"), d3dFeatureLevel11_1, 1, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			vs, err := wgsl.CompilePipeline(tc.vertex)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fs := vs
+			if tc.fragment != "" {
+				if fs, err = wgsl.CompilePipeline(tc.fragment); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var errs []*driver.GPUEvent
+			ctrl := newD3DGPUController(&fakeD3D11Ops{featureLevel: tc.level}, func(ev *driver.GPUEvent) {
+				if ev.Kind == driver.GPUEventError {
+					errs = append(errs, ev)
+				}
+			})
+			defer ctrl.Release()
+			if !ctrl.MountOrResize(4, 4) {
+				t.Fatal("MountOrResize failed")
+			}
+			ctrl.Submit(driver.GPUFrame{Generation: 1, Ops: []driver.GPUResourceOp{{Kind: driver.GPUOpCreatePipeline, ID: 1, Pipeline: &driver.GPUPipelineDesc{
+				Vertex:   driver.GPUShaderStage{IR: vs.IR, EntryPoint: "vs"},
+				Fragment: driver.GPUShaderStage{IR: fs.IR, EntryPoint: "fs"},
+				Targets:  make([]driver.GPUColorTargetState, tc.targets),
+			}}}})
+			if !tc.refused {
+				if len(errs) != 0 || ctrl.pipelines[1] == nil {
+					t.Fatalf("the pipeline was refused: %+v", errs)
+				}
+				return
+			}
+			if len(errs) != 1 || errs[0].ErrorCode != driver.GPUErrorUnsupported || ctrl.pipelines[1] != nil {
+				t.Fatalf("errors = %+v, want one GPUErrorUnsupported and no pipeline", errs)
+			}
+		})
+	}
 }
 
 func TestD3D11ComputeWorkgroupLimitValidation(t *testing.T) {
@@ -1771,5 +1989,54 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) 
 	ctrl.Release()
 	if ops.alive != 0 {
 		t.Fatalf("leaked %d handles after Release", ops.alive)
+	}
+}
+
+// TestD3D11ControllerReportsTheSamplesItGot checks that the ready event names the samples the swap targets have, which stand for the device, and that a view that loses its 4 at a new size says so once (#6722).
+func TestD3D11ControllerReportsTheSamplesItGot(t *testing.T) {
+	mount := func(ops *fakeD3D11Ops, samples int) (*d3dGPUController, func() []*driver.GPUEvent) {
+		var events []*driver.GPUEvent
+		ctrl := newD3DGPUController(ops, func(ev *driver.GPUEvent) { events = append(events, ev) })
+		ctrl.Configure(driver.GPUViewConfig{SampleCount: samples})
+		ctrl.MountOrResize(64, 64)
+		return ctrl, func() []*driver.GPUEvent {
+			got := events
+			events = nil
+			return got
+		}
+	}
+	for _, tc := range []struct {
+		asks   int
+		refuse bool
+		want   int
+	}{{1, false, 1}, {4, false, 4}, {4, true, 1}} {
+		ops := &fakeD3D11Ops{refuse4x: tc.refuse}
+		ctrl, events := mount(ops, tc.asks)
+		if got := events(); len(got) != 1 || got[0].SurfaceSamples != tc.want {
+			t.Errorf("a view of %d samples (refused %t) got %+v, want one ready event of %d", tc.asks, tc.refuse, got, tc.want)
+		}
+		ops.refuse4x = false
+		ctrl.MountOrResize(80, 64)
+		if got := events(); len(got) != 1 || got[0].Kind != driver.GPUEventResize || ops.swapAsked != tc.want {
+			t.Errorf("a resized view of %d samples (refused %t) got %+v and asked for %d", tc.asks, tc.refuse, got, ops.swapAsked)
+		}
+	}
+
+	ops := &fakeD3D11Ops{}
+	ctrl, events := mount(ops, 4)
+	events()
+	ops.refuse4x = true
+	ctrl.MountOrResize(80, 64)
+	if got := events(); len(got) != 2 || got[0].Kind != driver.GPUEventResize || got[1].ErrorCode != driver.GPUErrorOutOfMemory || got[1].Message != driver.GPUSamplesLost(80, 64) {
+		t.Errorf("a view that lost its samples got %+v", got)
+	}
+	ctrl.MountOrResize(90, 64)
+	if got := events(); len(got) != 1 || got[0].Kind != driver.GPUEventResize {
+		t.Errorf("a view still without its samples got %+v", got)
+	}
+	ops.refuse4x = false
+	ctrl.MountOrResize(100, 64)
+	if got := events(); len(got) != 1 || ops.swapAsked != 4 {
+		t.Errorf("a view with room again got %+v and asked for %d", got, ops.swapAsked)
 	}
 }

@@ -4,12 +4,14 @@ import (
 	"cmp"
 	"errors"
 	"fmt"
-	"image"
 	"maps"
 	"math"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/nsgo-dev/nsgo/core"
 	"github.com/nsgo-dev/nsgo/internal/driver"
@@ -50,11 +52,14 @@ type View struct {
 	// Hovered says the mouse is over the view, as Hover left it.
 	Hovered bool
 	// Menu is the system's menu a tap on the view opens on iOS (core.IOSViewProps.Menu): Press opens it as PopupMenu, and ChoosePopup chooses from it.
-	Menu    []MenuItem
-	menu    []driver.MenuEntry
-	Input   InputConfig
-	Content driver.Size  // a scroll view's content
-	Offset  driver.Point // and its offset
+	Menu []MenuItem
+	menu []driver.MenuEntry
+	// ContextMenu is the system's menu a long press or secondary click on the view opens on iOS (core.IOSViewProps.ContextMenu): LongPress and RightClick open it as PopupMenu, and ChoosePopup chooses from it.
+	ContextMenu []MenuItem
+	contextMenu []driver.MenuEntry
+	Input       InputConfig
+	Content     driver.Size  // a scroll view's content
+	Offset      driver.Point // and its offset
 	// Applied counts the ItemScrollTo and ItemScrollBy items the scroll
 	// view applied, which its reports carry, and Scrolls are those
 	// items, oldest first; Sticky are its sticky cells.
@@ -95,10 +100,14 @@ type View struct {
 	// held is a value the app set meanwhile, applied when it ends.
 	Composing string
 	held      *driver.MountItem
+	// inText is where the text holds what is composed, in UTF-16 units, empty when it does not (InlineComposition).
+	inText driver.TextRange
 	// Screen is a screen's system header, sent where the environment
 	// has HeaderHeight; Modal a modal's config.
-	Screen       ScreenConfig
-	hasScreen    bool
+	Screen    ScreenConfig
+	hasScreen bool
+	// barPlace is where the platform's bar has a header view, nil headless.
+	barPlace     *barPlace
 	screenInsets *driver.Edges
 	// Synthetic views exposing a native header search field (Screen.Search) to headless selectors and steps.
 	searchField    *View
@@ -111,6 +120,9 @@ type View struct {
 	modalInsets    *driver.Edges
 	presented      bool
 	modalDismissed bool
+	// focusBefore is what had the focus as the modal came, which it gives back as it goes (giveFocusBack); modalSeq orders the modals as they came.
+	focusBefore *View
+	modalSeq    uint64
 	// Drawing is a read-only snapshot of a canvas's last recorded drawing.
 	// Ops are its read-only operations as played, with bound animation values
 	// applied. Saved drawings and operation slices remain valid across steps,
@@ -139,8 +151,13 @@ type View struct {
 	Node   *driver.CanvasNode
 	anim   *driver.Animator
 	framed bool
-	motion *driver.LayoutMotion
+	// covered is set on a target for the view of a column that a collapsed split does not show.
+	covered bool
+	motion  *driver.LayoutMotion
 }
+
+// hidden reports whether v is hidden: by its style, or by the platform's split view, which shows another column.
+func (v *View) hidden() bool { return v.Style.Hidden || v.covered }
 
 // clamp keeps a scroll view's offset within its content and insets, as
 // platforms do.
@@ -151,15 +168,40 @@ func (v *View) clamp(p driver.Point) driver.Point {
 	return p
 }
 
+// barPlace is where a target's system bar has a header view: the surface point of its top left while shown. err is why the platform could not say.
+type barPlace struct {
+	at    driver.Point
+	shown bool
+	err   error
+}
+
+// headerViews are the views of screen v that a system header holds, each a layout root the platform places.
+func (v *View) headerViews() []driver.NodeID {
+	ids := []driver.NodeID{v.Screen.Left, v.Screen.Right, v.Screen.TitleView}
+	for i, it := range v.Screen.rightItems {
+		if i > 0 {
+			ids = append(ids, it.View)
+		}
+	}
+	return ids
+}
+
 // placed is v's frame where it shows: its layout frame, moved by its sticky
 // shift (2D when Pinned) while it is a sticky cell pinned there, as the
-// platforms move it.
+// platforms move it, or where the platform's bar has it.
 func (v *View) placed() driver.Bounds {
 	b := v.Frame
-	if p := v.Parent; p != nil && p.Kind == KindScroll && len(p.Sticky) > 0 {
-		shift := p.StickyShiftPoint(v.ID)
-		b.Origin.X += shift.X
-		b.Origin.Y += shift.Y
+	if v.barPlace != nil && v.barPlace.shown {
+		b.Origin = v.barPlace.at
+	}
+	// A Position Sticky node sticks in the nearest scroll view above it, however many views lie between.
+	for p := v.Parent; p != nil; p = p.Parent {
+		if p.Kind == KindScroll {
+			shift := p.StickyShiftPoint(v.ID)
+			b.Origin.X += shift.X
+			b.Origin.Y += shift.Y
+			break
+		}
 	}
 	return b
 }
@@ -275,11 +317,17 @@ const (
 	WebSendInput
 	WebLoad
 	WebSnapshot
+	WebDecideDownload
+	WebTrustCertificate
+	WebFind
 )
 
 // WebCommand records what the app asked a web view to do. Value is a
 // message or script. WebLoad's Data is a *core.WebSource, WebSendInput's
-// a *core.WebInput and WebSnapshot's a *core.WebSnapshot.
+// a *core.WebInput, WebSnapshot's a *core.WebSnapshot,
+// WebDecideDownload's a *driver.WebDownloadDecision,
+// WebTrustCertificate's a *driver.WebTrust and WebFind's a
+// *core.WebFind.
 type WebCommand struct {
 	Command WebCommandKind
 	Value   string
@@ -296,6 +344,69 @@ var webCommandKinds = map[driver.WebCommand]WebCommandKind{
 	driver.WebSendInput:        WebSendInput,
 	driver.WebLoad:             WebLoad,
 	driver.WebSnapshotPage:     WebSnapshot,
+	driver.WebDecideDownload:   WebDecideDownload,
+	driver.WebTrustCertificate: WebTrustCertificate,
+	driver.WebFindText:         WebFind,
+}
+
+type simWebDownload struct {
+	viewID driver.NodeID
+	req    core.WebDownloadRequest
+	body   []byte
+}
+
+func writeSimulatedWebDownload(dest, id string, body []byte) error {
+	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
+		return err
+	}
+	stage := driver.WebDownloadStagePath(dest, id)
+	if err := os.WriteFile(stage, body, 0o644); err != nil {
+		return err
+	}
+	if err := os.Rename(stage, dest); err != nil {
+		os.Remove(stage)
+		return err
+	}
+	return nil
+}
+
+func (a *App) completeWebDownload(v *View, dec driver.WebDownloadDecision) {
+	sim := a.webDownloads[dec.ID]
+	if sim == nil || sim.viewID != v.ID {
+		return
+	}
+	delete(a.webDownloads, dec.ID)
+	if dec.Path == "" {
+		return
+	}
+	if err := writeSimulatedWebDownload(dec.Path, sim.req.ID, sim.body); err != nil {
+		if v.Events.Has(driver.EventDownload) {
+			dl := core.WebDownload{
+				State:    core.WebDownloadFailed,
+				ID:       sim.req.ID,
+				URL:      sim.req.URL,
+				Filename: filepath.Base(dec.Path),
+				Path:     dec.Path,
+				Message:  err.Error(),
+			}
+			a.post(driver.Event{Kind: driver.EventDownload, ID: v.ID, Data: &dl})
+		}
+		return
+	}
+	if v.Events.Has(driver.EventDownload) {
+		started := core.WebDownload{
+			State:    core.WebDownloadStarted,
+			ID:       sim.req.ID,
+			URL:      sim.req.URL,
+			Filename: filepath.Base(dec.Path),
+			Path:     dec.Path,
+		}
+		finished := started
+		finished.State = core.WebDownloadFinished
+		finished.Bytes = int64(len(sim.body))
+		a.post(driver.Event{Kind: driver.EventDownload, ID: v.ID, Data: &started})
+		a.post(driver.Event{Kind: driver.EventDownload, ID: v.ID, Data: &finished})
+	}
 }
 
 // animate steps the animator and any running layout motions to the clock and records the values they moved.
@@ -518,6 +629,7 @@ func (a *App) dispatchOn(tree *core.Tree, ev driver.Event) {
 // (driver.ModalityKeyboard) or a press (ModalityPointer), as it changes,
 // before what it causes, as platforms do.
 func (a *App) inputBy(m uint32) {
+	a.takeKeyboard()
 	if a.target != nil || a.modality == m {
 		return
 	}
@@ -533,16 +645,23 @@ func (a *App) send(v *View, ev driver.Event) {
 	}
 }
 
-// applyAside applies a batch of a surface steps do not act on, the app's own or a window other than the main one: what it asks of the platform, such as alerts, permissions and context menus, which are answered to it, and the app's own application menu, but not its views, keyboard shortcuts, title or window commands, nor another window's menu bar, which the model keeps for the main window.
+// applyAside applies a batch of a surface steps do not act on, the app's own or a window other than the main one: what it asks of the platform, such as alerts, permissions and context menus, which are answered to it, and the application menu of the app's own surface, on macOS any surface's, but not its views, keyboard shortcuts, title or window commands, nor another window's menu bar elsewhere, which that window's own model keeps.
 func (a *App) applyAside(b *driver.MountBatch) {
 	aside := *b
-	aside.LayoutAnimation = nil
 	aside.Items = slices.DeleteFunc(slices.Clone(b.Items), func(it driver.MountItem) bool {
-		return surfaceItem(it) && !(it.Kind == driver.ItemMenu && a.responseTree == a.appTree)
+		return surfaceItem(it) && !(it.Kind == driver.ItemMenu && a.ownsMenuBar())
 	})
 	root := a.rootID
 	a.apply(&aside)
 	a.rootID = root
+}
+
+// ownsMenuBar reports whether the menu in the batch being applied aside is one the main window's steps choose from: the app's own surface's, and on macOS any window's, as it has one menu bar. A target's batches name no tree, and those of the app's own surface come without their menu (target.applyOwn), so elsewhere what is left there is another window's own.
+func (a *App) ownsMenuBar() bool {
+	if a.target != nil {
+		return Target() == "macos"
+	}
+	return a.responseTree == a.appTree || a.sharesMenuBar()
 }
 
 // surfaceItem identifies requests and view changes that belong to the
@@ -560,7 +679,9 @@ func (a *App) applySurface(b *driver.MountBatch) {
 	window.Items = slices.DeleteFunc(slices.Clone(b.Items), func(it driver.MountItem) bool {
 		return !surfaceItem(it)
 	})
+	a.responseTree = a.tree
 	a.apply(&window)
+	a.responseTree = nil
 }
 
 // setMenu records the application menu tree set, nil restoring the platform's.
@@ -569,14 +690,20 @@ func (a *App) setMenu(tree *core.Tree, menu []driver.MenuEntry) {
 		a.menus = map[*core.Tree][]driver.MenuEntry{}
 	}
 	a.menus[tree] = menu
-	a.menuBar = tree
+	a.menuOrder = append(slices.DeleteFunc(a.menuOrder, func(t *core.Tree) bool { return t == tree }), tree)
 	a.showMenu()
 }
 
-// showMenu shows, on macOS, the menu of the surface that sent one last, as its one menu bar and the core (menuHasKey) do: none once that surface restored the platform's or closed. Other desktops show the main window's menu, else the app's own surface's.
+// sharesMenuBar reports whether one menu bar serves every window, as on macOS; a target's own surfaces keep their menus.
+func (a *App) sharesMenuBar() bool {
+	return a.target == nil && a.env != nil && a.env.OS == core.OSMacOS
+}
+
+// showMenu shows, on macOS, the menu of the surface that sent one last, as its one menu bar and the core (menuHasKey) do: none once that surface restored the platform's, and the one sent before it once it closed. Other desktops show the main window's menu, else the app's own surface's, and another window's model its own.
 func (a *App) showMenu() {
-	if a.env != nil && a.env.OS == core.OSMacOS && a.menuBar != nil {
-		a.menu, a.menuTree = a.menus[a.menuBar], a.menuBar
+	if a.env != nil && a.env.OS == core.OSMacOS && len(a.menuOrder) > 0 {
+		a.menuTree = a.menuOrder[len(a.menuOrder)-1]
+		a.menu = a.menus[a.menuTree]
 	} else {
 		a.menu, a.menuTree = a.menus[a.tree], a.tree
 		if a.menu == nil && a.appTree != nil {
@@ -589,9 +716,18 @@ func (a *App) showMenu() {
 	a.Menu = menuItems(a.menu)
 }
 
+// shownMenu is the application menu this surface shows and the surface that set it: its own, except on macOS, whose one menu bar serves every window.
+func (a *App) shownMenu() ([]driver.MenuEntry, *core.Tree) {
+	if a.owner != nil && a.sharesMenuBar() {
+		return a.owner.menu, a.owner.menuTree
+	}
+	return a.menu, a.menuTree
+}
+
 // closed forgets what a surface that closed left in the model: a context menu it showed, its menu, and for the main window its views and keyboard shortcuts, as nothing is left there for steps to reach.
 func (a *App) closed(surface *core.Tree) {
 	delete(a.menus, surface)
+	a.menuOrder = slices.DeleteFunc(a.menuOrder, func(t *core.Tree) bool { return t == surface })
 	if a.dockTree == surface && surface != nil {
 		a.dockMenu, a.DockMenu, a.dockTree = nil, nil, nil
 	}
@@ -606,7 +742,7 @@ func (a *App) closed(surface *core.Tree) {
 	if surface == a.tree {
 		a.SystemGestures = core.SystemGestureOptions{}
 		a.pointerLock = driver.PointerLock{}
-		a.views, a.rootID, a.tree, a.main, a.Keymap, a.keyBindings, a.heldKeys, a.heldMouse = map[driver.NodeID]*View{}, 0, a.appTree, nil, nil, nil, false, false
+		a.views, a.rootID, a.tree, a.main, a.Keymap, a.keyBindings, a.heldKeys, a.heldMouse, a.typing = map[driver.NodeID]*View{}, 0, a.appTree, nil, nil, nil, false, false, 0
 		a.keyMatcher.SetKeymap(nil)
 	}
 	// A key or mouse button held stays held, but its up has no window to go to.
@@ -654,6 +790,7 @@ var viewItemNames = map[driver.ItemKind]string{
 	driver.ItemSelection:          "ItemSelection",
 	driver.ItemInsertText:         "ItemInsertText",
 	driver.ItemEditMenu:           "ItemEditMenu",
+	driver.ItemTextLoupe:          "ItemTextLoupe",
 	driver.ItemEditCommand:        "ItemEditCommand",
 	driver.ItemCommitComposition:  "ItemCommitComposition",
 	driver.ItemScrollBy:           "ItemScrollBy",
@@ -669,17 +806,42 @@ var viewItemNames = map[driver.ItemKind]string{
 	driver.ItemGPU:                "ItemGPU",
 }
 
+// layoutAnimationOf returns the first transition b gives a frame or match, an insert and a delete, or nil when it moves nothing.
+func layoutAnimationOf(b *driver.MountBatch) *driver.LayoutAnimation {
+	var la driver.LayoutAnimation
+	for i := range b.Items {
+		it := &b.Items[i]
+		var phase **driver.LayoutTransition
+		switch it.Kind {
+		case driver.ItemFrame, driver.ItemMatch:
+			phase = &la.Update
+		case driver.ItemInsert:
+			phase = &la.Create
+		case driver.ItemDelete:
+			phase = &la.Delete
+		default:
+			continue
+		}
+		if *phase == nil {
+			*phase = it.Transition()
+		}
+	}
+	if la.Create == nil && la.Update == nil && la.Delete == nil {
+		return nil
+	}
+	return &la
+}
+
 func (a *App) apply(b *driver.MountBatch) {
 	a.rootID = b.Root
-	if b.LayoutAnimation != nil {
-		a.LayoutAnimation = b.LayoutAnimation
+	if la := layoutAnimationOf(b); la != nil {
+		a.LayoutAnimation = la
 	}
-	reduceMotion := a.env != nil && a.env.ReduceMotion
 	now := a.Clock.Now().Sub(a.start)
-	var created map[driver.NodeID]bool
 	var resized []*View
 	var gpuConfigured []*View
 	var modalInserted []*View
+	var modalsClosed []*View
 	var screensChanged bool
 	for _, it := range b.Items {
 		v := a.views[it.ID]
@@ -692,15 +854,14 @@ func (a *App) apply(b *driver.MountBatch) {
 		switch it.Kind {
 		case driver.ItemCreate:
 			a.views[it.ID] = &View{ID: it.ID, Kind: viewKind(it.View), Style: viewStyle(driver.DefaultViewStyle), anim: a.anim}
-			if created == nil {
-				created = map[driver.NodeID]bool{}
-			}
-			created[it.ID] = true
 		case driver.ItemDelete:
 			if v != nil {
 				v.releaseDrawing()
 				if v.Kind == KindModal {
 					a.cancelModalPresent(it.ID)
+					if v.presented {
+						modalsClosed = append(modalsClosed, v)
+					}
 					if !v.modalDismissed {
 						v.modalDismissed = true
 						a.post(driver.Event{Kind: driver.EventModalDismissed, ID: it.ID})
@@ -710,11 +871,19 @@ func (a *App) apply(b *driver.MountBatch) {
 				if a.EditMenu != nil && a.EditMenu.Input == v {
 					a.EditMenu = nil
 				}
+				if a.TextLoupe != nil && a.TextLoupe.View == v {
+					a.TextLoupe = nil
+				}
 				if a.AccessibilityFocus != nil && (a.AccessibilityFocus == v || a.AccessibilityFocus.Parent == v) {
 					a.AccessibilityFocus = nil
 				}
 			}
 			a.anim.Forget(it.ID)
+			for id, sim := range a.webDownloads {
+				if sim.viewID == it.ID {
+					delete(a.webDownloads, id)
+				}
+			}
 			delete(a.gpuViews, it.ID)
 			delete(a.views, it.ID)
 			delete(a.edits, it.ID)
@@ -737,6 +906,9 @@ func (a *App) apply(b *driver.MountBatch) {
 			v.Parent = p
 			if v.Kind == KindModal && !v.presented {
 				v.presented = true
+				a.modalSeq++
+				v.modalSeq = a.modalSeq
+				v.focusBefore = a.focusedView()
 				modalInserted = append(modalInserted, v)
 			}
 			if v.hasScreen {
@@ -748,14 +920,7 @@ func (a *App) apply(b *driver.MountBatch) {
 				target = v.motion.Target()
 			}
 			v.Frame = it.Frame
-			tr := it.Transition()
-			if b.LayoutAnimation != nil && b.LayoutAnimation.Update != nil && !created[it.ID] {
-				tr = b.LayoutAnimation.Update
-			}
-			if reduceMotion {
-				tr = nil
-			}
-			switch {
+			switch tr := it.Transition(); {
 			case tr != nil && v.framed:
 				if it.Frame != target {
 					if v.motion != nil {
@@ -769,6 +934,9 @@ func (a *App) apply(b *driver.MountBatch) {
 						v.motion = nil
 					}
 				}
+			case v.motion != nil && it.Continues():
+				v.motion.Redirect(it.Frame)
+				v.ShownFrame = v.motion.Shown()
 			default:
 				v.motion = nil
 				v.ShownFrame = it.Frame
@@ -777,7 +945,7 @@ func (a *App) apply(b *driver.MountBatch) {
 			resized = append(resized, v)
 			screensChanged = true
 		case driver.ItemMatch:
-			if !reduceMotion && b.LayoutAnimation != nil && b.LayoutAnimation.Update != nil {
+			if tr := it.Transition(); tr != nil {
 				if old := a.views[it.Before]; old != nil && v.Parent != nil && old.Parent != nil {
 					shownAt := func(x *View) driver.Bounds {
 						f := x.ShownFrame
@@ -794,7 +962,7 @@ func (a *App) apply(b *driver.MountBatch) {
 						Origin: driver.Point{X: was.Origin.X - in.Origin.X, Y: was.Origin.Y - in.Origin.Y},
 						Size:   was.Size,
 					}
-					m := driver.StartLayoutMotion(from, v.Frame, *b.LayoutAnimation.Update, now)
+					m := driver.StartLayoutMotion(from, v.Frame, *tr, now)
 					v.motion = &m
 					v.ShownFrame = m.Shown()
 					if v.motion.Done() {
@@ -804,6 +972,9 @@ func (a *App) apply(b *driver.MountBatch) {
 			}
 		case driver.ItemViewStyle:
 			v.Style = viewStyle(*it.ViewStyle)
+			if it.ViewStyle.Hidden && a.TextLoupe != nil && a.TextLoupe.View == v {
+				a.TextLoupe = nil
+			}
 		case driver.ItemViewProps:
 			v.Props = viewProps(*it.ViewProps)
 		case driver.ItemAccessibilityLabel:
@@ -848,6 +1019,11 @@ func (a *App) apply(b *driver.MountBatch) {
 			n := driver.UTF16Len(v.Text)
 			r := it.Selection
 			v.Selection = driver.TextRange{Start: min(max(r.Start, 0), n), End: min(max(r.End, 0), n)}
+		case driver.ItemFocusStart:
+			a.focusStart, a.focusStartIn = it.ID, it.Parent
+			if it.ID != 0 {
+				a.modality = 0 // the next press ends it, even after another
+			}
 		case driver.ItemTreeOrder:
 			v.order = it.TreeOrder()
 		case driver.ItemInsertText:
@@ -859,8 +1035,13 @@ func (a *App) apply(b *driver.MountBatch) {
 				a.editCommand(v, core.EditAction(it.Count))
 			}
 		case driver.ItemViewMenu:
-			v.menu = it.Menu()
-			v.Menu = menuItems(v.menu)
+			if it.On {
+				v.contextMenu = it.Menu()
+				v.ContextMenu = menuItems(v.contextMenu)
+			} else {
+				v.menu = it.Menu()
+				v.Menu = menuItems(v.menu)
+			}
 		case driver.ItemCommitComposition:
 			a.commitComposition(v)
 		case driver.ItemEditMenu:
@@ -870,6 +1051,14 @@ func (a *App) apply(b *driver.MountBatch) {
 				}
 			} else {
 				a.EditMenu = &EditMenu{Input: v, Bounds: it.Frame, Actions: core.EditAction(it.Count)}
+			}
+		case driver.ItemTextLoupe:
+			if !it.On {
+				if a.TextLoupe != nil && a.TextLoupe.View == v {
+					a.TextLoupe = nil
+				}
+			} else {
+				a.TextLoupe = &TextLoupe{View: v, Point: it.Point, Caret: it.Frame}
 			}
 		case driver.ItemScrollContent:
 			v.Content = it.Size
@@ -907,6 +1096,20 @@ func (a *App) apply(b *driver.MountBatch) {
 					a.post(driver.CaptureResult(it.Count, data, err))
 				} else {
 					a.post(driver.Event{Kind: driver.EventFiles, Count: it.Count, Text: driver.NoWebSnapshot})
+				}
+			}
+			if it.WebCommand == driver.WebFindText && a.target == nil {
+				find, _ := it.Data().(*driver.WebFind)
+				if a.FindWeb != nil && find != nil {
+					found, err := a.FindWeb(v, *find)
+					a.post(driver.WebFindAnswer(it.Count, found, err))
+				} else {
+					a.post(driver.Event{Kind: driver.EventFiles, Count: it.Count, Text: driver.NoWebFind})
+				}
+			}
+			if it.WebCommand == driver.WebDecideDownload && a.target == nil {
+				if dec, ok := it.Data().(*driver.WebDownloadDecision); ok && dec != nil {
+					a.completeWebDownload(v, *dec)
 				}
 			}
 		case driver.ItemVideo:
@@ -1066,8 +1269,9 @@ func (a *App) apply(b *driver.MountBatch) {
 			a.applyClipboard(&it)
 		case driver.ItemOpenURL:
 			a.OpenedURLs = append(a.OpenedURLs, it.Value)
+			answer, _ := a.answerer(it.Count)
 			opened := a.OpenURL == nil || a.OpenURL(it.Value)
-			a.post(driver.Event{Kind: driver.EventOpenURL, Count: it.Count, Finished: opened})
+			answer(driver.Event{Kind: driver.EventOpenURL, Count: it.Count, Finished: opened})
 		case driver.ItemCheckForUpdates:
 			a.checkForUpdates(&it)
 		case driver.ItemNotificationPermission:
@@ -1096,12 +1300,7 @@ func (a *App) apply(b *driver.MountBatch) {
 			}
 			answer(driver.Event{Kind: driver.EventNotification, Count: it.Count, Finished: shown})
 		case driver.ItemCloseNotification:
-			if it.Value == "" {
-				a.Notifications, a.PendingNotifications = nil, nil
-			} else {
-				a.Notifications = slices.DeleteFunc(a.Notifications, func(o core.Notification) bool { return o.ID == it.Value })
-				a.PendingNotifications = slices.DeleteFunc(a.PendingNotifications, func(o core.Notification) bool { return o.ID == it.Value })
-			}
+			a.closeNotification(it.Value)
 		case driver.ItemOrientation:
 			a.Orientation = core.Orientation(it.Count)
 		case driver.ItemBadge:
@@ -1109,6 +1308,8 @@ func (a *App) apply(b *driver.MountBatch) {
 		case driver.ItemSystemGestures:
 			a.SystemGestures = *it.SystemGestures()
 			a.SystemGestures.AndroidRects = slices.Clone(it.SystemGestures().AndroidRects)
+		case driver.ItemHaptic:
+			a.Haptics = append(a.Haptics, core.Haptic(it.Count))
 		case driver.ItemHapticPattern:
 			var pattern core.HapticPattern
 			if it.HapticPattern() != nil {
@@ -1124,6 +1325,10 @@ func (a *App) apply(b *driver.MountBatch) {
 		case driver.ItemReleaseAwake:
 			a.AwakeReleases = append(a.AwakeReleases, it.Count)
 			a.Awake = slices.DeleteFunc(a.Awake, func(h AwakeHold) bool { return h.ID == it.Count })
+		case driver.ItemHoldBackgroundTime:
+			a.BackgroundTimeHolds = append(a.BackgroundTimeHolds, BackgroundTimeHold{ID: it.Count, Reason: it.Value})
+		case driver.ItemReleaseBackgroundTime:
+			a.BackgroundTimeHolds = slices.DeleteFunc(a.BackgroundTimeHolds, func(h BackgroundTimeHold) bool { return h.ID == it.Count })
 		case driver.ItemReleaseOffscreen:
 			if a.offscreenSurfaces == nil {
 				a.offscreenSurfaces = map[uint64]*OffscreenSurface{}
@@ -1230,10 +1435,22 @@ func (a *App) apply(b *driver.MountBatch) {
 				break
 			}
 			var files []driver.File
-			if a.PickFiles != nil {
+			if a.pickErr == nil && a.PickFiles != nil {
 				files = a.PickFiles(pick)
 			}
-			a.post(driver.Event{Kind: driver.EventFiles, Count: it.Count, Data: files})
+			a.post(driver.PickResult(it.Count, files, a.pickErr))
+		case driver.ItemPickMedia:
+			pick := mediaPick(*it.Media())
+			a.MediaPicks = append(a.MediaPicks, pick)
+			if a.target != nil {
+				// The target's engine asks targetOptions' PickMedia.
+				break
+			}
+			var files []driver.File
+			if a.pickErr == nil && a.PickMedia != nil {
+				files = a.PickMedia(pick)
+			}
+			a.post(driver.PickResult(it.Count, files, a.pickErr))
 		case driver.ItemPickDirectories:
 			pick := directoryPick(*it.Directories())
 			a.DirectoryPicks = append(a.DirectoryPicks, pick)
@@ -1242,11 +1459,11 @@ func (a *App) apply(b *driver.MountBatch) {
 				break
 			}
 			var dirs []driver.Directory
-			if a.PickDirectories != nil {
+			if a.pickErr == nil && a.PickDirectories != nil {
 				dirs = a.PickDirectories(pick)
 			}
 			a.recordPersistedDirectories(*it.Directories(), dirs)
-			a.post(driver.Event{Kind: driver.EventFiles, Count: it.Count, Data: dirs})
+			a.post(driver.PickResult(it.Count, dirs, a.pickErr))
 		case driver.ItemOpenDirectory:
 			// The app's token, which a test saved and compares.
 			token := driver.DirectoryToken(it.Value, it.On)
@@ -1292,12 +1509,14 @@ func (a *App) apply(b *driver.MountBatch) {
 			a.answerSavePreflight(it)
 		case driver.ItemOpenFile:
 			a.OpenedFiles = append(a.OpenedFiles, *it.Open())
+			answer, _ := a.answerer(it.Count)
 			opened := a.OpenFile == nil || a.OpenFile(*it.Open())
-			a.post(driver.Event{Kind: driver.EventFiles, Count: it.Count, Finished: opened})
+			answer(driver.Event{Kind: driver.EventFiles, Count: it.Count, Finished: opened})
 		case driver.ItemRevealFile:
 			a.RevealedFiles = append(a.RevealedFiles, it.Open().Path)
+			answer, _ := a.answerer(it.Count)
 			ok := a.RevealFile == nil || a.RevealFile(it.Open().Path)
-			a.post(driver.Event{Kind: driver.EventFiles, Count: it.Count, Finished: ok})
+			answer(driver.Event{Kind: driver.EventFiles, Count: it.Count, Finished: ok})
 		case driver.ItemRecentFile:
 			if it.On {
 				a.RecentFiles = nil
@@ -1307,6 +1526,7 @@ func (a *App) apply(b *driver.MountBatch) {
 			}
 		case driver.ItemTrashFile:
 			a.TrashedFiles = append(a.TrashedFiles, it.Open().Path)
+			answer, _ := a.answerer(it.Count)
 			ev := driver.Event{Kind: driver.EventFiles, Count: it.Count}
 			if a.TrashFile == nil {
 				ev.Finished = true
@@ -1317,7 +1537,7 @@ func (a *App) apply(b *driver.MountBatch) {
 			} else {
 				ev.Finished, ev.Data = true, path
 			}
-			a.post(ev)
+			answer(ev)
 		case driver.ItemInstallPackage:
 			// macOS installs only in a direct build that reads the release manifest; its App Store builds have no installer.
 			installs := a.env != nil && !a.env.Simulated && (a.env.OS == core.OSAndroid || a.env.OS == core.OSLinux || a.env.OS == core.OSWindows || a.env.OS == core.OSMacOS && a.updater.ReadsManifest)
@@ -1362,13 +1582,7 @@ func (a *App) apply(b *driver.MountBatch) {
 					a.post(driver.RenderDrawingResult(it.Count, nil, errors.New("nsgotest: no drawing")))
 					break
 				}
-				var img *image.RGBA
-				var err error
-				if a.RenderDrawing != nil {
-					img, err = a.RenderDrawing(req.Drawing, req.Size, req.Scale)
-				} else {
-					img, err = Render(req.Drawing, req.Size, req.Scale)
-				}
+				img, err := a.renderDrawing(req.Drawing, req.Size, req.Scale)
 				if errors.Is(err, ErrNoPlayer) {
 					a.post(driver.Event{Kind: driver.EventFiles, Count: it.Count, Text: driver.NoDrawingRenderer})
 				} else {
@@ -1383,6 +1597,15 @@ func (a *App) apply(b *driver.MountBatch) {
 		case driver.ItemIdleTime:
 			d, ok := a.idleTime()
 			a.post(driver.Event{Kind: driver.EventIdleTime, Count: it.Count, Duration: d, Finished: ok})
+		case driver.ItemSetLaunchAtLogin:
+			// Nothing answers it: the app asks afterwards.
+			a.answerer(it.Count)
+			if !a.RefuseLaunchAtLogin {
+				a.LaunchAtLogin = it.On
+			}
+		case driver.ItemLaunchAtLogin:
+			answer, _ := a.answerer(it.Count)
+			answer(driver.Event{Kind: driver.EventLaunchAtLogin, Count: it.Count, Finished: a.LaunchAtLogin})
 		case driver.ItemWatchPointer:
 			if a.owner != nil {
 				a.owner.watchingPointer = it.On
@@ -1482,6 +1705,7 @@ func (a *App) apply(b *driver.MountBatch) {
 			a.keyBindings = slices.Clone(it.Keys())
 			a.keyMatcher.SetKeymap(a.keyBindings)
 			a.heldKeys = it.HeldKeys
+			a.typing = it.Field
 			a.heldMouse = it.HeldMouseButtons
 			a.Keymap = a.Keymap[:0]
 			for _, b := range it.Keys() {
@@ -1582,8 +1806,8 @@ func (a *App) apply(b *driver.MountBatch) {
 				a.alertSurfaces = append(a.alertSurfaces, a.target.applying)
 			}
 		case driver.ItemBlockNative:
-			// The touch responder keeps native drags from starting.
-			a.blocked = it.ID != 0
+			// The touch responder keeps native drags and enclosing pans from starting or continuing.
+			a.blockedBy = it.ID
 		case driver.ItemBackPreview:
 			a.backPreview = BackPreview{Moving: it.ID, Uncovered: it.Uncovered, Scrim: it.Scrim}
 		case driver.ItemBackUnhandled:
@@ -1594,12 +1818,16 @@ func (a *App) apply(b *driver.MountBatch) {
 			}
 		}
 	}
-	if a.target == nil && a.env != nil && (a.env.OS == driver.OSIOS || a.env.OS == driver.OSAndroid) {
+	if a.target == nil {
+		mobile := a.env != nil && (a.env.OS == driver.OSIOS || a.env.OS == driver.OSAndroid)
 		for _, v := range a.views {
-			if v.Focused && v.Kind != KindInput && !a.canFocus(v) {
+			if v.Focused && (v.disabled(nil) || mobile && v.Kind != KindInput && !a.canFocus(v)) {
 				a.setFocus(v, false)
 			}
 		}
+	}
+	if a.target == nil && len(modalsClosed) > 0 {
+		a.giveFocusBack(modalsClosed)
 	}
 	a.syncGPUViews(gpuConfigured, resized)
 	// When content shrinks or the viewport grows, pull an offset past the new end back after the batch's scroll commands keep the visible content in place.
@@ -1613,7 +1841,8 @@ func (a *App) apply(b *driver.MountBatch) {
 				v.Offset = driver.Point{}
 				continue
 			}
-		} else if v.Kind != KindScroll || v.Scroll.Zooms() {
+		} else if v.Kind != KindScroll || v.Scroll.Zooms() || v.Frame.Size.Width <= 0 || v.Frame.Size.Height <= 0 {
+			// Hidden with its ancestor, a scroll view has no area to clamp to: it keeps its offset until it is laid out again, as on the platforms.
 			continue
 		}
 		end := v.clamp(v.Offset)
@@ -1773,18 +2002,27 @@ func (a *App) canFocus(v *View) bool {
 	if v == nil || v.disabled(nil) {
 		return false
 	}
-	if v.Kind != KindInput && (a.env == nil || !a.env.FocusesViews() || !v.Props.FocusStop(v.Events)) {
+	switch {
+	case v.Kind == KindInput:
+	case a.env == nil || !a.env.FocusesViews():
+		return false
+	case v.Kind == KindWeb:
+		// The keyboard goes into its page.
+		if a.env.OS != core.OSMacOS && a.env.OS != core.OSWindows && a.env.OS != core.OSLinux {
+			return false
+		}
+	case !v.Props.FocusStop(v.Events):
 		return false
 	}
 	for p := v; p != nil; p = p.Parent {
-		if p.Style.Hidden {
+		if p.hidden() {
 			return false
 		}
 		if p.ID == a.rootID {
 			shown := a.shown()
 			for _, s := range slices.Backward(shown) {
 				if s.Kind == KindModal {
-					return v.within(s) || v.upTo(func(u *View) bool { return u.Props.Topmost }) != nil
+					return v.within(s) || v.above(s)
 				}
 			}
 			return true
@@ -2218,17 +2456,36 @@ func (a *App) postTo(tree *core.Tree, ev driver.Event) {
 // applyClipboard applies a request to the test's own clipboard.
 func (a *App) applyClipboard(it *driver.MountItem) {
 	c := driver.MemoryClipboard{
-		Text: a.Clipboard, Image: a.ClipboardImage, Files: a.ClipboardFiles,
+		Text: a.Clipboard, PrimaryText: a.PrimarySelection, Image: a.ClipboardImage, Files: a.ClipboardFiles,
 		Items: a.ClipboardItems, ChangeCount: a.ClipboardChangeCount, Sensitive: a.ClipboardSensitive,
 		Written: a.clipboardWritten,
 	}
 	ev, answer, _ := c.Take(it)
-	a.Clipboard, a.ClipboardImage, a.ClipboardFiles = c.Text, c.Image, c.Files
+	a.Clipboard, a.PrimarySelection, a.ClipboardImage, a.ClipboardFiles = c.Text, c.PrimaryText, c.Image, c.Files
 	a.ClipboardItems, a.ClipboardChangeCount, a.ClipboardSensitive = c.Items, c.ChangeCount, c.Sensitive
 	a.clipboardWritten = c.Written
 	if answer {
 		a.post(ev)
 	}
+}
+
+// clipboardHTML is the HTML on the test's clipboard beside its text, as a paste reports it, "" once a test sets another text.
+func (a *App) clipboardHTML() string {
+	for _, item := range a.ClipboardItems {
+		var text, html string
+		for _, rep := range item.Representations {
+			switch rep.Type {
+			case "public.utf8-plain-text", "text/plain":
+				text = string(rep.Data)
+			case "public.html", "text/html":
+				html = string(rep.Data)
+			}
+		}
+		if html != "" && text == a.Clipboard {
+			return html
+		}
+	}
+	return ""
 }
 
 // copyAsUser applies a copy the user made, as a step's mod+c does, which a platform does not take for the app's own write: an expiry of the app's leaves it.
@@ -2240,24 +2497,26 @@ func (a *App) copyAsUser(it *driver.MountItem) {
 // commitComposingOnEnd ends an active headless IME composition on v,
 // committing the composed text while v is editable and reporting OnChange
 // before OnCompositionChange{Composing:false}, matching native platforms.
+// With InlineComposition the text holds it and OnChange has heard it already.
 func (a *App) commitComposingOnEnd(v *View) {
 	if a.target != nil || v == nil || v.Composing == "" {
 		return
 	}
 	text := v.Composing
-	v.Composing = ""
-	if v.Kind == KindInput && !v.Input.Disabled && !v.Input.Readonly {
+	v.Composing, v.inText = "", driver.TextRange{}
+	if !a.inlineComposition && v.Kind == KindInput && !v.Input.Disabled && !v.Input.Readonly {
 		left, right := v.selected()
 		if add, ok := driver.LimitEdit(v.Text, driver.UTF16Len(v.Text[left:right]), text, v.Input.MaxLength); ok && add != "" {
 			next := v.Text[:left] + add + v.Text[right:]
 			caret := driver.UTF16Len(v.Text[:left] + add)
+			shown := v.Text
 			v.Text = next
 			v.Selection = driver.TextRange{Start: caret, End: caret}
 			a.edits[v.ID]++
 			count := a.edits[v.ID]
-			a.post(driver.Event{Kind: driver.EventChangeText, ID: v.ID, Text: next, Count: count})
+			a.post(driver.Event{Kind: driver.EventChangeText, ID: v.ID, Text: next, Count: count, Shown: &shown})
 			if v.Events.Has(driver.EventSelectionChange) {
-				a.post(driver.Event{Kind: driver.EventSelectionChange, ID: v.ID, Index: caret, Count: uint32(caret)})
+				a.post(driver.Event{Kind: driver.EventSelectionChange, ID: v.ID, Index: caret, Count: uint32(caret), Shown: &next})
 			}
 			a.syncInputContent(v)
 		}
@@ -2283,7 +2542,7 @@ func (a *App) commitComposition(v *View) {
 		a.commitComposingOnEnd(v)
 		return
 	}
-	v.Composing = ""
+	v.Composing, v.inText = "", driver.TextRange{}
 	if v.Events.Has(driver.EventCompositionChange) {
 		a.post(driver.Event{Kind: driver.EventCompositionChange, ID: v.ID, Finished: true})
 	}
@@ -2313,16 +2572,16 @@ func (a *App) insertText(v *View, text string) {
 		return
 	}
 	changed := edit.Value != v.Text
-	prevSel := v.Selection
+	prevSel, shown := v.Selection, v.Text
 	v.Text = edit.Value
 	v.Selection = driver.TextRange{Start: edit.Caret, End: edit.Caret}
 	if changed {
 		a.edits[v.ID]++
-		a.post(driver.Event{Kind: driver.EventChangeText, ID: v.ID, Text: edit.Value, Count: a.edits[v.ID]})
+		a.post(driver.Event{Kind: driver.EventChangeText, ID: v.ID, Text: edit.Value, Count: a.edits[v.ID], Shown: &shown})
 		a.syncInputContent(v)
 	}
 	if v.Selection != prevSel && v.Events.Has(driver.EventSelectionChange) {
-		a.post(driver.Event{Kind: driver.EventSelectionChange, ID: v.ID, Index: edit.Caret, Count: uint32(edit.Caret)})
+		a.post(driver.Event{Kind: driver.EventSelectionChange, ID: v.ID, Index: edit.Caret, Count: uint32(edit.Caret), Shown: &edit.Value})
 	}
 	if (changed || v.Selection != prevSel) && v.Focused && v.Events.Has(driver.EventCaretMove) && !a.noCaretMoves {
 		at, size := v.caret()
@@ -2370,7 +2629,7 @@ func (a *App) editCommand(v *View, act core.EditAction) {
 			a.insertText(v, "")
 		}
 	case core.EditPaste:
-		p := driver.PasteEvent{Text: a.Clipboard}
+		p := driver.PasteEvent{Text: a.Clipboard, HTML: a.clipboardHTML()}
 		if v.Events.Has(driver.EventPaste) {
 			a.post(driver.Event{Kind: driver.EventPaste, ID: v.ID, Data: &p})
 		}
@@ -2385,6 +2644,49 @@ func (a *App) editCommand(v *View, act core.EditAction) {
 				a.post(driver.Event{Kind: driver.EventSelectionChange, ID: v.ID, Index: all.Start, Count: uint32(all.End)})
 			}
 		}
+	}
+}
+
+// focusedView returns the mounted view that has the focus, or nil when the focus is nowhere.
+func (a *App) focusedView() *View {
+	for _, v := range a.mounted() {
+		if v.Focused {
+			return v
+		}
+	}
+	return nil
+}
+
+// giveFocusBack gives the focus back to what had it as the modals the batch closed came, the newest first, when nothing has the focus once the batch is applied and that view is still a stop the focus may reach, as the backends do; a focus the app moved meanwhile stays. A newer modal still shown whose remembered view went with a closed one remembers the closed one's instead, as macOS does, so the focus gets back to the page when it closes.
+func (a *App) giveFocusBack(closed []*View) {
+	slices.SortFunc(closed, func(x, y *View) int { return cmp.Compare(y.modalSeq, x.modalSeq) })
+	for _, v := range closed {
+		back := v.focusBefore
+		v.focusBefore = nil
+		if back == nil {
+			continue
+		}
+		var newer *View
+		for _, m := range a.views {
+			if m.Kind == KindModal && m.presented && m.modalSeq > v.modalSeq && (newer == nil || m.modalSeq < newer.modalSeq) {
+				newer = m
+			}
+		}
+		if newer != nil {
+			if fb := newer.focusBefore; fb != nil && a.views[fb.ID] != fb {
+				newer.focusBefore = back
+			}
+			continue
+		}
+		if a.focusedView() != nil || a.views[back.ID] != back || !a.canFocus(back) {
+			continue
+		}
+		for _, o := range a.views {
+			if o != back {
+				a.setFocus(o, false)
+			}
+		}
+		a.setFocus(back, true)
 	}
 }
 
@@ -2498,7 +2800,7 @@ type LayoutNode struct {
 	View *View
 	// Frame is the view's frame in surface points, as Bounds gives it: where its ancestors and their scroll offsets place it, with a sticky cell pinned, before transforms.
 	Frame core.Bounds
-	// Hidden says the view or a view around it is hidden (Style.Hidden).
+	// Hidden says the view or a view around it is hidden (Style.Hidden), or in a column that a collapsed split does not show on iOS.
 	Hidden bool
 	// Clipped says a view around it that clips its content, with Style.Clip or as a scroll view does, cuts part or all of it off.
 	Clipped bool
@@ -2519,7 +2821,7 @@ func (a *App) LayoutTree() *LayoutNode {
 			clipped = nil
 		}
 		f := v.surfaceFrame()
-		n := &LayoutNode{View: v, Frame: f, Hidden: hidden || v.Style.Hidden}
+		n := &LayoutNode{View: v, Frame: f, Hidden: hidden || v.hidden()}
 		if clipped != nil {
 			in := clip{area: *clipped}.within(f).area
 			n.Clipped = in.Size != f.Size
@@ -2541,12 +2843,13 @@ func (a *App) LayoutTree() *LayoutNode {
 }
 
 // Dump returns the visible views as an indented outline, for failure
-// messages and golden files.
+// messages and golden files. A masked input's text is a fixed run of
+// bullets; Find(selector).Text is what it holds.
 func (a *App) Dump() string {
 	var b strings.Builder
 	var walk func(*View, int)
 	walk = func(v *View, depth int) {
-		if v.Style.Hidden {
+		if v.hidden() {
 			return
 		}
 		f := v.Frame
@@ -2559,7 +2862,7 @@ func (a *App) Dump() string {
 			fmt.Fprintf(&b, " id=%s", v.Props.TestID)
 		}
 		if v.Kind == KindText || v.Kind == KindInput {
-			fmt.Fprintf(&b, " %q", v.Text)
+			fmt.Fprintf(&b, " %q", v.printedText())
 		}
 		b.WriteByte('\n')
 		for _, c := range v.Children {
@@ -2570,6 +2873,25 @@ func (a *App) Dump() string {
 		walk(r, 0)
 	}
 	return b.String()
+}
+
+// printedText is v's text as Dump, traces and the agent print it: bullets for a masked input's.
+func (v *View) printedText() string {
+	if v.Kind == KindInput && v.Input.Masked {
+		return driver.MaskedText(v.Text)
+	}
+	return v.Text
+}
+
+// outlineName names v as Dump lists it: its kind, and its test ID or else its text.
+func (v *View) outlineName() string {
+	switch {
+	case v.Props.TestID != "":
+		return fmt.Sprintf("%s id=%s", v.Kind, v.Props.TestID)
+	case v.Text != "":
+		return fmt.Sprintf("%s %q", v.Kind, v.printedText())
+	}
+	return fmt.Sprint(v.Kind)
 }
 
 // center returns the middle of v in its own and in surface points.
@@ -2615,6 +2937,20 @@ func (v *View) localPoint(p driver.Point) driver.Point {
 		return driver.Point{X: driver.Points(math.Inf(1)), Y: driver.Points(math.Inf(1))}
 	}
 	return local
+}
+
+// charPoint returns the middle of the character at byte offset i of text view v, in v's coordinates, and false when its layout does not place characters.
+func (v *View) charPoint(i int) (driver.Point, bool) {
+	if v.textLayout == nil || i < 0 || i >= len(v.Text) {
+		return driver.Point{}, false
+	}
+	_, size := utf8.DecodeRuneInString(v.Text[i:])
+	for _, b := range driver.RangeRects(v.textLayout, driver.UTF16Units(v.Text, i), driver.UTF16Units(v.Text, i+size), nil) {
+		if b.Size.Width > 0 && b.Size.Height > 0 {
+			return driver.Point{X: v.textBox.Origin.X + b.Origin.X + b.Size.Width/2, Y: v.textBox.Origin.Y + b.Origin.Y + b.Size.Height/2}, true
+		}
+	}
+	return driver.Point{}, false
 }
 
 // textIndexAt returns the UTF-8 byte offset of the visible span at surface
@@ -2715,6 +3051,16 @@ func (v *View) within(o *View) bool {
 	return false
 }
 
+// above reports whether v shows above modal m though it is not in it, as the backends' viewtree.Above does: where their paths to the root part, v's branch comes after m's.
+func (v *View) above(m *View) bool {
+	for p := v; p.Parent != nil && !m.within(p); p = p.Parent {
+		if n := m.upTo(func(u *View) bool { return u.Parent == p.Parent }); n != nil {
+			return slices.Index(p.Parent.Children, p) > slices.Index(p.Parent.Children, n)
+		}
+	}
+	return false
+}
+
 // contentScale maps scroll content points to viewport points. Unset scales and views other than scroll views keep their layout coordinates.
 func (v *View) contentScale() driver.Points {
 	if v.Kind == KindScroll && v.ZoomScale > 0 {
@@ -2747,6 +3093,15 @@ func (v *View) zoomedFrame() driver.Bounds {
 		b.Size.Height *= z
 	}
 	return b
+}
+
+// showsDrawn reports whether v shows the surface point at where a transform, its own or that of a view around it, draws it. It is false without one, where zoomedFrame says as much.
+func (v *View) showsDrawn(at driver.Point) bool {
+	moved := false
+	for p := v; p != nil && !moved; p = p.Parent {
+		moved = p.pointerMatrix() != driver.Identity3D
+	}
+	return moved && outsideBy(v.localPoint(at), driver.Bounds{Size: v.Frame.Size}) == (driver.Point{})
 }
 
 func (v *View) pageMatrix() driver.Matrix3D {
@@ -3010,14 +3365,14 @@ func (a *App) evictCanvasImages(reserve int, pass uint64) {
 	}
 }
 
-// setValue sets field v's text as the app's value, keeping the caret at
-// the end if it was there, as the platforms' fields do.
+// setValue sets field v's text as the app's value, moving the caret as
+// the platforms' fields do.
 func (v *View) setValue(text string) {
-	n := driver.UTF16Len(text)
-	if v.Selection.End >= driver.UTF16Len(v.Text) {
-		v.Selection = driver.TextRange{Start: n, End: n}
+	if text == v.Text {
+		return
 	}
-	v.Selection = driver.TextRange{Start: min(v.Selection.Start, n), End: min(v.Selection.End, n)}
+	at := driver.CaretAfter(v.Text, v.Selection.End, text)
+	v.Selection = driver.TextRange{Start: at, End: at}
 	v.Text = text
 }
 

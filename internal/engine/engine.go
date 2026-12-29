@@ -18,6 +18,7 @@ import (
 	"github.com/nsgo-dev/nsgo/core"
 	"github.com/nsgo-dev/nsgo/internal/driver"
 	"github.com/nsgo-dev/nsgo/internal/logging"
+	"github.com/nsgo-dev/nsgo/internal/syswait"
 )
 
 // SharedMounter is a Platform that applies each batch within Mount, on
@@ -247,9 +248,9 @@ func mountPlatform(p Platform, seq uint64, b *driver.MountBatch) error {
 	return nil
 }
 
-// answerable reports whether a test host may answer an item of kind in the platform's place (Options.Answer): a permission request or a notification to show.
+// answerable reports whether a test host may answer an item of kind in the platform's place (Options.Answer): a permission request, a notification to show, a URL or file to open, reveal or trash, or the app's start at login.
 func answerable(kind driver.ItemKind) bool {
-	return kind == driver.ItemPermission || kind == driver.ItemNotificationPermission || kind == driver.ItemShowNotification
+	return kind == driver.ItemPermission || kind == driver.ItemNotificationPermission || kind == driver.ItemShowNotification || kind == driver.ItemOpenURL || kind == driver.ItemOpenFile || kind == driver.ItemRevealFile || kind == driver.ItemTrashFile || kind == driver.ItemSetLaunchAtLogin || kind == driver.ItemLaunchAtLogin
 }
 
 // answerScan answers it, a code to scan, from o's scanCode instead of the platform's camera.
@@ -289,6 +290,8 @@ type Options struct {
 	Environment driver.Environment
 	// NetworkWatcher reads and follows the system route on the app's first network read.
 	NetworkWatcher driver.NetworkWatcher
+	// RemovableStorageWatcher reads and follows removable storage volumes on the app's first removable storage read.
+	RemovableStorageWatcher driver.RemovableStorageWatcher
 	// EnvProbe resolves deferred environment groups (driver.EnvLazy) on first read.
 	EnvProbe driver.EnvProbe
 	// Updater is known before the app runs, without a network request.
@@ -313,6 +316,8 @@ type Options struct {
 	ReadAsset func(context.Context, string) ([]byte, error)
 	// ReadAssetProgress supplies core's progress-reporting bundled file reader.
 	ReadAssetProgress func(context.Context, string, func(loaded, total int64)) ([]byte, error)
+	// OpenAsset supplies core's ranged bundled file reader; nil reads whole files.
+	OpenAsset func(context.Context, string) (driver.AssetFile, error)
 	// DataDir, CacheDir and LogsDir are the app's directories, made when the engine starts; "" where the target has none.
 	DataDir, CacheDir, LogsDir string
 	// ConfigDir is the app's configuration directory, made when the engine starts: AppConfigDir on Linux, DataDir elsewhere.
@@ -364,7 +369,7 @@ type Options struct {
 	TakePhoto func(driver.PickRequest, func(*driver.PickedFile, error))
 	// ScanCode, with Observe, answers code scans in a test instead of handing them to the platform.
 	ScanCode func(driver.ScanRequest, func(*driver.ScannedCode, error))
-	// Answer, with Observe, takes the permission requests and notifications a test answers instead of the platform (testhost.Options.Answer).
+	// Answer, with Observe, takes the permission requests, notifications, and URLs and files to open, reveal or trash a test answers instead of the platform (testhost.Options.Answer).
 	Answer func(surface uint32, it *driver.MountItem, dispatch func(driver.Event)) bool
 	// LogPerf logs Perf's readings once a second while the engine runs.
 	LogPerf bool
@@ -389,6 +394,8 @@ type HostOptions struct {
 	// OnError hears each failure the app does not catch, after the log,
 	// on the engine goroutine; it must not block.
 	OnError func(error)
+	// OnStopped hears once, after OnError and under its rules, that the app ended by itself and will not draw again, with the failure that ended it: the engine faulted, or starting the app failed and left nothing to show. Close does not call it.
+	OnStopped func(error)
 	// DataDir is the app's data directory, its storage's, instead of the system's for the app's ID; its logs directory goes in DataDir/logs and its configuration directory in DataDir.
 	DataDir string
 }
@@ -474,9 +481,13 @@ type runner struct {
 	host        HostEnvironment
 	messageQueue
 	stopped bool // protected by mu; stopped engines reject new messages
-	wake    chan struct{}
-	done    chan struct{}
-	exited  chan struct{}
+	// focusTimer is whether a timer will wake the engine for a blur that waits for its focus (heldBlur), protected by mu.
+	focusTimer bool
+	wake       chan struct{}
+	done       chan struct{}
+	exited     chan struct{}
+	// app is the engine's part in syswait.Quitting.
+	app *syswait.App
 	// quitted is closed once the OnQuit handlers returned.
 	quitted chan struct{}
 	once    sync.Once
@@ -540,11 +551,14 @@ type message struct {
 	hidden chan struct{}
 	// enqueuedAt records when this message entered the queue, for wait-time metrics.
 	enqueuedAt time.Time
+	// coalescedOwned reports whether event.Coalesced was allocated by the queue
+	// for this slot and may be appended to in place on subsequent merges.
+	coalescedOwned bool
 }
 
 // isFence reports whether m carries a synchronization or resize waiter fence
 // that should commit promptly without being delayed behind later queued work.
-func (m message) isFence() bool {
+func (m *message) isFence() bool {
 	return m.synced != nil || m.stepFrame != nil || len(m.resized) > 0
 }
 
@@ -552,7 +566,7 @@ func (m message) isFence() bool {
 // a periodic media playback progress tick (a playing video's EventProgress or
 // an audio player's AudioProgress). Image download progress carries Loaded or
 // Total bytes (and core also disqualifies any non-video EventProgress node).
-func isProgressEventMessage(m message) bool {
+func isProgressEventMessage(m *message) bool {
 	if m.synced != nil || m.stepFrame != nil || m.frame || m.fn != nil || m.hidden != nil ||
 		m.tokens != nil || m.fonts || m.attach != nil || m.remount != nil || m.surfaceErr != nil ||
 		m.detach || m.frameWindow != frameWindowUnknown || m.resize != nil || m.env != nil ||
@@ -608,6 +622,7 @@ func Start(p Platform, app App, opts Options) *Engine {
 		wake:             make(chan struct{}, 1),
 		done:             make(chan struct{}),
 		exited:           make(chan struct{}),
+		app:              syswait.StartApp(),
 		quitted:          make(chan struct{}),
 		event:            opts.Event,
 		pin:              opts.Pin,
@@ -727,6 +742,7 @@ type surface struct {
 	p           Platform
 	commit      func() *driver.MountBatch
 	remount     []func()
+	perfWork    driver.WorkCounts
 }
 
 // destroyed is the batch that tells an opened surface's platform that its
@@ -744,11 +760,21 @@ func (e *Engine) run(p Platform, app App, opts Options, tokens Tokens) {
 	var pendingFrames []*stepFrameRequest
 	var taken []message
 	var carry []message
+	var failure error // the last failure reported
 	report := func(err error) {
+		failure = err
 		logging.Errorf("nsgo: the app failed: %v", err)
 		if opts.Host.OnError != nil {
 			opts.Host.OnError(err)
 		}
+	}
+	stopped := false
+	reportStopped := func(err error) {
+		if stopped || opts.Host.OnStopped == nil {
+			return
+		}
+		stopped = true
+		opts.Host.OnStopped(err)
 	}
 	// Always close e.exited and wake commit waiters, even if opts.CheckCommits
 	// re-panics during fault handling below. Remove TestTempDir only after the
@@ -758,6 +784,7 @@ func (e *Engine) run(p Platform, app App, opts Options, tokens Tokens) {
 		if opts.TestTempDir != "" {
 			_ = os.RemoveAll(opts.TestTempDir)
 		}
+		e.app.Exit()
 		close(e.exited)
 	}()
 	defer func() {
@@ -765,6 +792,13 @@ func (e *Engine) run(p Platform, app App, opts Options, tokens Tokens) {
 		var err error
 		if fault != nil {
 			err = &core.PanicError{Value: fault, Stack: debug.Stack()}
+		}
+		// A fault while the app ends for its host is not an end of the app's own.
+		closing := false
+		select {
+		case <-e.done:
+			closing = true
+		default:
 		}
 		// Stop accepting work before cleanup callbacks can post any more.
 		e.stop()
@@ -774,11 +808,11 @@ func (e *Engine) run(p Platform, app App, opts Options, tokens Tokens) {
 		for _, req := range pendingFrames {
 			req.done <- false
 		}
-		for _, m := range taken {
-			discardMessage(m)
+		for i := range taken {
+			discardMessage(&taken[i])
 		}
-		for _, m := range carry {
-			discardMessage(m)
+		for i := range carry {
+			discardMessage(&carry[i])
 		}
 		if fault != nil {
 			if root != nil {
@@ -791,6 +825,9 @@ func (e *Engine) run(p Platform, app App, opts Options, tokens Tokens) {
 				faultCleanup(func() { s.p.Mount(destroyed()) })
 			}
 			faultCleanup(func() { report(err) })
+			if !closing {
+				faultCleanup(func() { reportStopped(err) })
+			}
 		}
 		if fault != nil && opts.CheckCommits {
 			panic(fault)
@@ -934,6 +971,7 @@ func (e *Engine) run(p Platform, app App, opts Options, tokens Tokens) {
 		Secrets:           opts.Secrets,
 		ReadAsset:         opts.ReadAsset,
 		ReadAssetProgress: opts.ReadAssetProgress,
+		OpenAsset:         opts.OpenAsset,
 		DataDir:           opts.DataDir,
 		CacheDir:          opts.CacheDir,
 		LogsDir:           opts.LogsDir,
@@ -948,9 +986,10 @@ func (e *Engine) run(p Platform, app App, opts Options, tokens Tokens) {
 			NativePreferences: opts.Updater.NativePreferences, ReadsManifest: opts.Updater.ReadsManifest, AutomaticChecks: opts.Updater.AutomaticChecks,
 			AutomaticDownloads: opts.Updater.AutomaticDownloads, Channel: opts.Updater.Channel, Releases: coreReleases(opts.Updater.Releases),
 			LastCheck: opts.Updater.LastCheck, CheckInterval: opts.Updater.CheckInterval, Origin: opts.Updater.Origin, Legacy: (*core.UpdaterPreferences)(opts.Updater.Legacy)},
-		UpdaterMirrors: opts.Updater.Mirrors,
-		NetworkWatcher: opts.NetworkWatcher,
-		EnvProbe:       e.wrapEnvProbe(opts.EnvProbe),
+		UpdaterMirrors:          opts.Updater.Mirrors,
+		NetworkWatcher:          opts.NetworkWatcher,
+		RemovableStorageWatcher: opts.RemovableStorageWatcher,
+		EnvProbe:                e.wrapEnvProbe(opts.EnvProbe),
 	})
 	tree := core.NewTree(root, p)
 	e.tree = tree
@@ -983,6 +1022,15 @@ func (e *Engine) run(p Platform, app App, opts Options, tokens Tokens) {
 			// A test's steps reach every view, as NSH's test drivers.
 			t.SetViewPacing(false)
 		}
+		commit := s.commit
+		s.commit = func() *driver.MountBatch {
+			b := commit()
+			if t.TakeFocusStarted() {
+				// The next press is reported even after another: it ends the place Tab goes on from.
+				e.modality.Store(0)
+			}
+			return b
+		}
 		surfaces[t.ID()] = s
 		e.commits.openSurface(t.ID(), platformBarrierCapabilities(p))
 		if rate := t.PreferredFrameRate(); rate != (core.FrameRateRange{}) {
@@ -997,6 +1045,12 @@ func (e *Engine) run(p Platform, app App, opts Options, tokens Tokens) {
 	mount := func(s *surface, b *driver.MountBatch) error {
 		if opts.CheckCommits {
 			validateMountBatch(b)
+		}
+		// Ask for the app's next frame before handing the batch over: the main thread can apply it at once, and a scroll it then reports rides with a frame already asked for rather than waking the engine for a pass of its own.
+		requestFrames()
+		if surfaces[s.id] != s {
+			// Asking failed and isolated the surface, whose platform is already told to end.
+			return nil
 		}
 		before := s.remount
 		s.remount = nil
@@ -1028,6 +1082,7 @@ func (e *Engine) run(p Platform, app App, opts Options, tokens Tokens) {
 				defer lc.EndCommit()
 			}
 			if perf == nil && trace == nil {
+				s.tree.SetPhaseTiming(false)
 				if b := s.commit(); b != nil {
 					if err := mount(s, b); err != nil {
 						return err
@@ -1036,13 +1091,30 @@ func (e *Engine) run(p Platform, app App, opts Options, tokens Tokens) {
 				}
 				return nil
 			}
+			s.tree.SetPhaseTiming(true)
+			workBefore := s.perfWork
+			if perf == nil {
+				workBefore = s.tree.WorkCounts()
+			}
 			coreStart := time.Now()
 			b := s.commit()
 			coreDur := time.Since(coreStart)
+			phases := s.tree.TakeCommitPhases()
+			workNow := s.tree.WorkCounts()
+			workDelta := workNow.Since(workBefore)
+			if perf != nil {
+				s.perfWork = workNow
+			}
 			if b != nil && trace != nil {
-				if b.Causes != nil && !start.IsZero() {
-					// The app's code ran from the wake-up to the commit.
-					b.Causes.App = max(coreStart.Sub(start), 0)
+				if b.Causes != nil {
+					if !start.IsZero() {
+						// The app's code ran from the wake-up to the commit.
+						b.Causes.App = max(coreStart.Sub(start), 0)
+					}
+					ph := phases
+					wk := workDelta
+					b.Causes.Phases = &ph
+					b.Causes.Work = &wk
 				}
 				trace(b, coreDur)
 			}
@@ -1058,7 +1130,7 @@ func (e *Engine) run(p Platform, app App, opts Options, tokens Tokens) {
 			if b != nil {
 				app := max(time.Since(start)-coreDur, 0)
 				b.Sent = time.Now()
-				perf.RecordCommit(CommitTiming{App: app, Core: coreDur, Items: len(b.Items)})
+				perf.RecordCommit(CommitTiming{App: app, Core: coreDur, Items: len(b.Items), Phases: phases, Work: workDelta})
 				if err := mount(s, b); err != nil {
 					return err
 				}
@@ -1070,26 +1142,32 @@ func (e *Engine) run(p Platform, app App, opts Options, tokens Tokens) {
 	}
 	// commit commits every attached surface, the first first, and ends
 	// the opened ones that closed.
+	var commitSurfaces []*core.Tree
 	commit := func(start time.Time) bool {
 		committed := commitOne(surfaces[0], start)
-		for _, t := range slices.Clone(tree.Surfaces()) {
-			s := surfaces[t.ID()]
-			switch {
-			case t.Closed():
-				t.Forget()
-				if s != nil {
-					delete(surfaces, t.ID())
-					if frames.driver == s {
-						frames.driver = nil
+		open := tree.Surfaces()
+		if len(open) > 0 {
+			commitSurfaces = append(commitSurfaces[:0], open...)
+			for _, t := range commitSurfaces {
+				s := surfaces[t.ID()]
+				switch {
+				case t.Closed():
+					t.Forget()
+					if s != nil {
+						delete(surfaces, t.ID())
+						if frames.driver == s {
+							frames.driver = nil
+						}
+						e.commits.closeSurface(t.ID())
+						faultCleanup(func() { s.p.Mount(destroyed()) })
 					}
-					e.commits.closeSurface(t.ID())
-					faultCleanup(func() { s.p.Mount(destroyed()) })
-				}
-			case s != nil:
-				if commitOne(s, start) {
-					committed = true
+				case s != nil:
+					if commitOne(s, start) {
+						committed = true
+					}
 				}
 			}
+			clear(commitSurfaces)
 		}
 		if perf != nil {
 			perf.RecordBusy(time.Since(start))
@@ -1120,6 +1198,10 @@ func (e *Engine) run(p Platform, app App, opts Options, tokens Tokens) {
 		start = time.Now()
 	}
 	tree.Mount(app)
+	if failure != nil && tree.Empty() {
+		// Nothing of the app is left to run again and show something.
+		reportStopped(failure)
+	}
 	initCommitStart := time.Now()
 	if commit(start) {
 		e.recordCommit(time.Since(initCommitStart))
@@ -1170,29 +1252,27 @@ func (e *Engine) run(p Platform, app App, opts Options, tokens Tokens) {
 				timeSplit = true
 				break
 			}
-			m := taken[i]
+			m := &taken[i]
 			if len(m.resized) > 0 {
 				pending = append(pending, m.resized...)
-				taken[i].resized = nil
+				m.resized = nil
 			}
 			if m.synced != nil {
 				pending = append(pending, m.synced)
-				taken[i].synced = nil
+				m.synced = nil
+				executed++
+				continue
 			}
 			executed++
-			if m.synced == nil {
-				if isProgressEventMessage(m) {
-					passProgress = true
-				} else {
-					passOther = true
-				}
+			if isProgressEventMessage(m) {
+				passProgress = true
+			} else {
+				passOther = true
 			}
 			switch {
-			case m.synced != nil:
-				continue
 			case m.stepFrame != nil:
 				req := m.stepFrame
-				taken[i].stepFrame = nil
+				m.stepFrame = nil
 				pendingFrame := tree.FramePending()
 				if !pendingFrame {
 					for _, t := range tree.Surfaces() {
@@ -1228,7 +1308,7 @@ func (e *Engine) run(p Platform, app App, opts Options, tokens Tokens) {
 			case m.hidden != nil:
 				root.Hiding()
 				close(m.hidden)
-				taken[i].hidden = nil
+				m.hidden = nil
 				continue
 			case m.tokens != nil:
 				tree.SetTokens(*m.tokens)
@@ -1244,7 +1324,7 @@ func (e *Engine) run(p Platform, app App, opts Options, tokens Tokens) {
 				if surfaceIndex < 0 || tree.Surfaces()[surfaceIndex].Closed() {
 					// It closed before its platform attached it.
 					m.attach.Mount(destroyed())
-					taken[i].attach = nil
+					m.attach = nil
 					continue
 				}
 				opened := m.attach
@@ -1253,7 +1333,7 @@ func (e *Engine) run(p Platform, app App, opts Options, tokens Tokens) {
 					opened = observed{Platform: opened, surface: m.surface, observe: opts.Observe, clipboard: opts.Clipboard, takePhoto: opts.TakePhoto, scanCode: opts.ScanCode, diskSpace: opts.DiskSpace, answer: opts.Answer, dispatch: (&Engine{runner: e.runner, surface: m.surface}).Dispatch}.platform()
 				}
 				attached := attach(tree.Surfaces()[surfaceIndex], opened)
-				taken[i].attach = nil
+				m.attach = nil
 				if opts.Clock == nil && surfaces[m.surface] == attached && attached.tree.FramePending() {
 					runSurfaceOp(attached, "request_frame", func() error {
 						attached.p.RequestFrame()
@@ -1270,7 +1350,7 @@ func (e *Engine) run(p Platform, app App, opts Options, tokens Tokens) {
 			if s == nil {
 				if m.keyDown != nil {
 					req := m.keyDown
-					taken[i].keyDown = nil
+					m.keyDown = nil
 					if req.state.CompareAndSwap(keyDownPending, keyDownRunning) {
 						e.recordKeyDownWait(time.Since(req.enqueuedAt))
 						req.done <- false
@@ -1302,6 +1382,7 @@ func (e *Engine) run(p Platform, app App, opts Options, tokens Tokens) {
 				}
 			case m.frameWindow != frameWindowUnknown:
 				frames.updateWindow(s, m.frameWindow)
+				t.SetWindowFocused(m.frameWindow.focused())
 			case m.resize != nil:
 				// One batch, so no effect sees the new size with the old environment it came with.
 				root.Batch(func() {
@@ -1317,7 +1398,7 @@ func (e *Engine) run(p Platform, app App, opts Options, tokens Tokens) {
 			case m.keyDown != nil:
 				req := m.keyDown
 				if !req.state.CompareAndSwap(keyDownPending, keyDownRunning) {
-					taken[i].keyDown = nil
+					m.keyDown = nil
 					continue
 				}
 				// The platform waits for the answer, not for the commit.
@@ -1327,7 +1408,7 @@ func (e *Engine) run(p Platform, app App, opts Options, tokens Tokens) {
 				} else {
 					consumed = t.KeyDown(req.event)
 				}
-				taken[i].keyDown = nil
+				m.keyDown = nil
 				e.recordKeyDownWait(time.Since(req.enqueuedAt))
 				req.done <- consumed
 			default:
@@ -1374,7 +1455,7 @@ func faultCleanup(fn func()) {
 	fn()
 }
 
-func discardMessage(m message) {
+func discardMessage(m *message) {
 	for _, done := range m.resized {
 		close(done)
 	}
@@ -1413,9 +1494,12 @@ func (e *Engine) stop() {
 	e.backpressureActive = false
 	e.coalesceIndex = nil
 	e.mu.Unlock()
-	e.once.Do(func() { close(e.done) })
-	for _, m := range queued {
-		discardMessage(m)
+	e.once.Do(func() {
+		close(e.done)
+		e.app.Stop()
+	})
+	for i := range queued {
+		discardMessage(&queued[i])
 	}
 }
 
@@ -1442,10 +1526,9 @@ func (e *Engine) push(m message) bool {
 // events) advance the segment epoch so later coalesced updates never move ahead
 // of them.
 func (e *Engine) enqueue(m message) bool {
-	class, key, barrier := classifyMessage(m)
-	now := time.Now()
+	class, key, barrier := classifyMessage(&m)
 	if m.enqueuedAt.IsZero() {
-		m.enqueuedAt = now
+		m.enqueuedAt = time.Now()
 	}
 	contended, waited := e.lockQueue()
 	if contended {
@@ -1455,7 +1538,7 @@ func (e *Engine) enqueue(m message) bool {
 	if e.stopped {
 		e.stats.dropped++
 		e.mu.Unlock()
-		discardMessage(m)
+		discardMessage(&m)
 		return false
 	}
 	if m.frameWindow != frameWindowUnknown {
@@ -1548,11 +1631,23 @@ func (e *Engine) takeBatch(dst []message) (batch []message, more bool) {
 			}
 		}
 	}
+	now := time.Now()
+	waiting := false
 	if hitFence {
 		e.fenceCount--
+	} else if i := e.heldBlur(now); i < n {
+		n, waiting = i, true
+		hitCountBudget = false
+		if !e.focusTimer {
+			e.focusTimer = true
+			time.AfterFunc(focusMoveWait, e.endFocusWait)
+		}
+		if n == 0 {
+			e.mu.Unlock()
+			return dst[:0], false
+		}
 	}
 
-	now := time.Now()
 	var maxWait time.Duration
 	hasWait := false
 	for i := range n {
@@ -1604,7 +1699,8 @@ func (e *Engine) takeBatch(dst []message) (batch []message, more bool) {
 		}
 	}
 
-	more = len(e.queue)-e.head > 0
+	// What a blur holds back has its own wake: the focus that follows it, or the timer.
+	more = len(e.queue)-e.head > 0 && !waiting
 	if hitCountBudget && more {
 		e.stats.budgetSplits++
 	}
@@ -1614,6 +1710,37 @@ func (e *Engine) takeBatch(dst []message) (batch []message, more bool) {
 	}
 	e.mu.Unlock()
 	return batch, more
+}
+
+// focusMoveWait is how long a blur waits in the queue for the focus that a move reports right after it. It is far shorter than anyone sees, and far longer than a platform takes from one to the other.
+const focusMoveWait = 10 * time.Millisecond
+
+// heldBlur returns the index from the queue's head of the first blur that still waits for its focus, or the queue's length. A platform reports a move of the keyboard focus as a blur and then a focus. A commit between the two would see the focus nowhere: the views around both would hear OnFocusOut and OnFocusIn, and a control that shows only while they hold the focus would leave the tree with it. The caller holds mu.
+func (e *Engine) heldBlur(now time.Time) int {
+	queued := e.queue[e.head:]
+	held := len(queued)
+	for i, q := range slices.Backward(queued) {
+		switch q.event.Kind {
+		case driver.EventFocus:
+			return held
+		case driver.EventBlur:
+			if now.Sub(q.enqueuedAt) < focusMoveWait {
+				held = i
+			}
+		}
+	}
+	return held
+}
+
+// endFocusWait wakes the engine for a blur no focus followed.
+func (e *Engine) endFocusWait() {
+	e.mu.Lock()
+	e.focusTimer = false
+	e.mu.Unlock()
+	select {
+	case e.wake <- struct{}{}:
+	default:
+	}
 }
 
 // Dispatch reports a platform event.
@@ -1763,11 +1890,22 @@ func (e *Engine) InputModality(m uint32) {
 // Launch is what a launch of the app on macOS, Windows or Linux asks it to
 // open, which a second launch hands the running copy over the one-instance
 // claim: app-defined payload bytes (EventLaunchData), files (EventOpenFiles),
-// and links (EventOpenLinks) its command line names.
+// and links (EventOpenLinks) its command line names. Token is the desktop's
+// permission for the running copy to take the focus, which Linux gives the
+// launched process in its environment.
 type Launch struct {
 	Files []string `json:"files,omitempty"`
 	Links []string `json:"links,omitempty"`
 	Data  []byte   `json:"data,omitempty"`
+	Token string   `json:"token,omitempty"`
+	// AtLogin records the launching process's reason separately from app arguments.
+	AtLogin bool `json:"atLogin,omitempty"`
+}
+
+// LoginOnly reports a login item with nothing to open. Its activation
+// token alone is no reason to bring the running app forward.
+func (l Launch) LoginOnly() bool {
+	return l.AtLogin && len(l.Data) == 0 && len(l.Files) == 0 && len(l.Links) == 0
 }
 
 // Launched returns what this process's command line asks the app to open,
@@ -1776,8 +1914,10 @@ type Launch struct {
 // bytes from all remaining arguments (including "--" and what follows it).
 // Returning a non-nil error from parseData fails the launch without handing
 // off to a running instance.
-func Launched(parseFiles func([]string) []string, parseData func([]string) ([]byte, error)) (Launch, error) {
-	return parseLaunch(os.Args[1:], parseFiles, parseData, runtime.GOOS == "windows")
+func Launched(parseFiles func([]string) []string, parseData func([]string) ([]byte, error), atLogin bool) (Launch, error) {
+	l, err := parseLaunch(os.Args[1:], parseFiles, parseData, runtime.GOOS == "windows")
+	l.AtLogin = atLogin
+	return l, err
 }
 
 // FailLaunch reports a launch-argument parse error to stderr and exits the
@@ -2007,16 +2147,16 @@ func (e *Engine) FrameAt(at time.Time) {
 	e.push(message{surface: e.surface, frame: true, frameAt: at})
 }
 
-// SetFrameWindow reports whether this window can drive frame callbacks and
-// whether it has the keyboard focus. The engine uses the window's own state
-// independently of the environment the app or a test sees.
+// SetFrameWindow reports whether this window can drive frame callbacks and whether it has the keyboard focus, which the app reads as core.Window.Focused. The engine uses the window's own state independently of the environment the app or a test sees. A window about to show for the first time and take the keyboard is not visible yet and already focused, so that its first frame is drawn so.
 func (e *Engine) SetFrameWindow(visible, focused bool) {
 	state := frameWindowHidden
-	if visible {
+	switch {
+	case visible && focused:
+		state = frameWindowFocused
+	case visible:
 		state = frameWindowVisible
-		if focused {
-			state = frameWindowFocused
-		}
+	case focused:
+		state = frameWindowHiddenFocused
 	}
 	e.push(message{surface: e.surface, frameWindow: state})
 }
@@ -2147,6 +2287,7 @@ func (e *Engine) close(mode shutdownMode) {
 	e.once.Do(func() {
 		e.shutdown = mode
 		close(e.done)
+		e.app.Stop()
 		if e.logPerfEnabled && e.perf != nil {
 			e.perfLogMu.Lock()
 			if snap, ok := e.perf.flushMarked(); ok {
@@ -2175,6 +2316,9 @@ func (e *Engine) close(mode shutdownMode) {
 		logging.Warnf("nsgo: an OnQuit handler outlasted its time; the app ends without it")
 	}
 }
+
+// Stopping is closed once the app is to end, for a platform call that keeps the engine's goroutine waiting to return early, so the OnQuit handlers still run in their time.
+func (e *Engine) Stopping() <-chan struct{} { return e.done }
 
 // Hide runs the OnQuit handlers for an app the system hides and may end
 // unheard (core.Scope.Hiding), keeping them and the engine for when it

@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -23,10 +24,9 @@ import (
 
 // The test host: a test's app runs in the page, with the ArkTS render layer
 // drawing what it mounts, and the host opens it, takes the root view's
-// picture, and sends the test's input into the engine. A press goes to the
-// view the engine's frames put under the point, as ArkUI's hit test names
-// the view a page's press went to, and a field takes the focus the page
-// reports.
+// picture, and sends the test's input into the engine. A press is the touches
+// a finger makes, recognized as the page's are, and a field takes the focus
+// the page reports.
 //
 // Screenshots come back through the bridge: the page snapshots the root
 // FrameNode, packs a PNG and calls nsgoSnapshotReply.
@@ -56,6 +56,7 @@ func (host) Open(app func(cx *core.Scope) core.Node, o testhost.Options) (testho
 	engineOpts := engine.Options{
 		ReadAsset:         readAsset,
 		ReadAssetProgress: readAssetProgress,
+		OpenAsset:         openAsset,
 		CheckCommits:      o.CheckCommits,
 		TestCleanup:       o.Cleanup,
 		Size:              s.size0, Environment: s.env, Pin: t.pin.Apply, Clock: o.Clock, Storage: o.Storage,
@@ -89,8 +90,7 @@ type testSurface struct {
 func (t *testSurface) touch(phase driver.GesturePhase, at driver.Point, mods driver.Modifiers) {
 	ev := driver.Event{Kind: driver.EventTouch, Phase: phase, Modifiers: mods, Time: time.Since(t.epoch),
 		Touches: []driver.Touch{{ID: 0, Position: at, PagePosition: at, Changed: true}}}
-	t.s.m.captureTouches(&ev)
-	t.s.dispatch(ev)
+	t.s.m.touch(ev)
 }
 
 func (t *testSurface) Press(at driver.Point, hold time.Duration, mods driver.Modifiers) error {
@@ -102,24 +102,6 @@ func (t *testSurface) PressWhile(at driver.Point, hold time.Duration, mods drive
 }
 
 func (t *testSurface) press(at driver.Point, hold time.Duration, mods driver.Modifiers, during func()) error {
-	// A press goes where the page's own does: to the view under the point,
-	// which a page learns from ArkUI and a test from the frames.
-	if id := t.s.m.pressTarget(at); id != 0 {
-		t.s.m.press(id, driver.EventPress, at, mods)
-		// A field takes the keyboard focus as it does when a finger taps
-		// it, which the page reports from ArkUI's own focus.
-		if v := t.s.m.views[id]; v != nil && (v.kind == driver.KindInput || v.kind == driver.KindWeb) && !v.disabled {
-			t.s.m.reportFocus(id)
-			t.s.m.o.reset()
-			t.s.m.o.op("fo", id)
-			t.s.m.flush()
-		}
-		if during != nil {
-			t.Sync()
-			during()
-		}
-		return nil
-	}
 	t.touch(driver.GestureBegan, at, mods)
 	downAt := time.Now()
 	if during != nil {
@@ -133,7 +115,17 @@ func (t *testSurface) press(at driver.Point, hold time.Duration, mods driver.Mod
 	if rem := hold - time.Since(downAt); rem > 0 {
 		time.Sleep(rem)
 	}
+	leaf := t.s.m.scene.leafAt(at)
 	t.touch(driver.GestureEnded, at, mods)
+	// A field takes the keyboard focus as it does when a finger taps it, which the page reports from ArkUI's own focus.
+	if leaf != nil && (leaf.kind == driver.KindInput || leaf.kind == driver.KindWeb) {
+		if v := t.s.m.views[leaf.id]; v != nil && !v.disabled {
+			t.s.m.reportFocus(v.id)
+			t.s.m.o.reset()
+			t.s.m.o.op("fo", v.id)
+			t.s.m.flush()
+		}
+	}
 	return nil
 }
 
@@ -218,7 +210,7 @@ func (t *testSurface) replaceInput(id driver.NodeID, v *view, left, right int, i
 func (t *testSurface) setClipboard(text string) {
 	t.s.m.clipboard = text
 	if t.s.bridge.Type() == js.TypeObject && t.s.bridge.Get("clipset").Type() == js.TypeFunction {
-		t.s.bridge.Call("clipset", text)
+		t.s.bridge.Call("clipset", text, 0)
 	}
 }
 
@@ -321,8 +313,8 @@ func (t *testSurface) Key(key string) error {
 				return err
 			}
 			code, ok := keyCode[norm]
-			if !ok && len(norm) > 0 {
-				code = driver.NodeID(norm[0])
+			if !ok {
+				return errors.New("unknown key " + key)
 			}
 			t.s.m.key(code, 0, mods, norm)
 			t.s.m.key(code, 1, 0, "")
@@ -415,12 +407,14 @@ func (t *testSurface) editFieldKey(name string, mods int) (bool, error) {
 }
 
 // keyCode names the Linux input codes a key goes by, as the emulator's
-// uinput reports them.
+// uinput reports them. A punctuation key has its position's on the US layout,
+// and takes its name from its text as any key off linuxKeys does.
 var keyCode = func() map[string]driver.NodeID {
 	out := make(map[string]driver.NodeID, len(linuxKeys))
 	for code, name := range linuxKeys {
 		out[name] = code
 	}
+	maps.Copy(out, map[string]driver.NodeID{"-": 12, "=": 13, "[": 26, "]": 27, ";": 39, "'": 40, "`": 41, "\\": 43, ",": 51, ".": 52, "/": 53, "+": 78})
 	return out
 }()
 
@@ -509,7 +503,7 @@ func (t *testSurface) Screenshot() ([]byte, error) {
 	}
 }
 
-func (t *testSurface) Animating() bool { return t.s.anim.Running() }
+func (t *testSurface) Animating() bool { return t.s.m.animating() }
 
 func (t *testSurface) Resize(size driver.Size) error {
 	t.s.size0 = size

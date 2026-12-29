@@ -39,16 +39,19 @@ var holdLinear = core.BezierEasing(core.Linear)
 // after the label, such as "Hold to confirm". Prefer an AlertDialog when
 // people need to read the consequences first.
 type HoldToConfirm struct {
-	Text          string
-	ConfirmedText string
-	Icon          func() *core.SVG
-	Variant       HoldVariant
-	Duration      time.Duration
-	Confirmed     func() bool
-	OnConfirm     func()
-	Hint          string
-	Disabled      func() bool
-	TestID        string
+	Text              string
+	TextFunc          func() string
+	ConfirmedText     string
+	ConfirmedTextFunc func() string
+	Icon              func() *core.SVG
+	Variant           HoldVariant
+	Duration          time.Duration
+	Confirmed         func() bool
+	OnConfirm         func()
+	Hint              string
+	HintFunc          func() string
+	Disabled          func() bool
+	TestID            string
 }
 
 // Render implements core.Node.
@@ -72,9 +75,9 @@ func (h HoldToConfirm) Render(cx *core.Scope) core.Node {
 	}
 	text := func() string {
 		if confirmed() {
-			return h.ConfirmedText
+			return textValue(h.ConfirmedText, h.ConfirmedTextFunc)
 		}
-		return h.Text
+		return textValue(h.Text, h.TextFunc)
 	}
 	svg := func() *core.SVG {
 		if confirmed() {
@@ -164,8 +167,8 @@ func (h HoldToConfirm) Render(cx *core.Scope) core.Node {
 				return
 			}
 			setHolding(false)
-			if h.ConfirmedText != "" {
-				cx.Announce(h.ConfirmedText)
+			if msg := core.Untracked(cx, func() string { return textValue(h.ConfirmedText, h.ConfirmedTextFunc) }); msg != "" {
+				cx.Announce(msg)
 			}
 			if h.OnConfirm != nil {
 				h.OnConfirm()
@@ -208,7 +211,8 @@ func (h HoldToConfirm) Render(cx *core.Scope) core.Node {
 			return core.Style{}
 		}
 	}
-	return core.View{Role: core.RoleButton, LabelFunc: text, Hint: h.Hint, TestID: h.TestID, Disabled: h.Disabled,
+	hint, hintFunc := textPair(h.Hint, h.HintFunc)
+	return core.View{Role: core.RoleButton, LabelFunc: text, Hint: hint, HintFunc: hintFunc, TestID: h.TestID, Disabled: h.Disabled,
 		Style:       rootStyle,
 		StyleFunc:   rootStyleFunc,
 		OnPressDown: func(core.PressEvent) { begin() },

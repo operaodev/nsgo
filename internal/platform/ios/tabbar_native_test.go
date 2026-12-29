@@ -6,6 +6,7 @@ import (
 	"math"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/ebitengine/purego/objc"
 
@@ -96,7 +97,24 @@ func TestTabBarVerticalEdgeSwitchesContainerAndSelection(t *testing.T) {
 	})
 }
 
+// waitForKeyWindow returns the test host's window, which it shows once UIKit connects its scene.
+func waitForKeyWindow(t *testing.T) (window objc.ID) {
+	t.Helper()
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		onMainSync(func() {
+			window = objc.ID(apple.Class("UIApplication")).Send(sel("sharedApplication")).Send(sel("keyWindow"))
+		})
+		if window != 0 {
+			return window
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("no key window")
+		}
+	}
+}
+
 func TestTabBarSizeFollowsAttachmentAndPlacement(t *testing.T) {
+	window := waitForKeyWindow(t)
 	onMainSync(func() {
 		var sizes []driver.Size
 		cx := driver.NewNativeContext(func(string, any) {}, func(s driver.Size) {
@@ -122,11 +140,6 @@ func TestTabBarSizeFollowsAttachmentAndPlacement(t *testing.T) {
 			t.Fatalf("detached layoutSubviews reported extra sizes: %v", sizes)
 		}
 
-		app := objc.ID(apple.Class("UIApplication")).Send(sel("sharedApplication"))
-		window := objc.Send[objc.ID](app, sel("keyWindow"))
-		if window == 0 {
-			return
-		}
 		winBounds := objc.Send[apple.CGRect](window, selBounds)
 		winInsets := objc.Send[edgeInsets](window, sel("safeAreaInsets"))
 		if winBounds.Size.Width <= 0 || winBounds.Size.Height <= 0 {
@@ -197,22 +210,49 @@ func TestTabBarSizeFollowsAttachmentAndPlacement(t *testing.T) {
 	})
 }
 
-// NativeTabBarFit returns UIKit's sizeThatFits: height for the one live bottom-edge tab bar at its laid-out width, or 0 when there is none, for the placement test in package ios_test.
-func NativeTabBarFit() float64 {
-	var h float64
-	onMainSync(func() {
-		for bar, t := range tabBars {
-			if t.edge != tabBarEdgeBottom {
-				continue
+// UIKit lays the titles out in both of its layers, the selected tab's and the others', whatever sizes the layout gives the bar before its real one: the unselected titles of a bar it once laid out without a size stay at no width.
+func TestTabBarKeepsTitlesThroughEmptyBounds(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		sizes []apple.CGSize
+	}{
+		{"mounted", []apple.CGSize{{}, {Width: 402}, {Width: 402, Height: 83}}},
+		{"collapsed and back", []apple.CGSize{{Width: 402, Height: 83}, {}, {Width: 402, Height: 83}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var bar *tabBar
+			window := waitForKeyWindow(t)
+			onMainSync(func() {
+				bar = newTabBar(driver.NewNativeContext(func(string, any) {}, func(driver.Size) {})).(*tabBar)
+				bar.SetProp("items", []any{
+					map[string]any{"title": "Chat", "icon": "bubble.left"},
+					map[string]any{"title": "Settings", "icon": "gear"},
+				})
+				bar.SetProp("selectedIndex", 0.0)
+				window.Send(selAddSubview, bar.container)
+			})
+			defer onMainSync(func() {
+				bar.container.Send(selRemoveFromSuperview)
+				bar.Close()
+			})
+			for _, size := range tc.sizes {
+				onMainSync(func() {
+					bar.container.Send(selSetFrame, apple.CGRect{Size: size})
+					window.Send(sel("layoutIfNeeded"))
+					if b := objc.Send[apple.CGRect](bar.bar, selBounds).Size; b.Width <= 0 || b.Height <= 0 {
+						t.Errorf("a container of %v gives the bar %v, want a size it can lay its titles out in", size, b)
+					}
+				})
 			}
-			w := objc.Send[apple.CGRect](bar, selBounds).Size.Width
-			if w <= 0 {
-				continue
+			for _, title := range []string{"Chat", "Settings"} {
+				widths, need := TabTitleWidthsForTest(title)
+				// The layers round a title's width a point apart.
+				if len(widths) == 0 || need <= 0 || slices.Min(widths) < need-2 {
+					t.Errorf("%q is laid out at widths %v, want about %v in each", title, widths, need)
+				}
 			}
-			h = objc.Send[apple.CGSize](bar, sel("sizeThatFits:"), apple.CGSize{Width: w}).Height
-		}
-	})
-	return h
+		})
+	}
 }
 
 func TestTabBarSVGTemplateImages(t *testing.T) {
@@ -290,6 +330,76 @@ func TestTabBarSVGTemplateImages(t *testing.T) {
 		}
 		if nextImg := bar.items[0].Send(sel("image")); nextImg == 0 || nextImg == firstImg {
 			t.Errorf("SVG update did not produce a new template image")
+		}
+	})
+}
+
+// An icon color that comes, changes and goes updates the UIKit items in place, keeping the selection and badges, and the rail's buttons show the same images.
+func TestTabBarIconColorUpdatesInPlace(t *testing.T) {
+	svg, err := driver.ParseSVG([]byte(`<svg viewBox="0 0 24 24"><rect width="24" height="24" fill="currentColor"/></svg>`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	onMainSync(func() {
+		bar := newTabBar(driver.NewNativeContext(func(string, any) {}, func(driver.Size) {})).(*tabBar)
+		defer bar.Close()
+		items := func(c driver.Color) []any {
+			d := &driver.Drawing{}
+			svg.Draw(d, driver.Size{Width: tabBarIconPoints, Height: tabBarIconPoints}, driver.RGB(0xffffff))
+			list := []any{
+				map[string]any{"title": "Symbol", "icon": "house"},
+				map[string]any{"title": "SVG", "drawing": d},
+				map[string]any{"title": "Plain", "icon": "gear"},
+			}
+			if c != 0 {
+				for _, it := range list[:2] {
+					it.(map[string]any)["iconColor"] = float64(c)
+				}
+			}
+			return list
+		}
+		bar.SetProp("items", items(0))
+		bar.SetProp("selectedIndex", 1.0)
+		bar.SetProp("badges", driver.TabBadges{Items: []driver.TabBadge{{Text: "3"}, {Dot: true}, {}}, Language: "en"})
+		bar.SetProp("edge", "leading")
+		before, buttons := slices.Clone(bar.items), slices.Clone(bar.buttons)
+		images := func() (all [3]objc.ID) {
+			for i, it := range bar.items {
+				all[i] = it.Send(sel("image"))
+			}
+			return all
+		}
+		last := images()
+		mode := func(img objc.ID) int { return objc.Send[int](img, sel("renderingMode")) }
+		for _, c := range []driver.Color{driver.RGB(0xff9500), driver.RGB(0x34c759), 0} {
+			bar.SetProp("items", items(c))
+			if !slices.Equal(before, bar.items) || !slices.Equal(buttons, bar.buttons) {
+				t.Fatalf("color %#x rebuilt the bar", c)
+			}
+			if bar.bar.Send(sel("selectedItem")) != before[1] {
+				t.Errorf("color %#x changed the selection", c)
+			}
+			for i, want := range []string{"3", " ", ""} {
+				if got := apple.GoString(before[i].Send(sel("badgeValue"))); got != want {
+					t.Errorf("color %#x: tab %d badge = %q, want %q", c, i, got, want)
+				}
+			}
+			now := images()
+			for i, img := range now {
+				if original := mode(img) == uiImageRenderingModeAlwaysOriginal; original != (c != 0 && i < 2) {
+					t.Errorf("color %#x: tab %d keeps its own color: %v", c, i, original)
+				}
+				if changed := img != last[i]; changed != (i < 2) {
+					t.Errorf("color %#x: tab %d has a new image: %v", c, i, changed)
+				}
+				if before[i].Send(sel("selectedImage")) != img {
+					t.Errorf("color %#x: tab %d shows another image while selected", c, i)
+				}
+				if shown := buttons[i].Send(sel("configuration")).Send(sel("image")); shown != img {
+					t.Errorf("color %#x: the rail's tab %d shows another image", c, i)
+				}
+			}
+			last = now
 		}
 	})
 }

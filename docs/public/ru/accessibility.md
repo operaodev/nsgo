@@ -13,6 +13,7 @@ order: 32
 - `Role`: что это, например `core.RoleButton`, `RoleHeader`, `RoleCheckbox` или `RoleAdjustable`.
 - `Hint`: что делает активация.
 - `LabelFunc` и `HintFunc` следуют сигналам, например смене языка.
+- `KeyShortcuts` (`KeyShortcutsFunc`) сообщает программе чтения с экрана, какие клавиши активируют элемент; запись та же, что у `cx.OnKey`, варианты разделяются пробелом, например `"mod+k"` или `"3 f5"`. Само по себе оно ничего не привязывает: вызовите и `cx.OnKey`. Его принимают `base.Button`, `base.Toggle`, `base.Checkbox` и `base.MenuItem`, а элементы `ui` с `Shortcut` сообщают это сочетание. Его передают macOS, Windows, Linux (GTK 4.18 и новее) и веб; в iOS, Android и на остальных платформах такого свойства нет.
 
 ```go
 core.View{
@@ -37,6 +38,7 @@ core.View{Accessible: true, Label: "Apples, $1.20 a kilo", Children: []core.Node
 - `AccessibilityValue` задаёт значение, например число ползунка.
 - `AccessibilityOrientation` сообщает направление элемента, например вертикального ползунка; `base.Slider` задаёт её сам.
 - `Checked`, `Selected`, `Expanded`, `Busy` и `Invalid` сообщают состояние элемента.
+- `AccessibilityCurrent` отмечает текущий элемент набора, например страницу пагинации или шаг мастера; `base.Pagination`, `base.Link`, `ui.Breadcrumbs` и `ui.Stepper` задают его сами.
 
 ## Видимые подписи
 

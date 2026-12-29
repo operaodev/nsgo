@@ -82,6 +82,9 @@ func (s *surface) applyFrameRate() {
 // menu tracks or a window resizes.
 func (s *surface) startTicking() {
 	defer s.publishPace()
+	if s.native == 0 || !objc.Send[bool](s.native, sel("respondsToSelector:"), selTick) {
+		return
+	}
 	if s.ticking {
 		s.setPace()
 		return
@@ -116,7 +119,7 @@ func (s *surface) startTicking() {
 // wantedPace is the rate the frame clock need run at: the animations' own
 // when they are all it steps, else the screen's highest.
 func (s *surface) wantedPace() float64 {
-	if s.panelRepickAfter != 0 || s.panelMotion.Active() || len(s.motions) > 0 || len(s.transitions) > 0 || len(s.ghosts) > 0 || len(s.live) > 0 || s.held() || s.frameWanted.Load() || s.selecting != nil || s.perf != nil {
+	if s.panelRepickAfter != 0 || s.panelMotion.Active() || len(s.motions) > 0 || len(s.transitions) > 0 || len(s.ghosts) > 0 || len(s.live) > 0 || len(s.scrollFollows) > 0 || s.held() || s.frameWanted.Load() || s.selecting != nil || s.perf != nil {
 		return 0
 	}
 	return s.animator.FrameRate()
@@ -165,7 +168,7 @@ func invalidate(t *objc.ID) {
 // watch starts the timer that checks, while the link runs, that it ticks.
 func (s *surface) watch() {
 	s.ticked = time.Now()
-	if s.watcher == 0 {
+	if s.watcher == 0 && s.native != 0 && objc.Send[bool](s.native, sel("respondsToSelector:"), selWatch) {
 		s.watcher = repeating(stallAfter.Seconds(), s.native, selWatch)
 	}
 }
@@ -216,6 +219,9 @@ func (s *surface) syncDeadline() {
 		return
 	}
 	if s.deadlineTimer != 0 && at >= s.deadlineAt && at-s.deadlineAt < 2*time.Millisecond {
+		return
+	}
+	if s.native == 0 || !objc.Send[bool](s.native, sel("respondsToSelector:"), selDeadline) {
 		return
 	}
 	invalidate(&s.deadlineTimer)
@@ -307,7 +313,7 @@ func (s *surface) tick(period time.Duration, linked bool) {
 	defer s.reportGeometry()
 	last := s.ticked
 	s.ticked = time.Now()
-	dirty := s.panelMotion.Active() || s.animatorWantsFrames() || len(s.motions) > 0 || len(s.transitions) > 0 || len(s.ghosts) > 0 || len(s.images) > 0 || len(s.live) > 0
+	dirty := s.panelMotion.Active() || s.animatorWantsFrames() || len(s.motions) > 0 || len(s.transitions) > 0 || len(s.ghosts) > 0 || len(s.images) > 0 || len(s.live) > 0 || len(s.scrollFollows) > 0
 	var start time.Time
 	if s.perf != nil {
 		start = time.Now()
@@ -327,19 +333,35 @@ func (s *surface) tick(period time.Duration, linked bool) {
 	}
 	selecting := s.autoscrollSelection(min(max(s.ticked.Sub(last), time.Second/240), time.Second/30))
 	now := s.clock()
-	if s.animator.Running() {
+	animWasRunning := s.animator.Running()
+	animEpochBefore := s.animator.DriversEpoch()
+	if animWasRunning {
 		if linked {
 			s.animator.StepFrame(now)
 		} else {
 			s.animator.Step(now)
 		}
 	}
-	if len(s.motions) > 0 || len(s.transitions) > 0 || s.animator.HasPending() || len(s.stickyBound) > 0 {
+	repickGeometry := false
+	if len(s.motions) > 0 || len(s.transitions) > 0 || len(s.scrollFollows) > 0 || s.animator.HasPending() || len(s.stickyBound) > 0 {
 		apple.WithoutAnimation(func() {
-			s.stepMotions(now, linked)
-			s.stepTransitions(now, linked)
+			if s.stepMotions(now, linked) {
+				repickGeometry = true
+			}
+			s.advanceScrollFollows()
+			if s.stepTransitions(now, linked) {
+				repickGeometry = true
+			}
 			s.applyAnimated()
 		})
+	}
+	if s.animTransformMoved && (s.animator.DriversEpoch() != animEpochBefore || (animWasRunning && !s.animator.Running())) {
+		s.animTransformMoved = false
+		repickGeometry = true
+	}
+	if repickGeometry {
+		// Re-evaluate hover and cursor once animated geometry lands under a stationary pointer (#6187).
+		s.contentMoved(false)
 	}
 	if sh := shaders.Load(); sh != nil {
 		if dirty || selecting {
@@ -384,7 +406,7 @@ func (s *surface) tick(period time.Duration, linked bool) {
 // animation graph, a layout animation, or a scroll view moving or fading
 // its indicator.
 func (s *surface) animating() bool {
-	return s.animatingWithoutScrolls() || len(s.live) > 0
+	return s.animatingWithoutScrolls() || len(s.live) > 0 || len(s.scrollFollows) > 0
 }
 
 // animatingWithoutScrolls reports whether something other than a scroll
@@ -416,6 +438,7 @@ func (s *surface) frameDue() bool { return len(s.waiting) == 0 && s.frameWanted.
 
 // applyAnimated draws the animated values that changed.
 func (s *surface) applyAnimated() {
+	anyTransformMoved := false
 	apple.ApplyAnimated(s.animator, func(id driver.NodeID) *view {
 		if int(id) < len(s.views) {
 			return s.views[id]
@@ -424,6 +447,9 @@ func (s *surface) applyAnimated() {
 	}, func(v *view) *driver.AnimatedValues {
 		return &v.animated
 	}, func(v *view) {
+		if v.animated.Set&driver.AnimatedTransformMask != 0 {
+			anyTransformMoved = true
+		}
 		// A transform transition stepped beside bound transform values ends once none is bound.
 		if v.transformTr != nil && v.animated.Set&driver.AnimatedTransformMask == 0 {
 			v.transformTr = nil
@@ -439,6 +465,9 @@ func (s *surface) applyAnimated() {
 	}, func(v *view) driver.NativeComponent {
 		return v.component
 	}, s.repinBound)
+	if anyTransformMoved && (s.animator.Running() || s.stepping) {
+		s.animTransformMoved = true
+	}
 }
 
 // updateTransformTransition starts, keeps or clears v's frame-stepped transform transition when a transform property is bound alongside an unbound transform change: Core Animation's single transform layer property cannot run a transition and an animated value at once.
@@ -488,15 +517,23 @@ func (v *view) updateEffectTransition(prev driver.ViewStyle) {
 	}
 }
 
-// stepTransitions advances active frame-stepped transitions.
-func (s *surface) stepTransitions(now time.Duration, displayFrame bool) {
+// stepTransitions advances active frame-stepped transitions, reporting whether
+// any geometry transition (transform or clip-path) settled on this tick.
+func (s *surface) stepTransitions(now time.Duration, displayFrame bool) bool {
+	settled := false
 	for v := range s.transitions {
 		if int(v.id) >= len(s.views) || s.views[v.id] != v || v.transformTr == nil && v.effectTr == nil {
 			delete(s.transitions, v)
 			continue
 		}
+		hadTransform := v.transformTr != nil
+		hadEffect := v.effectTr != nil
 		v.restyleAt(false, now, displayFrame)
+		if (hadTransform && v.transformTr == nil) || (hadEffect && v.effectTr == nil) {
+			settled = true
+		}
 	}
+	return settled
 }
 
 // restyle draws v's style with its animated values and what a layout animation does to it, without starting new transitions.
@@ -599,9 +636,13 @@ func (v *view) styleLayer(vs *driver.ViewStyle, bound uint16) {
 		drawn.Background = 0
 		vs = &drawn
 	}
-	if vs.Animation.Active() && v.surface != nil && v.surface.motionReduced() {
+	reduced := v.surface != nil && v.surface.motionReduced()
+	if kf := v.keyframeGate.Pass(vs.Animation, reduced); kf.Active() != vs.Animation.Active() || reduced && vs.Transition.Duration > 0 {
 		drawn := *vs
-		drawn.Animation = driver.KeyframeAnimation{}
+		drawn.Animation = kf
+		if reduced {
+			drawn.Transition = driver.Transition{}
+		}
 		vs = &drawn
 	}
 	v.followScale(vs)
@@ -619,10 +660,8 @@ func (v *view) styleLayer(vs *driver.ViewStyle, bound uint16) {
 		apple.ClearBoundAnimations(layer, added)
 	}
 	v.bound = bound
-	if apple.RestyleLayerGeometry(layer, shown, vs, v.native, bound, &v.layerGeom) {
-		// RestyleLayer may create per-side rings after setBackdrop ran; move them above the backdrop now that they exist.
-		apple.MoveBorders(layer, v.borderHost())
-	}
+	apple.RestyleLayerGeometry(layer, shown, vs, v.native, bound, &v.layerGeom)
+	clipChanged := apple.TextBackgroundChanged(v.drawnStyle(), vs)
 	if vs == v.style || vs == &driver.DefaultViewStyle {
 		v.drawn = vs
 	} else {
@@ -630,6 +669,9 @@ func (v *view) styleLayer(vs *driver.ViewStyle, bound uint16) {
 		v.drawn = &cp
 	}
 	v.styled = true
+	if clipChanged {
+		v.redraw()
+	}
 	if vs.Transform != (driver.Transform{}) || vs.Animation.Active() {
 		v.transformed = true
 	}
@@ -643,7 +685,6 @@ func (s *surface) layoutHost() apple.LayoutHost[*view] {
 	if !s.layoutHostReady {
 		s.cachedLayoutHost = apple.LayoutHost[*view]{
 			Motions: s.motions, Ghosts: &s.ghosts,
-			ID:     func(v *view) driver.NodeID { return v.id },
 			Native: func(v *view) objc.ID { return v.native },
 			Framed: func(v *view) bool { return v.framed },
 			Frame:  func(v *view) driver.Bounds { return v.frame },
@@ -659,12 +700,9 @@ func (s *surface) layoutHost() apple.LayoutHost[*view] {
 	return s.cachedLayoutHost
 }
 
-// layoutBatch is what a batch with a layout animation tracks.
-type layoutBatch = apple.LayoutBatch
-
-// setFrame moves v to the item's frame, animating from where it shows now when the batch animates layout or the item carries a transition.
-func (s *surface) setFrame(v *view, it *driver.MountItem, lb *layoutBatch) {
-	s.layoutHost().SetFrame(v, it, lb)
+// setFrame moves v to the item's frame, animating from where it shows now when the item carries a transition.
+func (s *surface) setFrame(v *view, it *driver.MountItem) {
+	s.layoutHost().SetFrame(v, it)
 }
 
 // place sets v's frame and what follows it.
@@ -710,19 +748,19 @@ func (v *view) place(f driver.Bounds) {
 	}
 }
 
-// appear starts v appearing, as the batch that created it animates.
-func (s *surface) appear(v *view, lb *layoutBatch, parent driver.NodeID) {
-	s.layoutHost().Appear(v, lb, parent)
+// appear starts v, inserted, appearing on tr, unless nil.
+func (s *surface) appear(v *view, tr *driver.LayoutTransition) {
+	s.layoutHost().Appear(v, tr)
 }
 
-// match moves v, which the batch created, from where old, which it deletes, shows in v's parent, on the batch's Update rather than appearing, and hides old at once (driver.ItemMatch).
-func (s *surface) match(v, old *view, lb *layoutBatch) {
-	s.layoutHost().Match(v, old, lb)
+// match moves v, which the batch created, from where old, which it deletes, shows in v's parent, on tr rather than appearing, and hides old at once (driver.ItemMatch).
+func (s *surface) match(v, old *view, tr *driver.LayoutTransition) {
+	s.layoutHost().Match(v, old, tr)
 }
 
-// vanish keeps a deleted view's native in place, fading or shrinking it away, unless an ancestor the batch deleted already does. It reports whether it kept the view.
-func (s *surface) vanish(v *view, lb *layoutBatch) bool {
-	return s.layoutHost().Vanish(v, lb)
+// vanish keeps a deleted view's native in place, fading or shrinking it away on tr, unless nil. It reports whether it kept the view.
+func (s *surface) vanish(v *view, tr *driver.LayoutTransition) bool {
+	return s.layoutHost().Vanish(v, tr)
 }
 
 // inGhost reports whether native is inside a view going away, which keeps its subviews until it goes.
@@ -730,17 +768,30 @@ func (s *surface) inGhost(native objc.ID) bool {
 	return apple.InLayoutGhost(s.ghosts, native)
 }
 
-// stepMotions moves the layout animations to now.
-func (s *surface) stepMotions(now time.Duration, displayFrame bool) {
+// stepMotions moves the layout animations to now, reporting whether any view's
+// frame motion settled on this tick.
+func (s *surface) stepMotions(now time.Duration, displayFrame bool) bool {
+	var frameViews []*view
+	for v, m := range s.motions {
+		if m != nil && m.Frame != nil {
+			frameViews = append(frameViews, v)
+		}
+	}
 	if displayFrame {
 		s.ghosts = apple.StepLayoutMotionsFrame(now, s.motions, s.ghosts, func(v *view) bool {
 			return s.views[v.id] == v
 		}, (*view).place, (*view).restyle)
-		return
+	} else {
+		s.ghosts = apple.StepLayoutMotions(now, s.motions, s.ghosts, func(v *view) bool {
+			return s.views[v.id] == v
+		}, (*view).place, (*view).restyle)
 	}
-	s.ghosts = apple.StepLayoutMotions(now, s.motions, s.ghosts, func(v *view) bool {
-		return s.views[v.id] == v
-	}, (*view).place, (*view).restyle)
+	for _, v := range frameViews {
+		if m := s.motions[v]; m == nil || m.Frame == nil {
+			return true
+		}
+	}
+	return false
 }
 
 // releaseGhosts lets go of the views still fading out as the surface

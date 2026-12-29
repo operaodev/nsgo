@@ -15,13 +15,23 @@ public class View {
     public boolean clipToOutline;
     public Boolean forcedOverlapping;
 
+    public int width, height, scrollX, scrollY;
     public Drawable getBackground() { return background; }
     public boolean getClipToOutline() { return clipToOutline; }
-    public int getWidth() { return 0; }
-    public int getHeight() { return 0; }
+    public int getWidth() { return width; }
+    public int getHeight() { return height; }
+    public void getDrawingRect(android.graphics.Rect outRect) {
+        outRect.left = scrollX;
+        outRect.top = scrollY;
+        outRect.right = scrollX + width;
+        outRect.bottom = scrollY + height;
+    }
     public float getAlpha() { return alpha; }
     public void setAlpha(float alpha) { this.alpha = alpha; alphaCalls++; }
-    public void setElevation(float elevation) {}
+    public float elevation;
+    public void setElevation(float elevation) { this.elevation = elevation; }
+    public int getScrollX() { return scrollX; }
+    public int getScrollY() { return scrollY; }
     public void setOutlineAmbientShadowColor(int color) {}
     public void setOutlineSpotShadowColor(int color) {}
     public void setTranslationX(float x) { this.translationX = x; }
@@ -31,12 +41,15 @@ public class View {
     public void setRotation(float r) {}
     public void setRotationX(float r) {}
     public void setRotationY(float r) {}
-    public void setCameraDistance(float d) {}
+    public float cameraDistance = 1280f;
+    public float getCameraDistance() { return cameraDistance; }
+    public void setCameraDistance(float d) { cameraDistance = d; }
     public void setPivotX(float x) {}
     public void setPivotY(float y) {}
     public boolean isPivotSet() { return false; }
     public void resetPivot() {}
-    public void setRenderEffect(RenderEffect effect) { renderEffectCalls++; }
+    public RenderEffect effect;
+    public void setRenderEffect(RenderEffect effect) { this.effect = effect; renderEffectCalls++; }
     public int getLayerType() { return layerType; }
     public void setLayerType(int layerType, Paint paint) {}
     public boolean hasOverlappingRendering() { return true; }

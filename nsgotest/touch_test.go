@@ -264,3 +264,146 @@ func TestTouchWithAPenReportsItsDevice(t *testing.T) {
 		t.Fatalf("a finger = %+v", states)
 	}
 }
+
+func TestFingerCancelCancelsItsPanAndScrollDrag(t *testing.T) {
+	t.Run("pan", func(t *testing.T) {
+		var phases []core.GesturePhase
+		var last core.PanEvent
+		app := Start(t, func(*core.Scope) core.Node {
+			return core.View{
+				TestID: "grip",
+				Style:  core.Style{Width: core.Pt(200), Height: core.Pt(120)},
+				OnPan: func(e core.PanEvent) {
+					phases = append(phases, e.Phase)
+					last = e
+				},
+			}
+		}, Size(200, 120))
+		count := func(p core.GesturePhase) (n int) {
+			for _, got := range phases {
+				if got == p {
+					n++
+				}
+			}
+			return n
+		}
+
+		f := app.Touch("id:grip", core.Point{X: 20, Y: 20})
+		f.Move(core.Point{X: 60, Y: 30})
+		if count(core.GestureBegan) != 1 {
+			t.Fatalf("pan phases after the move = %v, want it to have begun", phases)
+		}
+		f.Cancel()
+		if count(core.GestureCancelled) != 1 || count(core.GestureEnded) != 0 || phases[len(phases)-1] != core.GestureCancelled {
+			t.Fatalf("pan phases after Cancel = %v, want one GestureCancelled last and no GestureEnded", phases)
+		}
+		if last.Translation != (core.Point{X: 40, Y: 10}) {
+			t.Fatalf("cancelled pan translation = %+v, want {40 10}", last.Translation)
+		}
+		// The cancelled finger drives nothing more.
+		f.Move(core.Point{X: 90, Y: 40})
+		f.Lift()
+		if phases[len(phases)-1] != core.GestureCancelled || count(core.GestureEnded) != 0 {
+			t.Fatalf("pan phases after a move and lift of the cancelled finger = %v", phases)
+		}
+
+		// A finger that lifts ends its pan instead.
+		phases = nil
+		g := app.Touch("id:grip", core.Point{X: 20, Y: 20})
+		g.Move(core.Point{X: 60, Y: 30})
+		g.Lift()
+		if count(core.GestureEnded) != 1 || count(core.GestureCancelled) != 0 {
+			t.Fatalf("pan phases after Lift = %v, want one GestureEnded and no GestureCancelled", phases)
+		}
+	})
+
+	t.Run("scroll drag", func(t *testing.T) {
+		var dragStarts, dragEnds, scrollEnds, refreshes int
+		app := Start(t, func(*core.Scope) core.Node {
+			return core.Scroll{
+				TestID:            "page",
+				Style:             core.Style{Width: core.Pt(300), Height: core.Pt(400)},
+				Behavior:          core.ScrollBehavior{RefreshIndicator: 72},
+				OnRefresh:         func() { refreshes++ },
+				OnScrollDragStart: func(core.ScrollEvent) { dragStarts++ },
+				OnScrollDragEnd:   func(core.ScrollEvent) { dragEnds++ },
+				OnScrollEnd:       func(core.ScrollEvent) { scrollEnds++ },
+				Children:          []core.Node{core.View{Style: core.Style{Height: core.Pt(2000)}}},
+			}
+		}, Size(300, 400))
+
+		// Pulled well past its refresh threshold, then cancelled: the drag ends and springs back, and nothing refreshes.
+		f := app.Touch("id:page", core.Point{X: 150, Y: 50})
+		f.Move(core.Point{X: 150, Y: 80})
+		f.Move(core.Point{X: 150, Y: 280})
+		if dragStarts != 1 {
+			t.Fatalf("scroll drag starts = %d, want 1", dragStarts)
+		}
+		if got := app.Find("id:page").Offset.Y; got >= 0 {
+			t.Fatalf("offset after the pull = %v, want it past the top", got)
+		}
+		f.Cancel()
+		if dragEnds != 1 || scrollEnds != 1 {
+			t.Fatalf("after Cancel drag ends = %d, scroll ends = %d, want 1 and 1", dragEnds, scrollEnds)
+		}
+		if refreshes != 0 {
+			t.Fatalf("a cancelled pull refreshed %d times", refreshes)
+		}
+		if got := app.Find("id:page").Offset.Y; got != 0 {
+			t.Fatalf("offset after Cancel = %v, want it back at 0", got)
+		}
+	})
+}
+
+func TestTouchesNameTheEnvironmentsPointer(t *testing.T) {
+	desktop := core.Environment{OS: core.OSMacOS, Idiom: core.IdiomDesktop}
+	phone := core.Environment{OS: core.OSIOS, Idiom: core.IdiomPhone}
+	for _, c := range []struct {
+		name  string
+		env   core.Environment
+		steps func(*App)
+		want  core.PointerKind
+	}{
+		{"desktop Press", desktop, func(a *App) { a.Press("id:b") }, core.PointerMouse},
+		{"desktop LongPress", desktop, func(a *App) { a.LongPress("id:b") }, core.PointerMouse},
+		{"desktop LongPressAt", desktop, func(a *App) { a.LongPressAt("id:b", core.Point{X: 5, Y: 5}) }, core.PointerMouse},
+		{"desktop Drag", desktop, func(a *App) { a.Drag("id:b", core.Point{X: 40}) }, core.PointerMouse},
+		{"desktop Touch", desktop, func(a *App) { a.Touch("id:b", core.Point{X: 5, Y: 5}).Lift() }, core.PointerTouch},
+		{"phone Press", phone, func(a *App) { a.Press("id:b") }, core.PointerTouch},
+		{"phone LongPress", phone, func(a *App) { a.LongPress("id:b") }, core.PointerTouch},
+		{"phone Drag", phone, func(a *App) { a.Drag("id:b", core.Point{X: 40}) }, core.PointerTouch},
+		{"phone Touch", phone, func(a *App) { a.Touch("id:b", core.Point{X: 5, Y: 5}).Lift() }, core.PointerTouch},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			var phases []core.TouchPhase
+			var states []core.PointerState
+			app := Start(t, func(*core.Scope) core.Node {
+				return core.View{
+					Style: core.Style{Width: core.Pt(200), Height: core.Pt(100)},
+					OnTouch: func(e core.TouchEvent) {
+						phases = append(phases, e.Phase)
+						states = append(states, e.Touches[0].PointerState)
+					},
+					Children: []core.Node{core.View{
+						TestID:  "b",
+						Style:   core.Style{Width: core.Pt(40), Height: core.Pt(40)},
+						OnPress: func(core.PressEvent) {},
+					}},
+				}
+			}, Environment(c.env))
+			c.steps(app)
+			if len(phases) < 2 || phases[0] != core.TouchStart || phases[len(phases)-1] != core.TouchEnd {
+				t.Fatalf("phases = %v, want a start through an end", phases)
+			}
+			for i, got := range states {
+				want := core.PointerState{Pointer: c.want}
+				if phases[i] != core.TouchEnd {
+					want.Pressure = 0.5
+				}
+				if got != want {
+					t.Fatalf("touch %d (%v) = %+v, want %+v", i, phases[i], got, want)
+				}
+			}
+		})
+	}
+}

@@ -1,3 +1,5 @@
+//go:build !nsgo_nowoff
+
 package driver
 
 import (

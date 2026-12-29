@@ -5,10 +5,11 @@ import (
 	"github.com/nsgo-dev/nsgo/internal/driver"
 )
 
-// MenuItem records an application, Dock or context menu item as the test sees it, including the resolved label, icon and shortcut.
+// MenuItem records an application, Dock or context menu item as the test sees it, including the resolved label, symbol, icon and shortcut.
 type MenuItem struct {
 	Label     string
 	Subtitle  string
+	Symbol    string
 	Icon      core.MenuIcon
 	Shortcut  string
 	Role      core.MenuRole
@@ -30,7 +31,7 @@ func menuItems(entries []driver.MenuEntry) []MenuItem {
 	items := make([]MenuItem, len(entries))
 	for i, e := range entries {
 		items[i] = MenuItem{
-			Label: e.Label, Subtitle: e.Subtitle, Icon: e.Icon.Clone(), Shortcut: e.Shortcut, Role: e.Role, Disabled: e.Disabled,
+			Label: e.Label, Subtitle: e.Subtitle, Symbol: e.Symbol, Icon: e.Icon.Clone(), Shortcut: e.Shortcut, Role: e.Role, Disabled: e.Disabled,
 			Checkable: e.Checkable, Checked: e.Checked, Radio: e.Radio, Separator: e.Separator,
 			NotInText: e.NotInText, HasHandler: e.ID != 0, Items: menuItems(e.Items),
 		}
@@ -49,6 +50,13 @@ type EditMenu struct {
 	Actions core.EditAction
 }
 
+// TextLoupe records the native text selection magnifier a view opened with Ref.ShowTextLoupe, at Point with Caret in surface points.
+type TextLoupe struct {
+	View  *View
+	Point core.Point
+	Caret core.Bounds
+}
+
 // openViewMenu opens the menu of v or the view around it that has one (View.Menu), as iOS's button over that view takes the tap, its press reaching none of the app's views, and reports whether one opened. iOS reports no closing, so ClosePopup sends none.
 func (a *App) openViewMenu(v *View) bool {
 	for ; v != nil; v = v.Parent {
@@ -65,4 +73,24 @@ func (a *App) openViewMenu(v *View) bool {
 		return true
 	}
 	return false
+}
+
+func spanContextMenuAt(v *View, index int) []driver.MenuEntry {
+	if v == nil || v.Kind != KindText || index < 0 {
+		return nil
+	}
+	for i := range v.Spans {
+		if sp := &v.Spans[i]; !sp.Hidden && len(driver.SpanMenu(sp)) > 0 && index >= sp.Start && index < sp.End {
+			return driver.SpanMenu(sp)
+		}
+	}
+	return nil
+}
+
+func (a *App) openNativeContextMenu(entries []driver.MenuEntry, at core.Point) {
+	if a.popupID != 0 && a.target == nil {
+		a.postTo(a.popupTree, driver.Event{Kind: driver.EventMenuClosed, Count: a.popupID})
+	}
+	a.popupMenu, a.PopupMenu = entries, menuItems(entries)
+	a.PopupAt, a.popupID, a.popupTree = at, 0, a.tree
 }

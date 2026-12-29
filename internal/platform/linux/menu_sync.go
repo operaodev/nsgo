@@ -2,6 +2,7 @@ package linux
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
 	"github.com/nsgo-dev/nsgo/internal/platform/menutext"
@@ -20,6 +21,7 @@ const (
 // gtkMenuNode is one normalized item in a GTK GMenu model, kept alongside the live GtkPopoverMenuBar so subsequent SetApplicationMenu calls mutate GMenu and GSimpleAction objects in place instead of rebuilding the menu bar widget.
 type gtkMenuNode struct {
 	label      string
+	mnemonic   bool // Alt with the label's letter opens the submenu (mnemonicEntry)
 	submenu    bool
 	sections   []gtkMenuSection // populated when submenu == true
 	menu       uintptr          // owned GMenu handle for submenu
@@ -30,6 +32,7 @@ type gtkMenuNode struct {
 	checked    bool
 	action     uintptr // GSimpleAction handle (kept alive by actionGroup)
 	actionName string  // name inside actionGroup (without "win." prefix)
+	shortcut   string  // normalized, "" for none
 	icon       driver.MenuIcon
 	// iconKey identifies the icon's pixels: the icon and, for a template one, the appearance it is tinted for, and the size.
 	iconKey string
@@ -50,7 +53,7 @@ func (l gtkMenuIconLook) key(icon driver.MenuIcon) string {
 
 // sameRow reports whether n's GMenuItem shows what o's does, so the item can stay in its menu.
 func (n *gtkMenuNode) sameRow(o *gtkMenuNode) bool {
-	return n.label == o.label && n.iconKey == o.iconKey
+	return n.label == o.label && n.mnemonic == o.mnemonic && n.shortcut == o.shortcut && n.iconKey == o.iconKey
 }
 
 // gtkMenuSection is one separator-delimited GMenu section inside a submenu.
@@ -88,6 +91,38 @@ func linuxMenuShown(e *driver.MenuEntry, speak bool) bool {
 	return false
 }
 
+// mnemonicEntry returns the top-level entry that Alt with key, a lowercase character, opens or chooses: the first one whose label has key as its first letter or digit, so of two entries with one letter only the first has it. It is the one rule for a menu bar, shown or hidden, and for the popup a window without one opens. skip names the entries the window does not offer; separators and disabled entries never have a letter.
+func mnemonicEntry(entries []driver.MenuEntry, language string, key rune, skip func(*driver.MenuEntry) bool) *driver.MenuEntry {
+	if key == 0 {
+		return nil
+	}
+	for i := range entries {
+		e := &entries[i]
+		if !e.Separator && !e.Disabled && menutext.Mnemonic(menutext.Label(language, e, "")) == key && !skip(e) {
+			return e
+		}
+	}
+	return nil
+}
+
+// notInBar is mnemonicEntry's skip for a menu bar, in which GTK shows only submenus.
+func notInBar(speak bool) func(*driver.MenuEntry) bool {
+	return func(e *driver.MenuEntry) bool { return len(e.Items) == 0 || !linuxMenuShown(e, speak) }
+}
+
+// gtkLabel is n's label as GMenu takes it, with an underscore before the letter of a mnemonic, which GTK underlines while Alt is held and opens the menu for, and the label's own underscores doubled.
+func (n *gtkMenuNode) gtkLabel() string {
+	if n.mnemonic {
+		if i := strings.IndexFunc(n.label, menutext.IsMnemonic); i >= 0 {
+			return menuLabel(n.label[:i]) + "_" + menuLabel(n.label[i:])
+		}
+	}
+	return menuLabel(n.label)
+}
+
+// menuLabel escapes a label's underscores, which GTK's menus and dbusmenu read as access keys.
+func menuLabel(label string) string { return strings.ReplaceAll(label, "_", "__") }
+
 // buildGTKMenuTree normalizes top-level entries for a GTK menu bar model.
 func buildGTKMenuTree(entries []driver.MenuEntry, language string, speak bool, look gtkMenuIconLook) []gtkMenuNode {
 	var out []gtkMenuNode
@@ -101,8 +136,10 @@ func buildGTKMenuTree(entries []driver.MenuEntry, language string, speak bool, l
 			if len(sections) == 0 {
 				continue
 			}
+			label := menutext.Label(language, e, "")
 			out = append(out, gtkMenuNode{
-				label:    menutext.Label(language, e, ""),
+				label:    label,
+				mnemonic: mnemonicEntry(entries, language, menutext.Mnemonic(label), notInBar(speak)) == e,
 				submenu:  true,
 				sections: sections,
 				icon:     e.Icon,
@@ -157,6 +194,7 @@ func buildGTKMenuSections(entries []driver.MenuEntry, language string, speak boo
 func buildGTKMenuLeaf(e *driver.MenuEntry, language string, look gtkMenuIconLook) gtkMenuNode {
 	n := gtkMenuNode{
 		label:    menutext.Label(language, e, ""),
+		shortcut: driver.MenuShortcutKey(*e, false),
 		disabled: e.Disabled,
 		icon:     e.Icon,
 		iconKey:  look.key(e.Icon),
@@ -183,7 +221,7 @@ func buildGTKMenuLeaf(e *driver.MenuEntry, language string, look gtkMenuIconLook
 	return n
 }
 
-// syncGTKMenuItems updates parent's items in place from old to next. When a leaf item keeps its label and action kind, only its GSimpleAction's enabled, state and callback mapping change—parent's GMenu is not touched at all.
+// syncGTKMenuItems updates parent's items in place from old to next. When a leaf item keeps its label, shortcut, icon and action kind, only its GSimpleAction's enabled, state and callback mapping change—parent's GMenu is not touched at all.
 func syncGTKMenuItems(ops gtkMenuOps, parent uintptr, old, next []gtkMenuNode) {
 	common := min(len(old), len(next))
 	pos := int32(0)
@@ -234,6 +272,19 @@ func syncGTKMenuItems(ops gtkMenuOps, parent uintptr, old, next []gtkMenuNode) {
 	for i := len(old); i < len(next); i++ {
 		if insertGTKMenuNode(ops, parent, pos, &next[i]) {
 			pos++
+		}
+	}
+}
+
+// eachGTKMenuLeaf calls f with every item of items and their submenus that is not a submenu.
+func eachGTKMenuLeaf(items []gtkMenuNode, f func(*gtkMenuNode)) {
+	for i := range items {
+		if n := &items[i]; !n.submenu {
+			f(n)
+		} else {
+			for j := range n.sections {
+				eachGTKMenuLeaf(n.sections[j].items, f)
+			}
 		}
 	}
 }

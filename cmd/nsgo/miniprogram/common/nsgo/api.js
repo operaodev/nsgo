@@ -69,7 +69,12 @@ function alipaySettingResult(r) {
 /** Alipay's APIs under WeChat's names. */
 function alipay(api, my) {
   const call = (name, o) => (typeof my[name] === 'function' ? my[name](o) : o.fail && o.fail({ errMsg: name + ' is missing' }))
-  api.setClipboardData = (o) => call('setClipboard', { text: o.data, success: o.success, fail: o.fail })
+  api.setClipboardData = (o) =>
+    call('setClipboard', {
+      text: o.data,
+      success: o.success,
+      fail: (e) => o.fail && o.fail({ errMsg: String((e && (e.errorMessage || e.errMsg)) || 'setClipboard failed') }),
+    })
   api.getClipboardData = (o) =>
     call('getClipboard', { success: (r) => o.success({ data: r.text }), fail: o.fail })
   api.setNavigationBarTitle = (o) => call('setNavigationBar', { title: o.title, success: o.success, fail: o.fail })

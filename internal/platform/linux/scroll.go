@@ -39,8 +39,11 @@ func (v *view) zoomValue() float32 {
 	return 0
 }
 
-// clampOffset clamps offset to v's content limits, accounting for scroll zoom and any active refresh room.
+// clampOffset clamps offset to v's content limits, accounting for scroll zoom and any active refresh room. A view hidden with its ancestor has no limits until it is laid out again (scrollbar.Unlaid).
 func (v *view) clampOffset(offset driver.Point, refreshing bool) driver.Point {
+	if scrollbar.Unlaid(v.frame.Size) {
+		return offset
+	}
 	if v.scrollConfig().Zooms() {
 		return scrollbar.ClampZoomOffset(v.scrollConfig(), v.frame.Size, v.size, offset, v.zoomScale())
 	}
@@ -153,18 +156,19 @@ func (w *window) wheelZoom(p driver.Point, delta float64) bool {
 		if next != z || at != v.offset {
 			v.zoom = next
 			w.moveOffset(v, at)
+			w.showBar(v)
 		}
 		return true
 	}
 	return false
 }
 
-// scrollEvent reports kind on scroll view v at its offset, if it listens.
+// scrollEvent reports kind on scroll view v at its offset, within the content as moveOffset reports it, if v listens.
 // nsgo:allow-duplicate the Linux and Windows views are distinct types; the body only forwards to the engine and the geometry observer.
 func (w *window) scrollEvent(v *view, kind driver.EventKind) {
 	defer w.reportGeometry()
 	if v.events.Has(kind) {
-		w.engine.Dispatch(driver.Event{Kind: kind, ID: v.id, Point: v.offset, Value: v.zoomValue(), Count: v.applied})
+		w.engine.Dispatch(driver.Event{Kind: kind, ID: v.id, Point: v.clampOffset(v.offset, false), Value: v.zoomValue(), Count: v.applied})
 	}
 }
 
@@ -218,19 +222,17 @@ func (w *window) wheelGlide(vx, vy float32) {
 	if v == nil || v.deleted || v.scrollConfig().Behavior.Snaps() || w.motionReduced() {
 		return
 	}
-	velocity := vy
-	if v.scrollConfig().Horizontal {
-		velocity = vx
-	}
 	c := *v.scrollConfig()
 	c.Behavior.NoBounces = true
-	lo, hi := scrollbar.Limits(&c, v.frame.Size, v.size, v.refreshing)
-	m := scrollbar.Release(&c, v.frame.Size, v.size, v.offset, velocity, lo, hi, time.Now())
+	at := v.touchView()
+	at.Config = &c
+	m := at.Release(driver.Point{X: driver.Points(vx), Y: driver.Points(vy)}, time.Now())
 	if !m.Moves() {
 		return
 	}
 	v.wheel = scrollbar.Wheel{}
-	v.glide, w.wheelMotion = &m, &m
+	v.glide, v.glideShows, w.wheelMotion = &m, true, &m
+	w.showBar(v)
 	w.scrollEvent(v, driver.EventMomentumStart)
 	w.animate(v)
 }
@@ -269,6 +271,37 @@ func (w *window) settle(v *view, velocity float32) {
 	host.Settle(v.scrollConfig(), v.frame.Size, v.size, v.offset, velocity, w.motionReduced())
 }
 
+// showBar shows v's overlay indicator from now and fades it out once the
+// user stops scrolling and the pointer leaves its edge track, as macOS's
+// does: IndicatorHold at full, then IndicatorFade to nothing. A held thumb
+// stays until it is let go.
+func (w *window) showBar(v *view) {
+	if v == nil || v.deleted || v.scrollConfig().HideIndicator || v.scrollConfig().Behavior.NoScroll {
+		return
+	}
+	if _, _, ok := v.bar().Indicator(); !ok {
+		return // nothing to scroll: no bar to show
+	}
+	v.barShown = time.Now()
+	if !v.barTicking {
+		v.barTicking = true
+		if w.surface != 0 {
+			w.animate(v)
+		}
+	}
+	if v.barAlpha != 1 {
+		v.barAlpha = 1
+		w.changed(v)
+	}
+}
+
+// scrollMoveShowsIndicator reports whether an offset move is user momentum or
+// a glide that keeps the overlay indicator visible. App-owned ScrollTo,
+// ScrollBy and animated moves leave the indicator alone.
+func scrollMoveShowsIndicator(v *view) bool {
+	return v.scrolling != nil && v.scrolling.Momentum || v.glide != nil && v.glideShows
+}
+
 // releaseBar ends dragging the scroll bar: a snapping view settles.
 func (w *window) releaseBar() {
 	d := w.barDrag
@@ -280,8 +313,12 @@ func (w *window) releaseBar() {
 	if d.v.deleted {
 		return
 	}
+	d.v.barShown = time.Now()
+	if d.v.barTicking {
+		w.animate(d.v)
+	}
 	if d.virtual {
-		gtkWidgetQueueDraw(w.surface)
+		w.changed(d.v)
 	}
 	w.scrollEvent(d.v, driver.EventScrollDragEnd)
 	w.settle(d.v, 0)
@@ -295,11 +332,10 @@ func (w *window) scrollBy(v *view, d driver.Point) {
 	if b := w.barDrag; b != nil && b.v == v {
 		drag = &b.drag
 	}
-	by := scrollbar.Along(v.scrollConfig(), d)
-	w.touching.Shift(v, by)
+	w.touching.Shift(v, d)
 	if m := v.glide; m != nil {
-		m.Shift(by)
-		m.Fit(v.scrollConfig(), v.frame.Size, v.size, v.refreshing, time.Now())
+		m.Shift(v.scrollConfig(), d)
+		m.Fit(v.touchView(), time.Now())
 	}
 	w.moveOffset(v, scrollbar.RebaseOffset(v.scrollConfig(), v.offset, d, v.scrolling, drag))
 }
@@ -402,6 +438,7 @@ func (w *window) keyScroll(keyval, state uint32) bool {
 		Viewport:     vp,
 		Lo:           lo,
 		Hi:           hi,
+		Behavior:     c.Behavior,
 		Interrupt: func() {
 			w.stopWheelGlide()
 			w.interruptScroll(v)
@@ -498,7 +535,8 @@ func pickKeyScrollView(chain []*view, horizontal bool, sign driver.Points, inner
 		if c.Horizontal == horizontal || c.Zooms() {
 			return v
 		}
-		if fallback == nil {
+		// A key across its axis does not turn a page or snap.
+		if fallback == nil && !c.Behavior.Snaps() {
 			fallback = v
 		}
 	}

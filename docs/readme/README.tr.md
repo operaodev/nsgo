@@ -1,9 +1,9 @@
-<h1 align="center">
+<p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="../../.github/banner/en-dark.webp">
     <img src="../../.github/banner/en-light.webp" alt="NSGo: Go ile yazılmış her platformda yerel arayüz" width="100%">
   </picture>
-</h1>
+</p>
 
 <p align="center">
   <a href="../../README.md">English</a> | <a href="README.zh-CN.md">简体中文</a> | <a href="README.zh-TW.md">繁體中文</a> | <a href="README.ja.md">日本語</a> | <a href="README.ko.md">한국어</a> | <a href="README.es.md">Español</a> | <a href="README.fr.md">Français</a> | <a href="README.de.md">Deutsch</a> | <a href="README.pt.md">Português</a> | <a href="README.ru.md">Русский</a> | <a href="README.it.md">Italiano</a> | <a href="README.vi.md">Tiếng Việt</a> | <a href="README.id.md">Bahasa Indonesia</a> | <strong>Türkçe</strong>
@@ -57,7 +57,7 @@ func main() { nsgo.Run(Root) }
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="../../docs/assets/screens/desktop-en-dark.jpg">
-    <img src="../../docs/assets/screens/desktop-en-light.jpg" alt="macOS üzerinde galerinin Stocks demosu" width="75%">
+    <img src="../../docs/assets/screens/desktop-en-light.jpg" alt="Masaüstünde galerinin karşılama sayfası" width="75%">
   </picture>
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="../../docs/assets/screens/phone-en-dark.jpg">
@@ -96,7 +96,7 @@ func TestClick(t *testing.T) {
 
 ## Durum
 
-NSGo henüz erken aşamadadır ve API'si henüz kararlı değildir. [Releases](https://github.com/nsgo-dev/nsgo/releases) her sürümde nelerin değiştiğini, [yol haritası](../../docs/roadmap.md) ise hâlâ nelerin eksik olduğunu listeler.
+NSGo henüz erken aşamadadır ve API'si henüz kararlı değildir. [Releases](https://github.com/nsgo-dev/nsgo/releases) her sürümde nelerin değiştiğini, [issues](https://github.com/nsgo-dev/nsgo/issues) ise hâlâ nelerin eksik olduğunu takip eder.
 
 ## Belgeler
 
@@ -116,7 +116,7 @@ Gönderdiğiniz commit üzerinde `go tool nsgo check` ve `go tool nsgo test` ça
 
 ## Topluluk
 
-Sorularınız, fikirleriniz ve NSGo ile yaptıklarınız Telegram grubu [@nsgo_dev](https://t.me/nsgo_dev) içinde memnuniyetle karşılanır; hataları [issues](https://github.com/nsgo-dev/nsgo/issues) üzerinden bildirin ve değişiklik önerin. Yazarı [GitHub](https://github.com/oneo-me), [blog](https://oneo.me) ve [X](https://x.com/oneo666) üzerinden takip edin veya [GitHub Sponsors](https://github.com/sponsors/oneo-me) üzerinden destek olun.
+Sorularınız, fikirleriniz ve NSGo ile yaptıklarınız Telegram grubu [@nsgo_dev](https://t.me/nsgo_dev) içinde memnuniyetle karşılanır; hataları [issues](https://github.com/nsgo-dev/nsgo/issues) üzerinden bildirin ve değişiklik önerin. [nsgo.dev](https://nsgo.dev) adresini ziyaret edin veya [nsgo.dev/sponsors](https://nsgo.dev/sponsors/) üzerinden geliştirmeye destek olun.
 
 ## Sponsorlar
 

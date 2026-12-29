@@ -5,6 +5,7 @@ package apple
 import (
 	"math"
 	"runtime"
+	"slices"
 	"strings"
 	"structs"
 	"time"
@@ -134,8 +135,8 @@ func styleLayerBound(layer objc.ID, was, vs *driver.ViewStyle, view objc.ID, bou
 			}
 		}()
 	}
-	if was == nil || vs.Background != was.Background {
-		setLayerColor(layer, selSetBackgroundColor, vs.Background)
+	if bg, wasBg := layerBackground(vs), layerBackground(was); was == nil || bg != wasBg {
+		setLayerColor(layer, selSetBackgroundColor, bg)
 	}
 	if was == nil || vs.CornerRadius != was.CornerRadius {
 		MsgSetFloat64(layer, selSetCornerRadius, float64(vs.CornerRadius))
@@ -219,6 +220,24 @@ func styleLayerBound(layer objc.ID, was, vs *driver.ViewStyle, view objc.ID, bou
 	}
 }
 
+// TextBackgroundChanged reports whether a and b differ in what
+// backgroundClip: text paints inside a text's glyphs.
+func TextBackgroundChanged(a, b *driver.ViewStyle) bool {
+	clipA, clipB := clipsBackgroundToText(a), clipsBackgroundToText(b)
+	if clipA != clipB {
+		return true
+	}
+	if !clipA {
+		return false
+	}
+	if a.Background != b.Background {
+		return true
+	}
+	return !slices.EqualFunc(a.Effects.Gradients, b.Effects.Gradients, func(x, y driver.GradientPaint) bool {
+		return x.Equal(&y)
+	})
+}
+
 // isLayerOpaque reports whether layer's own solid background covers its entire
 // rectangular bounds without transparency, rounding, blending or effects.
 func isLayerOpaque(vs *driver.ViewStyle) bool {
@@ -275,8 +294,7 @@ func RestyleLayer(layer objc.ID, shown, vs *driver.ViewStyle, view objc.ID, boun
 
 // RestyleLayerGeometry is RestyleLayer using geom for layer's bounds size and
 // anchor point when known. It reports whether the full style path ran (rather
-// than the opacity/transform fast path), so callers need only rehome per-side
-// borders when borders could have been created.
+// than the opacity/transform fast path).
 func RestyleLayerGeometry(layer objc.ID, shown, vs *driver.ViewStyle, view objc.ID, bound uint16, geom *TransformGeometry) bool {
 	if shown == nil && vs.Transition.Duration > 0 {
 		// A view's first style shows at once, as CSS transitions none.
@@ -289,8 +307,8 @@ func RestyleLayerGeometry(layer objc.ID, shown, vs *driver.ViewStyle, view objc.
 		styleLayerBound(layer, shown, vs, view, bound, geom)
 		return true
 	}
-	if vs.Background != shown.Background {
-		recolorLayer(layer, vs.Background)
+	if bg, shownBg := layerBackground(vs), layerBackground(shown); bg != shownBg && !clipsBackgroundToText(vs) {
+		recolorLayer(layer, bg)
 	}
 	if vs.Opacity != shown.Opacity {
 		setLayerOpacity(layer, vs.Opacity)
@@ -299,7 +317,7 @@ func RestyleLayerGeometry(layer objc.ID, shown, vs *driver.ViewStyle, view objc.
 		SetTransformGeometry(layer, vs.Transform, geom)
 	}
 	if d := decors[layer]; d != nil {
-		d.vs.Background, d.vs.Opacity, d.vs.Transform = vs.Background, vs.Opacity, vs.Transform
+		d.vs.Background, d.vs.Opacity, d.vs.Transform = layerBackground(vs), vs.Opacity, vs.Transform
 	}
 	return false
 }
@@ -904,6 +922,15 @@ func SetAnimationFrameRate(anim objc.ID, rate int) {
 		return
 	}
 	anim.Send(selSetPreferredFrameRateRange, FrameRateRange(float32(rate)))
+}
+
+// SetAnimationFrameRateCap caps anim to rate Hz via preferredFrameRateRange when rate is positive and finite. Non-positive, infinite or NaN rates leave Core Animation's default range.
+func SetAnimationFrameRateCap(anim objc.ID, rate float64) {
+	hz := float32(rate)
+	if anim == 0 || !(hz > 0) || math.IsInf(float64(hz), 0) || !objc.Send[bool](anim, sel("respondsToSelector:"), selSetPreferredFrameRateRange) {
+		return
+	}
+	anim.Send(selSetPreferredFrameRateRange, CAFrameRateRange{Minimum: hz, Maximum: hz, Preferred: hz})
 }
 
 // LinkFrameTime returns when the frame of a display link (a CADisplayLink, or the one an NSView makes) will show, its targetTimestamp, on time.Now's base: a frame's time for engine.Engine.FrameAt, from within the link's callback.

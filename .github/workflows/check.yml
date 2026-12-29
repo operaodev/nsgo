@@ -100,6 +100,12 @@ jobs:
       - name: Build and vet primary non-Apple targets
         if: steps.scope.outputs.code != 'false'
         run: go tool nsgo check -target macos_arm64,windows_x64,linux_x64,web,android_arm64,tui_linux_x64,harmonyos
+      # A web release leaves out the features its app does not use (goBuildCommand in cmd/nsgo/build.go), which no other step sets, so only this vets the web backend's files for a build without them.
+      - name: Vet the web backend without optional features
+        env:
+          GOOS: js
+          GOARCH: wasm
+        run: go vet -tags=nsgo_noselectionformat,nsgo_notailwind,nsgo_nocustomcursor,nsgo_noshader,nsgo_nokage,nsgo_nogrid,nsgo_noscancode,nsgo_nobuttonbusy,nsgo_nohost,nsgo_noauthsession,nsgo_nospeak,nsgo_nowebview,nsgo_noglass,nsgo_noimagedecode,nsgo_nodownloads ./internal/platform/web
       # The link tests' builds for other targets and tag sets (internal/moduletest, fullmatrix.Builds) run here, where the vets above compiled most of what they link, rather than in test.yml's test job, which builds Linux alone: every target and tag set the change can affect. test.yml runs them for all-jobs, as releases and the nightly run do not run this workflow.
       - name: Test what other targets link
         if: steps.scope.outputs.code != 'false'

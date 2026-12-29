@@ -3,8 +3,10 @@ package core
 import (
 	"hash/maphash"
 	"maps"
+	"math"
 	"slices"
 
+	"github.com/nsgo-dev/nsgo/core/internal/parse"
 	"github.com/nsgo-dev/nsgo/internal/driver"
 	"github.com/nsgo-dev/nsgo/internal/layout"
 )
@@ -27,14 +29,19 @@ type styleBucket struct {
 	rest  []*Style
 }
 
+type mergedClassStyleKey struct {
+	base, normal, important *Style
+}
+
 // styleIntern shares immutable *Style values across nodes in one engine using
 // two bounded generations, as parseCache and measureCache do.
 type styleIntern struct {
-	seed     maphash.Seed
-	now, old map[uint64]styleBucket
-	nowCount int
-	last0    *Style
-	last1    *Style
+	seed        maphash.Seed
+	now, old    map[uint64]styleBucket
+	nowCount    int
+	last0       *Style
+	last1       *Style
+	classMerges parse.Cache[mergedClassStyleKey, *Style]
 }
 
 func (b styleBucket) find(s *Style) *Style {
@@ -112,6 +119,39 @@ func (c *styleIntern) clear() {
 	c.nowCount = 0
 	c.last0 = nil
 	c.last1 = nil
+	c.classMerges.Clear()
+}
+
+// resolveClassMerge returns the shared merged *Style for an immutable inline
+// base combined with static normal and important class styles when none of
+// them carry state styles or per-node pointers, or nil when the slow restyle
+// path must run.
+func (c *styleIntern) resolveClassMerge(base, normal, important *Style) *Style {
+	k := mergedClassStyleKey{base: base, normal: normal, important: important}
+	if cached, ok := c.classMerges.Get(k); ok {
+		return cached
+	}
+	if base.Animated != nil || base.CursorImage != nil ||
+		base.hasStateStyles() || normal.hasStateStyles() || important.hasStateStyles() {
+		return nil
+	}
+	s := *base
+	if normal != &zeroStyle {
+		if base == &zeroStyle {
+			s = *normal
+		} else {
+			s = mergeStyles(*normal, s)
+		}
+	}
+	if important != &zeroStyle {
+		s = mergeStyles(s, *important)
+	}
+	if s.hasZeroSentinel() {
+		s = s.unzeroed()
+	}
+	interned := c.intern(&s)
+	c.classMerges.Put(k, interned)
+	return interned
 }
 
 // cloneImmutable copies s and detaches slices/nested pointers so external
@@ -267,7 +307,7 @@ func sameStyle(a, b *Style) bool {
 		a.FontSize != b.FontSize || a.FontWeight != b.FontWeight || a.FontStyle != b.FontStyle ||
 		a.FontVariant != b.FontVariant || a.LineHeight != b.LineHeight || a.LineHeightMultiple != b.LineHeightMultiple ||
 		a.LineHeightEm != b.LineHeightEm || a.LetterSpacing != b.LetterSpacing || a.LetterSpacingEm != b.LetterSpacingEm ||
-		a.TextAlign != b.TextAlign || a.TextIndent != b.TextIndent || a.TextDecoration != b.TextDecoration || a.TextDecorationStyle != b.TextDecorationStyle ||
+		a.TextAlign != b.TextAlign || a.TextIndent != b.TextIndent || a.LineBreak != b.LineBreak || a.TextDecoration != b.TextDecoration || a.TextDecorationStyle != b.TextDecorationStyle ||
 		a.TextDecorationColor != b.TextDecorationColor || a.TextDecorationThickness != b.TextDecorationThickness ||
 		a.TextUnderlineOffset != b.TextUnderlineOffset || a.TextTransform != b.TextTransform || a.FontSmoothing != b.FontSmoothing ||
 		a.TextShadowColor != b.TextShadowColor || a.TextShadowOffset != b.TextShadowOffset || a.TextShadowRadius != b.TextShadowRadius ||
@@ -277,7 +317,7 @@ func sameStyle(a, b *Style) bool {
 		a.WhiteSpace != b.WhiteSpace || a.UserSelect != b.UserSelect ||
 		a.NumberOfLines != b.NumberOfLines || a.TextOverflow != b.TextOverflow ||
 		a.PointerEvents != b.PointerEvents || a.ObjectFit != b.ObjectFit || a.WritingDirection != b.WritingDirection ||
-		a.Group != b.Group {
+		a.BackgroundClip != b.BackgroundClip || a.Group != b.Group {
 		return false
 	}
 	if (a.Gradients == nil) != (b.Gradients == nil) || !slices.EqualFunc(a.Gradients, b.Gradients, gradientEqual) ||
@@ -351,163 +391,306 @@ func hashStyle(seed maphash.Seed, s *Style) uint64 {
 	return h.Sum64()
 }
 
+func f32bits(f float32) uint32 {
+	if f == 0 {
+		return 0
+	}
+	return math.Float32bits(f)
+}
+
+func f64bits(f float64) uint64 {
+	if f == 0 {
+		return 0
+	}
+	return math.Float64bits(f)
+}
+
+type styleHashScalars struct {
+	// Non-float scalar fields packed contiguously for single-pass memhash.
+	Display, Position            uint8
+	Direction, Wrap              uint8
+	JustifyContent, AlignItems   uint8
+	AlignSelf, AlignContent      uint8
+	JustifyItems, JustifySelf    uint8
+	BoxSizing, LayoutDirection   uint8
+	RowByDefault, BackfaceHidden bool
+	GlassInteractive             bool
+	PhysicalEdges                PhysicalEdges
+	PhysicalBorders              PhysicalBorders
+	AutoMargin                   Sides
+	MarginPercent                Sides
+	PaddingPercent               Sides
+	GridAutoFlow                 GridFlow
+	BackgroundClip               BackgroundClip
+	BorderCurve, BorderStyle     uint8
+	OutlineStyle, Visibility     uint8
+	Overflow, OverflowX          Overflow
+	OverflowY                    Overflow
+	BackdropMaterial             BackdropMaterial
+	GlassEffect                  GlassEffect
+	BlendMode                    BlendMode
+	Cursor                       Cursor
+	VerticalAlign                VerticalAlign
+	FontWeight                   FontWeight
+	FontStyle                    FontStyle
+	FontVariant                  FontVariant
+	TextAlign                    TextAlign
+	LineBreak                    LineBreak
+	TextDecoration               TextDecoration
+	TextDecorationStyle          TextDecorationStyle
+	TextTransform                TextTransform
+	FontSmoothing                FontSmoothing
+	TextAlignVertical            TextAlignVertical
+	WhiteSpace                   WhiteSpace
+	UserSelect                   UserSelect
+	TextOverflow                 EllipsizeMode
+	PointerEvents                PointerEvents
+	ObjectFit                    ResizeMode
+	WritingDirection             WritingDirection
+	AnimEasing                   driver.Curve
+	AnimFill                     driver.KeyframeFill
+	ZIndex                       int
+	NumberOfLines                int
+	AnimDuration                 int64
+	AnimDelay                    int64
+	AnimIterations               int
+	AnimFrameRate                uint64
+	Background                   Color
+	BorderColor                  Color
+	BorderColors                 EdgeColors
+	OutlineColor                 Color
+	ShadowColor                  Color
+	TintColor                    Color
+	Color                        Color
+	TextDecorationColor          Color
+	TextShadowColor              Color
+	SelectionColor               Color
+	CaretColor                   Color
+	PlaceholderColor             Color
+	FlexGrow                     uint32
+	AspectRatio                  uint32
+	Gap, RowGap, ColumnGap       uint32
+	CornerRadius, BorderWidth    uint32
+	OutlineWidth, OutlineOffset  uint32
+	ShadowRadius                 uint32
+	TransformOriginZ             uint32
+	Perspective                  uint32
+	FontSize, LineHeight         uint32
+	LineHeightMultiple           uint32
+	LineHeightEm                 uint32
+	LetterSpacing                uint32
+	LetterSpacingEm              uint32
+	TextIndent                   uint32
+	TextShadowRadius             uint32
+	StrokeWidth                  uint32
+
+	// Composite comparable structs.
+	FlexShrink              FlexShrink
+	FlexBasis               Length
+	Width, Height           Length
+	MinWidth, MinHeight     Length
+	MaxWidth, MaxHeight     Length
+	Top, Right              Length
+	Bottom, Left            Length
+	Margin, Padding         Edges
+	BackgroundInsetTop      Length
+	BackgroundInsetBottom   Length
+	CornerRadii             Corners
+	Borders                 Edges
+	Opacity                 Opacity
+	ShadowOffset            Point
+	ObjectPosition          ObjectPosition
+	BaselineShift           Length
+	Transform               Transform
+	TransformOrigin         ObjectPosition
+	Transition              Transition
+	TextDecorationThickness Length
+	TextUnderlineOffset     Length
+	TextShadowOffset        Point
+}
+
 func writeStyleHash(h *maphash.Hash, s *Style) {
 	if s == nil {
 		h.WriteByte(0)
 		return
 	}
 	h.WriteByte(1)
-	maphash.WriteComparable(h, s.Display)
-	maphash.WriteComparable(h, s.Position)
-	maphash.WriteComparable(h, s.Direction)
-	maphash.WriteComparable(h, s.Wrap)
-	maphash.WriteComparable(h, s.JustifyContent)
-	maphash.WriteComparable(h, s.AlignItems)
-	maphash.WriteComparable(h, s.AlignSelf)
-	maphash.WriteComparable(h, s.AlignContent)
-	maphash.WriteComparable(h, s.JustifyItems)
-	maphash.WriteComparable(h, s.JustifySelf)
-	maphash.WriteComparable(h, s.FlexGrow)
-	maphash.WriteComparable(h, s.FlexShrink)
-	maphash.WriteComparable(h, s.FlexBasis)
-	maphash.WriteComparable(h, s.Width)
-	maphash.WriteComparable(h, s.Height)
-	maphash.WriteComparable(h, s.MinWidth)
-	maphash.WriteComparable(h, s.MinHeight)
-	maphash.WriteComparable(h, s.MaxWidth)
-	maphash.WriteComparable(h, s.MaxHeight)
-	maphash.WriteComparable(h, s.AspectRatio)
-	maphash.WriteComparable(h, s.BoxSizing)
-	maphash.WriteComparable(h, s.Top)
-	maphash.WriteComparable(h, s.Right)
-	maphash.WriteComparable(h, s.Bottom)
-	maphash.WriteComparable(h, s.Left)
-	maphash.WriteComparable(h, s.RowByDefault)
-	maphash.WriteComparable(h, s.PhysicalEdges)
-	maphash.WriteComparable(h, s.LayoutDirection)
-	maphash.WriteComparable(h, s.ZIndex)
-	maphash.WriteComparable(h, s.Margin)
-	maphash.WriteComparable(h, s.AutoMargin)
-	maphash.WriteComparable(h, s.Padding)
-	maphash.WriteComparable(h, s.MarginPercent)
-	maphash.WriteComparable(h, s.PaddingPercent)
+	maphash.WriteComparable(h, styleHashScalars{
+		Display:                 uint8(s.Display),
+		Position:                uint8(s.Position),
+		Direction:               uint8(s.Direction),
+		Wrap:                    uint8(s.Wrap),
+		JustifyContent:          uint8(s.JustifyContent),
+		AlignItems:              uint8(s.AlignItems),
+		AlignSelf:               uint8(s.AlignSelf),
+		AlignContent:            uint8(s.AlignContent),
+		JustifyItems:            uint8(s.JustifyItems),
+		JustifySelf:             uint8(s.JustifySelf),
+		BoxSizing:               uint8(s.BoxSizing),
+		LayoutDirection:         uint8(s.LayoutDirection),
+		RowByDefault:            s.RowByDefault,
+		BackfaceHidden:          s.BackfaceHidden,
+		GlassInteractive:        s.GlassInteractive,
+		PhysicalEdges:           s.PhysicalEdges,
+		PhysicalBorders:         s.PhysicalBorders,
+		AutoMargin:              s.AutoMargin,
+		MarginPercent:           s.MarginPercent,
+		PaddingPercent:          s.PaddingPercent,
+		GridAutoFlow:            s.GridAutoFlow,
+		BackgroundClip:          s.BackgroundClip,
+		BorderCurve:             uint8(s.BorderCurve),
+		BorderStyle:             uint8(s.BorderStyle),
+		OutlineStyle:            uint8(s.OutlineStyle),
+		Visibility:              uint8(s.Visibility),
+		Overflow:                s.Overflow,
+		OverflowX:               s.OverflowX,
+		OverflowY:               s.OverflowY,
+		BackdropMaterial:        s.BackdropMaterial,
+		GlassEffect:             s.GlassEffect,
+		BlendMode:               s.BlendMode,
+		Cursor:                  s.Cursor,
+		VerticalAlign:           s.VerticalAlign,
+		FontWeight:              s.FontWeight,
+		FontStyle:               s.FontStyle,
+		FontVariant:             s.FontVariant,
+		TextAlign:               s.TextAlign,
+		LineBreak:               s.LineBreak,
+		TextDecoration:          s.TextDecoration,
+		TextDecorationStyle:     s.TextDecorationStyle,
+		TextTransform:           s.TextTransform,
+		FontSmoothing:           s.FontSmoothing,
+		TextAlignVertical:       s.TextAlignVertical,
+		WhiteSpace:              s.WhiteSpace,
+		UserSelect:              s.UserSelect,
+		TextOverflow:            s.TextOverflow,
+		PointerEvents:           s.PointerEvents,
+		ObjectFit:               s.ObjectFit,
+		WritingDirection:        s.WritingDirection,
+		AnimEasing:              s.Animation.Easing,
+		AnimFill:                s.Animation.Fill,
+		ZIndex:                  s.ZIndex,
+		NumberOfLines:           s.NumberOfLines,
+		AnimDuration:            int64(s.Animation.Duration),
+		AnimDelay:               int64(s.Animation.Delay),
+		AnimIterations:          s.Animation.Iterations,
+		AnimFrameRate:           f64bits(s.Animation.FrameRate),
+		Background:              s.Background,
+		BorderColor:             s.BorderColor,
+		BorderColors:            s.BorderColors,
+		OutlineColor:            s.OutlineColor,
+		ShadowColor:             s.ShadowColor,
+		TintColor:               s.TintColor,
+		Color:                   s.Color,
+		TextDecorationColor:     s.TextDecorationColor,
+		TextShadowColor:         s.TextShadowColor,
+		SelectionColor:          s.SelectionColor,
+		CaretColor:              s.CaretColor,
+		PlaceholderColor:        s.PlaceholderColor,
+		FlexGrow:                f32bits(s.FlexGrow),
+		AspectRatio:             f32bits(s.AspectRatio),
+		Gap:                     f32bits(float32(s.Gap)),
+		RowGap:                  f32bits(float32(s.RowGap)),
+		ColumnGap:               f32bits(float32(s.ColumnGap)),
+		CornerRadius:            f32bits(float32(s.CornerRadius)),
+		BorderWidth:             f32bits(float32(s.BorderWidth)),
+		OutlineWidth:            f32bits(float32(s.OutlineWidth)),
+		OutlineOffset:           f32bits(float32(s.OutlineOffset)),
+		ShadowRadius:            f32bits(float32(s.ShadowRadius)),
+		TransformOriginZ:        f32bits(float32(s.TransformOriginZ)),
+		Perspective:             f32bits(float32(s.Perspective)),
+		FontSize:                f32bits(float32(s.FontSize)),
+		LineHeight:              f32bits(float32(s.LineHeight)),
+		LineHeightMultiple:      f32bits(s.LineHeightMultiple),
+		LineHeightEm:            f32bits(s.LineHeightEm),
+		LetterSpacing:           f32bits(float32(s.LetterSpacing)),
+		LetterSpacingEm:         f32bits(s.LetterSpacingEm),
+		TextIndent:              f32bits(float32(s.TextIndent)),
+		TextShadowRadius:        f32bits(float32(s.TextShadowRadius)),
+		StrokeWidth:             f32bits(float32(s.StrokeWidth)),
+		FlexShrink:              s.FlexShrink,
+		FlexBasis:               s.FlexBasis,
+		Width:                   s.Width,
+		Height:                  s.Height,
+		MinWidth:                s.MinWidth,
+		MinHeight:               s.MinHeight,
+		MaxWidth:                s.MaxWidth,
+		MaxHeight:               s.MaxHeight,
+		Top:                     s.Top,
+		Right:                   s.Right,
+		Bottom:                  s.Bottom,
+		Left:                    s.Left,
+		Margin:                  s.Margin,
+		Padding:                 s.Padding,
+		BackgroundInsetTop:      s.BackgroundInsetTop,
+		BackgroundInsetBottom:   s.BackgroundInsetBottom,
+		CornerRadii:             s.CornerRadii,
+		Borders:                 s.Borders,
+		Opacity:                 s.Opacity,
+		ShadowOffset:            s.ShadowOffset,
+		ObjectPosition:          s.ObjectPosition,
+		BaselineShift:           s.BaselineShift,
+		Transform:               s.Transform,
+		TransformOrigin:         s.TransformOrigin,
+		Transition:              s.Transition,
+		TextDecorationThickness: s.TextDecorationThickness,
+		TextUnderlineOffset:     s.TextUnderlineOffset,
+		TextShadowOffset:        s.TextShadowOffset,
+	})
 	maphash.WriteComparable(h, s.PaddingEnv)
 	maphash.WriteComparable(h, s.MarginEnv)
-	maphash.WriteComparable(h, s.Gap)
-	maphash.WriteComparable(h, s.RowGap)
-	maphash.WriteComparable(h, s.ColumnGap)
-	h.WriteString(string(s.GridTemplateColumns))
-	h.WriteString(string(s.GridTemplateRows))
-	h.WriteString(string(s.GridAutoColumns))
-	h.WriteString(string(s.GridAutoRows))
-	maphash.WriteComparable(h, s.GridAutoFlow)
-	maphash.WriteComparable(h, s.GridRow)
-	maphash.WriteComparable(h, s.GridColumn)
-
-	maphash.WriteComparable(h, s.Background)
-	maphash.WriteComparable(h, s.BackgroundInsetTop)
-	maphash.WriteComparable(h, s.BackgroundInsetBottom)
-	maphash.WriteComparable(h, s.CornerRadius)
-	maphash.WriteComparable(h, s.CornerRadii)
-	maphash.WriteComparable(h, s.BorderCurve)
-	maphash.WriteComparable(h, s.BorderWidth)
-	maphash.WriteComparable(h, s.Borders)
-	maphash.WriteComparable(h, s.BorderColor)
-	maphash.WriteComparable(h, s.BorderColors)
-	maphash.WriteComparable(h, s.PhysicalBorders)
-	maphash.WriteComparable(h, s.BorderStyle)
-	maphash.WriteComparable(h, s.OutlineWidth)
-	maphash.WriteComparable(h, s.OutlineOffset)
-	maphash.WriteComparable(h, s.OutlineColor)
-	maphash.WriteComparable(h, s.OutlineStyle)
-	maphash.WriteComparable(h, s.Opacity)
-	maphash.WriteComparable(h, s.Visibility)
-	maphash.WriteComparable(h, s.Overflow)
-	maphash.WriteComparable(h, s.OverflowX)
-	maphash.WriteComparable(h, s.OverflowY)
-	maphash.WriteComparable(h, s.ShadowColor)
-	maphash.WriteComparable(h, s.ShadowOffset)
-	maphash.WriteComparable(h, s.ShadowRadius)
-	maphash.WriteComparable(h, s.BackdropMaterial)
-	maphash.WriteComparable(h, s.GlassEffect)
-	maphash.WriteComparable(h, s.GlassInteractive)
-	maphash.WriteComparable(h, s.BlendMode)
-	maphash.WriteComparable(h, s.TintColor)
-	maphash.WriteComparable(h, s.Cursor)
-	maphash.WriteComparable(h, s.ObjectPosition)
-	maphash.WriteComparable(h, s.VerticalAlign)
-	maphash.WriteComparable(h, s.BaselineShift)
-	maphash.WriteComparable(h, s.Transform)
-	maphash.WriteComparable(h, s.TransformOrigin)
-	maphash.WriteComparable(h, s.TransformOriginZ)
-	maphash.WriteComparable(h, s.Perspective)
-	maphash.WriteComparable(h, s.BackfaceHidden)
-	maphash.WriteComparable(h, s.Transition)
-	maphash.WriteComparable(h, s.Animation.Duration)
-	maphash.WriteComparable(h, s.Animation.Delay)
-	maphash.WriteComparable(h, s.Animation.Easing)
-	maphash.WriteComparable(h, s.Animation.Iterations)
+	if s.GridTemplateColumns != "" || s.GridTemplateRows != "" || s.GridAutoColumns != "" || s.GridAutoRows != "" ||
+		s.GridRow != (GridLines{}) || s.GridColumn != (GridLines{}) {
+		h.WriteByte(11)
+		h.WriteString(string(s.GridTemplateColumns))
+		h.WriteByte(0)
+		h.WriteString(string(s.GridTemplateRows))
+		h.WriteByte(0)
+		h.WriteString(string(s.GridAutoColumns))
+		h.WriteByte(0)
+		h.WriteString(string(s.GridAutoRows))
+		maphash.WriteComparable(h, s.GridRow)
+		maphash.WriteComparable(h, s.GridColumn)
+	}
+	if s.FontFamily != "" || s.Language != "" || s.Group != "" {
+		h.WriteByte(12)
+		h.WriteString(s.FontFamily)
+		h.WriteByte(0)
+		h.WriteString(s.Language)
+		h.WriteByte(0)
+		h.WriteString(s.Group)
+	}
 	s.Animation.Keyframes.WriteHash(h)
-
-	maphash.WriteComparable(h, s.Color)
-	h.WriteString(s.FontFamily)
-	h.WriteString(s.Language)
-	maphash.WriteComparable(h, s.FontSize)
-	maphash.WriteComparable(h, s.FontWeight)
-	maphash.WriteComparable(h, s.FontStyle)
-	maphash.WriteComparable(h, s.FontVariant)
-	maphash.WriteComparable(h, s.LineHeight)
-	maphash.WriteComparable(h, s.LineHeightMultiple)
-	maphash.WriteComparable(h, s.LineHeightEm)
-	maphash.WriteComparable(h, s.LetterSpacing)
-	maphash.WriteComparable(h, s.LetterSpacingEm)
-	maphash.WriteComparable(h, s.TextAlign)
-	maphash.WriteComparable(h, s.TextIndent)
-	maphash.WriteComparable(h, s.TextDecoration)
-	maphash.WriteComparable(h, s.TextDecorationStyle)
-	maphash.WriteComparable(h, s.TextDecorationColor)
-	maphash.WriteComparable(h, s.TextDecorationThickness)
-	maphash.WriteComparable(h, s.TextUnderlineOffset)
-	maphash.WriteComparable(h, s.TextTransform)
-	maphash.WriteComparable(h, s.FontSmoothing)
-	maphash.WriteComparable(h, s.TextShadowColor)
-	maphash.WriteComparable(h, s.TextShadowOffset)
-	maphash.WriteComparable(h, s.TextShadowRadius)
-	maphash.WriteComparable(h, s.TextAlignVertical)
-	maphash.WriteComparable(h, s.SelectionColor)
-	maphash.WriteComparable(h, s.CaretColor)
-	maphash.WriteComparable(h, s.PlaceholderColor)
-	s.Fill.WriteHash(h)
-	s.Stroke.WriteHash(h)
-	maphash.WriteComparable(h, s.StrokeWidth)
-	maphash.WriteComparable(h, s.WhiteSpace)
-	maphash.WriteComparable(h, s.UserSelect)
-	maphash.WriteComparable(h, s.NumberOfLines)
-	maphash.WriteComparable(h, s.TextOverflow)
-	maphash.WriteComparable(h, s.PointerEvents)
-	maphash.WriteComparable(h, s.ObjectFit)
-	maphash.WriteComparable(h, s.WritingDirection)
-	h.WriteString(s.Group)
-
+	if s.Fill.IsSet() {
+		h.WriteByte(14)
+		s.Fill.WriteHash(h)
+	}
+	if s.Stroke.IsSet() {
+		h.WriteByte(15)
+		s.Stroke.WriteHash(h)
+	}
 	if s.Gradients != nil {
+		h.WriteByte(16)
 		maphash.WriteComparable(h, len(s.Gradients)+1)
 		for i := range s.Gradients {
 			writeGradientHash(h, &s.Gradients[i])
 		}
 	}
 	if s.Shadows != nil {
+		h.WriteByte(17)
 		maphash.WriteComparable(h, len(s.Shadows)+1)
 		for _, sh := range s.Shadows {
 			sh.WriteHash(h)
 		}
 	}
 	if s.Filters != nil {
+		h.WriteByte(18)
 		maphash.WriteComparable(h, len(s.Filters)+1)
 		for _, f := range s.Filters {
 			f.WriteHash(h)
 		}
 	}
 	if s.BackdropFilters != nil {
+		h.WriteByte(19)
 		maphash.WriteComparable(h, len(s.BackdropFilters)+1)
 		for _, f := range s.BackdropFilters {
 			f.WriteHash(h)
@@ -522,12 +705,14 @@ func writeStyleHash(h *maphash.Hash, s *Style) {
 		maphash.WriteComparable(h, *s.ClipPath)
 	}
 	if s.Transforms != nil {
+		h.WriteByte(20)
 		maphash.WriteComparable(h, len(s.Transforms)+1)
 		for _, tr := range s.Transforms {
 			maphash.WriteComparable(h, tr)
 		}
 	}
 	if s.StrokeDash != nil {
+		h.WriteByte(21)
 		maphash.WriteComparable(h, len(s.StrokeDash)+1)
 		for _, d := range s.StrokeDash {
 			maphash.WriteComparable(h, d)
@@ -591,11 +776,12 @@ type layoutStyleBucket struct {
 
 // layoutStyleIntern shares immutable *layout.Style values across nodes in one engine.
 type layoutStyleIntern struct {
-	seed     maphash.Seed
-	now, old map[uint64]layoutStyleBucket
-	nowCount int
-	last0    *layout.Style
-	last1    *layout.Style
+	seed        maphash.Seed
+	now, old    map[uint64]layoutStyleBucket
+	nowCount    int
+	last0       *layout.Style
+	last1       *layout.Style
+	activeStats *layout.Stats
 }
 
 func (c *layoutStyleIntern) clear() {
@@ -669,56 +855,100 @@ func (c *layoutStyleIntern) put(h uint64, s *layout.Style) {
 	c.nowCount++
 }
 
+type layoutStyleHashKey struct {
+	Display                    layout.Display
+	ItemIsTable                bool
+	ItemIsReplaced             bool
+	ItemIsCompressibleReplaced bool
+	BoxSizing                  layout.BoxSizing
+	Direction                  layout.Direction
+	Overflow                   layout.Point[layout.Overflow]
+	Contain                    layout.Contain
+	Position                   layout.Position
+	AlignItems                 layout.Align
+	JustifyItems               layout.Align
+	AlignSelf                  layout.Align
+	JustifySelf                layout.Align
+	AlignContent               layout.AlignContent
+	JustifyContent             layout.AlignContent
+	TextAlign                  layout.TextAlign
+	FlexDirection              layout.FlexDirection
+	FlexWrap                   layout.FlexWrap
+	GridAutoFlow               layout.GridAutoFlow
+	ScrollbarWidth             uint32
+	FlexGrow                   uint32
+	FlexShrink                 layout.Opt
+	Inset                      layout.Rect[layout.Length]
+	Size                       layout.Size[layout.Length]
+	MinSize                    layout.Size[layout.Length]
+	MaxSize                    layout.Size[layout.Length]
+	AspectRatio                layout.Opt
+	Margin                     layout.Rect[layout.Length]
+	Padding                    layout.Rect[layout.Length]
+	Border                     layout.Rect[layout.Length]
+	Gap                        layout.Size[layout.Length]
+	FlexBasis                  layout.Length
+	GridRow                    layout.Line[layout.GridPlacement]
+	GridColumn                 layout.Line[layout.GridPlacement]
+	GridTemplateRowsLen        int
+	GridTemplateColumnsLen     int
+	GridTemplateRowNamesLen    int
+	GridTemplateColumnNamesLen int
+	GridTemplateAreasRows      uint16
+	GridTemplateAreasCols      uint16
+	GridTemplateAreasLen       int
+	GridAutoRowsLen            int
+	GridAutoColumnsLen         int
+}
+
 func hashLayoutStyle(seed maphash.Seed, s *layout.Style) uint64 {
 	var h maphash.Hash
 	h.SetSeed(seed)
-	maphash.WriteComparable(&h, s.Display)
-	maphash.WriteComparable(&h, s.ItemIsTable)
-	maphash.WriteComparable(&h, s.ItemIsReplaced)
-	maphash.WriteComparable(&h, s.ItemIsCompressibleReplaced)
-	maphash.WriteComparable(&h, s.BoxSizing)
-	maphash.WriteComparable(&h, s.Direction)
-	maphash.WriteComparable(&h, s.Overflow)
-	maphash.WriteComparable(&h, s.ScrollbarWidth)
-	maphash.WriteComparable(&h, s.Contain)
-	maphash.WriteComparable(&h, s.Position)
-	maphash.WriteComparable(&h, s.Inset)
-	maphash.WriteComparable(&h, s.Size)
-	maphash.WriteComparable(&h, s.MinSize)
-	maphash.WriteComparable(&h, s.MaxSize)
-	maphash.WriteComparable(&h, s.AspectRatio)
-	maphash.WriteComparable(&h, s.Margin)
-	maphash.WriteComparable(&h, s.Padding)
-	maphash.WriteComparable(&h, s.Border)
-	maphash.WriteComparable(&h, s.AlignItems)
-	maphash.WriteComparable(&h, s.JustifyItems)
-	maphash.WriteComparable(&h, s.AlignSelf)
-	maphash.WriteComparable(&h, s.JustifySelf)
-	maphash.WriteComparable(&h, s.AlignContent)
-	maphash.WriteComparable(&h, s.JustifyContent)
-	maphash.WriteComparable(&h, s.Gap)
-	maphash.WriteComparable(&h, s.TextAlign)
-	maphash.WriteComparable(&h, s.FlexDirection)
-	maphash.WriteComparable(&h, s.FlexWrap)
-	maphash.WriteComparable(&h, s.FlexBasis)
-	maphash.WriteComparable(&h, s.FlexGrow)
-	maphash.WriteComparable(&h, s.FlexShrink)
-	maphash.WriteComparable(&h, s.GridAutoFlow)
-	maphash.WriteComparable(&h, s.GridRow)
-	maphash.WriteComparable(&h, s.GridColumn)
-	if len(s.GridTemplateRows) > 0 || len(s.GridTemplateColumns) > 0 ||
-		len(s.GridTemplateRowNames) > 0 || len(s.GridTemplateColumnNames) > 0 ||
-		len(s.GridTemplateAreas.Areas) > 0 || len(s.GridAutoRows) > 0 || len(s.GridAutoColumns) > 0 {
-		maphash.WriteComparable(&h, len(s.GridTemplateRows))
-		maphash.WriteComparable(&h, len(s.GridTemplateColumns))
-		maphash.WriteComparable(&h, len(s.GridTemplateRowNames))
-		maphash.WriteComparable(&h, len(s.GridTemplateColumnNames))
-		maphash.WriteComparable(&h, s.GridTemplateAreas.Rows)
-		maphash.WriteComparable(&h, s.GridTemplateAreas.Columns)
-		maphash.WriteComparable(&h, len(s.GridTemplateAreas.Areas))
-		maphash.WriteComparable(&h, len(s.GridAutoRows))
-		maphash.WriteComparable(&h, len(s.GridAutoColumns))
-	}
+	maphash.WriteComparable(&h, layoutStyleHashKey{
+		Display:                    s.Display,
+		ItemIsTable:                s.ItemIsTable,
+		ItemIsReplaced:             s.ItemIsReplaced,
+		ItemIsCompressibleReplaced: s.ItemIsCompressibleReplaced,
+		BoxSizing:                  s.BoxSizing,
+		Direction:                  s.Direction,
+		Overflow:                   s.Overflow,
+		Contain:                    s.Contain,
+		Position:                   s.Position,
+		AlignItems:                 s.AlignItems,
+		JustifyItems:               s.JustifyItems,
+		AlignSelf:                  s.AlignSelf,
+		JustifySelf:                s.JustifySelf,
+		AlignContent:               s.AlignContent,
+		JustifyContent:             s.JustifyContent,
+		TextAlign:                  s.TextAlign,
+		FlexDirection:              s.FlexDirection,
+		FlexWrap:                   s.FlexWrap,
+		GridAutoFlow:               s.GridAutoFlow,
+		ScrollbarWidth:             f32bits(s.ScrollbarWidth),
+		FlexGrow:                   f32bits(s.FlexGrow),
+		FlexShrink:                 s.FlexShrink,
+		Inset:                      s.Inset,
+		Size:                       s.Size,
+		MinSize:                    s.MinSize,
+		MaxSize:                    s.MaxSize,
+		AspectRatio:                s.AspectRatio,
+		Margin:                     s.Margin,
+		Padding:                    s.Padding,
+		Border:                     s.Border,
+		Gap:                        s.Gap,
+		FlexBasis:                  s.FlexBasis,
+		GridRow:                    s.GridRow,
+		GridColumn:                 s.GridColumn,
+		GridTemplateRowsLen:        len(s.GridTemplateRows),
+		GridTemplateColumnsLen:     len(s.GridTemplateColumns),
+		GridTemplateRowNamesLen:    len(s.GridTemplateRowNames),
+		GridTemplateColumnNamesLen: len(s.GridTemplateColumnNames),
+		GridTemplateAreasRows:      s.GridTemplateAreas.Rows,
+		GridTemplateAreasCols:      s.GridTemplateAreas.Columns,
+		GridTemplateAreasLen:       len(s.GridTemplateAreas.Areas),
+		GridAutoRowsLen:            len(s.GridAutoRows),
+		GridAutoColumnsLen:         len(s.GridAutoColumns),
+	})
 	return h.Sum64()
 }
 

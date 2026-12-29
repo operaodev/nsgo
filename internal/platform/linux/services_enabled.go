@@ -14,6 +14,7 @@ import (
 var (
 	linuxImages            driver.Service[func(*window, *view, *driver.ImageConfig) bool]
 	linuxImageSnapshot     driver.Service[func(*window, *view, driver.Color, uintptr, float64, float64)]
+	linuxImageRefit        driver.Service[func(*window, *view)]
 	linuxImageSizes        driver.Service[func(*window, *driver.MountItem)]
 	linuxCanvasImageOp     driver.Service[func(*canvasPlayer, *driver.DrawOp)]
 	linuxCanvasAtlasOp     driver.Service[func(*canvasPlayer, *driver.DrawOp)]
@@ -31,6 +32,8 @@ var (
 	linuxClipboardImages   driver.Service[func([]byte)]
 	linuxAudios            driver.Service[func(*window, uint32, *driver.AudioRequest)]
 	linuxAudioClose        driver.Service[func(*window)]
+	linuxNowPlayings       driver.Service[func(*window, uint32, *driver.NowPlayingUpdate)]
+	linuxNowPlayingClear   driver.Service[func(*window)]
 	linuxPermissions       driver.Service[func(*window, *driver.MountItem)]
 	linuxPermissionClose   driver.Service[func(*window)]
 	linuxSensors           driver.Service[func(*window, *driver.MountItem)]
@@ -61,6 +64,8 @@ var (
 	linuxCustomCursorClose driver.Service[func(*window)]
 	linuxMenuIconPNG       driver.Service[func(driver.MenuIcon, int, bool) []byte]
 	linuxAlerts            driver.Service[func(*window, *driver.AlertConfig)]
+	linuxBiometrics        driver.Service[func(*window, *driver.MountItem)]
+	linuxBiometricClose    driver.Service[func(*window)]
 
 	linuxNotifyCBOnce    sync.Once
 	linuxQuickLookCBOnce sync.Once
@@ -72,6 +77,7 @@ func (*window) EnableImages() {
 	enableHTTP()
 	linuxImages.Enable((*window).setImage)
 	linuxImageSnapshot.Enable((*window).snapshotImage)
+	linuxImageRefit.Enable((*window).refitImage)
 }
 
 // EnableImageSizes implements driver.ImageSizeEnabler.
@@ -123,6 +129,13 @@ func (*window) EnableAudio() {
 	linuxAudioClose.Enable((*window).closeAudio)
 }
 
+// EnableNowPlaying implements driver.NowPlayingEnabler.
+func (*window) EnableNowPlaying() {
+	enableHTTP()
+	linuxNowPlayings.Enable((*window).setNowPlaying)
+	linuxNowPlayingClear.Enable((*window).clearNowPlaying)
+}
+
 // EnablePermissions implements driver.PermissionEnabler.
 func (*window) EnablePermissions() {
 	linuxPermissions.Enable(func(w *window, it *driver.MountItem) {
@@ -166,6 +179,7 @@ func (*window) EnableNotifications() {
 	linuxNotifyCBOnce.Do(func() {
 		cbNotificationAction = newCallback(notificationActionCallback)
 		cbNotificationClosed = newCallback(notificationClosedCallback)
+		cbNotificationToken = newCallback(notificationTokenCallback)
 		cbNotificationReplied = newCallback(notificationRepliedCallback)
 	})
 	linuxNotifications.Enable((*window).notify)
@@ -203,6 +217,8 @@ func (*window) EnableFilePickers() {
 		switch it.Kind {
 		case driver.ItemPickImages:
 			w.pickImages(*it.Pick(), it.Count)
+		case driver.ItemPickMedia:
+			w.pickMedia(*it.Media(), it.Count)
 		case driver.ItemPickFiles:
 			w.pickFiles(*it.Files(), it.Count)
 		case driver.ItemPickDirectories:
@@ -272,3 +288,9 @@ func (*window) EnableTrays() {
 
 // EnableAlerts implements driver.AlertEnabler.
 func (*window) EnableAlerts() { linuxAlerts.Enable((*window).showAlert) }
+
+// EnableBiometric implements driver.BiometricEnabler.
+func (*window) EnableBiometric() {
+	linuxBiometrics.Enable((*window).biometric)
+	linuxBiometricClose.Enable((*window).closeAuthentications)
+}

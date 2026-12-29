@@ -60,6 +60,20 @@ core.Suspense{
 }
 ```
 
+## Прокси системы
+
+`net/http` берёт прокси только из переменных окружения, которых у приложений, запущенных с иконки, обычно нет. `systemproxy.ForRequest` из `github.com/nsgo-dev/nsgo/systemproxy` возвращает прокси из настроек системы на macOS, iOS, Windows, Linux и Android:
+
+```go
+transport := http.DefaultTransport.(*http.Transport).Clone()
+transport.Proxy = systemproxy.ForRequest
+client := &http.Client{Transport: transport}
+```
+
+- К исключениям из настроек, хостам, для которых PAC-файл отвечает `DIRECT`, и loopback-адресам соединение идёт напрямую.
+- Изменение настроек действует со следующего запроса.
+- На десктопе `HTTPS_PROXY` и `HTTP_PROXY` важнее, если они заданы. В вебе браузер использует собственный прокси.
+
 ## Состояние сети
 
 `cx.Env().Network()` сообщает, `Online` ли устройство и `Expensive` ли соединение. `cx.OnNetworkChange` слышит изменения. Быть в сети не значит, что конкретный сервер ответит.

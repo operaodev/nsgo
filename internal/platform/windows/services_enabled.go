@@ -61,7 +61,7 @@ var (
 	winTrayMenu            driver.Service[func(*window, uint32, []driver.MenuEntry, uint32, bool)]
 	winTrayRemoveAll       driver.Service[func(*window)]
 	winCustomCursorClose   driver.Service[func(*window)]
-	winMenuIcons           driver.Service[func(*window, driver.MenuIcon) uintptr]
+	winMenuIcons           driver.Service[func(w *window, icon driver.MenuIcon, dark bool) uintptr]
 	winAlerts              driver.Service[func(*window)]
 )
 
@@ -215,6 +215,8 @@ func (*window) EnableFilePickers() {
 		switch it.Kind {
 		case driver.ItemPickImages:
 			w.pickImages(*it.Pick(), it.Count)
+		case driver.ItemPickMedia:
+			w.pickMedia(*it.Media(), it.Count)
 		case driver.ItemPickFiles:
 			w.pickFiles(*it.Files(), it.Count)
 		case driver.ItemPickDirectories:

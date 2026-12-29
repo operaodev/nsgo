@@ -3,6 +3,7 @@
 package linux
 
 import (
+	"cmp"
 	"context"
 	"os"
 	"runtime"
@@ -13,6 +14,7 @@ import (
 	"github.com/nsgo-dev/nsgo/internal/driver"
 	"github.com/nsgo-dev/nsgo/internal/logging"
 	"github.com/nsgo-dev/nsgo/internal/platform/imageload"
+	"github.com/nsgo-dev/nsgo/internal/platform/mp3tag"
 )
 
 // linuxPlayer plays one source through GStreamer's classic playbin (decodebin2,
@@ -20,22 +22,27 @@ import (
 // on the GTK thread, or a looping one's decoded track through the sound mixer
 // (audiotrack.go).
 type linuxPlayer struct {
-	owner      *window
-	audio      *linuxAudio
-	id         uint32
-	source     driver.ImageSource
-	stream     uintptr // GStreamer playbin pipeline
-	bus        uintptr // playbin's GstBus
-	monoFilter uintptr // capsfilter inside playbin's audio-filter bin
-	file       audioPlayerFile
+	owner  *window
+	audio  *linuxAudio
+	id     uint32
+	source driver.ImageSource
+	stream uintptr // GStreamer playbin pipeline
+	// streamSource is the path or URI stream plays, and streamDevice the output it was opened on, "" for the default one.
+	streamSource, streamDevice string
+	bus                        uintptr       // playbin's GstBus
+	monoFilter                 uintptr       // capsfilter inside playbin's audio-filter bin
+	began                      chan struct{} // closed once stream was asked to load
+	file                       audioPlayerFile
 
 	streamPlaying  bool
 	streamSeekable bool
 	streamEnded    bool
 
-	// track is the decoded or streamed track, voice plays it and decoding cancels its decoding. noTrack says GStreamer could not read the track for the mixer, so playbin plays it; loadWanted that the player was asked to load.
+	// track is the decoded or streamed track, voice plays it and decoding cancels its decoding. noTrack says GStreamer could not read the track for the mixer, so playbin plays it; loadWanted that the player was asked to load. starting is the mixer asked for a voice, until it answers.
 	track                       trackFrames
 	voice                       *trackVoice
+	starting                    *soundMixer
+	trackGen                    uint64
 	decoding                    context.CancelFunc
 	noTrack, loadWanted, opened bool
 
@@ -45,10 +52,13 @@ type linuxPlayer struct {
 	interval           time.Duration
 
 	loading, loaded, wanted, playing, ended, buffering, closed bool
-	loadDeadline, lastProgress                                 time.Time
-	position, duration                                         time.Duration
-	pendingSeek, seeking                                       bool
-	seeks, seekingNumber, appliedSeeks, laps                   uint32
+	// reopening says the stream loads again on another output. judging is the began of a stream that failed to load, until it is known whether its output is to blame.
+	reopening                                bool
+	judging                                  chan struct{}
+	loadDeadline, lastProgress               time.Time
+	position, duration                       time.Duration
+	pendingSeek, seeking                     bool
+	seeks, seekingNumber, appliedSeeks, laps uint32
 }
 
 // audioPlayerFile owns bytes staged on a worker for GStreamer playbin, which
@@ -149,9 +159,10 @@ func (p *linuxPlayer) command(req *driver.AudioRequest) {
 				p.startTrack()
 			}
 		}
-		if p.stream != 0 {
+		// A stream still loading takes them once loaded: playsink holds the lock its volume needs while it opens the output.
+		if p.stream != 0 && p.loaded {
 			p.setStreamVolume()
-			if p.loop && p.loaded {
+			if p.loop {
 				p.decodeTrack()
 			}
 		}
@@ -218,14 +229,24 @@ func (p *linuxPlayer) prepare() {
 		p.openFile(path)
 		return
 	}
+	// local is the file mp3tag copies for playbin, which plays any other file or URL itself.
+	local := ""
 	if len(p.source.Data) == 0 && !strings.HasPrefix(p.source.URI, "data:") {
-		p.openFile(p.source.URI)
-		return
+		local = localAudio(p.source.URI)
+		if local == "" || !mp3tag.NeedsCopy(local) {
+			p.openFile(p.source.URI)
+			return
+		}
 	}
 
 	p.loading = true
 	go func() {
-		path, code, message := stageAudioPlayer(p.source)
+		var path, code, message string
+		if local != "" {
+			path = mp3tag.Copy(local)
+		} else {
+			path, code, message = stageAudioPlayer(p.source)
+		}
 		if path != "" && !p.file.hold(path) {
 			return
 		}
@@ -238,7 +259,7 @@ func (p *linuxPlayer) prepare() {
 				p.fail(code, message)
 				return
 			}
-			p.openFile(path)
+			p.openFile(cmp.Or(path, p.source.URI))
 		})
 	}()
 }
@@ -252,7 +273,7 @@ func stageAudioPlayer(source driver.ImageSource) (path, code, message string) {
 	if err != nil {
 		return "", driver.AudioFailed, err.Error()
 	}
-	_, err = f.Write(data)
+	_, err = f.Write(mp3tag.Bytes(data))
 	if closeErr := f.Close(); err == nil {
 		err = closeErr
 	}
@@ -263,7 +284,10 @@ func stageAudioPlayer(source driver.ImageSource) (path, code, message string) {
 	return f.Name(), "", ""
 }
 
-func (p *linuxPlayer) openFile(source string) {
+func (p *linuxPlayer) openFile(source string) { p.openFileOn(source, p.audio.device) }
+
+func (p *linuxPlayer) openFileOn(source, device string) {
+	p.streamSource, p.streamDevice = source, device
 	pipeline, message := soundPipeline("playbin flags=audio+soft-volume")
 	if pipeline == 0 {
 		p.fail(driver.AudioUnavailable, message)
@@ -280,10 +304,15 @@ func (p *linuxPlayer) openFile(source string) {
 	gValueSetString(&value, cstr(trackURI(source)))
 	gObjectSetProperty(pipeline, cstr("uri"), &value)
 	gValueUnset(&value)
+	if remoteAudio(source) {
+		patchMP3Stream(pipeline)
+		honorNoProxy(pipeline)
+	}
 
 	var gerr uintptr
-	filterDesc := "audioconvert ! capsfilter name=mono caps=\"" + monoCapsString(p.audio.mono) + "\" ! audioconvert"
-	if filter := gstParseBin(cstr(filterDesc), 1, &gerr); filter != 0 {
+	if filter := gstParseBin(cstr(monoFilterDesc(p.audio.mono)), 1, &gerr); filter != 0 {
+		// playbin consumes a floating reference, so own one before setting audio-filter.
+		gObjectRefSink(filter)
 		p.monoFilter = gstBinGetByName(filter, cstr("mono"))
 		gObjectSetPtr(pipeline, cstr("audio-filter"), filter, 0)
 		gstObjectUnref(filter)
@@ -291,20 +320,46 @@ func (p *linuxPlayer) openFile(source string) {
 		gErrorFree(gerr)
 	}
 
-	p.stream, p.bus = pipeline, bus
+	if device != "" {
+		var gerr uintptr
+		if sink := gstParseBin(cstr(deviceSink(device)), 1, &gerr); sink != 0 {
+			gObjectRefSink(sink)
+			gObjectSetPtr(pipeline, cstr("audio-sink"), sink, 0)
+			gstObjectUnref(sink)
+		} else if gerr != 0 {
+			gErrorFree(gerr)
+		}
+	}
+
+	began := make(chan struct{})
+	p.stream, p.bus, p.began = pipeline, bus, began
 	p.streamPlaying, p.streamSeekable, p.streamEnded = false, false, false
 	p.setStreamVolume()
-	if gstElementSetState(pipeline, gstStatePaused) == gstStateChangeFail {
-		msg := soundBusError(bus)
-		if msg == "" {
-			msg = "GStreamer could not open the audio"
+	// playbin takes its source's lock again after starting it, which the source's thread may hold by then to open the output, so the GTK thread does not wait here either.
+	go func() {
+		failed := gstElementSetState(pipeline, gstStatePaused) == gstStateChangeFail
+		close(began)
+		if failed {
+			p.owner.post(func() {
+				if p.began == began {
+					p.openFailed()
+				}
+			})
 		}
-		code := driver.AudioDecode
-		if remoteAudio(p.source.URI) {
-			code = driver.AudioNetwork
-		}
-		p.fail(code, msg)
+	}()
+}
+
+// openFailed fails a player whose stream could not start loading.
+func (p *linuxPlayer) openFailed() {
+	msg := soundBusError(p.bus)
+	if msg == "" {
+		msg = "GStreamer could not open the audio"
 	}
+	code := driver.AudioDecode
+	if remoteAudio(p.source.URI) {
+		code = driver.AudioNetwork
+	}
+	p.failLoading(code, msg)
 }
 
 func (p *linuxPlayer) queryDuration() time.Duration {
@@ -343,6 +398,9 @@ func (p *linuxPlayer) tick(now time.Time) bool {
 	if p.stream == 0 {
 		return p.loading
 	}
+	if p.judging != nil && p.judging == p.began {
+		return true
+	}
 	var asyncDone bool
 	for p.bus != 0 {
 		msg := gstBusPopFiltered(p.bus, gstMessageAny)
@@ -360,8 +418,7 @@ func (p *linuxPlayer) tick(now time.Time) bool {
 			} else if p.loaded {
 				code = driver.AudioFailed
 			}
-			p.fail(code, text)
-			return false
+			return p.failLoading(code, text)
 		case gstMessageAsyncDone:
 			asyncDone = true
 		case gstMessageEOS:
@@ -381,11 +438,15 @@ func (p *linuxPlayer) tick(now time.Time) bool {
 				return false
 			}
 			p.loaded = true
+			p.setStreamVolume()
 			p.duration = p.queryDuration()
 			p.streamSeekable = p.querySeekable()
 			p.buffer(false)
 			p.opened = true
-			p.report(driver.AudioOpened)
+			if !p.reopening {
+				p.report(driver.AudioOpened)
+			}
+			p.reopening = false
 			// A loop turned on while the stream loaded decodes its track now, as AudioSet does on a loaded stream.
 			if p.loop {
 				p.decodeTrack()
@@ -492,8 +553,9 @@ func (p *linuxPlayer) pause() {
 		p.stopTrack()
 	}
 	p.wanted, p.playing = false, false
-	if p.stream != 0 {
-		if p.loaded && !p.pendingSeek && !p.seeking {
+	// A stream still loading is on its way to PAUSED already.
+	if p.stream != 0 && p.loaded {
+		if !p.pendingSeek && !p.seeking {
 			p.position = p.timestamp()
 		}
 		gstElementSetState(p.stream, gstStatePaused)
@@ -567,37 +629,39 @@ func (p *linuxPlayer) cancelDecoding() {
 
 func (p *linuxPlayer) resetStream() {
 	p.dropStream()
-	p.loading, p.loaded, p.wanted, p.playing, p.ended, p.seeking = false, false, false, false, false, false
+	p.loading, p.loaded, p.wanted, p.playing, p.ended, p.seeking, p.reopening = false, false, false, false, false, false, false
 }
 
-// dropStream frees the GStreamer playbin pipeline and leaves the player's state as it is.
+// seekSettleWait bounds how long a freed stream's seek may hold it: torn down during a flushing seek, a pipeline can contend with GStreamer's streaming thread.
+const seekSettleWait = 2 * time.Second
+
+// dropStream silences the GStreamer playbin pipeline and frees it off the GTK thread, leaving the player's state as it is. Nothing reads its bus from here on.
 func (p *linuxPlayer) dropStream() {
 	if p.monoFilter != 0 {
 		gstObjectUnref(p.monoFilter)
 		p.monoFilter = 0
 	}
-	if p.stream != 0 {
-		freePlayerPipeline(p.stream, p.bus)
-		p.stream, p.bus = 0, 0
+	if stream, bus, began := p.stream, p.bus, p.began; stream != 0 {
+		// A playing stream stops at once, as with a pause, so what plays next does not overlap it. Its output is open, so this does not wait for that.
+		if p.streamPlaying {
+			gstElementSetState(stream, gstStatePaused)
+		}
+		var settle time.Duration
+		if p.seeking {
+			settle = seekSettleWait
+		}
+		retireGSTPipeline(stream, func() { <-began }, settle, func() {
+			gstElementSetState(stream, gstStateNull)
+			gstObjectUnref(bus)
+			gstObjectUnref(stream)
+		})
+		p.stream, p.bus, p.began = 0, 0, nil
 	}
 	p.seeking, p.streamPlaying, p.streamSeekable, p.streamEnded = false, false, false, false
 }
 
 func (p *linuxPlayer) setMono(on bool) {
 	setCapsFilterMono(p.monoFilter, on)
-}
-
-// freePlayerPipeline stops a GStreamer playbin pipeline and releases its bus and pipeline references.
-func freePlayerPipeline(stream, bus uintptr) {
-	if stream != 0 {
-		gstElementSetState(stream, gstStateNull)
-	}
-	if bus != 0 {
-		gstObjectUnref(bus)
-	}
-	if stream != 0 {
-		gstObjectUnref(stream)
-	}
 }
 
 // freeMediaStream stops a GtkMediaFile, closes its file and lets it go.

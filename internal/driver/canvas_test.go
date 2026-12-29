@@ -12,11 +12,11 @@ func TestArcToTouchesBothLines(t *testing.T) {
 	d := &Drawing{}
 	d.BeginPath().MoveTo(0, 0).ArcTo(100, 0, 100, 100, 20)
 	arc := d.Ops[len(d.Ops)-1]
-	if arc.Kind != DrawArc || !close(float64(arc.X), 80) || !close(float64(arc.Y), 20) || arc.R != 20 || arc.CCW {
+	if arc.Kind != DrawArc || !close(float64(arc.X), 80) || !close(float64(arc.Y), 20) || arc.R() != 20 || arc.CCW() {
 		t.Fatalf("arc = %+v, want clockwise around (80, 20)", arc)
 	}
-	if !close(float64(arc.A0), -math.Pi/2) || !close(float64(arc.A1), 0) {
-		t.Fatalf("arc runs from %v to %v, want -π/2 to 0", arc.A0, arc.A1)
+	if !close(float64(arc.A0()), -math.Pi/2) || !close(float64(arc.A1()), 0) {
+		t.Fatalf("arc runs from %v to %v, want -π/2 to 0", arc.A0(), arc.A1())
 	}
 	// Without a current point it only starts a subpath; collinear points
 	// draw a line.
@@ -206,6 +206,75 @@ func TestTextsArePlacedByAlignAndBaseline(t *testing.T) {
 	}
 }
 
+func TestDrawTextDoesNotCreateTrackAndPreservesState(t *testing.T) {
+	d := &Drawing{}
+	font := Font{Size: 10}
+
+	// Default align/baseline after a RoundRect must not allocate drawTrack.
+	d.BeginPath().RoundRect(0, 0, 80, 24, 6).Fill()
+	d.FillText("abcd", 10, 20, font)
+	if d.track != nil {
+		t.Fatal("FillText unexpectedly initialized drawTrack")
+	}
+	if op := d.Ops[len(d.Ops)-1]; op.TextAlign() != TextAlignStart || op.TextBaseline() != BaselineAlphabetic || op.X1 != 0 || op.Y1 != 0 {
+		t.Fatalf("default FillText = %+v", op)
+	}
+
+	// Save / SetTextAlign / SetTextBaseline / FillText / Restore / StrokeText.
+	d.Save().SetTextAlign(TextAlignCenter).SetTextBaseline(BaselineTop).FillText("abcd", 100, 50, font)
+	if op := d.Ops[len(d.Ops)-1]; op.TextAlign() != TextAlignCenter || op.TextBaseline() != BaselineTop || op.X1 != -12 || op.Y1 != 8 {
+		t.Fatalf("saved FillText = %+v, want center/top (-12, 8)", op)
+	}
+	d.Restore().StrokeText("abcd", 100, 50, font)
+	if d.track != nil {
+		t.Fatal("Save/Restore/StrokeText unexpectedly initialized drawTrack")
+	}
+	if op := d.Ops[len(d.Ops)-1]; op.TextAlign() != TextAlignStart || op.TextBaseline() != BaselineAlphabetic || op.X1 != 0 || op.Y1 != 0 {
+		t.Fatalf("restored StrokeText = %+v, want start/alphabetic (0, 0)", op)
+	}
+
+	// Mismatched Restore leaves current align/baseline untouched.
+	d.SetTextAlign(TextAlignEnd).SetTextBaseline(BaselineBottom).Restore().FillText("ab", 0, 0, font)
+	if d.track != nil {
+		t.Fatal("mismatched Restore unexpectedly initialized drawTrack")
+	}
+	if op := d.Ops[len(d.Ops)-1]; op.TextAlign() != TextAlignEnd || op.TextBaseline() != BaselineBottom || op.X1 != -12 || op.Y1 != -2 {
+		t.Fatalf("after mismatched Restore = %+v, want end/bottom (-12, -2)", op)
+	}
+
+	// FillTextBox and StrokeTextBox also avoid drawTrack.
+	d.FillTextBox("aaaa bb", 10, 20, 30, font)
+	d.StrokeTextBox("ab", 0, 0, 30, font)
+	if d.track != nil {
+		t.Fatal("FillTextBox/StrokeTextBox unexpectedly initialized drawTrack")
+	}
+
+	// AppendDrawing propagates align/baseline state without triggering drawTrack.
+	src := (&Drawing{}).SetTextAlign(TextAlignCenter).SetTextBaseline(BaselineMiddle)
+	d.AppendDrawing(src)
+	d.FillText("ab", 0, 0, font)
+	if d.track != nil {
+		t.Fatal("AppendDrawing + FillText unexpectedly initialized drawTrack")
+	}
+	if op := d.Ops[len(d.Ops)-1]; op.TextAlign() != TextAlignCenter || op.TextBaseline() != BaselineMiddle || op.X1 != -6 || op.Y1 != 3 {
+		t.Fatalf("after AppendDrawing = %+v, want center/middle (-6, 3)", op)
+	}
+
+	// Calling tracked() later sees the exact same align/baseline state.
+	tr := d.tracked()
+	if tr.st.align != TextAlignCenter || tr.st.baseline != BaselineMiddle {
+		t.Fatalf("tracked state = (%v, %v), want (%v, %v)", tr.st.align, tr.st.baseline, TextAlignCenter, BaselineMiddle)
+	}
+
+	// Reset restores default align/baseline and clears saved stack.
+	d.Save().SetTextAlign(TextAlignRight).SetTextBaseline(BaselineTop)
+	d.Reset()
+	d.FillText("ab", 0, 0, font)
+	if op := d.Ops[len(d.Ops)-1]; op.TextAlign() != TextAlignStart || op.TextBaseline() != BaselineAlphabetic || op.X1 != 0 || op.Y1 != 0 {
+		t.Fatalf("after Reset = %+v, want start/alphabetic (0, 0)", op)
+	}
+}
+
 type testNode uint32
 
 func (n testNode) AnimatedNodeID() uint32 { return uint32(n) }
@@ -222,10 +291,10 @@ func TestBoundArgumentsPlayWithTheirValues(t *testing.T) {
 	reported := 0
 	a.ChangedCanvases(func(NodeID) { reported++ })
 	ops := a.CanvasOps(7, d)
-	if reported != 1 || ops[2].R != 30 || ops[0].Color != RGB(0xff0000) {
+	if reported != 1 || ops[2].R() != 30 || ops[0].Color != RGB(0xff0000) {
 		t.Fatalf("ops = %+v after %d reports", ops, reported)
 	}
-	if d.Ops[2].R != 10 {
+	if d.Ops[2].R() != 10 {
 		t.Fatal("the recording changed")
 	}
 	a.Apply([]AnimationOp{{Kind: AnimSet, Node: 2, Value: 1}})
@@ -242,7 +311,7 @@ func TestBoundArgumentsPlayWithTheirValues(t *testing.T) {
 func TestLineDashesRepeatOddLists(t *testing.T) {
 	d := &Drawing{}
 	d.SetLineDash(4, 2, 1)
-	if dash := *d.Ops[0].Dash; len(dash) != 6 || dash[3] != 4 {
+	if dash := *d.OpDash(&d.Ops[0]); len(dash) != 6 || dash[3] != 4 {
 		t.Fatalf("dash = %v", dash)
 	}
 	if d.SetLineDash(1, -1); len(d.Ops) != 1 {
@@ -360,9 +429,10 @@ func TestMeasurementPreparesTextOnce(t *testing.T) {
 func TestTextRenderingIsSavedAndStampedOnTexts(t *testing.T) {
 	texts := func(d *Drawing) string {
 		var got string
-		for _, op := range d.Ops {
+		for i := range d.Ops {
+			op := &d.Ops[i]
 			if op.Kind == DrawFillText || op.Kind == DrawStrokeText {
-				got += op.Text + string("-+"[op.TextRendering])
+				got += d.OpText(op) + string("-+"[op.TextRendering()])
 			}
 		}
 		return got
@@ -383,6 +453,48 @@ func TestTextRenderingIsSavedAndStampedOnTexts(t *testing.T) {
 	if got := texts(d); got != "g-" {
 		t.Errorf("after Reset, texts = %q, want g-", got)
 	}
+}
+
+func TestDitherIsSavedAndStampedOnPaintingOps(t *testing.T) {
+	marks := func(d *Drawing) string {
+		var got string
+		for i := range d.Ops {
+			op := &d.Ops[i]
+			if op.Kind.Paints() {
+				got += string("-+"[btoi(op.Dither())])
+			} else if op.Dither() {
+				t.Errorf("op %d of kind %d does not paint and is dithered", i, op.Kind)
+			}
+		}
+		return got
+	}
+	svg, err := ParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 8 8"><rect width="8" height="8"/><circle cx="4" cy="4" r="2" fill="red"/></svg>`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	img := ImageSource{URI: "a"}
+	d := NewDrawing(nil)
+	d.FillRect(0, 0, 1, 1)
+	d.Save().SetDither(true)
+	d.Rect(0, 0, 1, 1).Fill().StrokeRect(0, 0, 1, 1).FillText("a", 0, 0, Font{}).DrawImage(img, 0, 0)
+	d.Save().SetDither(false).FillRect(0, 0, 1, 1).Restore()
+	d.DrawSVG(svg, 0, 0)
+	d.Restore().FillRect(0, 0, 1, 1).DrawSVG(svg, 0, 0)
+	if got, want := marks(d), "-++++-++---"; got != want {
+		t.Errorf("dithered ops = %q, want %q", got, want)
+	}
+	d.Save().SetDither(true)
+	d.Reset()
+	if got := marks(d.FillRect(0, 0, 1, 1)); got != "-" {
+		t.Errorf("after Reset, dithered ops = %q, want -", got)
+	}
+}
+
+func btoi(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
 }
 
 func TestTextMetricsZeroAlloc(t *testing.T) {
@@ -559,12 +671,12 @@ func TestDrawingPaintedResolvesDeferredColors(t *testing.T) {
 		if out.Ops[3].Color != pal.roles[PaletteRoleAccent] {
 			t.Errorf("%s: fill grad fallback = %#x, want %#x", name, out.Ops[3].Color, pal.roles[PaletteRoleAccent])
 		}
-		fg := out.Ops[4].Gradient
+		fg := out.OpGradient(&out.Ops[4])
 		if fg == grad || fg.Stops[0].Color != pal.roles[PaletteRoleAccent] || fg.Stops[1].Color != current {
 			t.Errorf("%s: fill grad stops = %#x, %#x", name, fg.Stops[0].Color, fg.Stops[1].Color)
 		}
 		// Consecutive ops sharing grad reuse the same resolved *CanvasGradient.
-		if out.Ops[6].Gradient != fg {
+		if out.OpGradient(&out.Ops[6]) != fg {
 			t.Errorf("%s: shared gradient was not deduplicated across ops", name)
 		}
 		if out.Ops[7].Color != pal.roles[PaletteRoleDanger] {
@@ -636,5 +748,85 @@ func TestDrawingPaintedLiteralZeroAlloc(t *testing.T) {
 		}
 	}); allocs != 0 {
 		t.Fatalf("PaintDrawing on literal-color drawing allocated %.2f times per run, want 0", allocs)
+	}
+}
+
+func TestDrawingPathFastPathSemantics(t *testing.T) {
+	// Verify every pure path op preserves pathAside restoration, dither flags,
+	// EvenOdd/CCW flags, and clears noBind.
+	p := (&Path{}).Rect(100, 100, 10, 10)
+
+	cases := []struct {
+		name     string
+		call     func(*Drawing)
+		kind     DrawKind
+		paints   bool
+		evenOdd  bool
+		ccw      bool
+		restores bool
+	}{
+		{"BeginPath", func(d *Drawing) { d.BeginPath() }, DrawBeginPath, false, false, false, false},
+		{"MoveTo", func(d *Drawing) { d.MoveTo(10, 20) }, DrawMoveTo, false, false, false, true},
+		{"LineTo", func(d *Drawing) { d.LineTo(30, 40) }, DrawLineTo, false, false, false, true},
+		{"QuadTo", func(d *Drawing) { d.QuadTo(10, 20, 30, 40) }, DrawQuadTo, false, false, false, true},
+		{"CubicTo", func(d *Drawing) { d.CubicTo(1, 2, 3, 4, 5, 6) }, DrawCubicTo, false, false, false, true},
+		{"ClosePath", func(d *Drawing) { d.ClosePath() }, DrawClosePath, false, false, false, true},
+		{"Rect", func(d *Drawing) { d.Rect(1, 2, 3, 4) }, DrawRect, false, false, false, true},
+		{"RoundRect", func(d *Drawing) { d.RoundRect(1, 2, 30, 40, 5) }, DrawRoundRect, false, false, false, true},
+		{"Ellipse", func(d *Drawing) { d.Ellipse(10, 10, 5, 3) }, DrawEllipse, false, false, false, true},
+		{"Arc", func(d *Drawing) { d.Arc(10, 10, 5, 0, 1.5, true) }, DrawArc, false, false, true, true},
+		{"Fill", func(d *Drawing) { d.Fill() }, DrawFill, true, false, false, true},
+		{"FillEvenOdd", func(d *Drawing) { d.FillEvenOdd() }, DrawFill, true, true, false, true},
+		{"Stroke", func(d *Drawing) { d.Stroke() }, DrawStroke, true, false, false, true},
+		{"Clip", func(d *Drawing) { d.Clip() }, DrawClip, false, false, false, true},
+		{"ClipEvenOdd", func(d *Drawing) { d.ClipEvenOdd() }, DrawClip, false, true, false, true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, dither := range []bool{false, true} {
+				d := NewDrawing(nil)
+				d.SetDither(dither)
+				d.MoveTo(0, 0).LineTo(20, 0)
+				// FillPath puts the current path aside without clearing it.
+				d.FillPath(p, NonZero)
+				if !d.pathAside {
+					t.Fatalf("expected pathAside=true after FillPath")
+				}
+				// Trigger noBind via negative radius, then ensure the path op clears it.
+				d.Arc(0, 0, -1, 0, 1, false)
+				if !d.noBind {
+					t.Fatalf("expected noBind=true after negative-radius Arc")
+				}
+				before := len(d.Ops)
+				tc.call(d)
+				if d.pathAside {
+					t.Fatalf("dither=%v: pathAside remained true", dither)
+				}
+				if d.noBind {
+					t.Fatalf("dither=%v: noBind remained true", dither)
+				}
+				if tc.restores && len(d.Ops) <= before+1 {
+					t.Fatalf("dither=%v: expected restorePath ops before %s, got %d new ops", dither, tc.name, len(d.Ops)-before)
+				}
+				if !tc.restores && len(d.Ops) != before+1 {
+					t.Fatalf("dither=%v: BeginPath should not restore pathAside, got %d new ops", dither, len(d.Ops)-before)
+				}
+				last := d.Ops[len(d.Ops)-1]
+				if last.Kind != tc.kind {
+					t.Fatalf("last op kind = %v, want %v", last.Kind, tc.kind)
+				}
+				wantDither := dither && tc.paints
+				if last.Dither() != wantDither {
+					t.Fatalf("dither=%v: last.Dither() = %v, want %v", dither, last.Dither(), wantDither)
+				}
+				if (tc.kind == DrawFill || tc.kind == DrawClip) && last.EvenOdd() != tc.evenOdd {
+					t.Fatalf("last.EvenOdd() = %v, want %v", last.EvenOdd(), tc.evenOdd)
+				}
+				if tc.kind == DrawArc && last.CCW() != tc.ccw {
+					t.Fatalf("last.CCW() = %v, want %v", last.CCW(), tc.ccw)
+				}
+			}
+		})
 	}
 }

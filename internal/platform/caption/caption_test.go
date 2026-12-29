@@ -318,3 +318,85 @@ func TestInsetMovesTheBandInAndDown(t *testing.T) {
 		}
 	}
 }
+
+func TestInsetMovesLeftAndRightSides(t *testing.T) {
+	const width, height driver.Points = 400, 44
+
+	// Close on left, Minimize and Maximize on right, moved 9 in from each edge and 6 from top/bottom.
+	both := LayoutWith(driver.WindowControlsDefault, height, points, ParsePlacement("close:minimize,maximize")).Inset(9, 6, height)
+	// Band is [6, 38) (height 32), so 32pt default squares sit at Top = 6.
+	if both.Top != 6 || both.Height != 32 || both.Width != 32 {
+		t.Errorf("both-sides default band = top %v, %vx%v, want top 6, 32x32", both.Top, both.Width, both.Height)
+	}
+	// Left Close moves from [8, 40) to [17, 49).
+	if got := both.LeftSideX(0); got != 17 {
+		t.Errorf("both.LeftSideX(0) = %v, want 17", got)
+	}
+	// Right Maximize moves from [360, 392) to [351, 383), Minimize from [324, 356) to [315, 347).
+	if got := both.RightSideX(1, width); got != 351 {
+		t.Errorf("both.RightSideX(1) = %v, want 351", got)
+	}
+	if got := both.RightSideX(0, width); got != 315 {
+		t.Errorf("both.RightSideX(0) = %v, want 315", got)
+	}
+	if both.LeftInset() != 49 || both.RightInset() != 85 {
+		t.Errorf("both insets = (%v, %v), want (49, 85)", both.LeftInset(), both.RightInset())
+	}
+	for _, tc := range []struct {
+		x, y driver.Points
+		want Button
+	}{
+		{12, 22, None},  // old left Close area vacated
+		{17, 22, Close}, // moved left Close
+		{48, 22, Close},
+		{49, 22, None},
+		{314, 22, None},
+		{315, 22, Minimize},
+		{346, 22, Minimize},
+		{350, 22, None},
+		{351, 22, Maximize},
+		{382, 22, Maximize},
+		{386, 22, None}, // old right Maximize area vacated
+		{25, 5, None},   // above Y band
+		{25, 38, None},  // below Y band
+	} {
+		if got := both.At(tc.x, tc.y, width); got != tc.want {
+			t.Errorf("both.At(%v,%v) = %v, want %v", tc.x, tc.y, got, tc.want)
+		}
+	}
+
+	// System style on both sides fills [6, 38) (height 32), 9 in from each edge.
+	sysBoth := LayoutWith(driver.WindowControlsSystem, height, points, ParsePlacement("close:minimize,maximize")).Inset(9, 6, height)
+	if sysBoth.Top != 6 || sysBoth.Height != 32 {
+		t.Errorf("sysBoth band = top %v, height %v, want 6, 32", sysBoth.Top, sysBoth.Height)
+	}
+	if sysBoth.LeftInset() != 9+SystemWidth || sysBoth.RightInset() != 9+2*SystemWidth {
+		t.Errorf("sysBoth insets = (%v, %v), want (%v, %v)", sysBoth.LeftInset(), sysBoth.RightInset(), 9+SystemWidth, 9+2*SystemWidth)
+	}
+	if got := sysBoth.At(8, 20, width); got != None {
+		t.Errorf("sysBoth outer left margin = %v, want None", got)
+	}
+	if got := sysBoth.At(9, 6, width); got != Close {
+		t.Errorf("sysBoth moved left Close = %v, want Close", got)
+	}
+	if got := sysBoth.At(width-9-1, 37, width); got != Maximize {
+		t.Errorf("sysBoth moved right Maximize = %v, want Maximize", got)
+	}
+	if got := sysBoth.At(width-9, 20, width); got != None {
+		t.Errorf("sysBoth outer right margin = %v, want None", got)
+	}
+
+	// A side with 0 buttons must not gain an X inset.
+	leftOnly := LayoutWith(driver.WindowControlsDefault, height, points, ParsePlacement("close:")).Inset(9, 6, height)
+	if leftOnly.LeftInset() != 49 || leftOnly.RightInset() != 0 {
+		t.Errorf("leftOnly insets = (%v, %v), want (49, 0)", leftOnly.LeftInset(), leftOnly.RightInset())
+	}
+	rightOnly := LayoutWith(driver.WindowControlsDefault, height, points, ParsePlacement(":minimize,maximize,close")).Inset(9, 6, height)
+	if rightOnly.LeftInset() != 0 || rightOnly.RightInset() != Right(driver.WindowControlsDefault)+9 {
+		t.Errorf("rightOnly insets = (%v, %v), want (0, %v)", rightOnly.LeftInset(), rightOnly.RightInset(), Right(driver.WindowControlsDefault)+9)
+	}
+	empty := LayoutWith(driver.WindowControlsDefault, height, points, ParsePlacement(":")).Inset(9, 6, height)
+	if empty.LeftInset() != 0 || empty.RightInset() != 0 {
+		t.Errorf("empty insets = (%v, %v), want (0, 0)", empty.LeftInset(), empty.RightInset())
+	}
+}

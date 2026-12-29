@@ -26,6 +26,17 @@ func animationFramePace(rate, refreshRate float64) time.Duration {
 	return time.Duration(period)
 }
 
+func cappedFramePace(rate, refreshRate float64, rem time.Duration, hasEnd bool) time.Duration {
+	pace := animationFramePace(rate, refreshRate)
+	if pace == frameDisplay {
+		return frameDisplay
+	}
+	if hasEnd && rem < pace {
+		return max(rem, minTick)
+	}
+	return pace
+}
+
 // frameTick carries the composition's end for a display tick. Its time
 // is zero for timer ticks or when DwmFlush fails; only display ticks can
 // serve the app's requests for a display frame.

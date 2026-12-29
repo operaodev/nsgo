@@ -6,6 +6,7 @@ import (
 	"maps"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 
 	"github.com/nsgo-dev/nsgo/internal/shaderir"
@@ -126,6 +127,7 @@ func (e *pipelineEntries) selectEntries(vertex, fragment, compute string) (*shad
 	if err != nil {
 		return nil, pipelineError(e.src, err)
 	}
+	p.MemoizeRayQuery()
 	if e.programs == nil {
 		e.programs = make(map[pipelineEntryNames]*shaderir.Program)
 	}
@@ -311,7 +313,7 @@ func compilePipelineModule(m *module, src string) *PipelineProgram {
 			switch t.k {
 			case kTexture2D, kTexture3D, kTextureCube, kTexture2DArray, kTextureDepth2D, kTextureMultisampled2D:
 				kind = shaderir.BindingTexture
-			case kTextureStorage2D:
+			case kTextureStorage2D, kTextureStorage3D:
 				kind = shaderir.BindingStorageTexture
 				storageFmt = t.storageFmt
 				storageAcc = t.storageAccess
@@ -433,7 +435,7 @@ func compilePipelineModule(m *module, src string) *PipelineProgram {
 	var userFns []*fnInfo
 	for _, f := range c.fns {
 		if f.decl.pos < c.user {
-			p.Funcs = append(p.Funcs, c.function(f))
+			p.Funcs = append(p.Funcs, c.compiled(f))
 			userFns = append(userFns, f)
 		}
 	}
@@ -484,6 +486,7 @@ func compilePipelineModule(m *module, src string) *PipelineProgram {
 	}
 	c.checkPrivateAlias(entryInfos)
 	c.compileReachedBuiltins(entryInfos, compiledBuiltins)
+	p.MemoizeRayQuery()
 	return res
 }
 
@@ -553,7 +556,7 @@ func (c *checker) compileVertexEntry(f *fnDecl) *fnInfo {
 		plan := paramPlan{name: prm.name, pos: prm.pos, t: t}
 		if t.k == kStruct && t.st != nil {
 			for i, fld := range t.st.fields {
-				fb := parseStageField(fld.name, fld.t, fld.attrs, fld.pos, i)
+				fb := parseStageField(fld.name, fld.t, fld.attrs, fld.pos, i, vertexInput)
 				if fb.builtin == shaderir.BuiltinNone {
 					fb.irIdx = len(p.Attributes)
 					p.Attributes = append(p.Attributes, fld.t.ir())
@@ -566,7 +569,7 @@ func (c *checker) compileVertexEntry(f *fnDecl) *fnInfo {
 				plan.fields = append(plan.fields, fb)
 			}
 		} else {
-			fb := parseStageField(prm.name, t, prm.attrs, prm.pos, -1)
+			fb := parseStageField(prm.name, t, prm.attrs, prm.pos, -1, vertexInput)
 			if fb.builtin == shaderir.BuiltinNone {
 				fb.irIdx = len(p.Attributes)
 				p.Attributes = append(p.Attributes, t.ir())
@@ -594,7 +597,7 @@ func (c *checker) compileVertexEntry(f *fnDecl) *fnInfo {
 	na := len(p.Attributes)
 	if retT.k == kStruct && retT.st != nil {
 		for i, fld := range retT.st.fields {
-			fb := parseStageField(fld.name, fld.t, fld.attrs, fld.pos, i)
+			fb := parseStageField(fld.name, fld.t, fld.attrs, fld.pos, i, vertexOutput)
 			if fb.builtin == shaderir.BuiltinPosition {
 				fb.isPos = true
 				fb.irIdx = na
@@ -611,7 +614,7 @@ func (c *checker) compileVertexEntry(f *fnDecl) *fnInfo {
 			outFields = append(outFields, fb)
 		}
 	} else {
-		fb := parseStageField("position", retT, f.retAttrs, f.ret.pos, -1)
+		fb := parseStageField("position", retT, f.retAttrs, f.ret.pos, -1, vertexOutput)
 		if fb.builtin != shaderir.BuiltinPosition {
 			fail(f.ret.pos, "@vertex %s return value must be @builtin(position)", f.name)
 		}
@@ -688,9 +691,12 @@ func (c *checker) compileVertexEntry(f *fnDecl) *fnInfo {
 
 	c.emitInitPrivates(&top.Stmts)
 	c.stmts(f.body.stmts, &top.Stmts)
+	checkFragmentOnly(info, "vertex")
+	checkComputeOnly(info, "vertex")
 	if reachWorkgroup(info) {
 		fail(f.pos, "var<workgroup> is only allowed in @compute shaders")
 	}
+	checkAtomics(info)
 	if !returns(f.body.stmts) {
 		fail(f.pos, "%s does not return a value on every path", f.name)
 	}
@@ -749,7 +755,7 @@ func (c *checker) compileFragmentEntry(f *fnDecl) *fnInfo {
 		plan := paramPlan{name: prm.name, pos: prm.pos, t: t}
 		if t.k == kStruct && t.st != nil {
 			for i, fld := range t.st.fields {
-				fb := parseStageField(fld.name, fld.t, fld.attrs, fld.pos, i)
+				fb := parseStageField(fld.name, fld.t, fld.attrs, fld.pos, i, fragmentInput)
 				if fb.builtin == shaderir.BuiltinPosition {
 					fb.irIdx = 0
 				} else if fb.builtin == shaderir.BuiltinNone {
@@ -758,7 +764,7 @@ func (c *checker) compileFragmentEntry(f *fnDecl) *fnInfo {
 				plan.fields = append(plan.fields, fb)
 			}
 		} else {
-			fb := parseStageField(prm.name, t, prm.attrs, prm.pos, -1)
+			fb := parseStageField(prm.name, t, prm.attrs, prm.pos, -1, fragmentInput)
 			if fb.builtin == shaderir.BuiltinPosition {
 				fb.irIdx = 0
 			} else if fb.builtin == shaderir.BuiltinNone {
@@ -788,8 +794,20 @@ func (c *checker) compileFragmentEntry(f *fnDecl) *fnInfo {
 		}
 		if retT.k == kStruct && retT.st != nil {
 			seenLoc := map[uint32]bool{}
+			seenDepth := false
 			for i, fld := range retT.st.fields {
-				fb := parseStageField(fld.name, fld.t, fld.attrs, fld.pos, i)
+				fb := parseStageField(fld.name, fld.t, fld.attrs, fld.pos, i, fragmentOutput)
+				if fb.builtin == shaderir.BuiltinFragDepth {
+					if seenDepth {
+						fail(fld.pos, "@fragment %s output declares @builtin(frag_depth) twice", f.name)
+					}
+					seenDepth = true
+					fb.irIdx = nv + 1 + len(p.FragmentOutputs)
+					p.FragmentOutputs = append(p.FragmentOutputs, fld.t.ir())
+					p.FragmentOutputMeta = append(p.FragmentOutputMeta, shaderir.StageIO{Name: fld.name, Builtin: shaderir.BuiltinFragDepth})
+					outFields = append(outFields, fb)
+					continue
+				}
 				if fb.builtin != shaderir.BuiltinNone {
 					fail(fld.pos, "@fragment %s output builtin @builtin(%s) is not supported yet", f.name, fb.builtin)
 				}
@@ -808,9 +826,15 @@ func (c *checker) compileFragmentEntry(f *fnDecl) *fnInfo {
 				})
 				outFields = append(outFields, fb)
 			}
-			if len(outFields) == 0 {
-				fail(f.ret.pos, "@fragment %s output struct must have at least one @location(N) color member", f.name)
+		} else if _, ok := attrString(f.retAttrs, "builtin"); ok {
+			fb := parseStageField("depth", retT, f.retAttrs, f.ret.pos, -1, fragmentOutput)
+			if fb.builtin != shaderir.BuiltinFragDepth {
+				fail(f.ret.pos, "@fragment %s output builtin @builtin(%s) is not supported yet", f.name, fb.builtin)
 			}
+			fb.irIdx = nv + 1
+			p.FragmentOutputs = append(p.FragmentOutputs, retT.ir())
+			p.FragmentOutputMeta = append(p.FragmentOutputMeta, shaderir.StageIO{Name: "depth", Builtin: shaderir.BuiltinFragDepth})
+			outFields = append(outFields, fb)
 		} else {
 			if !isFragColorType(retT) {
 				fail(f.ret.pos, "@fragment %s must return a color scalar or vector, not %s", f.name, retT)
@@ -920,6 +944,7 @@ func (c *checker) compileFragmentEntry(f *fnDecl) *fnInfo {
 
 	c.emitInitPrivates(&top.Stmts)
 	c.stmts(f.body.stmts, &top.Stmts)
+	checkComputeOnly(info, "fragment")
 	if reachWorkgroup(info) {
 		fail(f.pos, "var<workgroup> is only allowed in @compute shaders")
 	}
@@ -1005,6 +1030,7 @@ func (c *checker) compileComputeEntry(f *fnDecl) *fnInfo {
 
 	c.emitInitPrivates(&top.Stmts)
 	c.stmts(f.body.stmts, &top.Stmts)
+	checkFragmentOnly(info, "compute")
 	c.pop()
 	for _, b := range c.cur.blocks {
 		b.LocalVarIndexOffset = len(top.LocalVars)
@@ -1239,16 +1265,17 @@ func (c *checker) pipelineTextureBuiltin(name string, x *callExpr, out *[]shader
 			fail(x.args[0].at(), "textureLoad does not take texture_cube<f32>")
 		}
 		args := []shaderir.Expr{c.ir(tex)}
-		if tex.t.k == kTextureStorage2D {
+		if isStorageTexture(tex.t) {
 			if len(x.args) != 2 {
 				fail(x.at(), "textureLoad on %s takes 2 arguments (texture, coords)", tex.t)
 			}
 			if tex.t.storageAccess == shaderir.StorageAccessWrite {
 				fail(x.args[0].at(), "textureLoad requires a read or read_write storage texture")
 			}
+			n := storageTextureCoords(tex.t)
 			coord := c.concrete(c.expr(x.args[1], out), x.args[1].at())
-			if coord.t.k != kVec || coord.t.n != 2 || !isInt(coord.t.elem) {
-				fail(x.args[1].at(), "textureLoad coordinates must be vec2<i32> or vec2<u32>, not %s", coord.t)
+			if coord.t.k != kVec || coord.t.n != n || !isInt(coord.t.elem) {
+				fail(x.args[1].at(), "textureLoad coordinates on %s must be vec%d<i32> or vec%d<u32>, not %s", tex.t, n, n, coord.t)
 			}
 			retT := storageTexelVecType(tex.t.storageFmt)
 			args = append(args, c.ir(coord))
@@ -1290,7 +1317,7 @@ func (c *checker) pipelineTextureBuiltin(name string, x *callExpr, out *[]shader
 			fail(x.at(), "textureDimensions takes 1 or 2 arguments")
 		}
 		tex := c.expr(x.args[0], out)
-		if len(x.args) == 2 && (tex.t.k == kTextureStorage2D || tex.t.k == kTextureMultisampled2D) {
+		if len(x.args) == 2 && (isStorageTexture(tex.t) || tex.t.k == kTextureMultisampled2D) {
 			fail(x.at(), "textureDimensions on %s takes 1 argument", tex.t)
 		}
 		args := []shaderir.Expr{c.ir(tex)}
@@ -1298,7 +1325,7 @@ func (c *checker) pipelineTextureBuiltin(name string, x *callExpr, out *[]shader
 			args = append(args, checkLayer(x.args[1]))
 		}
 		retT := vec(kU32, 2)
-		if tex.t.k == kTexture3D {
+		if tex.t.k == kTexture3D || tex.t.k == kTextureStorage3D {
 			retT = vec(kU32, 3)
 		}
 		return value{t: retT, e: builtinCall(shaderir.TextureDimensions, retT, args...)}, true
@@ -1307,17 +1334,19 @@ func (c *checker) pipelineTextureBuiltin(name string, x *callExpr, out *[]shader
 			fail(x.at(), "textureStore takes 3 arguments (texture, coords, value)")
 		}
 		tex := c.expr(x.args[0], out)
-		if tex.t.k != kTextureStorage2D {
+		if !isStorageTexture(tex.t) {
 			fail(x.args[0].at(), "textureStore requires a storage texture, not %s", tex.t)
 		}
 		if tex.t.storageAccess == shaderir.StorageAccessRead {
 			fail(x.args[0].at(), "textureStore requires a write or read_write storage texture")
 		}
+		n := storageTextureCoords(tex.t)
 		coord := c.concrete(c.expr(x.args[1], out), x.args[1].at())
-		if coord.t.k != kVec || coord.t.n != 2 || !isInt(coord.t.elem) {
-			fail(x.args[1].at(), "textureStore coords must be vec2<i32> or vec2<u32>, not %s", coord.t)
+		if coord.t.k != kVec || coord.t.n != n || !isInt(coord.t.elem) {
+			fail(x.args[1].at(), "textureStore coords on %s must be vec%d<i32> or vec%d<u32>, not %s", tex.t, n, n, coord.t)
 		}
 		val := c.convert(c.expr(x.args[2], out), storageTexelVecType(tex.t.storageFmt), x.args[2].at())
+		c.cur.info.writes = true
 		return value{t: tNone, e: builtinCall(shaderir.TextureStore, tNone, c.ir(tex), c.ir(coord), c.ir(val))}, true
 	case "arrayLength":
 		if len(x.args) != 1 {
@@ -1336,17 +1365,13 @@ func (c *checker) pipelineTextureBuiltin(name string, x *callExpr, out *[]shader
 		if len(x.args) != 0 {
 			fail(x.at(), "workgroupBarrier takes no arguments")
 		}
-		if c.cur == nil || c.cur.stage != "compute" {
-			fail(x.at(), "workgroupBarrier is only allowed in @compute shaders")
-		}
+		c.useComputeOnly(name, x.at())
 		return value{t: tNone, e: builtinCall(shaderir.WorkgroupBarrier, tNone)}, true
 	case "storageBarrier":
 		if len(x.args) != 0 {
 			fail(x.at(), "storageBarrier takes no arguments")
 		}
-		if c.cur == nil || c.cur.stage != "compute" {
-			fail(x.at(), "storageBarrier is only allowed in @compute shaders")
-		}
+		c.useComputeOnly(name, x.at())
 		return value{t: tNone, e: builtinCall(shaderir.StorageBarrier, tNone)}, true
 	}
 	return value{}, false
@@ -1404,6 +1429,88 @@ func (c *checker) freezePointerExpr(e shaderir.Expr, out *[]shaderir.Stmt) shade
 	return e
 }
 
+// fragmentOnlyBuiltins take derivatives, stated or implied by the mip level they pick, which only a fragment shader has.
+var fragmentOnlyBuiltins = map[string]bool{
+	"dpdx": true, "dpdxCoarse": true, "dpdxFine": true,
+	"dpdy": true, "dpdyCoarse": true, "dpdyFine": true,
+	"fwidth": true, "fwidthCoarse": true, "fwidthFine": true,
+	"textureSample": true, "textureSampleBias": true, "textureSampleCompare": true,
+}
+
+// useFragmentOnly records that the function being written uses name, for checkFragmentOnly: a helper has no stage of its own, only those of the entry points that reach it.
+func (c *checker) useFragmentOnly(name string, pos int) {
+	if c.cur != nil && c.cur.info.fragmentOnly == nil {
+		c.cur.info.fragmentOnly = &stageOnlyUse{name: name, pos: pos}
+	}
+}
+
+// checkFragmentOnly fails when entry, a vertex or compute entry point as stage says, or a function it reaches uses what WGSL allows only in a fragment shader (#6053).
+func checkFragmentOnly(entry *fnInfo, stage string) {
+	refuseUse(entry, stage, func(f *fnInfo) *stageOnlyUse { return f.fragmentOnly })
+}
+
+// checkAtomics fails when entry, a vertex entry point, or a function it reaches calls an atomic built-in, which WGSL allows in every other stage (#6784).
+func checkAtomics(entry *fnInfo) {
+	refuseUse(entry, "vertex", func(f *fnInfo) *stageOnlyUse { return f.atomics })
+}
+
+// refuseUse fails when entry, whose stage does not allow what use returns, or a function it reaches has such a use.
+func refuseUse(entry *fnInfo, stage string, use func(*fnInfo) *stageOnlyUse) {
+	f, u := reachedUse(entry, use)
+	switch {
+	case u == nil:
+	case f == entry:
+		fail(u.pos, "%s is not allowed in a %s shader", u.name, stage)
+	default:
+		fail(u.pos, "%s is not allowed in a %s shader, and @%s %s reaches it through %s", u.name, stage, stage, entry.decl.name, f.decl.name)
+	}
+}
+
+// useComputeOnly records that the function being written calls the barrier name, for checkComputeOnly.
+func (c *checker) useComputeOnly(name string, pos int) {
+	if c.cur == nil {
+		fail(pos, "the call is not a constant")
+	}
+	if c.cur.info.computeOnly == nil {
+		c.cur.info.computeOnly = &stageOnlyUse{name: name, pos: pos}
+	}
+	c.cur.info.waits = true
+}
+
+// checkComputeOnly fails when entry, a vertex or fragment entry point as stage says, or a function it reaches calls a barrier, which WGSL allows only in a compute shader (#5453).
+func checkComputeOnly(entry *fnInfo, stage string) {
+	f, use := reachedUse(entry, func(f *fnInfo) *stageOnlyUse { return f.computeOnly })
+	switch {
+	case use == nil:
+	case f == entry:
+		fail(use.pos, "%s is only allowed in @compute shaders", use.name)
+	default:
+		fail(use.pos, "%s is only allowed in @compute shaders, and @%s %s reaches it through %s", use.name, stage, entry.decl.name, f.decl.name)
+	}
+}
+
+// reachedUse returns the first function, entry or one it reaches at any depth of calls, for which use has an answer, and that answer.
+func reachedUse(entry *fnInfo, use func(*fnInfo) *stageOnlyUse) (*fnInfo, *stageOnlyUse) {
+	seen := map[*fnInfo]bool{}
+	var walk func(*fnInfo) (*fnInfo, *stageOnlyUse)
+	walk = func(f *fnInfo) (*fnInfo, *stageOnlyUse) {
+		if seen[f] {
+			return nil, nil
+		}
+		seen[f] = true
+		if u := use(f); u != nil {
+			return f, u
+		}
+		for _, g := range f.calls {
+			if g, u := walk(g); u != nil {
+				return g, u
+			}
+		}
+		return nil, nil
+	}
+	return walk(entry)
+}
+
 func reachWorkgroup(f *fnInfo) bool {
 	seen := map[*fnInfo]bool{}
 	var walk func(*fnInfo) bool
@@ -1452,6 +1559,9 @@ func (c *checker) pipelineAtomicBuiltin(name string, x *callExpr, out *[]shaderi
 	if c.cur == nil {
 		fail(x.at(), "the call is not a constant")
 	}
+	if c.cur.info.atomics == nil {
+		c.cur.info.atomics = &stageOnlyUse{name: name, pos: x.at()}
+	}
 	if len(x.args) != wantArgs {
 		fail(x.at(), "%s takes %d argument(s), not %d", name, wantArgs, len(x.args))
 	}
@@ -1463,6 +1573,9 @@ func (c *checker) pipelineAtomicBuiltin(name string, x *callExpr, out *[]shaderi
 		fail(x.args[0].at(), "%s requires a read_write storage or workgroup atomic", name)
 	}
 	elemT := ty{k: ptr.t.arr.elem}
+	if irFn != shaderir.AtomicLoad {
+		c.cur.info.writes = true
+	}
 	switch irFn {
 	case shaderir.AtomicLoad:
 		call := builtinCall(shaderir.AtomicLoad, elemT, ptr.e)
@@ -1561,6 +1674,7 @@ func parseComputeField(name string, t ty, attrs []attr, pos int, fieldIdx int) s
 	if !ok {
 		fail(pos, "@compute parameter %s requires a compute @builtin(...)", name)
 	}
+	checkBuiltinUse(name, b, pos, computeInput)
 	switch b {
 	case "global_invocation_id":
 		if !t.equal(vec(kU32, 3)) {
@@ -1627,12 +1741,60 @@ func attrString(attrs []attr, name string) (string, bool) {
 	return "", false
 }
 
-func parseStageField(name string, t ty, attrs []attr, pos int, fieldIdx int) stageFieldBinding {
+// stageUse is where a stage input or output sits, which decides the built-ins WGSL allows on it.
+type stageUse uint8
+
+const (
+	vertexInput stageUse = iota
+	vertexOutput
+	fragmentInput
+	fragmentOutput
+	computeInput
+)
+
+func (u stageUse) String() string {
+	return [...]string{"@vertex input", "@vertex output", "@fragment input", "@fragment output", "@compute input"}[u]
+}
+
+// builtinUses lists where the WGSL spec allows each built-in value, so one in the wrong stage or direction is refused rather than read as something else, as Tint and Naga refuse it (#5912). Built-ins NSGo does not implement are listed too, so a misplaced one gets the same error as on the web.
+var builtinUses = map[string][]stageUse{
+	"position":               {vertexOutput, fragmentInput},
+	"vertex_index":           {vertexInput},
+	"instance_index":         {vertexInput},
+	"front_facing":           {fragmentInput},
+	"frag_depth":             {fragmentOutput},
+	"sample_index":           {fragmentInput},
+	"sample_mask":            {fragmentInput, fragmentOutput},
+	"clip_distances":         {vertexOutput},
+	"primitive_index":        {fragmentInput},
+	"local_invocation_id":    {computeInput},
+	"local_invocation_index": {computeInput},
+	"global_invocation_id":   {computeInput},
+	"workgroup_id":           {computeInput},
+	"num_workgroups":         {computeInput},
+}
+
+// checkBuiltinUse fails when WGSL does not allow built-in b, which name declares, at use.
+func checkBuiltinUse(name, b string, pos int, use stageUse) {
+	uses, known := builtinUses[b]
+	if !known || slices.Contains(uses, use) {
+		return
+	}
+	where := make([]string, len(uses))
+	for i, u := range uses {
+		where[i] = u.String()
+	}
+	fail(pos, "%s: @builtin(%s) is a %s, not a %s", name, b, strings.Join(where, " or "), use)
+}
+
+// parseStageField reads the built-in or location of a vertex or fragment input or output at use.
+func parseStageField(name string, t ty, attrs []attr, pos int, fieldIdx int, use stageUse) stageFieldBinding {
 	if containsAtomic(t) {
 		fail(pos, "stage input/output %s cannot contain atomic types", name)
 	}
 	fb := stageFieldBinding{fieldIdx: fieldIdx, name: name, t: t}
 	if b, ok := attrString(attrs, "builtin"); ok {
+		checkBuiltinUse(name, b, pos, use)
 		switch b {
 		case "position":
 			if !t.equal(vec(kF32, 4)) {
@@ -1660,7 +1822,10 @@ func parseStageField(name string, t ty, attrs []attr, pos int, fieldIdx int) sta
 			}
 			fb.builtin = shaderir.BuiltinFragDepth
 		default:
-			fail(pos, "unsupported @builtin(%s)", b)
+			if _, known := builtinUses[b]; known {
+				fail(pos, "%s: @builtin(%s) is not supported yet", name, b)
+			}
+			fail(pos, "%s: unknown @builtin(%s)", name, b)
 		}
 		return fb
 	}

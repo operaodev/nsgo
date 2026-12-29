@@ -21,7 +21,8 @@ core.Image{
 - `TintColor` recolors, `BlurRadius` blurs, `ObjectPosition` aligns.
 - `Sampling: core.ImageSamplingNearest` keeps pixel art crisp.
 - Give the image a size, or a positive finite size in its source: without one (or with an invalid size) it is 0 by 0. An `@2x` or `@1.5x` file name suffix scales bitmap pixels to points only when written as a plain positive decimal; any other suffix loads at 1 pixel per point.
-- GIF, WebP and APNG animations play by default; set `Still: true` to decode only the first frame without playing frame animations. SVGs stay sharp at any size.
+- `ImageSource.Data` takes an encoded file's bytes, such as `go:embed`'s. Never write to them again: another image needs another buffer.
+- GIF, WebP and APNG animations play by default; set `Still: true` to decode only the first frame without playing frame animations, or `StillFunc` to follow state, as a list row reused for another picture does. SVGs stay sharp at any size.
 - `core.RasterizeSVG` draws an SVG document into premultiplied RGBA pixels at a fixed size (up to 8192 per side and 16 Mi pixels total, omitting `<text>`), fitted according to its `preserveAspectRatio`, in plain Go off the main thread, for `core.ImageSource.Pixels` to show.
 - For [generating a PNG app icon](building/configuration.md#generating-an-icon-from-svg), `image/svg.Rasterize` takes SVG bytes and reports unsupported features such as `<text>` instead of leaving them out.
 
@@ -68,7 +69,7 @@ core.Image{ResizeMode: core.Contain, SourceFunc: func() core.ImageSource {
 
 ## Compressed textures
 
-`core.ImageSource.Compressed` carries a block-compressed texture (`BC1`, `BC3`, `BC7`, `ETC2` RGB8/RGBA8 linear and sRGB, or `ASTC` 4×4 linear and sRGB) with optional mip levels, and `ImageSource.Data` or `URI` also recognizes Khronos KTX 2.0 (`.ktx2`) containers with uncompressed or zlib-compressed payloads:
+`core.ImageSource.Compressed` carries a block-compressed texture (`BC1`, `BC3`, `BC4` and `BC5` for one and two channels, `BC6H` unsigned and signed HDR, `BC7`, `ETC2` RGB8/RGBA8 linear and sRGB, `EAC` R11 and RG11 for one and two channels, or `ASTC` 4×4 linear and sRGB) with optional mip levels, and `ImageSource.Data` or `URI` also recognizes Khronos KTX 2.0 (`.ktx2`) containers with uncompressed or zlib-compressed payloads:
 
 ```go
 atlas := core.ImageSource{
@@ -82,14 +83,14 @@ atlas := core.ImageSource{
 ```
 
 - `core.Image`, `core.Canvas` (`DrawImage*`, `DrawTintedImage*`, `DrawAtlas`, `DrawVertices`), `core.Shader` and `gpu.Device.CreateTextureFromImage` accept compressed sources like any other image.
-- Backends whose GPU supports the format upload the blocks natively (Metal on Apple targets, OpenGL ES 3.0 on Android, WebGL 2 for shaders and shaded canvas ops on the web), avoiding a full RGBA expansion in memory; unsupported formats and CPU-drawn backends decode level 0 to RGBA once and cache it.
+- Backends whose GPU supports the format upload the blocks natively (Metal on Apple targets, OpenGL ES 3.0 on Android, WebGL 2 for shaders and shaded canvas ops on the web), avoiding a full RGBA expansion in memory; unsupported formats and CPU-drawn backends decode level 0 to RGBA once and cache it, clamping `BC6H` to [0, 1], which `gpu.Device.CreateTextureFromImage` refuses with `ErrUnsupported` unless its descriptor asks for `FormatRGBA8Unorm`.
 - `cx.ImageSize` answers a `Compressed` source immediately from its dimensions, and `cx.KeepImage` pins it in the backend's image caches.
 
 ## Capture a view
 
 `cx.Capture(&ref, done)` gives PNG bytes of a mounted view, or of the whole window with `nil`. It includes canvases, shaders and native views, on every platform but mini programs, HarmonyOS and watchOS. To share it, write it to a file in the cache folder and pass it to `core.ShareOptions.Files`.
 
-A web view's `Ref.Snapshot(core.WebSnapshot{FullPage: true}, done)` renders its whole page, even when it is off screen.
+A web view's `Ref.Snapshot(core.WebSnapshot{FullPage: true}, done)` renders its whole page, even when it is off screen. `core.WebSnapshot{PDF: true}` gives the page as a PDF instead, on macOS, iOS, Windows and Linux.
 
 ## Icons
 
@@ -142,9 +143,22 @@ In a GPU view, `gpu.Device.CreateTextureFromSource(cx, src, desc, done)` decodes
 
 Set `Format` to `gpu.FormatRGBA8UnormSRGB` for sRGB sampling, `AlphaMode` to `gpu.AlphaPremultiplied` (default) or `gpu.AlphaStraight`, and `GenerateMipmaps: true` for mipmaps. Fetch and decode failures wrap `core.ImageNetwork` and `core.ImageDecode`.
 
+For data of more than 8 bits, such as heightmaps, lookup tables and flow maps, create a texture in `gpu.FormatR16Unorm`, `FormatRG16Unorm`, `FormatRGBA16Unorm`, `FormatR16Float` or `FormatRG16Float` and upload little-endian values with `WriteTexture`. Some WebGL, WebGPU, Android and Vulkan devices lack the `Unorm` ones, and WebGPU reads those with `textureLoad` only, so ask first and fall back to a float format:
+
+```go
+format := gpu.FormatR16Unorm
+if !dev.SupportsFormatUsage(format, gpu.FormatUsageSampled) {
+	format = gpu.FormatR32Float
+}
+```
+
+## Orientation
+
+NSGo turns a JPEG, PNG or WebP upright by its EXIF orientation as it decodes it, on macOS, iOS, tvOS, Android, Windows, Linux and the web, so a photo taken with the phone on its side needs nothing from the app. What is drawn, `OnLoad`, `cx.ImageSize`, `core.ProbeImage` and `core.DecodeImage` agree on the turned size. Browsers may show a WebP as it is stored. `Pixels` are drawn as the app gives them.
+
 ## Decode without a view
 
-`core.DecodeImage` and `core.DecodeImageFile` decode a raster image off the main thread with the platform's native decoder (ImageIO on Apple platforms, glycin on Linux and WIC on Windows), in premultiplied sRGB; Linux and Windows fall back to the Go codecs, and other targets return `core.ErrImageDecodeUnsupported`. Apple platforms and glycin turn every format upright by its orientation, while WIC and the Go codecs turn only JPEG upright by its EXIF orientation. `core.ProbeImage` and `core.ProbeImageFile` read the dimensions as decoding gives them, without decoding a frame:
+`core.DecodeImage` and `core.DecodeImageFile` decode a raster image off the main thread with the platform's native decoder (ImageIO on Apple platforms, glycin on Linux, WIC on Windows and the runtime's `ImageDecoder` on Android), in premultiplied sRGB; Linux and Windows fall back to the Go codecs, and other targets return `core.ErrImageDecodeUnsupported`. Images come [upright](#orientation), and so do the bounds `MaxEdge` works on. `core.ProbeImage` and `core.ProbeImageFile` read the dimensions as decoding gives them, without decoding a frame:
 
 ```go
 decoded, err := core.DecodeImageFile(ctx, path, core.DecodeImageOptions{MaxEdge: 1024})
@@ -153,7 +167,34 @@ if err == nil {
 }
 ```
 
-- `DecodeImageOptions.MaxEdge` bounds the longer side in pixels, and `MaxPixels` limits the source pixels before scaling, to at most `1 << 26` on every platform (`1 << 26` when zero or more).
+- `DecodeImageOptions.MaxEdge` bounds the longer side in pixels, and `MaxPixels` limits the source pixels before scaling, to at most `12032 * 9024` on every platform, which a 108-megapixel photo fits (that limit when zero or more).
 - `DecodedImage` carries the `Image` and its original `Width` and `Height`.
 - A failure wraps `core.ImageDecode`, or `core.ImageNetwork` for a file that could not be read, as image loading's do; `errors.Is` still matches `core.ErrImageDecodeUnsupported` and `core.ErrImageTooLarge`.
 - Linux and Windows also read BMP.
+
+### Every frame of an animation
+
+`core.DecodeImageFrames` reads each frame of an APNG, GIF or animated WebP, such as to build a sprite sheet. The call checks the file and decodes no pixels, so the sizes, the play count and the delays come first; ranging over `Frames` then decodes one frame at a time:
+
+```go
+frames, err := core.DecodeImageFrames(ctx, data, core.DecodeImageOptions{MaxEdge: 256})
+if err != nil {
+	return err
+}
+i := 0
+for img, err := range frames.Frames {
+	if err != nil {
+		return err
+	}
+	sheet.Add(img, frames.Delays[i])
+	i++
+}
+```
+
+- Each image is the whole canvas with the frames before it composited, upright by its EXIF orientation, in premultiplied RGBA. It is yours to keep, though keeping them all takes 4 bytes a pixel a frame.
+- `Width` and `Height` are the source's, while the images are within `MaxEdge`. `Delays` are as NSGo's players time them, 10 ms or less being 100 ms, and `Plays` is 0 for an animation that loops for ever.
+- `MaxPixels` limits one canvas, as it does for `DecodeImage`, not all the frames. For a file you do not trust, bound the time by `Width`, `Height` and `len(Delays)` before you range, by breaking out, or by ending `ctx`, which comes out as the last error.
+- A range starts at the first frame each time and may stop early. Do not change `data` while you use `Frames`.
+- A file cut short fails in the call; a GIF that lacks only its trailer does not, as browsers play it. Damage inside a frame comes as an error after the frames before it, and ends the range.
+- A still image gives one frame with a delay of 0: the picture `DecodeImage` gives, decoded by the backend when you range. Animations decode in Go on every platform, without applying an embedded color profile. Where `DecodeImage` is unsupported, animations and still PNG, GIF and WebP images still decode, in Go.
+- An animated AVIF or HEIF returns `core.ErrImageDecodeUnsupported`.

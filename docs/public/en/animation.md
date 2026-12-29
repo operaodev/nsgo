@@ -38,7 +38,7 @@ cx.AnimateLayout(core.LayoutAnimation{
 open.Set(!open.Get())
 ```
 
-`core.LayoutEaseInEaseOutPreset` and the other presets cover the common curves. Set `OnEnd` on `LayoutAnimation` to run a callback once the longest configured phase completes (delays, durations and spring settling times included).
+`core.LayoutEaseInEaseOutPreset` and the other presets cover the common curves. Set `OnEnd` on `LayoutAnimation` to run a callback once the longest configured phase completes (delays, durations and spring settling times included). When several calls precede one change, the last one's animation plays and each call's `OnEnd` runs once.
 
 Use `ref.TransitionTime()` to query the longest style transition or finite keyframe animation duration on a mounted element (`View.OnTransitionEnd` waits for the same duration).
 
@@ -109,6 +109,8 @@ core.View{Style: core.Style{Animation: core.KeyframeAnimation{
 }}}
 ```
 
-Each `KeyframeStep` animates `Opacity` (`core.Alpha`, unset is `1`), `Scale` (unset is `1`), `Rotate` (degrees), `TranslateX` (fraction of width) and `TranslateY` (fraction of height), with an optional per-step `Easing` that overrides `KeyframeAnimation.Easing`. Under reduced motion, keyframe animations do not run.
+Each `KeyframeStep` animates `Opacity` (`core.Alpha`, unset is `1`), `Scale` (unset is `1`), `Rotate` (degrees), `TranslateX` (fraction of width) and `TranslateY` (fraction of height), with an optional per-step `Easing` that overrides `KeyframeAnimation.Easing`. Under reduced motion, keyframe animations do not run; endless ones resume when the setting turns off.
+
+A one-shot animation shows the view's own style during `Delay` and after its last iteration. `Fill` changes that as CSS's `animation-fill-mode` does: `core.FillForwards` keeps the last step, `core.FillBackwards` shows the first step during `Delay`, and `core.FillBoth` does both.
 
 Gestures can drive values too: `View.PanValues`, `PinchValue` and `RotationValue` move them as the finger moves.

@@ -38,10 +38,16 @@ func TestStepper(t *testing.T) {
 		if !app.Find("steps-3").Props.Disabled {
 			t.Fatal("a step ahead can be pressed")
 		}
+		if app.Find("steps-2").Props.Current != core.AccessibilityCurrentStep || app.Find("steps-0").Props.Current != core.AccessibilityCurrentNone {
+			t.Fatalf("initial current states = (%v, %v), want (Step, None)", app.Find("steps-2").Props.Current, app.Find("steps-0").Props.Current)
+		}
 		app.Press("steps-0")
 		app.Settle()
 		if current.Get() != 0 || app.Find("steps-0").Props.Label != "Account, current" {
 			t.Fatalf("pressing a completed step went to %d", current.Get())
+		}
+		if app.Find("steps-0").Props.Current != core.AccessibilityCurrentStep || app.Find("steps-2").Props.Current != core.AccessibilityCurrentNone {
+			t.Fatalf("after press current states = (%v, %v), want (Step, None)", app.Find("steps-0").Props.Current, app.Find("steps-2").Props.Current)
 		}
 	})
 }

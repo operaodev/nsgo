@@ -42,7 +42,7 @@ dragdrop.Area{Children: []core.Node{
 
 Arrastrar es un atajo: ofrece un elemento de menú o un botón para la misma acción. Pruébalo con `app.DragTo("id:poster", "id:playlist")` ([pruebas](testing.md)).
 
-Los archivos soltados desde otras apps llegan por `OnFileDrop`.
+Los archivos soltados desde otras apps llegan por `OnFileDrop`. `core.FileFromURL` abre la URL de un archivo como un `core.File` y, en escritorio, `core.DirectoryFromURL` abre la de una carpeta como un `core.Directory`, que se lee como una carpeta elegida.
 
 ## Archivos fuera de la app
 
@@ -61,6 +61,7 @@ core.View{
 
 - La otra app copia los archivos; `DragFilesMove` le permite moverlos.
 - `OnDragFilesEnd` informa de `core.DragCopied`, `DragMoved`, `DragLinked` o `DragCancelled`.
-- Los teléfonos y la web lo ignoran.
+- En iOS el arrastre empieza al mantener la vista pulsada y moverla; la otra app siempre copia, y `IOS.LoadDragFile` escribe un archivo solo cuando ella lo pide.
+- Android y la web lo ignoran.
 
 Pruébalo con `app.DragFilesOut("id:recording", core.DragCopied)`.

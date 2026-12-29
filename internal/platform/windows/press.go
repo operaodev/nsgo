@@ -39,8 +39,7 @@ func (w *window) pressDown(at driver.Point) {
 		return
 	}
 	v := viewAt(root, at, func(v *view) bool {
-		m := v.events
-		return m.Has(driver.EventPress) || m.Has(driver.EventLongPress) || m.Has(driver.EventPressDown) || m.Has(driver.EventPressUp)
+		return v.pressesAt(at)
 	})
 	if v == nil {
 		return
@@ -128,7 +127,7 @@ func (w *window) canReleasePress(v *view) bool {
 	inScope := scope == nil || scope == root
 	reachedRoot := false
 	for cur := v; cur != nil; cur = cur.parent {
-		if cur.deleted || cur.viewProps().Disabled || cur.viewStyle().Hidden || cur.viewStyle().Opacity <= 0 {
+		if hidden, transparent := cur.PointerVisibility(); cur.deleted || cur.viewProps().Disabled || hidden || transparent {
 			return false
 		}
 		pe := cur.viewProps().PointerEvents
@@ -143,5 +142,5 @@ func (w *window) canReleasePress(v *view) bool {
 			break
 		}
 	}
-	return reachedRoot && inScope
+	return reachedRoot && (inScope || above(v, scope))
 }

@@ -17,6 +17,7 @@ Perintah ini menulis `.hap` ke `dist/releases` dan, dengan `hdc` di `PATH`, mema
 
 - Untuk memakai `id` aplikasi sebagai nama bundle, taruh `hvigorw` di `PATH` dan arahkan `OHOS_BASE_SDK_HOME` ke SDK OpenHarmony API 26. Tanpanya, `build.harmonyos_bundles` melengkapi id, tanpa SDK.
 - `harmonyos.permissions` mendaftar apa yang diminta aplikasi, seperti `MICROPHONE`.
+- `harmonyos.min_sdk` (20 hingga 26) menaikkan versi API minimum HAP (`compatibleSdkVersion`), dan `harmonyos.orientation` mengatur orientasi awal `EntryAbility`, seperti `landscape` atau `auto_rotation_landscape`.
 - [Catatan arsitektur](https://github.com/nsgo-dev/nsgo/blob/main/docs/architecture/harmonyos.md) mendaftar apa yang digambar ArkUI.
 
 ## HAP bertanda tangan

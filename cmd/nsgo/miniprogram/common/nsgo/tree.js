@@ -21,7 +21,7 @@ const FOLLOW = 8
 const CAPTURE = 16
 
 function node(id, kind) {
-  return { id, k: kind, f: [0, 0, 0, 0], s: '', a: '', tr: '', p: false, io: false, lp: false, tf: false, tc: false, c: [] }
+  return { id, k: kind, f: [0, 0, 0, 0], s: '', a: '', tr: '', cl: '', p: false, io: false, lp: false, tf: false, tc: false, c: [] }
 }
 
 class Tree {
@@ -108,6 +108,12 @@ class Tree {
           set(id, 'tc', (bits & CAPTURE) !== 0)
           break
         }
+        case 'hs':
+          set(id, 'hs', op[2] || '')
+          break
+        case 'cl':
+          set(id, 'cl', op[2] || '')
+          break
         case 'ss':
           set(id, 'cs', [op[2], op[3]])
           break

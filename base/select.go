@@ -1,8 +1,6 @@
 package base
 
 import (
-	"slices"
-
 	"github.com/nsgo-dev/nsgo/base/internal/parts"
 	"github.com/nsgo-dev/nsgo/core"
 )
@@ -82,10 +80,11 @@ type Select struct {
 	// SearchField draws the search field, as a styled form does.
 	SearchField func(core.Input) core.Node
 
-	ClearButtonClass string
-	ClearButtonStyle core.Style
-	ClearButton      core.Node
-	ClearButtonLabel string
+	ClearButtonClass     string
+	ClearButtonStyle     core.Style
+	ClearButton          core.Node
+	ClearButtonLabel     string
+	ClearButtonLabelFunc func() string
 
 	Trigger core.Node
 	// Empty shows in the list's place while no item matches.
@@ -105,9 +104,10 @@ type Select struct {
 	Label         string
 	LabelFunc     func() string
 	TestID        string
-	// OnLayout and Tooltip are its view's, as a core.View's.
-	OnLayout func(core.Bounds)
-	Tooltip  core.Node
+	// OnLayout, OnFocusIn, OnFocusOut and Tooltip are its view's, as a core.View's.
+	OnLayout              func(core.Bounds)
+	OnFocusIn, OnFocusOut func()
+	Tooltip               core.Node
 }
 
 // opening is how a list was asked to open: which item it starts on when
@@ -143,7 +143,7 @@ func (s Select) Render(cx *core.Scope) core.Node {
 	}
 	current := core.NewMemoFunc(cx, value, sameValue)
 	searchable := func() bool { return is(s.Searchable) }
-	lb := newListbox(cx, s.Items, searchable, listQuery{controlled: s.Query, def: func() string { return s.DefaultQuery }})
+	lb := newListbox(cx, s.Items, searchable, listQuery{controlled: s.Query, def: func() string { return s.DefaultQuery }}, false)
 	anchor := s.Ref
 	if anchor == nil {
 		anchor = new(core.Ref)
@@ -230,10 +230,9 @@ func (s Select) Render(cx *core.Scope) core.Node {
 			}
 			asked := how
 			how = openedByPress
-			lb.opened(func(shown *listShown, items []SelectItem) int {
+			lb.opened(func(shown *listShown, _ []SelectItem) int {
 				if v := current.GetUntracked(); v != nil {
-					i := slices.IndexFunc(items, func(it SelectItem) bool { return it.Value == *v && !it.Disabled })
-					if i >= 0 && shown.rowOf(i) >= 0 {
+					if i := lb.index.GetUntracked().findEnabledValue(*v); i >= 0 && shown.rowOf(i) >= 0 {
 						return i
 					}
 				}
@@ -268,7 +267,7 @@ func (s Select) Render(cx *core.Scope) core.Node {
 		}
 		from := -1
 		if v := core.Untracked(cx, value); v != nil {
-			from = slices.IndexFunc(lb.index.GetUntracked().items, func(it SelectItem) bool { return it.Value == *v })
+			from = lb.index.GetUntracked().findValue(*v)
 		}
 		if next := choosable(lb.typed(r, from)); next != nil {
 			choose(next)
@@ -318,7 +317,7 @@ func (s Select) Render(cx *core.Scope) core.Node {
 		Controls: []*core.Ref{lb.listboxRef},
 		AccessibilityValue: func() core.AccessibilityValue {
 			if v := current.Get(); v != nil {
-				return selectedTitles(s.Items(), []string{*v})
+				return core.AccessibilityValue{Text: lb.index.Get().titleOf(*v)}
 			}
 			return core.AccessibilityValue{}
 		},
@@ -341,7 +340,7 @@ func (s Select) Render(cx *core.Scope) core.Node {
 		Children: []core.Node{s.Trigger}}
 	// A sibling of the trigger, so a press on it never opens the list.
 	clear := core.Show{When: func() bool { return s.Cleanable && current.Get() != nil }, Then: func(*core.Scope) core.Node {
-		return core.View{Role: core.RoleButton, Label: s.ClearButtonLabel, NoFocus: true, Disabled: s.Disabled,
+		return core.View{Role: core.RoleButton, Label: s.ClearButtonLabel, LabelFunc: s.ClearButtonLabelFunc, NoFocus: true, Disabled: s.Disabled,
 			Class: s.ClearButtonClass, Style: s.ClearButtonStyle,
 			OnPress: func(core.PressEvent) {
 				if core.Untracked(cx, disabled) {
@@ -351,7 +350,7 @@ func (s Select) Render(cx *core.Scope) core.Node {
 			},
 			Children: []core.Node{s.ClearButton}}
 	}}
-	return core.View{Class: s.RootClass, Style: s.RootStyle, Disabled: s.Disabled, Invalid: s.Invalid, OnLayout: s.OnLayout, Tooltip: s.Tooltip, Children: []core.Node{trigger, clear,
+	return core.View{Class: s.RootClass, Style: s.RootStyle, Disabled: s.Disabled, Invalid: s.Invalid, OnLayout: s.OnLayout, OnFocusIn: s.OnFocusIn, OnFocusOut: s.OnFocusOut, Tooltip: s.Tooltip, Children: []core.Node{trigger, clear,
 		lb.keys(shown, pick), closedKeys, typed, lb.present(cx, anchor, panel, width, true, true, list, hooks)}}
 }
 

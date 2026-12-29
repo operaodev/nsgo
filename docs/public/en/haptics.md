@@ -31,4 +31,4 @@ mobile.PlayHapticPattern(cx, mobile.HapticPattern{
 })
 ```
 
-`cx.Env().CanPlayHapticPattern()` says whether it works: on iOS, Android and Android browsers. An empty pattern stops playback. Tests read `app.HapticPatterns`.
+`cx.Env().CanPlayHapticPattern()` says whether it works: on iOS, Android and Android browsers. An empty pattern stops playback. Tests read `app.Haptics` and `app.HapticPatterns`.

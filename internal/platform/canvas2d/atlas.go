@@ -40,6 +40,22 @@ func (p *Player) atlas(op *driver.DrawOp) {
 	if imgSrc == nil || len(sprites) == 0 {
 		return
 	}
+	if sheet, ok := p.sheetOf(op, *imgSrc, sprites); ok {
+		p.sprites(p.Ctx, op, sheet, sprites)
+	}
+}
+
+// sheet is a loaded image that sprites show parts of.
+type sheet struct {
+	src     driver.ImageSource
+	img     js.Value
+	density float64
+	// w and h are the image's pixels, read only for sprites that tint it.
+	w, h int
+}
+
+// sheetOf returns the image op's sprites draw, and false while it loads or when it has no pixels to tint.
+func (p *Player) sheetOf(op *driver.DrawOp, src driver.ImageSource, sprites []driver.AtlasSprite) (sheet, bool) {
 	hasTint := false
 	for _, sprite := range sprites {
 		if rgb, a := atlasColorParts(sprite.Color); a != 0 && rgb != 0xffffffff {
@@ -47,23 +63,31 @@ func (p *Player) atlas(op *driver.DrawOp) {
 			break
 		}
 	}
-	effSrc := *imgSrc
-	effSrc.ColorSpace = p.Drawing.ImageColorSpace(op)
-	img, density, ok := p.Image(effSrc, hasTint)
+	src.ColorSpace = p.Drawing.ImageColorSpace(op)
+	img, density, ok := p.Image(src, hasTint)
 	if !ok {
-		return
+		return sheet{}, false
 	}
-	var nw, nh int
+	s := sheet{src: src, img: img, density: density}
 	if hasTint {
-		w, h := img.Get("width").Float(), img.Get("height").Float()
-		if n := img.Get("naturalWidth"); n.Type() == js.TypeNumber {
-			w, h = n.Float(), img.Get("naturalHeight").Float()
+		if s.w, s.h = imagePixels(img); s.w <= 0 || s.h <= 0 {
+			return sheet{}, false
 		}
-		if w <= 0 || h <= 0 {
-			return
-		}
-		nw, nh = int(w), int(h)
 	}
+	return s, true
+}
+
+// imagePixels returns the size of img, a page's image, which has a natural size, or a canvas or a mini program's image, which has only its own.
+func imagePixels(img js.Value) (w, h int) {
+	if n := img.Get("naturalWidth"); n.Type() == js.TypeNumber {
+		return n.Int(), img.Get("naturalHeight").Int()
+	}
+	return int(img.Get("width").Float()), int(img.Get("height").Float())
+}
+
+// sprites draws sprites, parts of sh, into ctx through its transform, one image each in the order given.
+func (p *Player) sprites(ctx js.Value, op *driver.DrawOp, sh sheet, sprites []driver.AtlasSprite) {
+	img, density := sh.img, sh.density
 	var tintIdx map[driver.Color]uint32
 	var tintedImgs []js.Value
 	resolveTint := func(rgb driver.Color) (uint32, bool) {
@@ -76,7 +100,7 @@ func (p *Player) atlas(op *driver.DrawOp) {
 		if tintIdx == nil {
 			tintIdx = map[driver.Color]uint32{}
 		}
-		tinted := p.tintedImage(img, nw, nh, rgb, effSrc.ColorSpace)
+		tinted := p.tintedImage(p.tintsOf(sh.src), img, sh.w, sh.h, rgb, sh.src.ColorSpace)
 		if !tinted.Truthy() {
 			tintIdx[rgb] = ^uint32(0)
 			return 0, false
@@ -87,7 +111,7 @@ func (p *Player) atlas(op *driver.DrawOp) {
 		return idx, true
 	}
 
-	p.Ctx.Set("imageSmoothingEnabled", op.Sampling != driver.ImageSamplingNearest)
+	ctx.Set("imageSmoothingEnabled", op.Sampling() != driver.ImageSamplingNearest)
 	if draw := atlasPlayer(); draw.Type() == js.TypeFunction {
 		data := make([]byte, 0, len(sprites)*48)
 		for _, sprite := range sprites {
@@ -118,13 +142,12 @@ func (p *Player) atlas(op *driver.DrawOp) {
 			for i, v := range tintedImgs {
 				tintsJS.SetIndex(i, v)
 			}
-			draw.Invoke(p.Ctx, img, packet, density, tintsJS)
+			draw.Invoke(ctx, img, packet, density, tintsJS)
 			return
 		}
-		draw.Invoke(p.Ctx, img, packet, density)
+		draw.Invoke(ctx, img, packet, density)
 		return
 	}
-	ctx := p.Ctx
 	alpha := ctx.Get("globalAlpha").Float()
 	for _, sprite := range sprites {
 		rgb, spriteAlpha := atlasColorParts(sprite.Color)

@@ -3,8 +3,8 @@ package engine
 import (
 	"encoding/base64"
 	"errors"
-	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 // MaxLaunchPayload is the maximum size in bytes of a single-instance launch
@@ -12,10 +12,35 @@ import (
 const MaxLaunchPayload = 1 << 20
 
 // MarshalLaunchJSON encodes l (plus an optional Windows jump-list task) as a
-// JSON object matching {"files":[...],"links":[...],"data":"...","task":"..."}
+// JSON object matching Launch with an optional "task" field
 // without linking encoding/json.
 func MarshalLaunchJSON(l Launch, task string) []byte {
-	var b []byte
+	est := 2
+	if len(l.Files) > 0 {
+		est += 12
+		for _, f := range l.Files {
+			est += len(f) + 3
+		}
+	}
+	if len(l.Links) > 0 {
+		est += 12
+		for _, lnk := range l.Links {
+			est += len(lnk) + 3
+		}
+	}
+	if len(l.Data) > 0 {
+		est += 12 + base64.StdEncoding.EncodedLen(len(l.Data))
+	}
+	if l.Token != "" {
+		est += 12 + len(l.Token)
+	}
+	if l.AtLogin {
+		est += len(`,"atLogin":true`)
+	}
+	if task != "" {
+		est += 12 + len(task)
+	}
+	b := make([]byte, 0, est)
 	b = append(b, '{')
 	wrote := false
 	if len(l.Files) > 0 {
@@ -40,6 +65,21 @@ func MarshalLaunchJSON(l Launch, task string) []byte {
 		b = append(b, '"')
 		wrote = true
 	}
+	if l.Token != "" {
+		if wrote {
+			b = append(b, ',')
+		}
+		b = append(b, `"token":`...)
+		b = appendJSONString(b, l.Token)
+		wrote = true
+	}
+	if l.AtLogin {
+		if wrote {
+			b = append(b, ',')
+		}
+		b = append(b, `"atLogin":true`...)
+		wrote = true
+	}
 	if task != "" {
 		if wrote {
 			b = append(b, ',')
@@ -54,7 +94,7 @@ func MarshalLaunchJSON(l Launch, task string) []byte {
 // UnmarshalLaunchJSON decodes a JSON object produced by MarshalLaunchJSON
 // (or encoding/json on Launch / Windows launch) without linking encoding/json.
 func UnmarshalLaunchJSON(data []byte) (l Launch, task string, err error) {
-	p := jsonScanner{s: string(data)}
+	p := jsonScanner{b: data}
 	p.skipWS()
 	if !p.consume('{') {
 		return l, "", errors.New("launch json: expected '{'")
@@ -74,24 +114,42 @@ func UnmarshalLaunchJSON(data []byte) (l Launch, task string, err error) {
 			return l, "", errors.New("launch json: expected ':'")
 		}
 		p.skipWS()
-		switch strings.ToLower(key) {
-		case "files":
+		switch {
+		case strings.EqualFold(key, "files"):
 			l.Files, err = p.readStringSlice()
-		case "links":
+		case strings.EqualFold(key, "links"):
 			l.Links, err = p.readStringSlice()
-		case "data":
+		case strings.EqualFold(key, "token"):
+			l.Token, err = p.readString()
+		case strings.EqualFold(key, "atLogin"):
+			switch {
+			case strings.HasPrefix(string(p.b[p.i:]), "true"):
+				l.AtLogin = true
+				p.i += len("true")
+			case strings.HasPrefix(string(p.b[p.i:]), "false"):
+				l.AtLogin = false
+				p.i += len("false")
+			default:
+				return l, "", errors.New("launch json: expected a boolean for atLogin")
+			}
+		case strings.EqualFold(key, "data"):
 			if p.consumeNull() {
 				l.Data = nil
 			} else {
-				var s string
-				s, err = p.readString()
-				if err == nil && s != "" {
-					l.Data, err = base64.StdEncoding.DecodeString(s)
+				var raw []byte
+				raw, err = p.readStringBytes()
+				if err == nil && len(raw) > 0 {
+					dst := make([]byte, base64.StdEncoding.DecodedLen(len(raw)))
+					var n int
+					n, err = base64.StdEncoding.Decode(dst, raw)
+					if err == nil {
+						l.Data = dst[:n]
+					}
 				} else if err == nil {
 					l.Data = nil
 				}
 			}
-		case "task":
+		case strings.EqualFold(key, "task"):
 			if p.consumeNull() {
 				task = ""
 			} else {
@@ -125,13 +183,13 @@ func appendJSONStringSlice(dst []byte, items []string) []byte {
 }
 
 type jsonScanner struct {
-	s string
+	b []byte
 	i int
 }
 
 func (p *jsonScanner) skipWS() {
-	for p.i < len(p.s) {
-		switch p.s[p.i] {
+	for p.i < len(p.b) {
+		switch p.b[p.i] {
 		case ' ', '\t', '\r', '\n':
 			p.i++
 		default:
@@ -141,7 +199,7 @@ func (p *jsonScanner) skipWS() {
 }
 
 func (p *jsonScanner) consume(c byte) bool {
-	if p.i < len(p.s) && p.s[p.i] == c {
+	if p.i < len(p.b) && p.b[p.i] == c {
 		p.i++
 		return true
 	}
@@ -149,68 +207,85 @@ func (p *jsonScanner) consume(c byte) bool {
 }
 
 func (p *jsonScanner) consumeNull() bool {
-	if strings.HasPrefix(p.s[p.i:], "null") {
+	if p.i+4 <= len(p.b) && p.b[p.i] == 'n' && p.b[p.i+1] == 'u' && p.b[p.i+2] == 'l' && p.b[p.i+3] == 'l' {
 		p.i += 4
 		return true
 	}
 	return false
 }
 
-func (p *jsonScanner) readString() (string, error) {
+func (p *jsonScanner) readStringBytes() ([]byte, error) {
 	if !p.consume('"') {
-		return "", errors.New("launch json: expected string")
+		return nil, errors.New("launch json: expected string")
 	}
-	var out strings.Builder
-	for p.i < len(p.s) {
-		c := p.s[p.i]
-		p.i++
+	start := p.i
+	var out []byte
+	for p.i < len(p.b) {
+		c := p.b[p.i]
 		if c == '"' {
-			return out.String(), nil
+			if out == nil {
+				raw := p.b[start:p.i]
+				p.i++
+				return raw, nil
+			}
+			out = append(out, p.b[start:p.i]...)
+			p.i++
+			return out, nil
 		}
 		if c != '\\' {
-			out.WriteByte(c)
+			p.i++
 			continue
 		}
-		if p.i >= len(p.s) {
-			return "", errors.New("launch json: truncated escape")
+		out = append(out, p.b[start:p.i]...)
+		p.i++
+		if p.i >= len(p.b) {
+			return nil, errors.New("launch json: truncated escape")
 		}
-		e := p.s[p.i]
+		e := p.b[p.i]
 		p.i++
 		switch e {
 		case '"', '\\', '/':
-			out.WriteByte(e)
+			out = append(out, e)
 		case 'b':
-			out.WriteByte('\b')
+			out = append(out, '\b')
 		case 'f':
-			out.WriteByte('\f')
+			out = append(out, '\f')
 		case 'n':
-			out.WriteByte('\n')
+			out = append(out, '\n')
 		case 'r':
-			out.WriteByte('\r')
+			out = append(out, '\r')
 		case 't':
-			out.WriteByte('\t')
+			out = append(out, '\t')
 		case 'u':
-			if p.i+4 > len(p.s) {
-				return "", errors.New("launch json: truncated unicode escape")
+			if p.i+4 > len(p.b) {
+				return nil, errors.New("launch json: truncated unicode escape")
 			}
-			v, err := strconv.ParseUint(p.s[p.i:p.i+4], 16, 16)
-			if err != nil {
-				return "", err
+			r, ok := parseHex4Bytes(p.b[p.i : p.i+4])
+			if !ok {
+				return nil, errors.New("launch json: invalid unicode escape")
 			}
 			p.i += 4
-			r := rune(v)
-			if r >= 0xd800 && r <= 0xdbff && p.i+6 <= len(p.s) && p.s[p.i] == '\\' && p.s[p.i+1] == 'u' {
-				if v2, err := strconv.ParseUint(p.s[p.i+2:p.i+6], 16, 16); err == nil && v2 >= 0xdc00 && v2 <= 0xdfff {
-					r = 0x10000 + ((r - 0xd800) << 10) + (rune(v2) - 0xdc00)
+			if r >= 0xd800 && r <= 0xdbff && p.i+6 <= len(p.b) && p.b[p.i] == '\\' && p.b[p.i+1] == 'u' {
+				if r2, ok := parseHex4Bytes(p.b[p.i+2 : p.i+6]); ok && r2 >= 0xdc00 && r2 <= 0xdfff {
+					r = 0x10000 + ((r - 0xd800) << 10) + (r2 - 0xdc00)
 					p.i += 6
 				}
 			}
-			out.WriteRune(r)
+			out = utf8.AppendRune(out, r)
 		default:
-			return "", errors.New("launch json: invalid escape")
+			return nil, errors.New("launch json: invalid escape")
 		}
+		start = p.i
 	}
-	return "", errors.New("launch json: unterminated string")
+	return nil, errors.New("launch json: unterminated string")
+}
+
+func (p *jsonScanner) readString() (string, error) {
+	raw, err := p.readStringBytes()
+	if err != nil {
+		return "", err
+	}
+	return string(raw), nil
 }
 
 func (p *jsonScanner) readStringSlice() ([]string, error) {
@@ -244,12 +319,12 @@ func (p *jsonScanner) readStringSlice() ([]string, error) {
 
 func (p *jsonScanner) skipValue() error {
 	p.skipWS()
-	if p.i >= len(p.s) {
+	if p.i >= len(p.b) {
 		return errors.New("launch json: unexpected end")
 	}
-	switch p.s[p.i] {
+	switch p.b[p.i] {
 	case '"':
-		_, err := p.readString()
+		_, err := p.readStringBytes()
 		return err
 	case '{':
 		p.i++
@@ -259,7 +334,7 @@ func (p *jsonScanner) skipValue() error {
 		}
 		for {
 			p.skipWS()
-			if _, err := p.readString(); err != nil {
+			if _, err := p.readStringBytes(); err != nil {
 				return err
 			}
 			p.skipWS()
@@ -296,8 +371,8 @@ func (p *jsonScanner) skipValue() error {
 			}
 		}
 	default:
-		for p.i < len(p.s) {
-			switch p.s[p.i] {
+		for p.i < len(p.b) {
+			switch p.b[p.i] {
 			case ',', '}', ']', ' ', '\t', '\r', '\n':
 				return nil
 			}

@@ -13,7 +13,7 @@ import (
 
 // KeyEvent is a key going down on a hardware keyboard while a view has the keyboard focus (View.OnKeyDown), or coming up after it went down there (View.OnKeyUp).
 type KeyEvent struct {
-	// Key names the key as OnKey does, without modifiers: "k", "1", "space", "enter", "f5", "left", "escape"; a modifier pressed alone is "shift", "ctrl", "alt" or "meta", which is Command on macOS and the Windows or Super key elsewhere. A letter or a digit is the one the keyboard layout types unshifted.
+	// Key names the key as OnKey does, without modifiers: "k", "1", "space", "enter", "f5", "left", "escape"; a modifier pressed alone is "shift", "ctrl", "alt" or "meta", which is Command on macOS and the Windows or Super key elsewhere. A letter or a digit is the one the keyboard layout types unshifted: the key at KeyC is "с" on a Russian layout, where Code tells the position. Where the platform does not say what the layout types while Option or AltGr is held, as browsers do not, it is the US keyboard's at that position.
 	Key string
 	// Code identifies the physical position as KeyboardEvent.code does, such as KeyW, ArrowLeft or ShiftRight. It is empty when unavailable.
 	Code string
@@ -25,7 +25,7 @@ type KeyEvent struct {
 	IsComposing bool
 }
 
-// KeyCodesDown returns the physical positions held on cx's window, sorted. It omits unknown positions and updates in the same batch as KeysDown.
+// KeyCodesDown returns the physical positions held on cx's window, sorted. It omits unknown positions and updates in the same batch as KeysDown. It polls the window, so it keeps reporting keys held while a modal covers cx's views; KeyCodesDownIn is the modal-aware form.
 func KeyCodesDown(cx *Scope) []string {
 	if t := cx.tree(); t != nil {
 		return slices.Clone(t.codesHeld().Get())
@@ -33,12 +33,35 @@ func KeyCodesDown(cx *Scope) []string {
 	return nil
 }
 
-// KeyCodeHeld reports whether a physical position is held on cx's window.
+// KeyCodesDownIn returns the physical positions held on cx's window, sorted, except that it returns nothing while a modal outside cx's views covers them, following OnKey's rule; it is a tracked read of both the keys and the modal coverage.
+func KeyCodesDownIn(cx *Scope) []string {
+	t := cx.tree()
+	if t == nil {
+		return nil
+	}
+	held := t.codesHeld().Get()
+	if !t.keyPlacesShown(cx) {
+		return nil
+	}
+	return slices.Clone(held)
+}
+
+// KeyCodeHeld reports whether a physical position is held on cx's window. It polls the window, so it keeps reporting keys held while a modal covers cx's views; KeyCodeHeldIn is the modal-aware form.
 func KeyCodeHeld(cx *Scope, code string) bool {
 	if t := cx.tree(); t != nil {
 		return slices.Contains(t.codesHeld().Get(), code)
 	}
 	return false
+}
+
+// KeyCodeHeldIn reports whether a physical position is held on cx's window and not covered by a modal outside cx's views, as KeyCodesDownIn does.
+func KeyCodeHeldIn(cx *Scope, code string) bool {
+	t := cx.tree()
+	if t == nil {
+		return false
+	}
+	held := t.codesHeld().Get()
+	return t.keyPlacesShown(cx) && slices.Contains(held, code)
 }
 
 // KeyCodeLabel returns the display label for a physical position. It uses the active layout where the platform provides it and the last recorded key on this surface otherwise. An unknown label is empty.
@@ -78,7 +101,7 @@ func (t *Tree) observeKeyCode(code, key string) {
 	}
 }
 
-// KeysDown returns the names of the keys held on cx's window, sorted, as KeyEvent.Key names them: "shift" for either Shift, "left", "space", "a". It is a tracked read, so what reads it renders again as a key goes down or comes up but not as a held key repeats, and a RequestAnimationFrame callback, which runs untracked, reads the same keys, as a game's frame loop polls them. A key held as the window loses the keyboard focus comes up then.
+// KeysDown returns the names of the keys held on cx's window, sorted, as KeyEvent.Key names them: "shift" for either Shift, "left", "space", "a". It is a tracked read, so what reads it renders again as a key goes down or comes up but not as a held key repeats, and a RequestAnimationFrame callback, which runs untracked, reads the same keys, as a game's frame loop polls them. A key held as the window loses the keyboard focus comes up then. It polls the whole window, so it keeps reporting keys held while a modal covers cx's views; KeysDownIn is the modal-aware form.
 //
 // The first read on a window asks its platform for every key, not only those a focused view that hears keys (View.OnKeyDown) has, and that stays on for the life of the window; a key already held then is unknown until it is pressed again. Keys typed while a text input or a web view has the focus, or while an input method composes, are never held. macOS, Windows, Linux, the web, iOS and Android with a hardware keyboard report them; HarmonyOS, watchOS and mini programs do not, so none is ever held there.
 func KeysDown(cx *Scope) []string {
@@ -89,13 +112,40 @@ func KeysDown(cx *Scope) []string {
 	return slices.Clone(t.keysHeld().Get())
 }
 
-// KeyHeld reports whether key is held on cx's window, a tracked read of KeysDown's keys: key is one name, as OnKey writes it ("left", "space", "shift"), "mod" being "meta" where the platform modifier is Command (Env.AppleKeys) and "ctrl" elsewhere, or several joined by "+" ("shift+a"), held together.
+// KeysDownIn returns the names of the keys held on cx's window, sorted, except that it returns nothing while a modal outside cx's views covers them, following OnKey's rule, and while cx's views are hidden. A key held when the modal opens therefore reads as released, and keys pressed after it closes read normally. It is a tracked read of both the keys and the modal coverage.
+func KeysDownIn(cx *Scope) []string {
+	t := cx.tree()
+	if t == nil {
+		return nil
+	}
+	held := t.keysHeld().Get()
+	if !t.keyPlacesShown(cx) {
+		return nil
+	}
+	return slices.Clone(held)
+}
+
+// KeyHeld reports whether key is held on cx's window, a tracked read of KeysDown's keys: key is one name, as OnKey writes it ("left", "space", "shift"), "mod" being "meta" where the platform modifier is Command (Env.AppleKeys) and "ctrl" elsewhere, or several joined by "+" ("shift+a"), held together. It polls the whole window, so it keeps reporting keys held while a modal covers cx's views; KeyHeldIn is the modal-aware form.
 func KeyHeld(cx *Scope, key string) bool {
 	t := cx.tree()
 	if t == nil {
 		return false
 	}
 	held := t.keysHeld().Get()
+	return keyHeld(cx, held, key)
+}
+
+// KeyHeldIn reports whether key is held on cx's window and not covered by a modal outside cx's views, as KeysDownIn does, in KeyHeld's key form.
+func KeyHeldIn(cx *Scope, key string) bool {
+	t := cx.tree()
+	if t == nil {
+		return false
+	}
+	held := t.keysHeld().Get()
+	return t.keyPlacesShown(cx) && keyHeld(cx, held, key)
+}
+
+func keyHeld(cx *Scope, held []string, key string) bool {
 	mods, name := driver.SplitKeyStroke(driver.NormalizeKey(key))
 	isHeld := func(name string) bool {
 		switch name {
@@ -119,6 +169,12 @@ func KeyHeld(cx *Scope, key string) bool {
 		}
 	}
 	return isHeld(name)
+}
+
+// keyPlacesShown reports whether cx's views show and no modal outside them covers them, subscribing the running computation to modal coverage changes.
+func (t *Tree) keyPlacesShown(cx *Scope) bool {
+	t.keyPlacesSignal().Get()
+	return t.keyPlacesFor(cx).shows(cx, false)
 }
 
 // keysHeld is the signal KeysDown reads, made by the first read, which asks the platform for every key going down and up (driver.MountItem.HeldKeys) with the next keymap.
@@ -187,6 +243,14 @@ func (e KeyEvent) Shortcut() string {
 		}
 	}
 	return driver.NormalizeKey(strings.Join(append(parts, e.Key), "+"))
+}
+
+// LatinShortcut is Shortcut, with a key that types a letter of another script, or a digit key that types none, named as a US keyboard names it, which shortcuts match too: the form to keep for a shortcut the user records.
+func (e KeyEvent) LatinShortcut() string {
+	if latin := (&driver.KeyLayout{}).LatinName(e.Key, e.Code); latin != "" {
+		e.Key = latin
+	}
+	return e.Shortcut()
 }
 
 // Keyboard shortcuts: the surface's table of bindings goes to the platform, which matches each key press on the main thread, consumes the presses that match and reports the binding each matched with EventKey, which runs it.
@@ -264,7 +328,7 @@ type KeyOptions struct {
 	Repeat bool
 	// OverModals keeps it firing while a modal its owner's views are not in covers them, for an app-wide shortcut such as a menu's.
 	OverModals bool
-	// YieldsToMenu leaves the key to the application menu while an enabled item takes the same shortcut where the focus is on macOS, Windows and Linux, which show the menu, for a default shortcut an app's menu may take over. An item that leaves its shortcut to a focused text input or web view (MenuNotEditing) does not suppress the binding, nor do the items after it with the same shortcut, which the desktops never reach past it, and on Linux no item takes a key pressed without Control, Alt or a logo key from a focused input or web view. Else a binding takes its key before the menu does.
+	// YieldsToMenu leaves the key to the application menu while an enabled item takes the same shortcut where the focus is on macOS, Windows and Linux, which show the menu (in a window on Windows and Linux, its own menu, then the one of the app's own surface), for a default shortcut an app's menu may take over. An item that leaves its shortcut to a focused text input or web view (MenuNotEditing) does not suppress the binding, nor do the items after it with the same shortcut, which the desktops never reach past it, and on Linux no item takes a key pressed without Control, Alt or a logo key from a focused input or web view. Else a binding takes its key before the menu does.
 	YieldsToMenu bool
 	// AllSurfaces binds the key in every surface of the app rather than only the one it is bound in: the app's own and each window, panel and tray view it opens, those it opens later too, for an app-wide shortcut. In the surface it is bound in it is as OnKey says; in each other one it comes before that surface's own bindings, so one of the same key there wins over it, whenever it was made, and rests while a modal shows there unless OverModals keeps it. It rests in all of them while what its owner shows is hidden in the surface it is bound in, a modal covering it there aside, so a component's shortcut does not run while the user cannot see the component; one bound at the app's root, which shows nothing, fires everywhere. It ends in all of them as its owner goes. Where the platform opens no windows it is OnKey's.
 	AllSurfaces bool
@@ -275,7 +339,7 @@ type KeyOptions struct {
 	Group func() string
 }
 
-// OnKey runs fn when key is pressed, while the current owner lives and the user can see what it shows. key names modifiers and a key joined by "+": "mod+s" (Command on Apple platforms, Control elsewhere), "ctrl+shift+z", "alt+left", "escape", "enter", "f5", "a". Multiple strokes separated by spaces bind an ordered sequence such as "ctrl+k ctrl+c" or "g g".
+// OnKey runs fn when key is pressed, while the current owner lives and the user can see what it shows. key names modifiers and a key joined by "+": "mod+s" (Command on Apple platforms, Control elsewhere), "ctrl+shift+z", "alt+left", "escape", "enter", "f5", "a". The arrow keys are "left", "right", "up" and "down", or "ArrowLeft", "ArrowRight", "ArrowUp" and "ArrowDown" as on the web; case does not matter. Multiple strokes separated by spaces bind an ordered sequence such as "ctrl+k ctrl+c" or "g g".
 //
 // Of the eligible bindings matching the strokes entered so far, those with KeyOptions.FocusWithin take precedence, then the most recently bound wins. A complete binding runs once and clears any pending sequence, while a longer sequence consumes the stroke and waits up to KeySequenceTimeout for the next stroke. Pressing Escape (unless a pending sequence expects it), pressing an unmatched key, moving focus to an incompatible view, losing window focus, clicking, or removing/hiding the binding's owner clears the pending sequence without dispatching it.
 //
@@ -306,17 +370,7 @@ func (cx *Scope) OnKeySequenceWith(keys []string, opts KeyOptions, fn func()) fu
 // mod to meta if apple is true and ctrl otherwise. Invalid shortcuts give "".
 // Use it to compare shortcut spellings, not to label them (see KeyLabel).
 func NormalizeShortcut(key string, apple bool) string {
-	command := "ctrl+"
-	if apple {
-		command = "meta+"
-	}
-	strokes := driver.NormalizeKeySequence(key)
-	for i, stroke := range strokes {
-		if rest, ok := strings.CutPrefix(stroke, "mod+"); ok {
-			strokes[i] = driver.NormalizeKey(command + rest)
-		}
-	}
-	return strings.Join(strokes, " ")
+	return strings.Join(driver.ResolveMod(driver.NormalizeKeySequence(key), apple), " ")
 }
 
 func (cx *Scope) bindKey(strokes []string, opts KeyOptions, fn func()) func() {
@@ -451,6 +505,35 @@ type backHandler struct {
 	previewed     func()
 	onProgress    func(BackProgress)
 	takes         func() bool
+	ignoreEscape  bool
+}
+
+type forwardHandler struct {
+	owner, within *Scope
+	fn            func() bool
+}
+
+// SwipeNavDirection is whether a desktop horizontal swipe navigates back or forward.
+type SwipeNavDirection uint8
+
+const (
+	SwipeNavBack SwipeNavDirection = iota
+	SwipeNavForward
+)
+
+// SwipeNavEvent reports real-time progress for a desktop trackpad horizontal
+// navigation swipe so apps can render a Chrome-style edge indicator that
+// follows the fingers and commits on release.
+type SwipeNavEvent struct {
+	Direction SwipeNavDirection
+	Phase     GesturePhase
+	Progress  float32
+	Committed bool
+}
+
+type swipeNavHandler struct {
+	owner, within *Scope
+	fn            func(SwipeNavEvent)
 }
 
 // confineKey is where Confine marks an owner.
@@ -636,6 +719,11 @@ type BackOptions struct {
 	// which previews its way out of the app. Without it the handler is
 	// taken to take back whenever it is shown.
 	Takes func() bool
+	// IgnoreEscape skips this handler when back came from the Escape key,
+	// letting navigation history handlers respond to trackpad swipes, mouse
+	// back buttons, Cmd-[ / Option-Left and Android back without letting
+	// Escape switch pages.
+	IgnoreEscape bool
 }
 
 // OnBackPressWith is OnBackPress taking back as opts say.
@@ -651,16 +739,52 @@ func (cx *Scope) OnBackPressWith(fn func() bool, opts BackOptions) {
 	if opts.Preview != nil && opts.OnProgress != nil {
 		panic("core: BackOptions cannot set both Preview and OnProgress")
 	}
-	b := &backHandler{owner: owner, within: confinement(owner), fn: fn, preview: opts.Preview, previewed: opts.Previewed, onProgress: opts.OnProgress, takes: opts.Takes}
+	b := &backHandler{owner: owner, within: confinement(owner), fn: fn, preview: opts.Preview, previewed: opts.Previewed, onProgress: opts.OnProgress, takes: opts.Takes, ignoreEscape: opts.IgnoreEscape}
 	t.backs = append(t.backs, b)
+	t.backPlaces = nil
 	b.owner.addCleanup(func() {
 		t.backs = slices.DeleteFunc(t.backs, func(o *backHandler) bool { return o == b })
+		t.backPlaces = nil
 		if t.previewing == b {
 			t.previewing, t.previewed = nil, 0
 		}
 		if t.backProgress == b {
 			t.backProgress, t.backEdge = nil, 0
 		}
+	})
+}
+
+// OnForwardPress runs fn when forward navigation is triggered (trackpad swipe,
+// mouse forward button, Cmd-] on macOS or Option-Right / Alt+Right) while the
+// current owner lives and the user can see what it shows, newest handler first.
+// fn returns true to consume the event.
+func (cx *Scope) OnForwardPress(fn func() bool) {
+	owner := cx.current()
+	t := owner.tree()
+	if t == nil {
+		return
+	}
+	f := &forwardHandler{owner: owner, within: confinement(owner), fn: fn}
+	t.forwards = append(t.forwards, f)
+	f.owner.addCleanup(func() {
+		t.forwards = slices.DeleteFunc(t.forwards, func(o *forwardHandler) bool { return o == f })
+	})
+}
+
+// OnSwipeNav runs fn with live progress updates during a desktop trackpad
+// horizontal navigation swipe (began, changed, ended, cancelled) while the
+// current owner lives and the user can see what it shows.
+func (cx *Scope) OnSwipeNav(fn func(SwipeNavEvent)) {
+	owner := cx.current()
+	t := owner.tree()
+	if t == nil {
+		return
+	}
+	h := &swipeNavHandler{owner: owner, within: confinement(owner), fn: fn}
+	t.swipeNavs = append(t.swipeNavs, h)
+	h.owner.addCleanup(func() {
+		t.swipeNavs = slices.DeleteFunc(t.swipeNavs, func(o *swipeNavHandler) bool { return o == h })
+		t.activeSwipeNavs = slices.DeleteFunc(t.activeSwipeNavs, func(o *swipeNavHandler) bool { return o == h })
 	})
 }
 
@@ -760,10 +884,11 @@ func (t *Tree) followHome() {
 	}
 }
 
-// menuHasKey reports whether an enabled item of the application menu takes the normalized key as its shortcut where the focus is (driver.MenuShortcut), "mod" and the platform's own Command or Control being the same press. Only macOS, Windows and Linux show the menu, not a web build that runs as them; elsewhere it takes no key.
+// menuHasKey reports whether an enabled item of the application menu takes the normalized key as its shortcut where the focus is (driver.WindowMenuShortcut), "mod" and the platform's own Command or Control being the same press. On Windows and Linux that is the window's own menu, then the app's own surface's, whose shortcuts reach every window the app opened. Only macOS, Windows and Linux show the menu, not a web build that runs as them; elsewhere it takes no key.
 func (t *Tree) menuHasKey(key string) bool {
 	env := t.root.Env()
 	menu := t.menu
+	var opener []driver.MenuEntry
 	os := env.hostUntracked()
 	switch os {
 	case OSMacOS:
@@ -773,10 +898,13 @@ func (t *Tree) menuHasKey(key string) bool {
 			menu = bar.menu
 		}
 	case OSWindows, OSLinux:
+		if t != t.rt.tree {
+			opener = t.rt.tree.menu
+		}
 	default:
 		return false
 	}
-	if len(menu) == 0 {
+	if len(menu) == 0 && len(opener) == 0 {
 		return false
 	}
 	command := "ctrl"
@@ -794,7 +922,7 @@ func (t *Tree) menuHasKey(key string) bool {
 	}
 	editing := t.focus != nil && (t.focus.kind == driver.KindInput || t.focus.kind == driver.KindWeb)
 	env.resolve(driver.EnvLazySpeech)
-	_, ok := driver.MenuShortcut(menu, names, os, editing, env.speak.GetUntracked())
+	_, _, ok := driver.WindowMenuShortcut(menu, opener, names, os, editing, env.speak.GetUntracked())
 	return ok
 }
 
@@ -814,9 +942,50 @@ const (
 	viewCovered
 )
 
-// keyPlaces finds where the owners of the views show. A view shows when the root view holds it, through the places of Holders, and neither it nor a view around it is DisplayNone (a stack's screen below the top, a Suspense's waiting content) or a modal dismissed. A modal covers what shows outside it; nothing covers the topmost modal, nor a Topmost overlay of a host from the root view to it, which shows above that host's modals.
+// keyPlaces finds where the owners of the views show. A view shows when the root view holds it, through the places of Holders, and neither it nor a view around it is DisplayNone (a stack's screen below the top, a Suspense's waiting content) or a modal dismissed. A region, such as an Each's row, shows unless all it holds is hidden. A modal covers what shows outside it; nothing covers the topmost modal, nor a Topmost overlay of a host from the root view to it, which shows above that host's modals.
 func (t *Tree) keyPlaces() *keyPlaces {
 	return t.keyPlacesOf(0)
+}
+
+// keyPlacesFor reads where o's views show without recording other owners or leaving the back handler cache's marks stale.
+func (t *Tree) keyPlacesFor(o *Scope) *keyPlaces {
+	t.keyMarks++
+	round := t.keyMarks
+	for s := o; s != nil; s = s.parent {
+		s.keyReadMark = round
+	}
+	return t.keyPlacesOfRead(round)
+}
+
+// keyPlacesSignal is the signal KeysDownIn and its siblings read for modal coverage, made on first use.
+func (t *Tree) keyPlacesSignal() *Signal[uint64] {
+	if t.keyPlacesRead == nil {
+		t.keyPlacesRead = NewSignal(t.root, uint64(0))
+		t.keyPlacesSig = t.modalChainSig()
+	}
+	return t.keyPlacesRead
+}
+
+// modalChainSig identifies the visible modal chain, so keyPlacesRead changes when a modal opens, closes or reveals another.
+func (t *Tree) modalChainSig() uint64 {
+	sig := uint64(1)
+	for m := topModal(t.view); m != nil; m = topModal(m) {
+		sig = sig*1000003 + uint64(m.id) + 1
+	}
+	return sig
+}
+
+// syncKeyPlacesRead tells the modal-aware key reads when modal coverage or keymap visibility changed.
+func (t *Tree) syncKeyPlacesRead(force bool) {
+	if t.keyPlacesRead == nil {
+		return
+	}
+	sig := t.modalChainSig()
+	if !force && sig == t.keyPlacesSig {
+		return
+	}
+	t.keyPlacesSig = sig
+	t.keyPlacesRead.Set(t.keyPlacesRead.GetUntracked() + 1)
 }
 
 // markKeyPlaces starts a round of keyPlacesOf that reads only the scopes
@@ -824,6 +993,8 @@ func (t *Tree) keyPlaces() *keyPlaces {
 func (t *Tree) markKeyPlaces() (round uint64, mark func(*Scope)) {
 	t.keyMarks++
 	round = t.keyMarks
+	// The marks tell which scopes backPlaces reads (invalidateBackPlacesFor).
+	t.backPlaces = nil
 	return round, func(s *Scope) { s.keyMark = round }
 }
 
@@ -834,9 +1005,27 @@ func (t *Tree) markKeyPlaces() (round uint64, mark func(*Scope)) {
 // the tree. shows answers as keyPlaces' does for an owner whose scope and
 // every scope around it are marked.
 func (t *Tree) keyPlacesOf(round uint64) *keyPlaces {
+	return t.keyPlacesOfRound(round, false)
+}
+
+// keyPlacesOfRead reads keyPlacesOf for the scopes keyPlacesFor marked.
+func (t *Tree) keyPlacesOfRead(round uint64) *keyPlaces {
+	return t.keyPlacesOfRound(round, true)
+}
+
+func (t *Tree) keyPlacesOfRound(round uint64, read bool) *keyPlaces {
 	p := &keyPlaces{of: make(map[*Scope]keyPlace)}
 	wants := func(s *Scope) bool {
-		return s != nil && (round == 0 || s.keyMark == round)
+		if s == nil {
+			return false
+		}
+		if round == 0 {
+			return true
+		}
+		if read {
+			return s.keyReadMark == round
+		}
+		return s.keyMark == round
 	}
 	for _, n := range t.nodes {
 		if n != nil && !n.deleted && wants(n.owner) {
@@ -854,13 +1043,27 @@ func (t *Tree) keyPlacesOf(round uint64) *keyPlaces {
 	}
 	top := hosts[len(hosts)-1]
 	p.modal = len(hosts) > 1
-	var walk func(n *node, above bool)
-	walk = func(n *node, above bool) {
-		if n.deleted || n.style.Display == DisplayNone || n.hoist != nil && n.hoist.dismissed || n.screen != nil && n.screen.under {
-			return
+	// walk reports whether n shows.
+	var walk func(n *node, above bool) bool
+	walk = func(n *node, above bool) bool {
+		if n.deleted || n.style.Display == DisplayNone || n.hoist != nil && n.hoist.dismissed ||
+			n.screen != nil && (n.screen.under || n.screen.leaving || n.screen.popped) {
+			return false
 		}
-		if n == top || n.hoist != nil && n.hoist.topmost() && slices.Contains(hosts, n.hoist.host) {
+		if n == top || n.hoist != nil && slices.ContainsFunc(hosts[1:], func(m *node) bool { return aboveModal(n, m) }) {
 			above = true
+		}
+		hidden, shown := false, false
+		for _, c := range n.children {
+			if walk(c, above) {
+				shown = true
+			} else if !c.deleted {
+				hidden = true
+			}
+		}
+		// A region is no view: it is hidden with its content, as an Each's row is whose screen another covers.
+		if n.kind == 0 && hidden && !shown {
+			return false
 		}
 		if wants(n.owner) {
 			f := p.of[n.owner] | ownsView | viewShown
@@ -869,9 +1072,7 @@ func (t *Tree) keyPlacesOf(round uint64) *keyPlaces {
 			}
 			p.of[n.owner] = f
 		}
-		for _, c := range n.children {
-			walk(c, above)
-		}
+		return true
 	}
 	walk(t.view, len(hosts) == 1)
 	return p
@@ -887,18 +1088,20 @@ func (p *keyPlaces) shows(o *Scope, overModals bool) bool {
 	return true
 }
 
-// pressKey runs the binding the platform matched a press to (EventKey), by its ID: never another in its place, though a binding of the same key may have come or gone since, as IDs are not reused. It is checked again, as the platform may have matched the press by a keymap the focus or the views have since left; then nothing runs.
-func (t *Tree) pressKey(id uint32) {
+// pressKey runs the binding the platform matched a press to (EventKey), by its ID: never another in its place, though a binding of the same key may have come or gone since, as IDs are not reused. It is checked again, as the platform may have matched the press by a keymap the focus or the views have since left; then nothing runs. It reports whether the binding ran.
+func (t *Tree) pressKey(id uint32) bool {
 	if id == 0 {
-		return
+		return false
 	}
 	i := slices.IndexFunc(t.keys, func(b *keyBinding) bool { return b.ID == id })
 	if i < 0 {
-		return
+		return false
 	}
 	if b := t.keys[i]; t.keyActive(b, t.keyPlaces()) {
 		t.within(b.owner, b.fn)
+		return true
 	}
+	return false
 }
 
 // EditsText reports whether a text input with the keyboard focus uses the normalized key itself: keys that type, move the caret or delete, and select all, cut, copy, paste, undo, redo and paste and match style. Other command chords with shift or alt, such as mod+shift+a, are the app's. For a multi-stroke shortcut it inspects the first stroke. A binding of it fires in text inputs only with KeyAlways.
@@ -1069,6 +1272,8 @@ func keyWord(name, lang string) string {
 		fallback = "Space"
 	case "printscreen":
 		fallback = "PrtSc"
+	case "contextmenu":
+		fallback = "Menu"
 	default:
 		return ""
 	}

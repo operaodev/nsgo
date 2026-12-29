@@ -112,7 +112,7 @@ nsgo test -target macos
 
 Di macOS, jendela pengujian terlihat secara default. Gunakan `nsgo test -target macos -offscreen` untuk menguji satu jendela native yang tersembunyi. Anda tetap dapat mengeklik tombol utama mouse, menyeret, menggulir, dan mengambil gambar tampilan. AppKit menggambar ulang tampilan untuk menghasilkan gambar. Gunakan jendela yang terlihat untuk memeriksa fokus dan hasil komposisi di desktop.
 
-`-offscreen` memerlukan `nsgotest.Main` atau `nsgotest.MainFunc` dan tidak dapat digunakan bersama `-activate` atau `-fps`. Kolom teks, penekanan tombol, panel, dan dialog sistem membuat pengujian gagal. Opsi ini hanya mengontrol host pengujian NSGo. Panggilan langsung ke sistem tetap dapat memengaruhi desktop.
+`-offscreen` memerlukan `nsgotest.Main` atau `nsgotest.MainFunc` dan tidak dapat digunakan bersama `-activate` atau `-fps`. Kolom teks, overlay berjangkar (`core.Overlay` dengan `Anchor`), penekanan tombol, panel, dan dialog sistem membuat pengujian gagal. Setelah itu jendela tidak digambar lagi, sehingga langkah, kueri, atau tangkapan layar berikutnya mengakhiri pengujian dan menyebutkan operasinya. Opsi ini hanya mengontrol host pengujian NSGo. Panggilan langsung ke sistem tetap dapat memengaruhi desktop.
 
 Target: `macos`, `windows`, `linux`, `tui`, `web`, `ios`, `ios_simulator`, `tvos_simulator`, `watchos_simulator`, `android`, atau `harmonyos`.
 

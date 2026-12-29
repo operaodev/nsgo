@@ -41,15 +41,15 @@ var unsupportedItems = map[string]string{
 	"no-reply commands and view items": `ItemAccessibilityFocus ItemAnnounce
 		ItemAppClipOverlay ItemAppearance ItemBackPreview ItemBackUnhandled
 		ItemBadge ItemBlockNative ItemClearTextSelection ItemCloseNotification ItemDirection
-		ItemDock ItemDockMenu ItemEditMenu ItemGPU ItemHaptic ItemHapticPattern
-		ItemHistory ItemHotKeys ItemImageCacheLimit ItemInputSource
+		ItemDock ItemDockMenu ItemEditMenu ItemTextLoupe ItemGPU ItemHaptic ItemHapticPattern
+		ItemHistory ItemHoldBackgroundTime ItemHotKeys ItemImageCacheLimit ItemInputSource
 		ItemCommitComposition ItemEditCommand ItemInsertText ItemKeepAwake ItemKeepImage ItemLookUp ItemMatch ItemMenu ItemModal
 		ItemNowPlaying ItemOpenSurface
 		ItemOrientation ItemPageHead ItemPictureInPicture
 		ItemPictureInPictureCommand ItemPointerLock ItemQuickLook
-		ItemQuitResponse ItemRecentFile ItemReleaseAwake ItemReleaseImage
+		ItemQuitResponse ItemRecentFile ItemReleaseAwake ItemReleaseBackgroundTime ItemReleaseImage
 		ItemReleaseOffscreen ItemRequestReview ItemSaveFilePreflight
-		ItemSavePhoto ItemSavePreflightAnswer ItemScreen ItemSetLaunchAtLogin
+		ItemSavePhoto ItemSaveVideo ItemSavePreflightAnswer ItemScreen ItemSetLaunchAtLogin
 		ItemShader ItemShaderInput ItemShaderTransition ItemStatusBar
 		ItemSystemGestures ItemTaskProgress ItemTray ItemTrimMemory ItemVideo
 		ItemVideoSeek ItemWatchPointer ItemWeb ItemZoomTo`,
@@ -186,6 +186,7 @@ func TestApplyAnswersUnsupportedServiceItems(t *testing.T) {
 		{Kind: driver.ItemPopupMenu, Count: 23},
 		{Kind: driver.ItemTrayMenu, Count: 24},
 		{Kind: driver.ItemCheckForUpdates, Count: 25},
+		{Kind: driver.ItemPickMedia, Count: 26, Payload: &driver.MediaRequest{Limit: 1}},
 	}
 
 	tr.apply(&driver.MountBatch{Items: items})
@@ -262,4 +263,5 @@ func TestApplyAnswersUnsupportedServiceItems(t *testing.T) {
 		u, ok := e.Data.(*driver.Update)
 		return e.Kind == driver.EventUpdate && ok && u.Err != ""
 	}, "ItemCheckForUpdates")
+	expect(26, func(e driver.Event) bool { return e.Kind == driver.EventFiles && e.Data == nil && e.Text == "" }, "ItemPickMedia")
 }

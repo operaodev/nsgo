@@ -73,7 +73,7 @@ func tuiBinary(p *project, dir, target string) string {
 	if strings.Contains(target, "_windows_") {
 		extension = ".exe"
 	}
-	return filepath.Join(dir, p.Name+extension)
+	return filepath.Join(dir, p.outputStem()+extension)
 }
 
 // buildTUI makes a console executable and its resources, with no GUI
@@ -268,7 +268,7 @@ func tuiTestRunner(ctx context.Context, p *project, dir string) (targetRunner, e
 		// The backend draws on /dev/tty or CONOUT$, while the test protocol
 		// is buffered until Fini has restored the caller's terminal.
 		var output bytes.Buffer
-		code, err := runLocal(ctx, tuiBinary(p, dir, target), args, env, &output)
+		code, err := runLocal(ctx, tuiBinary(p, dir, target), p.Dir, args, env, &output)
 		if _, writeErr := io.Copy(out, &output); err == nil {
 			err = writeErr
 		}

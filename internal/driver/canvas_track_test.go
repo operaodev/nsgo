@@ -2,6 +2,7 @@ package driver
 
 import (
 	"math"
+	"reflect"
 	"slices"
 	"testing"
 )
@@ -15,27 +16,27 @@ type shapeCase struct {
 
 func shapeCases() []shapeCase {
 	return []shapeCase{
-		{"arc", DrawOp{Kind: DrawArc, X: 40, Y: 30, R: 25, A0: 0.3, A1: 4.1}, func(has bool) []DrawOp {
+		{"arc", DrawOp{Kind: DrawArc, X: 40, Y: 30, X1: 25, Y1: 0.3, X2: 4.1}, func(has bool) []DrawOp {
 			return appendEllipseArc(nil, has, 40, 30, 25, 25, 0, 0.3, 4.1, false)
 		}},
-		{"arc ccw", DrawOp{Kind: DrawArc, X: 40, Y: 30, R: 25, A0: 0.3, A1: 4.1, CCW: true}, func(has bool) []DrawOp {
+		{"arc ccw", DrawOp{Kind: DrawArc, X: 40, Y: 30, X1: 25, Y1: 0.3, X2: 4.1, flags: drawFlagBool}, func(has bool) []DrawOp {
 			return appendEllipseArc(nil, has, 40, 30, 25, 25, 0, 0.3, 4.1, true)
 		}},
-		{"full arc", DrawOp{Kind: DrawArc, X: 10, Y: 10, R: 8, A0: 0, A1: 2 * math.Pi}, func(has bool) []DrawOp {
+		{"full arc", DrawOp{Kind: DrawArc, X: 10, Y: 10, X1: 8, Y1: 0, X2: 2 * math.Pi}, func(has bool) []DrawOp {
 			return appendEllipseArc(nil, has, 10, 10, 8, 8, 0, 0, 2*math.Pi, false)
 		}},
-		{"ellipse", DrawOp{Kind: DrawEllipse, X: 50, Y: 40, R: 30, RY: 12}, func(bool) []DrawOp {
+		{"ellipse", DrawOp{Kind: DrawEllipse, X: 50, Y: 40, X1: 30, Y1: 12}, func(bool) []DrawOp {
 			ops := []DrawOp{{Kind: DrawMoveTo, X: 80, Y: 40}}
 			ops = append(ops, appendEllipseArc(nil, true, 50, 40, 30, 12, 0, 0, 2*math.Pi, false)[1:]...)
 			return append(ops, DrawOp{Kind: DrawClosePath})
 		}},
-		{"negative arc", DrawOp{Kind: DrawArc, X: 10, Y: 10, R: -8, A1: 2 * math.Pi}, func(bool) []DrawOp { return nil }},
-		{"negative ellipse x", DrawOp{Kind: DrawEllipse, X: 50, Y: 40, R: -30, RY: 12}, func(bool) []DrawOp { return nil }},
-		{"negative ellipse y", DrawOp{Kind: DrawEllipse, X: 50, Y: 40, R: 30, RY: -12}, func(bool) []DrawOp { return nil }},
-		{"round rect", DrawOp{Kind: DrawRoundRect, X: 5, Y: 6, W: 70, H: 40, R: 9}, func(bool) []DrawOp {
+		{"negative arc", DrawOp{Kind: DrawArc, X: 10, Y: 10, X1: -8, X2: 2 * math.Pi}, func(bool) []DrawOp { return nil }},
+		{"negative ellipse x", DrawOp{Kind: DrawEllipse, X: 50, Y: 40, X1: -30, Y1: 12}, func(bool) []DrawOp { return nil }},
+		{"negative ellipse y", DrawOp{Kind: DrawEllipse, X: 50, Y: 40, X1: 30, Y1: -12}, func(bool) []DrawOp { return nil }},
+		{"round rect", DrawOp{Kind: DrawRoundRect, X: 5, Y: 6, W: 70, H: 40, X1: 9}, func(bool) []DrawOp {
 			return appendRoundRect(nil, 5, 6, 70, 40, [4]float32{9, 9, 9, 9})
 		}},
-		{"round rect clamped", DrawOp{Kind: DrawRoundRect, X: 80, Y: 50, W: -30, H: 20, R: 40}, func(bool) []DrawOp {
+		{"round rect clamped", DrawOp{Kind: DrawRoundRect, X: 80, Y: 50, W: -30, H: 20, X1: 40}, func(bool) []DrawOp {
 			return appendRoundRect(nil, 80, 50, -30, 20, [4]float32{40, 40, 40, 40})
 		}},
 	}
@@ -260,5 +261,49 @@ func BenchmarkTrackedShapesReused(b *testing.B) {
 	b.ResetTimer()
 	for i := range b.N {
 		drawShapeFrame(d, i+1)
+	}
+}
+
+// FillRect and StrokeRect record a frame with no allocation in a reused
+// Drawing.
+func TestFillRectAndStrokeRectZeroAllocInReusedDrawing(t *testing.T) {
+	d := NewDrawing(nil)
+	frame := func() {
+		d.Reset()
+		d.SetFillColor(RGB(0x202030)).SetStrokeColor(RGB(0xffffff))
+		for i := range 50 {
+			x, y := float32(i%10)*12, float32(i/10)*12
+			d.FillRect(x, y, 10, 10)
+			d.StrokeRect(x, y, 10, 10)
+		}
+	}
+	frame()
+	allocs := testing.AllocsPerRun(20, frame)
+	if allocs != 0 {
+		t.Fatalf("FillRect and StrokeRect in a reused Drawing allocated %.2f times per frame, want 0", allocs)
+	}
+}
+
+// FillRect and StrokeRect record the ops a filled or stroked Path records
+// and leave the current path as it was.
+func TestFillRectRecordsThePathOps(t *testing.T) {
+	for _, dither := range []bool{false, true} {
+		build := func(rect func(*Drawing)) *Drawing {
+			d := &Drawing{}
+			d.SetDither(dither).BeginPath().MoveTo(1, 2)
+			rect(d)
+			d.LineTo(3, 4).Fill()
+			return d
+		}
+		filled := build(func(d *Drawing) { d.FillRect(5, 6, 10, 20) })
+		wantFilled := build(func(d *Drawing) { d.FillPath(new(Path).Rect(5, 6, 10, 20), NonZero) })
+		if !reflect.DeepEqual(filled.Ops, wantFilled.Ops) {
+			t.Errorf("dither=%v: FillRect ops differ from FillPath's:\n got %+v\nwant %+v", dither, filled.Ops, wantFilled.Ops)
+		}
+		stroked := build(func(d *Drawing) { d.StrokeRect(5, 6, 10, 20) })
+		wantStroked := build(func(d *Drawing) { d.StrokePath(new(Path).Rect(5, 6, 10, 20)) })
+		if !reflect.DeepEqual(stroked.Ops, wantStroked.Ops) {
+			t.Errorf("dither=%v: StrokeRect ops differ from StrokePath's:\n got %+v\nwant %+v", dither, stroked.Ops, wantStroked.Ops)
+		}
 	}
 }

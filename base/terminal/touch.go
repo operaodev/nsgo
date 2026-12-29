@@ -19,6 +19,14 @@ type Ref struct{ v *view }
 // item's Disabled follows it.
 func (r *Ref) Selected() bool { return r.v != nil && r.v.selected.Get() }
 
+// SelectedText returns the selected text as Copy would put it on the clipboard: soft-wrapped lines joined and trailing spaces trimmed. It is "" without a selection. Call it from an event, as it is not a signal; Selected is.
+func (r *Ref) SelectedText() string {
+	if r.v == nil {
+		return ""
+	}
+	return r.v.selectedText()
+}
+
 // Copy puts the selection on the clipboard.
 func (r *Ref) Copy() {
 	if r.v != nil {
@@ -30,6 +38,14 @@ func (r *Ref) Copy() {
 func (r *Ref) Paste() {
 	if r.v != nil {
 		r.v.paste()
+	}
+}
+
+// PasteFromSelection pastes the primary selection, bracketed as the program
+// asks. It is a no-op where the platform has no primary selection.
+func (r *Ref) PasteFromSelection() {
+	if r.v != nil {
+		r.v.pasteFromSelection()
 	}
 }
 
@@ -246,11 +262,85 @@ func (v *view) latched() string {
 	return mods
 }
 
+// linkTap is a finger's press on a link, which opens it as a tap: ended says the finger lifted on the link, pressed that the platform took the touch for a press. Either comes first, and a tap that only stops a gliding scroll view is no press.
+type linkTap struct {
+	link           Link
+	ended, pressed bool
+}
+
+// touch follows a lone finger that goes down on a link, as no key can be held to open one. Another finger, or a scroll taking the touch, lets go of the link.
+func (v *view) touch(e core.TouchEvent) {
+	switch e.Phase {
+	case core.TouchStart:
+		v.linkTap = linkTap{}
+		if len(e.Touches) == 1 && v.fingerlike(e.Touches[0].Pointer) {
+			v.linkTap.link = v.tappableLink(e.Touches[0].Position)
+		}
+	case core.TouchEnd:
+		if v.linkTap.link.URL == "" || len(e.Touches) != 1 {
+			return
+		}
+		if v.tappableLink(e.Touches[0].Position) != v.linkTap.link {
+			v.linkTap = linkTap{}
+			return
+		}
+		v.linkTap.ended = true
+		v.openTapped()
+	case core.TouchCancel:
+		v.linkTap = linkTap{}
+	}
+}
+
+// fingerlike reports whether pointer presses as a finger does: a pen too, but on desktops, where it is a mouse.
+func (v *view) fingerlike(pointer core.PointerKind) bool {
+	return pointer == core.PointerTouch || pointer == core.PointerPen && !core.Untracked(v.cx, v.cx.Env().Desktop)
+}
+
+// tappableLink returns the link a tap at p opens: a program's hyperlink or a URL, but no path found in the text, or a tap meant for the keyboard would open whichever file a listing names there.
+func (v *view) tappableLink(p core.Point) Link {
+	t := v.t
+	if t == nil || v.cellW <= 0 || v.cellH <= 0 {
+		return Link{}
+	}
+	col, row, _, _ := v.cellAt(p)
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.term == nil {
+		return Link{}
+	}
+	l := v.linkAt(col, row)
+	if l.found {
+		return Link{}
+	}
+	return l.target()
+}
+
+// tapping reports whether a press by pointer is that of a finger on a link, letting go of one whose touch never became a press once the mouse presses.
+func (v *view) tapping(pointer core.PointerKind) bool {
+	if pointer == core.PointerMouse {
+		v.linkTap = linkTap{}
+	}
+	return v.linkTap.link.URL != ""
+}
+
+// openTapped opens the link a finger pressed once its touch was a tap.
+func (v *view) openTapped() {
+	if tap := v.linkTap; tap.ended && tap.pressed {
+		v.linkTap = linkTap{}
+		v.openLink(tap.link)
+	}
+}
+
 // longPress selects the word under a finger, as a double click does.
 func (v *view) longPress(e core.PressEvent) {
 	t := v.t
 	if t == nil || v.cx.Env().Desktop() {
 		return
+	}
+	if v.linkTap.link.URL != "" {
+		// No tap on the link after all: it takes the focus pressDown left.
+		v.linkTap = linkTap{}
+		v.focusSink()
 	}
 	needMain, needOverlay, selChanged, anySel := false, false, false, false
 	t.mu.Lock()
@@ -272,6 +362,9 @@ func (v *view) longPress(e core.PressEvent) {
 	}
 	t.mu.Unlock()
 	v.finishSelectionUpdate(needMain, needOverlay, selChanged, anySel)
+	if anySel {
+		v.copySelectionOnSelect()
+	}
 }
 
 // ensureGesture makes the selection gesture; t.mu is held.
@@ -290,6 +383,13 @@ func (v *view) ensureGesture() bool {
 func (v *view) paste() {
 	if v.clipboard != nil && !v.p.ReadOnly {
 		v.clipboard.pasteClipboard()
+	}
+}
+
+// pasteFromSelection pastes the primary selection into the program.
+func (v *view) pasteFromSelection() {
+	if v.clipboard != nil && !v.p.ReadOnly {
+		v.clipboard.pasteSelection()
 	}
 }
 

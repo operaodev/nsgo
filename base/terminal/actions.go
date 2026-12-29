@@ -34,6 +34,8 @@ const (
 	ScrollPageUp
 	// ScrollPageDown scrolls the viewport down by one page, or Amount pages when set.
 	ScrollPageDown
+	// PasteFromSelection pastes the primary selection, as Ghostty's paste_from_selection.
+	PasteFromSelection
 )
 
 // Keybind binds Key, as core.Scope.OnKey names it, to Action. Amount is the point size for SetFontSize and the step for Increase/DecreaseFontSize, one point when zero. Bindings run only while the terminal input is focused and no input method is composing.
@@ -43,7 +45,7 @@ type Keybind struct {
 	Amount core.Points
 }
 
-// RightClickAction is what the view does on a secondary click. A program that captures the mouse takes it before these UI actions.
+// RightClickAction is what the view does on a secondary click. A program that captures the mouse takes it before these UI actions, unless MouseReportingBypass yields the click.
 type RightClickAction uint8
 
 const (
@@ -52,6 +54,35 @@ const (
 	RightClickCopy
 	RightClickCopyOrPaste
 	RightClickIgnore
+)
+
+// CopyOnSelect chooses where the view copies a finished selection (mouse
+// selection, long press, or SelectAll). CopyOnSelectOff is the zero value.
+type CopyOnSelect uint8
+
+const (
+	// CopyOnSelectOff leaves selections uncopied until an explicit Copy action.
+	CopyOnSelectOff CopyOnSelect = iota
+	// CopyOnSelectPrimary copies selections to the primary selection where the
+	// platform supports it (Env.PrimarySelection), without touching the regular
+	// clipboard.
+	CopyOnSelectPrimary
+	// CopyOnSelectClipboard copies selections to the system clipboard on all
+	// platforms.
+	CopyOnSelectClipboard
+)
+
+// MiddleClickAction is what the view does on a middle click. A program that captures the mouse takes it before these UI actions, unless MouseReportingBypass yields the click.
+type MiddleClickAction uint8
+
+const (
+	// MiddleClickIgnore leaves a middle click to selection and the app.
+	MiddleClickIgnore MiddleClickAction = iota
+	// MiddleClickPasteFromSelection pastes the primary selection on a middle
+	// click whenever the platform supports it (Env.PrimarySelection). Apps that
+	// want to follow the desktop preference can gate this option on
+	// Env.PrimaryPaste().
+	MiddleClickPasteFromSelection
 )
 
 func configuredFontSize(font core.Font) core.Points {
@@ -117,6 +148,8 @@ func (v *view) perform(action Action, amount core.Points) bool {
 		v.copy()
 	case PasteFromClipboard:
 		v.paste()
+	case PasteFromSelection:
+		v.pasteFromSelection()
 	case SelectAll:
 		v.selectAll()
 	case ClearScreen:

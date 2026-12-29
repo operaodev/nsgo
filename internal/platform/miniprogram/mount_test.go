@@ -15,20 +15,21 @@ import (
 
 // fakeHost records what the mounter hands the mini program.
 type fakeHost struct {
-	batches     [][]any
-	submits     int
-	released    []driver.NodeID
-	events      []driver.Event
-	services    []driver.ItemKind
-	ticks       int
-	pixelImages bool
-	pixelFrames []*image.RGBA
-	pixelTints  []driver.Color
-	clipboard   []string
-	maskURL     string
-	assetPaths  map[string]string
-	onLoadAsset func(driver.ImageSource, func(error)) bool
-	paints      []fakePaint
+	batches      [][]any
+	submits      int
+	released     []driver.NodeID
+	events       []driver.Event
+	services     []driver.ItemKind
+	ticks        int
+	pixelImages  bool
+	pixelFrames  []*image.RGBA
+	pixelTints   []driver.Color
+	clipboard    []string
+	clipboardErr error
+	maskURL      string
+	assetPaths   map[string]string
+	onLoadAsset  func(driver.ImageSource, func(error)) bool
+	paints       []fakePaint
 	// canvasNodes has canvases draw on canvas nodes, those in nodes once their component handed them over; loading has an image a drawing draws load.
 	canvasNodes bool
 	nodes       map[driver.NodeID]bool
@@ -56,8 +57,16 @@ func (h *fakeHost) submit(ops []byte) {
 	}
 	h.batches = append(h.batches, batch)
 }
-func (h *fakeHost) dispatch(ev driver.Event)     { h.events = append(h.events, ev) }
-func (h *fakeHost) service(it *driver.MountItem) { h.services = append(h.services, it.Kind) }
+func (h *fakeHost) dispatch(ev driver.Event) { h.events = append(h.events, ev) }
+func (h *fakeHost) service(it *driver.MountItem) {
+	h.services = append(h.services, it.Kind)
+	if it.Kind == driver.ItemSetClipboard {
+		h.clipboard = append(h.clipboard, it.Value)
+		if it.Count != 0 {
+			h.dispatch(driver.Event{Kind: driver.EventClipboard, Count: it.Count, Data: driver.ClipboardResult{Err: h.clipboardErr}})
+		}
+	}
+}
 func (h *fakeHost) imageURL(src driver.ImageSource) string {
 	if p, ok := strings.CutPrefix(src.URI, "asset:"); ok {
 		rel := strings.TrimPrefix(p, "/")
@@ -160,6 +169,28 @@ func TestBatchesBecomeOperations(t *testing.T) {
 	}
 	if f := h.ops("f"); f[len(f)-1] != "[3,5,6,100,20]" {
 		t.Fatalf("frames = %v", f)
+	}
+}
+
+// The content of a scroll view fills its padding box, whose size follows the border.
+func TestScrollContentLeavesOutTheBorder(t *testing.T) {
+	m, h := mounted()
+	style := func(top, bottom driver.Points) driver.MountItem {
+		return driver.MountItem{Kind: driver.ItemViewStyle, ID: 4, ViewStyle: &driver.ViewStyle{Opacity: 1, Borders: driver.Edges{Top: top, Right: 2, Bottom: bottom, Left: 4}}}
+	}
+	m.mount(&driver.MountBatch{Items: []driver.MountItem{
+		{Kind: driver.ItemCreate, ID: 4, View: driver.KindScroll},
+		{Kind: driver.ItemInsert, ID: 4, Parent: 1},
+		frame(4, 0, 0, 200, 100),
+		style(1, 3),
+		{Kind: driver.ItemScrollContent, ID: 4, Size: driver.Size{Width: 200, Height: 100}},
+	}})
+	if got := h.ops("ss"); len(got) != 1 || got[0] != "[4,194,96]" {
+		t.Fatalf("content sizes = %v, want [4,194,96]", got)
+	}
+	m.mount(&driver.MountBatch{Items: []driver.MountItem{style(10, 10)}})
+	if got := h.ops("ss"); got[len(got)-1] != "[4,194,80]" {
+		t.Fatalf("content sizes after the border grew = %v, want [4,194,80] last", got)
 	}
 }
 
@@ -1296,5 +1327,117 @@ func TestBulkDetachPreservesOrderAndModals(t *testing.T) {
 	})
 	if len(root.children) != 0 {
 		t.Fatalf("root.children after clearing = %d, want 0", len(root.children))
+	}
+}
+
+// A spring says how long it runs by its Response, with no Duration, and moves a frame over the time it takes to settle.
+func TestLayoutSpringWithoutDurationMovesFrame(t *testing.T) {
+	spring := &driver.LayoutTransition{Curve: driver.LayoutSpring, Response: 250 * time.Millisecond, DampingRatio: 0.4}
+	want, _ := json.Marshal([]any{2, layoutTransitionCSS(spring)})
+	m, h := mounted()
+	h.batches = nil
+	moved := frame(2, 50, 0, 10, 10)
+	moved.Payload = spring
+	m.mount(&driver.MountBatch{Items: []driver.MountItem{moved}})
+	if tr := h.ops("tr"); len(tr) != 1 || tr[0] != string(want) {
+		t.Fatalf("tr = %v, want %s", tr, want)
+	}
+	// The next plain frame ends it.
+	h.batches = nil
+	m.mount(&driver.MountBatch{Items: []driver.MountItem{frame(2, 0, 0, 10, 10)}})
+	if tr := h.ops("tr"); len(tr) != 1 || tr[0] != `[2,""]` {
+		t.Fatalf("tr after a plain frame = %v", tr)
+	}
+}
+
+// TestInsertTransitionFadesItsView checks that an insert's transition fades in the view it inserts alone.
+func TestInsertTransitionFadesItsView(t *testing.T) {
+	item := func(kind driver.ItemKind, id, parent driver.NodeID) driver.MountItem {
+		return driver.MountItem{Kind: kind, ID: id, Parent: parent, View: driver.KindView}
+	}
+	for _, tc := range []struct {
+		name   string
+		create driver.LayoutTransition
+		want   string
+	}{
+		{"timed", driver.LayoutTransition{Duration: 200 * time.Millisecond}, `"d":200,`},
+		{"delayed", driver.LayoutTransition{Duration: 200 * time.Millisecond, Delay: 50 * time.Millisecond}, `"d":200,"delay":50,`},
+		{"spring", driver.LayoutTransition{Curve: driver.LayoutSpring, Response: 250 * time.Millisecond, DampingRatio: 1}, `"d":`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, h := mounted()
+			h.batches = nil
+			card := item(driver.ItemInsert, 4, 1)
+			card.Payload = &tc.create
+			m.mount(&driver.MountBatch{Items: []driver.MountItem{
+				// A new card holding a new view, in a view that was there.
+				item(driver.ItemCreate, 4, 0),
+				item(driver.ItemCreate, 5, 0),
+				frame(4, 0, 0, 100, 40),
+				frame(5, 0, 0, 50, 20),
+				item(driver.ItemInsert, 5, 4),
+				card,
+				// A view that was there moves to the end.
+				item(driver.ItemInsert, 2, 1),
+			}})
+			ka := h.ops("ka")
+			if len(ka) != 1 || !strings.HasPrefix(ka[0], "[4,") || !strings.Contains(ka[0], tc.want) {
+				t.Fatalf("appearing = %v, want view 4 alone with %s", ka, tc.want)
+			}
+		})
+	}
+}
+
+// TestFrameContinuesLayoutTransition checks that a frame that continues a view's layout transition gets the time that is left of it, and that one that says nothing, or comes after its end, moves the view at once.
+func TestFrameContinuesLayoutTransition(t *testing.T) {
+	h := &fakeHost{}
+	m := newMounter(h)
+	now := time.Unix(0, 0)
+	m.wallNow = func() time.Time { return now }
+	goesOn := func(x driver.Points) driver.MountItem {
+		it := frame(1, x, 0, 100, 50)
+		it.Payload = driver.LayoutContinue{}
+		return it
+	}
+	apply := func(it driver.MountItem) string {
+		t.Helper()
+		before := len(h.ops("tr"))
+		m.mount(&driver.MountBatch{Items: []driver.MountItem{it}})
+		if ops := h.ops("tr"); len(ops) > before {
+			return ops[len(ops)-1]
+		}
+		return ""
+	}
+	m.mount(&driver.MountBatch{Root: 1, Items: []driver.MountItem{{Kind: driver.ItemCreate, ID: 1, View: driver.KindView}, frame(1, 0, 0, 100, 50)}})
+	if op := apply(goesOn(10)); op != "" {
+		t.Errorf("a view at rest gets the transition %s", op)
+	}
+	moving := frame(1, 100, 0, 100, 50)
+	moving.Payload = &driver.LayoutTransition{Curve: driver.LayoutLinear, Duration: 400 * time.Millisecond}
+	apply(moving)
+	now = now.Add(100 * time.Millisecond)
+	if op := apply(goesOn(120)); !strings.Contains(op, "left 300ms linear 0ms") {
+		t.Errorf("a continued frame's transition = %s, want the 300 ms left", op)
+	}
+	now = now.Add(100 * time.Millisecond)
+	if op := apply(goesOn(140)); !strings.Contains(op, "left 200ms linear 0ms") {
+		t.Errorf("a frame continued again has the transition %s, want the 200 ms left", op)
+	}
+	if op := apply(frame(1, 150, 0, 100, 50)); op != `[1,""]` {
+		t.Errorf("a plain frame's transition = %s, want none", op)
+	}
+	moving.Frame.Origin.X = 200
+	apply(moving)
+	now = now.Add(time.Second)
+	if op := apply(goesOn(220)); op != `[1,""]` {
+		t.Errorf("a frame after the transition's end has the transition %s, want none", op)
+	}
+	spring := &driver.LayoutTransition{Curve: driver.LayoutSpring, Response: 250 * time.Millisecond, DampingRatio: 0.4}
+	moving.Frame.Origin.X, moving.Payload = 300, spring
+	apply(moving)
+	now = now.Add(100 * time.Millisecond)
+	want, _ := json.Marshal([]any{1, layoutTransitionCSS(&driver.LayoutTransition{Curve: driver.LayoutEaseOut, Duration: spring.End() - 100*time.Millisecond})})
+	if op := apply(goesOn(320)); op != string(want) {
+		t.Errorf("a continued spring's transition = %s, want the time left, %s", op, want)
 	}
 }

@@ -1,9 +1,9 @@
-<h1 align="center">
+<p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="../../.github/banner/en-dark.webp">
     <img src="../../.github/banner/en-light.webp" alt="NSGo: UI native di setiap platform, ditulis dalam Go" width="100%">
   </picture>
-</h1>
+</p>
 
 <p align="center">
   <a href="../../README.md">English</a> | <a href="README.zh-CN.md">简体中文</a> | <a href="README.zh-TW.md">繁體中文</a> | <a href="README.ja.md">日本語</a> | <a href="README.ko.md">한국어</a> | <a href="README.es.md">Español</a> | <a href="README.fr.md">Français</a> | <a href="README.de.md">Deutsch</a> | <a href="README.pt.md">Português</a> | <a href="README.ru.md">Русский</a> | <a href="README.it.md">Italiano</a> | <a href="README.vi.md">Tiếng Việt</a> | <strong>Bahasa Indonesia</strong> | <a href="README.tr.md">Türkçe</a>
@@ -57,7 +57,7 @@ func main() { nsgo.Run(Root) }
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="../../docs/assets/screens/desktop-en-dark.jpg">
-    <img src="../../docs/assets/screens/desktop-en-light.jpg" alt="Demo Stocks dari gallery di macOS" width="75%">
+    <img src="../../docs/assets/screens/desktop-en-light.jpg" alt="Halaman selamat datang gallery di desktop" width="75%">
   </picture>
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="../../docs/assets/screens/phone-en-dark.jpg">
@@ -96,7 +96,7 @@ func TestClick(t *testing.T) {
 
 ## Status
 
-NSGo masih tahap awal, dan API-nya belum stabil. [Rilis](https://github.com/nsgo-dev/nsgo/releases) mencantumkan perubahan di setiap rilis, dan [peta jalan](../../docs/roadmap.md) mencantumkan apa yang masih kurang.
+NSGo masih tahap awal, dan API-nya belum stabil. [Rilis](https://github.com/nsgo-dev/nsgo/releases) mencantumkan perubahan di setiap rilis, dan [issue](https://github.com/nsgo-dev/nsgo/issues) melacak apa yang masih kurang.
 
 ## Dokumentasi
 
@@ -116,7 +116,7 @@ Jalankan `go tool nsgo check` dan `go tool nsgo test` pada commit yang Anda push
 
 ## Komunitas
 
-Pertanyaan, ide, dan apa yang Anda bangun dengan NSGo disambut di grup Telegram [@nsgo_dev](https://t.me/nsgo_dev); laporkan bug dan usulkan perubahan di [issue](https://github.com/nsgo-dev/nsgo/issues). Ikuti penulisnya di [GitHub](https://github.com/oneo-me), [blog](https://oneo.me), dan [X](https://x.com/oneo666), atau sponsori di [GitHub Sponsors](https://github.com/sponsors/oneo-me).
+Pertanyaan, ide, dan apa yang Anda bangun dengan NSGo disambut di grup Telegram [@nsgo_dev](https://t.me/nsgo_dev); laporkan bug dan usulkan perubahan di [issue](https://github.com/nsgo-dev/nsgo/issues). Kunjungi [nsgo.dev](https://nsgo.dev) atau dukung pengembangan di [nsgo.dev/sponsors](https://nsgo.dev/sponsors/).
 
 ## Sponsor
 

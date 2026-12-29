@@ -3,6 +3,7 @@
 package linux
 
 import (
+	"fmt"
 	"net/url"
 	"os"
 	"strings"
@@ -192,8 +193,10 @@ func portalFileResult(code uint32, uris []string) (paths []string, why string) {
 		return nil, driver.NoFileChooser
 	}
 	for _, uri := range uris {
-		if u, err := url.Parse(uri); err == nil && u.Scheme == "file" && u.Path != "" {
-			paths = append(paths, u.Path)
+		if u, err := url.Parse(uri); err == nil && u.Scheme == "file" {
+			if path, err := driver.FileURLPath(u, false); err == nil {
+				paths = append(paths, path)
+			}
 		}
 	}
 	if len(paths) == 0 {
@@ -370,16 +373,40 @@ func (w *window) portalPickDirectories(r driver.DirectoriesRequest, id uint32) {
 	})
 }
 
-// portalSaveFile asks the FileChooser portal where to save r, then writes
-// it there off the main thread, checking a preflight once as a one-shot
-// chooser does.
-func (w *window) portalSaveFile(r driver.SaveRequest, id uint32) {
+// portalSaveOptions are the FileChooser portal's options for the name and type menu of r's save dialog.
+func portalSaveOptions(r driver.SaveRequest) []string {
 	var extra []string
 	if r.Name != "" {
 		extra = append(extra, "'current_name': <"+portalQuote(r.Name)+">")
 	}
-	w.choosePortalFiles("SaveFile", "", func(token string) string {
-		return portalChooserOptions(token, "", r.Start, extra...)
+	var filters []string
+	for _, f := range r.SaveFilters() {
+		rules := []string{"(uint32 0, '*')"}
+		if len(f.Types) > 0 {
+			rules = rules[:0]
+			for _, t := range f.Types {
+				if ext, ok := strings.CutPrefix(t, "."); ok && ext != "" {
+					rules = append(rules, "(uint32 0, "+portalQuote("*."+ext)+")")
+				} else if t != "" {
+					rules = append(rules, "(uint32 1, "+portalQuote(t)+")")
+				}
+			}
+		}
+		filters = append(filters, fmt.Sprintf("(%s, [%s])", portalQuote(f.Name), strings.Join(rules, ", ")))
+	}
+	if len(filters) > 0 {
+		extra = append(extra, "'filters': <["+strings.Join(filters, ", ")+"]>", "'current_filter': <"+filters[0]+">")
+	}
+	return extra
+}
+
+// portalSaveFile asks the FileChooser portal where to save r, then writes
+// it there off the main thread, checking a preflight once as a one-shot
+// chooser does.
+func (w *window) portalSaveFile(r driver.SaveRequest, id uint32) {
+	extra := portalSaveOptions(r)
+	w.choosePortalFiles("SaveFile", r.Title, func(token string) string {
+		return portalChooserOptions(token, r.Button, r.Start, extra...)
 	}, func(paths []string, why string) {
 		if len(paths) == 0 {
 			w.engine.Dispatch(driver.Event{Kind: driver.EventFiles, Count: id, Text: why})

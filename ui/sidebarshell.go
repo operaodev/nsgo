@@ -60,21 +60,25 @@ const (
 // and ChromeStyle, when set, paints the chrome in place of Chrome, such
 // as with a gradient; it is a StyleFunc. Backdrop is drawn over the
 // chrome, filling the window behind the sidebar and the content, such as
-// a texture; it takes no presses.
+// a texture; it takes no presses. ContentBackdrop is drawn the same over
+// the content's background, filling it behind Header and Content, such as
+// a welcome page's art that reaches under the title.
 type SidebarShell struct {
-	Variant        SidebarShellVariant
-	ChromeStyle    func() core.Style
-	Backdrop       []core.Node
-	Sidebar        []core.Node
-	SidebarActions []core.Node
-	SidebarFooter  []core.Node
-	Header         []core.Node
-	Actions        []core.Node
-	Content        []core.Node
-	Open           func() bool
-	OnOpenChange   func(open bool)
+	Variant         SidebarShellVariant
+	ChromeStyle     func() core.Style
+	Backdrop        []core.Node
+	ContentBackdrop []core.Node
+	Sidebar         []core.Node
+	SidebarActions  []core.Node
+	SidebarFooter   []core.Node
+	Header          []core.Node
+	Actions         []core.Node
+	Content         []core.Node
+	Open            func() bool
+	OnOpenChange    func(open bool)
 	// ToggleLabel names the toggle, which shows while OnOpenChange is set.
-	ToggleLabel string
+	ToggleLabel     string
+	ToggleLabelFunc func() string
 	// Width is the sidebar's width, DefaultWidth (240 points when 0)
 	// where it is nil or 0. The user drags it between MinWidth (160 when
 	// 0) and MaxWidth (none when 0) on the handle named ResizeLabel.
@@ -83,6 +87,7 @@ type SidebarShell struct {
 	DefaultWidth       core.Points
 	MinWidth, MaxWidth core.Points
 	ResizeLabel        string
+	ResizeLabelFunc    func() string
 	Fixed              bool
 	// Right is a panel at the content's end under RightHeader, and
 	// RightOpen whether it shows, with a toggle ending the content's
@@ -91,15 +96,16 @@ type SidebarShell struct {
 	// handle of its own named RightResizeLabel, on its edge; RightWidth,
 	// RightDefaultWidth (280 when 0), RightMinWidth (200 when 0) and
 	// RightMaxWidth (none when 0) work as the sidebar's do.
-	Right, RightHeader                 []core.Node
-	RightOpen                          func() bool
-	OnRightOpenChange                  func(open bool)
-	RightToggleLabel, RightResizeLabel string
-	RightWidth                         func() core.Points
-	OnRightWidthChange                 func(width core.Points)
-	RightDefaultWidth                  core.Points
-	RightMinWidth, RightMaxWidth       core.Points
-	TestID                             string
+	Right, RightHeader                         []core.Node
+	RightOpen                                  func() bool
+	OnRightOpenChange                          func(open bool)
+	RightToggleLabel, RightResizeLabel         string
+	RightToggleLabelFunc, RightResizeLabelFunc func() string
+	RightWidth                                 func() core.Points
+	OnRightWidthChange                         func(width core.Points)
+	RightDefaultWidth                          core.Points
+	RightMinWidth, RightMaxWidth               core.Points
+	TestID                                     string
 }
 
 // defaultSidebarWidth is a SidebarShell's sidebar width when DefaultWidth is 0, and a TabShell sidebar's, without its edge's safe area.
@@ -181,10 +187,11 @@ func (s SidebarShell) Render(cx *core.Scope) core.Node {
 	reserve := controls
 	var toggle core.Node
 	if s.OnOpenChange != nil {
+		toggleLabel, toggleLabelFunc := textPair(s.ToggleLabel, s.ToggleLabelFunc)
 		toggle = core.View{StyleFunc: func() core.Style {
 			return core.Style{Position: core.Absolute, Top: core.Pt(core.Insets(cx).Top + margin()), Left: core.Pt(toggleStart()),
 				Height: core.Pt(ShellHeaderHeight(cx)), Direction: core.Row, AlignItems: core.AlignCenter, ZIndex: 2}
-		}, Children: []core.Node{IconButton{Icon: lucide.PanelLeft, Label: s.ToggleLabel, Size: toggleSize, IconSize: toggleIcon,
+		}, Children: []core.Node{IconButton{Icon: lucide.PanelLeft, Label: toggleLabel, LabelFunc: toggleLabelFunc, Size: toggleSize, IconSize: toggleIcon,
 			OnPress: func() { s.OnOpenChange(!open()) }}}}
 		reserve = func() core.Points { return toggleStart() - 12 + toggleSize + 8 }
 	}
@@ -216,7 +223,7 @@ func (s SidebarShell) Render(cx *core.Scope) core.Node {
 	head := []core.Node{core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 8,
 		FlexGrow: 1, FlexShrink: core.Shrink(1), MinWidth: core.Pt(0), Height: core.Pct(100), Overflow: core.Hidden}, Children: s.Header}}
 	headerFill := func() core.Color { return core.ColorBackground }
-	if inset {
+	if inset || s.ContentBackdrop != nil {
 		headerFill = func() core.Color { return 0 }
 	}
 	contentStyle := FillRest.Merge(core.Style{Overflow: core.Hidden})
@@ -224,6 +231,7 @@ func (s SidebarShell) Render(cx *core.Scope) core.Node {
 		contentStyle.Background = core.ColorBackground
 	}
 	var content core.Node = core.View{TestID: "content", Style: contentStyle, Children: []core.Node{
+		shellBackdrop("content-backdrop", s.ContentBackdrop),
 		shellHeader(cx, "content-header", func() core.Points {
 			// The title keeps clear of the toggle: a display frame at a time
 			// in the inset variant, moving with the content until it meets
@@ -256,7 +264,8 @@ func (s SidebarShell) Render(cx *core.Scope) core.Node {
 		band, lineStyle = shellInset, core.Style{}
 	}
 	var start core.Points
-	var edge core.Node = base.ResizeHandle{Label: s.ResizeLabel, Edge: base.HandleLeading, Thickness: band, Disabled: closed,
+	resizeLabel, resizeLabelFunc := textPair(s.ResizeLabel, s.ResizeLabelFunc)
+	var edge core.Node = base.ResizeHandle{Label: resizeLabel, LabelFunc: resizeLabelFunc, Edge: base.HandleLeading, Thickness: band, Disabled: closed,
 		Value: func() core.AccessibilityValue {
 			return core.AccessibilityValue{Now: float32(chosen()), Min: float32(lo), Max: float32(min(hi, env.Window().Width))}
 		},
@@ -288,11 +297,7 @@ func (s SidebarShell) Render(cx *core.Scope) core.Node {
 	if right != nil {
 		row = append(row, right)
 	}
-	var children []core.Node
-	if s.Backdrop != nil {
-		children = append(children, core.View{TestID: "backdrop", Style: core.Style{Position: core.Absolute, Top: core.Pt(0), Left: core.Pt(0),
-			Right: core.Pt(0), Bottom: core.Pt(0), PointerEvents: core.PointerEventsNone}, Children: s.Backdrop})
-	}
+	children := []core.Node{shellBackdrop("backdrop", s.Backdrop)}
 	children = append(children, core.View{Style: FillRest.Merge(core.Style{Direction: core.Row}), StyleFunc: func() core.Style {
 		return core.Style{Margin: core.All(margin())}
 	}, Children: row}, handle)
@@ -305,6 +310,16 @@ func (s SidebarShell) Render(cx *core.Scope) core.Node {
 		}
 		return core.Style{Background: Chrome(cx)}
 	}, Children: children}
+}
+
+// shellBackdrop fills its parent with children, behind what follows it and
+// out of the pointer's way, or is nil without any.
+func shellBackdrop(testID string, children []core.Node) core.Node {
+	if children == nil {
+		return nil
+	}
+	return core.View{TestID: testID, Style: core.Style{Position: core.Absolute, Top: core.Pt(0), Left: core.Pt(0),
+		Right: core.Pt(0), Bottom: core.Pt(0), PointerEvents: core.PointerEventsNone}, Children: children}
 }
 
 // clearOfSides is a pane's body, inner, padded by the side safe area on the edges that edges names, the ones at the window's edge. What inner holds keeps clear of insets without the sides, so a NavHeader or a page that pads itself by core.EnvSafeArea is not padded twice, as ui.TabShell's sections keep clear of insets without the bottom its bar keeps clear of.
@@ -476,7 +491,8 @@ func (s SidebarShell) rightToggle() []core.Node {
 	if s.Right == nil || s.OnRightOpenChange == nil {
 		return nil
 	}
-	return []core.Node{IconButton{Icon: lucide.PanelRight, Label: s.RightToggleLabel, Size: 32, IconSize: 16.25,
+	label, labelFunc := textPair(s.RightToggleLabel, s.RightToggleLabelFunc)
+	return []core.Node{IconButton{Icon: lucide.PanelRight, Label: label, LabelFunc: labelFunc, Size: 32, IconSize: 16.25,
 		OnPress: func() { s.OnRightOpenChange(!s.rightOpen()) }}}
 }
 
@@ -536,13 +552,14 @@ func (s SidebarShell) rightPanel(cx *core.Scope) (panel, handle core.Node) {
 				return core.Style{Width: core.Pt(width())}
 			}, Children: append(head, clearOfSides(FillRest, func() core.EnvEdges { return core.EnvEdges{Right: core.EnvSafeArea} }, core.View{Style: FillRest, Children: s.Right}))}
 	}}}}
+	rightResizeLabel, rightResizeLabelFunc := textPair(s.RightResizeLabel, s.RightResizeLabelFunc)
 	handle = core.View{TestID: "right-resize", Disabled: closed, StyleFunc: func() core.Style {
 		st := core.Style{Position: core.Absolute, Top: core.Pt(0), Bottom: core.Pt(0), Right: core.Pt(0), Width: core.Pt(3), ZIndex: 1}
 		if !shown.Get() {
 			st.Visibility = core.VisibilityHidden
 		}
 		return st
-	}, Children: []core.Node{base.ResizeHandle{Label: s.RightResizeLabel, Edge: base.HandleTrailing, Disabled: closed,
+	}, Children: []core.Node{base.ResizeHandle{Label: rightResizeLabel, LabelFunc: rightResizeLabelFunc, Edge: base.HandleTrailing, Disabled: closed,
 		Value: func() core.AccessibilityValue {
 			return core.AccessibilityValue{Now: float32(chosen()), Min: float32(lo), Max: float32(min(hi, env.Window().Width))}
 		},

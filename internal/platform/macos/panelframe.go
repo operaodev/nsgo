@@ -198,7 +198,8 @@ func (s *surface) pickPanel(at apple.CGPoint, settling bool) bool {
 			hit = s.hitAt(at)
 		}
 	}
-	if hit != 0 {
+	// A test's pointer is its own: like its other steps, it reaches the panel whatever windows of the desktop, or the lock screen, are above it (windowVisibleAt).
+	if hit != 0 && s.test == nil {
 		// Use the same shape and z-order as mouse-down, including
 		// transparent windows that the pointer passes through.
 		point := objc.Send[apple.CGPoint](s.window, sel("convertPointToScreen:"), at)

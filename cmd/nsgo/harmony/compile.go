@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 )
@@ -59,11 +60,14 @@ var runHvigor = func(ctx context.Context, dir string) error {
 // CompileHost builds a host for bundle with the SDK and returns the directory
 // holding its files, from the user's cache once it is there. It returns
 // ErrNoSDK when the machine cannot build one.
-func CompileHost(ctx context.Context, bundle string) (string, error) {
+func CompileHost(ctx context.Context, bundle string, opts Options) (string, error) {
+	if err := validateOptions(opts); err != nil {
+		return "", err
+	}
 	if err := sdkAvailable(); err != nil {
 		return "", err
 	}
-	key, err := hostKey(bundle)
+	key, err := hostKey(bundle, opts)
 	if err != nil {
 		return "", err
 	}
@@ -80,7 +84,7 @@ func CompileHost(ctx context.Context, bundle string) (string, error) {
 	if hostComplete(dir) {
 		return dir, nil
 	}
-	if err := buildHost(ctx, bundle, dir); err != nil {
+	if err := buildHost(ctx, bundle, opts, dir); err != nil {
 		return "", err
 	}
 	return dir, nil
@@ -105,13 +109,19 @@ func hostComplete(dir string) bool {
 	return true
 }
 
-// hostKey names a cached host by the bundle, the templates and the SDK, so a
+// hostKey names a cached host by the bundle, options, templates and SDK, so a
 // change to any of them builds afresh.
-func hostKey(bundle string) (string, error) {
+func hostKey(bundle string, opts Options) (string, error) {
 	h := sha256.New()
 	io.WriteString(h, "harmony-host-v1\x00")
 	io.WriteString(h, bundle)
 	io.WriteString(h, "\x00")
+	if opts.MinSDK > harmonyRuntimeMinSDK {
+		io.WriteString(h, "min_sdk="+strconv.Itoa(opts.MinSDK)+"\x00")
+	}
+	if opts.Orientation != "" {
+		io.WriteString(h, "orientation="+opts.Orientation+"\x00")
+	}
 	err := fs.WalkDir(templates, "templates", func(p string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() {
 			return err
@@ -149,7 +159,7 @@ func sdkStamp() string {
 
 // buildHost writes a host for bundle into dir through a temporary tree, so a
 // failed build leaves no half-written cache entry.
-func buildHost(ctx context.Context, bundle, dir string) error {
+func buildHost(ctx context.Context, bundle string, opts Options, dir string) error {
 	parent := filepath.Dir(dir)
 	if err := os.MkdirAll(parent, 0o755); err != nil {
 		return err
@@ -160,7 +170,7 @@ func buildHost(ctx context.Context, bundle, dir string) error {
 	}
 	defer os.RemoveAll(tmp)
 	work := filepath.Join(tmp, "project")
-	if err := materialize(work, bundle); err != nil {
+	if err := materialize(work, bundle, opts); err != nil {
 		return err
 	}
 	if err := runHvigor(ctx, work); err != nil {
@@ -178,8 +188,11 @@ func buildHost(ctx context.Context, bundle, dir string) error {
 }
 
 // materialize writes the templates to dst with the host's placeholders filled
-// in, as host/build.sh does.
-func materialize(dst, bundle string) error {
+// in, as host/build.sh does, and applies any SDK minimum or launch orientation.
+func materialize(dst, bundle string, opts Options) error {
+	if err := validateOptions(opts); err != nil {
+		return err
+	}
 	err := fs.WalkDir(templates, "templates", func(p string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() {
 			return err
@@ -197,6 +210,26 @@ func materialize(dst, bundle string) error {
 				"{{version}}", "0.0.0",
 				"{{code}}", "1",
 			).Replace(string(data)))
+		}
+		switch rel {
+		case "build-profile.json5":
+			if opts.MinSDK > 0 {
+				const old = `"compatibleSdkVersion": 20`
+				s := string(data)
+				if !strings.Contains(s, old) {
+					return errors.New("harmonyos: build-profile.json5 has no default compatibleSdkVersion")
+				}
+				data = []byte(strings.Replace(s, old, `"compatibleSdkVersion": `+strconv.Itoa(opts.MinSDK), 1))
+			}
+		case "entry/src/main/module.json5":
+			if opts.Orientation != "" {
+				const old = `"name": "EntryAbility",`
+				s := string(data)
+				if !strings.Contains(s, old) {
+					return errors.New("harmonyos: module.json5 has no EntryAbility")
+				}
+				data = []byte(strings.Replace(s, old, old+"\n        \"orientation\": "+jsonString(opts.Orientation)+",", 1))
+			}
 		}
 		out := filepath.Join(dst, filepath.FromSlash(rel))
 		if err := os.MkdirAll(filepath.Dir(out), 0o755); err != nil {

@@ -49,11 +49,14 @@ view.handle("time") { _, reply in reply(Date().description, nil) }
 view.send("message", ["text": "Hello"])    // cx.OnHostEvent("message", …)
 view.onOpenURL = { url in router.open(url) }
 view.onError = { message in log(message) }
+view.onStopped = { reason in replace(view) } // 见“应用停止时”
 view.register(component: "host.badge") { context in Badge(context) }
 ```
 
 - `params`、`dataDirectory` 等启动参数要在视图加入窗口前设置。
 - 宿主的隐私清单需要声明 NSGo 使用的 API：`CA92.1`、`C617.1` 和 `35F9.1`（`-dynamic` framework 自带声明）。
+- Go 代码要链接 C 库时，照 cgo 的方式传：`CGO_LDFLAGS="-L<目录> -l<库>"`。`-slices` 只构建该库具备的切片：`device`、`simulator` 或 `catalyst`，可以带架构（`-slices device,simulator/arm64`）。
+- 一个进程只能有一份 Go 运行时。宿主如果已经链接了一个 Go 静态库，改为在应用的 main 包里引入那个库的导出包，让 `NSGoStart` 和宿主自己的导出都来自这一个 framework。
 - 使用 `base/terminal` 的应用还需要 `GhosttyVT.xcframework`，选择 **Embed & Sign**。
 
 ## Android
@@ -80,6 +83,7 @@ app.handle("time", (data, reply) -> reply.resolve(now()));
 app.handle("tapped", (data, reply) -> status.setText("tapped " + ((Map<?, ?>) data).get("count")));
 app.setOpenUrlHandler(url -> router.open(url));
 app.setErrorListener(message -> log(message));
+app.setStoppedListener(reason -> replace(app)); // 见“应用停止时”
 app.registerComponent("host.badge", Badge::new);
 ```
 
@@ -92,6 +96,8 @@ protected void onActivityResult(int request, int result, Intent data) {
 	for (NsgoView app : apps) app.activityResult(request, result, data);
 }
 ```
+
+照片、文件和文件夹选择器都靠它返回结果。不转发时，网页的文件输入框按用户取消处理。
 
 - 要让视图离开屏幕而应用继续运行，把它连接到 `NsgoEngine`：
 
@@ -125,7 +131,10 @@ channel.HandleOpenURL(func(url string, answer func(bool)) {
 	answer(strings.HasPrefix(url, "https://example.com/orders/"))
 })
 
-view := nsgo.NewView(app.Root, nsgo.HostChannel(channel), nsgo.DataDir(dataDir))
+var view *nsgo.View
+view = nsgo.NewView(app.Root, nsgo.HostChannel(channel), nsgo.DataDir(dataDir),
+	nsgo.OnError(func(err error) { log.Print(err) }),
+	nsgo.OnStopped(func(reason error) { replace(view) })) // 见“应用停止时”
 defer view.Close()
 
 view.SetTokens(core.Tokens{Values: map[string]string{"accent": "#cf222e"}})
@@ -200,6 +209,42 @@ core.Native{
 
 在 iOS 上用 `register(component:)` 注册，Android 上用 `registerComponent`，桌面上用 `nsgo.Component`。Web 没有原生组件。
 
+## 应用停止时
+
+在 iOS、tvOS 和 Android 上，视图会在主线程告诉宿主两件事，`nsgo.NewView` 也为桌面宿主提供同样的两个回调：
+
+- `onError` / `setErrorListener` / `nsgo.OnError` 接收应用没有捕获的每个错误。大多数错误之后应用仍在运行，比如事件处理函数里的 panic，所以要保留视图。
+- `onStopped` / `setStoppedListener` / `nsgo.OnStopped` 只调用一次，表示应用已自行停止，这个视图不会再绘制：应用启动失败、引擎出错，或者它的 Android 进程结束了，比如系统回收了内存。没有已知原因时，参数为 null。
+
+用新视图替换已停止的视图：
+
+```swift
+func show(in parent: UIView) {
+	let view = NSGoView(frame: parent.bounds)
+	view.onStopped = { [weak self, weak view] _ in
+		view?.removeFromSuperview()
+		self?.show(in: parent)
+	}
+	parent.addSubview(view)
+}
+```
+
+```java
+void show(ViewGroup parent) {
+	NsgoView app = new NsgoView(parent.getContext());
+	app.setStoppedListener(reason -> {
+		app.stop();
+		parent.removeView(app);
+		show(parent);
+	});
+	parent.addView(app);
+}
+```
+
+- 无法启动的应用会立刻再次停止，所以要限制替换次数。
+- 使用自己的 `NsgoEngine` 时，调用 `engine.destroy()`，并给新视图一个新引擎。已分离的视图收不到通知：重新连接前先检查 `engine.isAlive()`。
+- 停止或释放视图、销毁它的引擎时，两者都不会调用。
+
 ## 设置
 
-`tokens` 按角色覆盖主题颜色，比如 `accent`。宿主还设置语言、文字大小、外观和数据目录，并接收错误。panic 只会停止那个视图的应用；新建一个视图即可重启。`-embed` 不生成窗口、菜单或托盘图标：这些属于宿主。
+`tokens` 按角色覆盖主题颜色，比如 `accent`。宿主还设置语言、文字大小、外观和数据目录，并接收错误。一个视图的应用出错，不影响其他视图。`-embed` 不生成窗口、菜单或托盘图标：这些属于宿主。

@@ -77,7 +77,7 @@ base.Slider{
 }
 ```
 
-`Axis` делает его вертикальным, `Marks` добавляет деления, а `OnChangeEnd` сообщает о конце перетаскивания.
+`Axis` делает его вертикальным, `Marks` добавляет деления, а `OnChangeEnd` сообщает о конце перетаскивания или отпускании удерживаемой клавиши.
 
 ## Rating
 
@@ -176,3 +176,24 @@ base.EmojiPicker{
 ```
 
 `ui.EmojiPicker` — версия с темой. `base.EmojiByShortcode` преобразует точный английский шорткод (например, `:wave:` или `:wave_tone3:`) в локализованный `base.Emoji`.
+
+## Док и изменяемые по размеру панели
+
+`dock.Area` (`base/dock`, с темой — `ui.DockArea`) компонует группы вкладок и разбиения с необязательными боковыми и нижней док-панелями, а `base.ResizablePanelGroup` изменяет размер панелей вдоль одной оси:
+
+```go
+dock.Area{
+	Layout:         layout.Get,
+	OnLayoutChange: layout.Set,
+	HandleStyle:    core.Style{Background: core.ColorBorder},
+	HandleStyleOf: func(h dock.Handle) core.Style {
+		if h.State.Active() {
+			return core.Style{Background: core.ColorAccent}
+		}
+		return core.Style{}
+	},
+	RenderPanel: renderPanel,
+}
+```
+
+`HandleStyleOf`, `HandleThumbStyleOf`, `RenderHandle` и `OnHandleStateChange` отслеживают `base.ResizeHandleState` каждого разделителя (`HandleIdle`, `HandleHovered`, `HandlePressed`, `HandleDragging`), сохраняя подсветку перетаскиваемого разделителя за пределами его 3-точечной полосы, а `OnDividerDrag` передаёт живые размеры.

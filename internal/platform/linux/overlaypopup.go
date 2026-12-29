@@ -62,15 +62,15 @@ var (
 	gtkPopoverSetCascadePopdown func(uintptr, int32)
 	gtkPopoverSetOffset         func(uintptr, int32, int32)
 	gtkPopoverPresent           func(uintptr)
-	gtkWidgetSetCanFocus        func(uintptr, int32)
 	gdkPopupGetPositionX        func(uintptr) int32
 	gdkPopupGetPositionY        func(uintptr) int32
 	gdkPopupGetRectAnchor       func(uintptr) int32
 	gdkEventGetSurface          func(uintptr) uintptr
 
 	cbPainterSnapshot, cbPainterMeasure, cbPainterClassInit uintptr
-	cbPopupRealize, cbPopupLayout                           uintptr
-	painterType                                             uintptr
+	cbPainterSizeAllocate, cbPainterDispose                 uintptr
+	cbPopupRealize, cbPopupUnrealize, cbPopupLayout         uintptr
+	painterType, painterParentDispose                       uintptr
 
 	bindOverlayPopups = sync.OnceFunc(func() {
 		gtk := func(fn any, name string) { purego.RegisterLibFunc(fn, gtkLib, name) }
@@ -80,7 +80,6 @@ var (
 		gtk(&gtkPopoverSetCascadePopdown, "gtk_popover_set_cascade_popdown")
 		gtk(&gtkPopoverSetOffset, "gtk_popover_set_offset")
 		gtk(&gtkPopoverPresent, "gtk_popover_present")
-		gtk(&gtkWidgetSetCanFocus, "gtk_widget_set_can_focus")
 		gtk(&gdkPopupGetPositionX, "gdk_popup_get_position_x")
 		gtk(&gdkPopupGetPositionY, "gdk_popup_get_position_y")
 		gtk(&gdkPopupGetRectAnchor, "gdk_popup_get_rect_anchor")
@@ -89,11 +88,18 @@ var (
 		bindWindowLimits()
 		cbPainterSnapshot = newCallback(painterSnapshotCallback)
 		cbPainterMeasure = newCallback(painterMeasureCallback)
+		cbPainterSizeAllocate = newCallback(painterSizeAllocateCallback)
+		cbPainterDispose = newCallback(painterDisposeCallback)
 		cbPainterClassInit = newCallback(func(class, data uintptr) {
+			parent := gTypeClassPeekParent(class)
+			painterParentDispose = *(*uintptr)(cPointer(parent + offDispose))
+			setSlot(class, offDispose, cbPainterDispose)
+			setSlot(class, offSizeAllocate, cbPainterSizeAllocate)
 			setSlot(class, offSnapshot, cbPainterSnapshot)
 			setSlot(class, offMeasure, cbPainterMeasure)
 		})
 		cbPopupRealize = newCallback(popupRealizeCallback)
+		cbPopupUnrealize = newCallback(popupUnrealizeCallback)
 		cbPopupLayout = newCallback(popupLayoutCallback)
 		var widget gTypeQuery
 		gTypeQueryFn(gtkWidgetGetType(), &widget)
@@ -105,6 +111,14 @@ var (
 	// widgets' callbacks and input controllers carry.
 	overlayPopups = map[uintptr]*overlayPopup{}
 )
+
+// pendingOverlay is the render node of an overlay captured by the root
+// view's snapshot before its popup opens, so the popup's first frame already
+// has its content and the window does not paint it in the meantime.
+type pendingOverlay struct {
+	node   uintptr
+	origin driver.Point
+}
 
 // overlayPopup is an overlay shown in a popover of its own.
 type overlayPopup struct {
@@ -125,25 +139,53 @@ type overlayPopup struct {
 	nodeOrigin    driver.Point
 	width, height int32
 	// marginX and marginY are the room around the frame the popup has.
+	// slideX and slideY shift the drawn frame inside that room when the
+	// compositor slides the popup surface because its transparent shadow
+	// margin hit a screen edge, keeping the visible frame flush with want.
 	marginX, marginY float32
+	slideX, slideY   float32
+	// inputRect is the frame in the popup's surface as it was last placed (syncInputRegion).
+	inputRect cairoRectInt
 	// request is the box and side the popup was last placed against, and
 	// the overlay's size then: placed again only when they or margins change.
 	request      driver.Bounds
 	side         uint8
 	appliedSide  uint8
 	flipAdjusted bool
-	size         driver.Size
-	placedOnce   bool
+	// unplaced is the compositor's flip on its way to the side it chose:
+	// laid out with the offset of the side asked, the popup draws nothing
+	// until it is placed again there, rather than a frame off its anchor.
+	unplaced   bool
+	size       driver.Size
+	placedOnce bool
 	// want is where the core put the overlay as it was last placed.
 	want driver.Point
+	// at is where GDK last had the popup on its window's surface, and shadow how far into the surface the window's content started then (shadowAt).
+	at     [2]int32
+	shadow [2]float64
+	atSet  bool
 	// told is where the core was last told the popup went.
 	told    driver.Event
 	toldSet bool
+
+	// Compositor behind-surface blur state (popupblur.go).
+	realized      bool
+	blurReady     bool
+	blurApplied   bool
+	blurActive    bool
+	blurMode      popupBlurMode
+	blurSurface   uintptr
+	blurRects     []popupBlurRect
+	wlBlur        *wlPopupSurfaceBlur
+	blurWidgets   []popupCSSBlurWidget
+	layoutHandler uint64
+	layoutSurface uintptr
 }
 
 // popupsEnabled reports whether overlays show past the window: with a
 // compositor to show a see-through popup.
 func popupsEnabled(widget uintptr) bool {
+	bindLook()
 	display := gdkDisplayGetDefault()
 	return display != 0 && gdkDisplayIsComposited(display) != 0
 }
@@ -153,6 +195,13 @@ func popupsEnabled(widget uintptr) bool {
 // configure, which needs the loop's Wayland source and frame commit to run
 // first.
 func syncPopupsCallback(data uintptr) int32 {
+	if !loopWork.start(cbSyncPopups, data) {
+		return 0
+	}
+	return syncPopupsWork(data)
+}
+
+func syncPopupsWork(data uintptr) int32 {
 	if w := windowOf(data); w != nil {
 		w.popupSyncPosted = false
 		if !w.closing.Load() {
@@ -169,11 +218,7 @@ func (w *window) queuePopupSync() {
 		return
 	}
 	w.popupSyncPosted = true
-	if gIdleAddFull != nil {
-		gIdleAddFull(gPriorityPostDraw, cbSyncPopups, w.handle, 0)
-		return
-	}
-	gIdleAdd(cbSyncPopups, w.handle)
+	loopWork.add(gPriorityPostDraw, cbSyncPopups, w.handle, syncPopupsWork)
 }
 
 // syncPopups runs after each batch: the root view hears its monitor's
@@ -187,12 +232,22 @@ func (w *window) syncPopups() {
 	root := w.view(w.root)
 	enabled := root != nil && root.widget != 0 && popupsEnabled(root.widget)
 	w.tellOverlayRoom(root, enabled)
+	droppedPending := false
+	for v := range w.pendingOverlays {
+		if !enabled || root == nil || v == nil || v.deleted || v.parent != root || !showsBeyond(v) {
+			w.dropPendingOverlay(v)
+			droppedPending = true
+		}
+	}
 	for _, p := range slices.Clone(w.overlayPopups) {
 		if !enabled || p.v.deleted || p.v.parent != root || !showsBeyond(p.v) {
 			p.close()
 		}
 	}
 	if !enabled {
+		if droppedPending && root != nil && root.widget != 0 {
+			gtkWidgetQueueDraw(root.widget)
+		}
 		return
 	}
 	for _, v := range root.children {
@@ -202,6 +257,7 @@ func (w *window) syncPopups() {
 	}
 	for _, p := range w.overlayPopups {
 		p.place()
+		p.syncBackdropBlur()
 	}
 }
 
@@ -217,6 +273,37 @@ func (w *window) popupOf(v *view) *overlayPopup {
 		}
 	}
 	return nil
+}
+
+// popupShowing returns the popup showing overlay v, nil for any other view
+// or while it shows in the window; it costs nothing while none is open.
+func (w *window) popupShowing(v *view) *overlayPopup {
+	if v == nil || len(w.overlayPopups) == 0 {
+		return nil
+	}
+	return w.popupOf(v)
+}
+
+// popupContaining returns the open overlayPopup whose subtree holds v, or nil
+// while v shows in the window itself.
+func (w *window) popupContaining(v *view) *overlayPopup {
+	if len(w.overlayPopups) == 0 {
+		return nil
+	}
+	for cur := v; cur != nil; cur = cur.parent {
+		if cur.viewProps().BeyondWindow {
+			if p := w.popupOf(cur); p != nil {
+				return p
+			}
+		}
+	}
+	return nil
+}
+
+// skipsPopupMaterialBackdrop reports whether v's in-tree GSK backdrop blur is
+// replaced by the compositor's behind-surface blur on v's popover.
+func (w *window) skipsPopupMaterialBackdrop(v *view, s *driver.ViewStyle) bool {
+	return drawsPopupMaterial(s) && w.popupContaining(v) != nil && popupBlurSupportedFn()
 }
 
 // tellOverlayRoom gives the root view the size of its window's monitor, or
@@ -259,6 +346,9 @@ func (w *window) openPopup(root, v *view) {
 	}
 	h := nextHandle.Add(1)
 	p := &overlayPopup{w: w, v: v, handle: h}
+	if node, origin, ok := w.takePendingOverlay(v); ok {
+		p.node, p.nodeOrigin = node, origin
+	}
 	overlayPopups[h] = p
 	p.painter = gObjectRef(gObjectNew(painterType, nil))
 	setWidget(p.painter, widgetRef{w: w, popup: p})
@@ -276,6 +366,7 @@ func (w *window) openPopup(root, v *view) {
 	gtkPopoverSetChild(p.popover, p.painter)
 	gtkWidgetSetParent(p.popover, w.surface)
 	gSignalConnect(p.popover, "realize", cbPopupRealize, h)
+	gSignalConnect(p.popover, "unrealize", cbPopupUnrealize, h)
 	w.setupPointerInputs(p.popover, h)
 	w.overlayPopups = append(w.overlayPopups, p)
 	w.syncScrollContent(root)
@@ -291,6 +382,12 @@ func (p *overlayPopup) close() {
 	w := p.w
 	w.overlayPopups = slices.DeleteFunc(w.overlayPopups, func(q *overlayPopup) bool { return q == p })
 	delete(overlayPopups, p.handle)
+	p.releaseBackdropBlur(true)
+	if p.layoutHandler != 0 && p.layoutSurface != 0 && gSignalHandlerDisconnect != nil {
+		gSignalHandlerDisconnect(p.layoutSurface, p.layoutHandler)
+		p.layoutHandler, p.layoutSurface = 0, 0
+	}
+	p.realized, p.blurReady = false, false
 	gtkPopoverPopdown(p.popover)
 	gtkWidgetUnparent(p.popover)
 	forgetWidget(p.painter)
@@ -311,6 +408,7 @@ func (w *window) closePopups() {
 	for _, p := range slices.Clone(w.overlayPopups) {
 		p.close()
 	}
+	w.dropPendingOverlays()
 }
 
 // presentPopups re-presents open popups when the parent surface's allocation
@@ -321,7 +419,23 @@ func (w *window) presentPopups() {
 	}
 	for _, p := range w.overlayPopups {
 		if p.placedOnce && p.popover != 0 {
+			gtkWidgetQueueAllocate(p.popover) // a popover presents only for an allocation it needs
 			gtkPopoverPresent(p.popover)
+		}
+	}
+}
+
+// windowMoved places the open popups again once GDK knows where X11 has the window. A popup GDK places before that, as the window manager puts a window just opened or maximized elsewhere, ends off by that move.
+func (w *window) windowMoved() {
+	w.presentPopups()
+	for _, p := range slices.Clone(w.overlayPopups) {
+		if p.unplaced {
+			continue // its flip lands with a layout of its own, until which it draws nothing
+		}
+		if native := gtkWidgetGetNative(p.popover); native != 0 {
+			if s := gtkNativeGetSurface(native); s != 0 {
+				p.placed(s)
+			}
 		}
 	}
 }
@@ -336,7 +450,13 @@ func (p *overlayPopup) place() {
 	mx, my := popupMargin(v.viewStyle())
 	marginChanged := mx != p.marginX || my != p.marginY
 	p.marginX, p.marginY = mx, my
-	offX, offY := mx-float32(f.Origin.X), my-float32(f.Origin.Y)
+	box, side := v.viewProps().OverlayAnchor, v.viewProps().OverlaySide
+	reapply, appliedSide := p.planPlacement(box, side, f.Size, marginChanged)
+	if reapply {
+		p.slideX, p.slideY = 0, 0
+	}
+	padX, padY := p.framePad()
+	offX, offY := padX-float32(f.Origin.X), padY-float32(f.Origin.Y)
 	if offX != p.offX || offY != p.offY {
 		p.offX, p.offY = offX, offY
 	}
@@ -350,8 +470,6 @@ func (p *overlayPopup) place() {
 			gtkWidgetQueueResize(p.painter)
 		}
 	}
-	box, side := v.viewProps().OverlayAnchor, v.viewProps().OverlaySide
-	reapply, appliedSide := p.planPlacement(box, side, f.Size, marginChanged)
 	if !reapply {
 		return
 	}
@@ -585,10 +703,14 @@ func (p *overlayPopup) placed(surface uintptr) {
 	if gtkWidgetComputePoint(p.painter, p.popover, &graphenePoint{}, &painterAt) == 0 {
 		return
 	}
-	x := float32(gdkPopupGetPositionX(surface)) + float32(px) + painterAt.x + p.marginX - float32(nx) - rootAt.x
-	y := float32(gdkPopupGetPositionY(surface)) + float32(py) + painterAt.y + p.marginY - float32(ny) - rootAt.y
+	at := [2]int32{gdkPopupGetPositionX(surface), gdkPopupGetPositionY(surface)}
+	nx, ny = p.shadowAt(at, [2]float64{nx, ny}, drawsOnX11())
+	surfX := float32(at[0]) + float32(px) + painterAt.x - float32(nx) - rootAt.x
+	surfY := float32(at[1]) + float32(py) + painterAt.y - float32(ny) - rootAt.y
+	surfW := float32(gdkSurfaceGetWidth(surface)) - painterAt.x
+	surfH := float32(gdkSurfaceGetHeight(surface)) - painterAt.y
 	f := p.v.frame
-	side, ok := placedSide(p.side, g, p.request, x, y, f.Size)
+	side, ok := placedSide(p.side, g, p.request, surfX+p.marginX, surfY+p.marginY, f.Size)
 	if !ok {
 		return
 	}
@@ -605,6 +727,7 @@ func (p *overlayPopup) placed(surface uintptr) {
 		flipped := side
 		p.appliedSide = flipped
 		p.flipAdjusted = true
+		p.setUnplaced(true)
 		h := p.handle
 		w.post(func() {
 			if q := overlayPopups[h]; q != nil && q.side == wantSide && q.request == req && q.size == size && q.appliedSide == flipped {
@@ -614,13 +737,30 @@ func (p *overlayPopup) placed(surface uintptr) {
 		})
 		return
 	}
+	p.setUnplaced(false)
+	// When the compositor slides the popup surface along the cross-axis
+	// because its transparent shadow margin hit a screen edge, shift the
+	// visible frame inside the painter's shadow room so it stays aligned
+	// with p.want without clipping the frame itself.
+	padX, padY := popupSlidePad(side, p.want, surfX, surfY, surfW, surfH, f.Size, p.marginX, p.marginY)
+	slideX, slideY := padX-p.marginX, padY-p.marginY
+	if slideX != p.slideX || slideY != p.slideY {
+		p.slideX, p.slideY = slideX, slideY
+		if p.painter != 0 && gtkWidgetQueueDraw != nil {
+			gtkWidgetQueueDraw(p.painter)
+		}
+	}
+	x, y := surfX+padX, surfY+padY
+	p.offX, p.offY = padX-x, padY-y
+	p.blurReady = true
+	p.syncBackdropBlur()
 	// The compositor shrinks a popup the screen has no room for: the
 	// frame's share of what it gave is the overlay's room there. The
 	// popover lays the painter out from the surface's start whichever side
 	// was cut, so the frame keeps what is past its start.
 	shown := driver.Size{
-		Width:  driver.Points(min(float32(gdkSurfaceGetWidth(surface))-painterAt.x-p.marginX, float32(f.Size.Width))),
-		Height: driver.Points(min(float32(gdkSurfaceGetHeight(surface))-painterAt.y-p.marginY, float32(f.Size.Height))),
+		Width:  driver.Points(min(surfW-padX, float32(f.Size.Width))),
+		Height: driver.Points(min(surfH-padY, float32(f.Size.Height))),
 	}
 	ev := driver.Event{Kind: driver.EventOverlayPlaced, ID: p.v.id,
 		Point: driver.Point{X: driver.Points(math.Round(float64(x))), Y: driver.Points(math.Round(float64(y)))},
@@ -658,16 +798,25 @@ func (p *overlayPopup) placed(surface uintptr) {
 		w.engine.Dispatch(ev)
 	}
 	// The shadow lets the pointer through: only the frame takes it.
-	r := cairoRectInt{int32(math.Round(px + float64(painterAt.x+p.marginX))), int32(math.Round(py + float64(painterAt.y+p.marginY))),
+	p.inputRect = cairoRectInt{int32(math.Round(px + float64(painterAt.x+padX))), int32(math.Round(py + float64(painterAt.y+padY))),
 		int32(math.Ceil(float64(f.Size.Width))), int32(math.Ceil(float64(f.Size.Height)))}
-	if p.v.viewProps().PointerEvents == driver.PointerEventsNone {
-		r.width, r.height = 0, 0
-	}
+	p.syncInputRegion()
+}
+
+// syncInputRegion has p's surface take the pointer over its frame, or
+// nowhere while the pointer passes through its overlay: as it was last
+// placed, and as the overlay's pointer events change in place, as they do
+// while it closes.
+func (p *overlayPopup) syncInputRegion() {
 	h := p.handle
-	w.post(func() {
+	p.w.post(func() {
 		q := overlayPopups[h]
 		if q == nil {
 			return
+		}
+		r := q.inputRect
+		if q.v.viewProps().PointerEvents == driver.PointerEventsNone {
+			r.width, r.height = 0, 0
 		}
 		native := gtkWidgetGetNative(q.popover)
 		if native == 0 {
@@ -680,6 +829,14 @@ func (p *overlayPopup) placed(surface uintptr) {
 			cairoRegionDestroy(region)
 		}
 	})
+}
+
+// shadowAt returns the window's shadow that GDK's position at of the popup on the window's surface counts, given the window's shadow now. On Wayland GDK works the position out as the compositor configures the popup: a window that loses its shadow after that, as it maximizes, takes the popup along with its content, while GDK's position stays as it was.
+func (p *overlayPopup) shadowAt(at [2]int32, now [2]float64, x11 bool) (float64, float64) {
+	if !p.atSet || at != p.at || x11 {
+		p.at, p.shadow, p.atSet = at, now, true
+	}
+	return p.shadow[0], p.shadow[1]
 }
 
 // beginOverlaySnapshot drops each popup's shared Topmost nodes before root
@@ -698,11 +855,46 @@ func (w *window) beginOverlaySnapshot(v *view) {
 	}
 }
 
+// takePendingOverlay removes and returns the render node captured for v before
+// its popup opened.
+func (w *window) takePendingOverlay(v *view) (uintptr, driver.Point, bool) {
+	p, ok := w.pendingOverlays[v]
+	if !ok {
+		return 0, driver.Point{}, false
+	}
+	delete(w.pendingOverlays, v)
+	return p.node, p.origin, true
+}
+
+// dropPendingOverlay releases the render node captured for v before its popup
+// opened, if any.
+func (w *window) dropPendingOverlay(v *view) {
+	if p, ok := w.pendingOverlays[v]; ok {
+		if p.node != 0 {
+			gskRenderNodeUnref(p.node)
+		}
+		delete(w.pendingOverlays, v)
+	}
+}
+
+// dropPendingOverlays releases every captured overlay render node waiting for
+// a popup.
+func (w *window) dropPendingOverlays() {
+	for v, p := range w.pendingOverlays {
+		if p.node != 0 {
+			gskRenderNodeUnref(p.node)
+		}
+		delete(w.pendingOverlays, v)
+	}
+}
+
 // captureOverlay records overlay c's render node aside for its popup instead of
-// drawing it into its root view v, and reports whether it did. A Topmost
-// overlay the window shows after a popup's goes to that popup too.
+// drawing it into its root view v, and reports whether it did. An overlay whose
+// popup has not opened yet is captured into pendingOverlays so the first popup
+// frame has its content and the window never paints it in the meantime. A
+// Topmost overlay the window shows after a popup's goes to that popup too.
 func (w *window) captureOverlay(v *view, c, snap uintptr) bool {
-	if len(w.overlayPopups) == 0 || v.id != w.root || w.trayWalk {
+	if v.id != w.root || w.trayWalk {
 		return false
 	}
 	var p *overlayPopup
@@ -712,13 +904,35 @@ func (w *window) captureOverlay(v *view, c, snap uintptr) bool {
 			break
 		}
 	}
+	if p == nil {
+		r, ok := lookupWidget(c)
+		if !ok || r.v == nil || r.v.parent != v || !showsBeyond(r.v) || !popupsEnabled(v.widget) {
+			if len(w.overlayPopups) == 0 {
+				return false
+			}
+			return w.shareTopmost(v, c, snap)
+		}
+		if w.backdropStop != nil {
+			// Backdrop passes walk root to sample what lies behind a view; they
+			// must not mutate popup render nodes or intercept backdropPath.
+			return w.backdropPath[v] != r.v
+		}
+		aside := gtkSnapshotNew()
+		gtkWidgetSnapshotChild(v.widget, c, aside)
+		node := gtkSnapshotFreeToNode(aside)
+		w.dropPendingOverlay(r.v)
+		if node != 0 {
+			if w.pendingOverlays == nil {
+				w.pendingOverlays = make(map[*view]pendingOverlay)
+			}
+			w.pendingOverlays[r.v] = pendingOverlay{node: node, origin: r.v.allocOrigin}
+		}
+		return true
+	}
 	if w.backdropStop != nil {
 		// Backdrop passes walk root to sample what lies behind a view; they
 		// must not mutate popup render nodes or intercept backdropPath.
-		return p != nil && w.backdropPath[v] != p.v
-	}
-	if p == nil {
-		return w.shareTopmost(v, c, snap)
+		return w.backdropPath[v] != p.v
 	}
 	aside := gtkSnapshotNew()
 	gtkWidgetSnapshotChild(v.widget, c, aside)
@@ -727,6 +941,7 @@ func (w *window) captureOverlay(v *view, c, snap uintptr) bool {
 	}
 	p.node = gtkSnapshotFreeToNode(aside)
 	p.nodeOrigin = p.v.allocOrigin
+	p.syncBackdropBlur()
 	gtkWidgetQueueDraw(p.painter)
 	return true
 }
@@ -839,16 +1054,51 @@ func placedSide(wantSide uint8, rectAnchor int32, req driver.Bounds, x, y float3
 	}
 }
 
+// setUnplaced hides or shows what p draws while a flip is on its way.
+func (p *overlayPopup) setUnplaced(on bool) {
+	if p.unplaced == on {
+		return
+	}
+	p.unplaced = on
+	p.syncBackdropBlur()
+	if p.painter != 0 && gtkWidgetQueueDraw != nil {
+		gtkWidgetQueueDraw(p.painter)
+	}
+}
+
 // shouldFlipReapply reports whether a compositor flip to side requires one
 // placement re-application to mirror the shadow margin offset.
 func (p *overlayPopup) shouldFlipReapply(side uint8) bool {
 	return side != p.appliedSide && !p.flipAdjusted && (p.marginX > 0 || p.marginY > 0)
 }
 
+// popupSlidePad returns the painter-local (padX, padY) for the visible frame
+// after the compositor places the popup surface at (surfX, surfY) with size
+// (surfW, surfH). Along the cross-axis, if a screen edge slid the transparent
+// shadow margin, the frame shifts inside the shadow room to stay aligned with
+// want without clipping the visible frame.
+func popupSlidePad(side uint8, want driver.Point, surfX, surfY, surfW, surfH float32, size driver.Size, mx, my float32) (float32, float32) {
+	padX, padY := mx, my
+	switch side {
+	case driver.OverlaySideLeft, driver.OverlaySideRight:
+		maxY := max(float32(0), min(2*my, surfH-float32(size.Height)))
+		padY = min(max(float32(want.Y)-surfY, 0), maxY)
+	default:
+		maxX := max(float32(0), min(2*mx, surfW-float32(size.Width)))
+		padX = min(max(float32(want.X)-surfX, 0), maxX)
+	}
+	return padX, padY
+}
+
+func (p *overlayPopup) framePad() (float32, float32) {
+	return p.marginX + p.slideX, p.marginY + p.slideY
+}
+
 // drawOffset returns the translation that places p.node (recorded when p.v
-// was allocated at p.nodeOrigin) at (p.marginX, p.marginY) inside p.painter.
+// was allocated at p.nodeOrigin) at p.framePad() inside p.painter.
 func (p *overlayPopup) drawOffset() (float32, float32) {
-	return p.marginX - float32(p.nodeOrigin.X), p.marginY - float32(p.nodeOrigin.Y)
+	padX, padY := p.framePad()
+	return padX - float32(p.nodeOrigin.X), padY - float32(p.nodeOrigin.Y)
 }
 
 // popupInput returns the window a popup's input controller's data names,
@@ -885,27 +1135,94 @@ func popupRealizeCallback(widget, data uintptr) {
 	if p == nil {
 		return
 	}
+	p.realized = true
 	native := gtkWidgetGetNative(p.popover)
 	if native == 0 {
 		return
 	}
 	if s := gtkNativeGetSurface(native); s != 0 {
-		gSignalConnect(s, "layout", cbPopupLayout, data)
+		if p.layoutHandler != 0 && p.layoutSurface != 0 && gSignalHandlerDisconnect != nil {
+			gSignalHandlerDisconnect(p.layoutSurface, p.layoutHandler)
+		}
+		p.layoutSurface = s
+		p.layoutHandler = gSignalConnect(s, "layout", cbPopupLayout, data)
 	}
+}
+
+func popupUnrealizeCallback(widget, data uintptr) {
+	p := overlayPopups[data]
+	if p == nil {
+		return
+	}
+	p.releaseBackdropBlur(true)
+	if p.layoutHandler != 0 && p.layoutSurface != 0 && gSignalHandlerDisconnect != nil {
+		gSignalHandlerDisconnect(p.layoutSurface, p.layoutHandler)
+		p.layoutHandler, p.layoutSurface = 0, 0
+	}
+	p.realized, p.blurReady = false, false
 }
 
 func popupLayoutCallback(surface uintptr, width, height int32, data uintptr) {
 	if p := overlayPopups[data]; p != nil {
+		if p.v.viewProps().PointerEvents == driver.PointerEventsNone {
+			// GTK has just given the popover its whole surface for input, as
+			// it does on every allocation; one the pointer passes through
+			// takes none of it in this same frame, before placed's posted
+			// region. Its surface, motion room included, covers the edge of
+			// its anchor: the pointer there would cross into it and out
+			// again, leaving the window, and so the anchor, whose tooltip
+			// the popup is, which would close again.
+			region := cairoRegionCreate()
+			gdkSurfaceSetInputRegion(surface, region)
+			cairoRegionDestroy(region)
+		}
 		p.placed(surface)
+	}
+}
+
+func painterDisposeCallback(object uintptr) {
+	for c := gtkWidgetGetFirstChild(object); c != 0; c = gtkWidgetGetFirstChild(object) {
+		gtkWidgetUnparent(c)
+	}
+	if painterParentDispose != 0 {
+		purego.SyscallN(painterParentDispose, object)
+	}
+}
+
+func painterSizeAllocateCallback(widget uintptr, width, height, baseline int32) {
+	r, ok := lookupWidget(widget)
+	if !ok || r.popup == nil {
+		return
+	}
+	for _, bw := range r.popup.blurWidgets {
+		if bw.widget == 0 || !bw.set {
+			continue
+		}
+		x := float32(math.Round(bw.applied.Left))
+		y := float32(math.Round(bw.applied.Top))
+		w := int32(max(math.Round(bw.applied.Width), 0))
+		h := int32(max(math.Round(bw.applied.Height), 0))
+		var t uintptr
+		if x != 0 || y != 0 {
+			pt := graphenePoint{x, y}
+			t = gskTransformTranslate(0, &pt)
+		}
+		gtkWidgetGetPreferredSize(bw.widget, nil, nil)
+		gtkWidgetAllocate(bw.widget, w, h, -1, t)
 	}
 }
 
 func painterSnapshotCallback(widget, snapshot uintptr) {
 	r, ok := lookupWidget(widget)
-	if !ok || r.popup == nil || r.popup.node == 0 {
+	if !ok || r.popup == nil || r.popup.node == 0 || r.popup.unplaced {
 		return
 	}
 	p := r.popup
+	for _, bw := range p.blurWidgets {
+		if bw.widget != 0 && bw.set {
+			gtkWidgetSnapshotChild(widget, bw.widget, snapshot)
+		}
+	}
 	dx, dy := p.drawOffset()
 	gtkSnapshotSave(snapshot)
 	gtkSnapshotTranslate(snapshot, &graphenePoint{dx, dy})

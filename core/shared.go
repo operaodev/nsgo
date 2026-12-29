@@ -251,7 +251,7 @@ type (
 	CompressedFormat = driver.CompressedFormat
 	// CompressedLevel holds one mipmap level of a CompressedImage.
 	CompressedLevel = driver.CompressedLevel
-	// CompressedImage holds a GPU block-compressed 2D texture (BC1/BC3/BC7, ETC2, or ASTC 4x4) for ImageSource.Compressed.
+	// CompressedImage holds a GPU block-compressed 2D texture (BC1/BC3/BC4/BC5/BC6H/BC7, ETC2, EAC, or ASTC 4x4) for ImageSource.Compressed.
 	CompressedImage = driver.CompressedImage
 	// ImageSource is where an image comes from: a URI (https, file path, file:, data:), optional HTTP request Headers for remote URIs, bytes, such as a file embedded with go:embed (including KTX2), a GPU block-compressed texture (Compressed), pixels the app draws (Pixels and Version), or a retained offscreen canvas drawing (Offscreen).
 	ImageSource = driver.ImageSource
@@ -285,6 +285,8 @@ type (
 	LayoutTransition = driver.LayoutTransition
 	// Length is a style's length.
 	Length = driver.Length
+	// LineBreak is where the lines of a text that wraps may break.
+	LineBreak = driver.LineBreak
 	// LineCap ends open strokes.
 	LineCap = driver.LineCap
 	// LineJoin joins stroke segments.
@@ -297,7 +299,7 @@ type (
 	// LiveRegion says how screen readers announce changes of a view's label and
 	// text (accessibilityLiveRegion).
 	LiveRegion = driver.LiveRegion
-	// MenuIcon is core's part of desktop.MenuIcon, an icon shown beside a native menu item on macOS, Windows and Linux.
+	// MenuIcon is core's part of desktop.MenuIcon, an icon shown beside a native menu item on macOS, Windows, Linux, iOS and Android 10 and later.
 	MenuIcon = driver.MenuIcon
 	// MenuRole is a standard menu item the platform carries out, labelling it
 	// and giving it its usual shortcut when the item has none of its own.
@@ -349,12 +351,20 @@ type (
 	// its pan, so it can share touches with the scroll views around it, as
 	// react-native-gesture-handler's offsets do.
 	PanActivation = driver.PanActivation
+	// WheelActivation restricts which wheel or touchpad scroll gestures a
+	// view's OnWheel claims before enclosing scroll views (View.WheelActivation).
+	WheelActivation = driver.WheelActivation
+	// WheelSource selects which scroll input devices a view's OnWheel considers.
+	WheelSource = driver.WheelSource
 	// PasteBehavior says whether an input inserts the text the user pastes.
 	PasteBehavior = driver.PasteBehavior
 	// WebDownload is a download of a web view, which OnDownload follows.
 	WebDownload = driver.WebDownload
 	// WebDownloadState is how far a WebDownload got.
 	WebDownloadState = driver.WebDownloadState
+	// WebDownloadRequest describes a download a web view is about to start,
+	// before its body is written (WebView.OnDownloadStart).
+	WebDownloadRequest = driver.WebDownloadRequest
 	// WebInput is input a web view's page takes as the user's own (Ref.SendInput): WebClick, WebText, WebKey, WebMove, WebDown, WebUp or WebWheel, whose Button, Clicks and Modifiers say more.
 	WebInput = driver.WebInput
 	// WebInputKind is what a WebInput gives.
@@ -367,7 +377,11 @@ type (
 	WebProxy = driver.WebProxy
 	// WebSnapshot is what Ref.Snapshot renders of a web view's page.
 	WebSnapshot = driver.WebSnapshot
-	// PasteEvent is what the user pasted into an input, read from the clipboard as they pasted: its HTML when the clipboard holds it, its plain text (empty without any), files with their bytes, such as an image copied in another app, and the file: URLs of local files copied in a file manager, which FileFromURL opens.
+	// WebFind is the text Ref.Find looks for in a web view's page.
+	WebFind = driver.WebFind
+	// WebFindResult is what Ref.Find found.
+	WebFindResult = driver.WebFindResult
+	// PasteEvent is what the user pasted into an input, read from the clipboard as they pasted: its HTML when the clipboard holds it, its plain text (empty without any), files with their bytes, such as an image copied in another app, and the file: URLs of local files copied in a file manager, which FileFromURL opens, or DirectoryFromURL for a folder.
 	PasteEvent = driver.PasteEvent
 	// PastedFile is a file the clipboard held: its name when it has one, its
 	// MIME type and its bytes.
@@ -495,7 +509,7 @@ type (
 	// WindowConstraints limit a window's size and what the user may do
 	// to it.
 	WindowConstraints = driver.WindowConstraints
-	// WindowControls is how a hidden title bar shows the system's window controls: hidden, or macOS's traffic lights or Windows' caption buttons moved.
+	// WindowControls is how a hidden title bar shows the system's window controls: hidden, or macOS's traffic lights or Windows' and Linux's caption buttons moved.
 	WindowControls = driver.WindowControls
 	// WindowControlsStyle chooses the appearance of the caption buttons NSGo draws on Windows and Linux.
 	WindowControlsStyle = driver.WindowControlsStyle
@@ -521,13 +535,15 @@ type (
 	// File is a file the user picked: its name, type, size, modification
 	// time and where it is on disk.
 	File = driver.File
-	// Directory is a folder the user picked, read as an fs.FS: its name, and where it is on disk where it has a path. One picked with PickDirectoriesOptions.Write is Writable, and its Create, Mkdir, Rename and Remove write into it.
+	// Directory is a folder the user picked, or dropped and DirectoryFromURL opened, read as an fs.FS: its name, and where it is on disk where it has a path. A file's fs.FileInfo.Size is -1 when nobody knows it, as on Android when the file's provider does not say; an empty file's is 0. One picked with PickDirectoriesOptions.Write is Writable, and its Create, Mkdir, Rename and Remove write into it.
 	Directory = driver.Directory
 	// SharedFile is a file the app hands another app, with OpenFile or
 	// Share: its path on disk (or, for Share, its bytes in Data), and the
 	// name the other app sees and its type, which Path's name and
 	// extension say when empty.
 	SharedFile = driver.SharedFile
+	// SaveFilter is an entry of the save dialog's type menu (SaveOptions.Filters).
+	SaveFilter = driver.SaveFilter
 	// WindowPlacement is the side of a screen rectangle where a panel goes.
 	WindowPlacement = driver.WindowPlacement
 	// WindowDrag marks a view as a handle that moves the desktop window, or
@@ -660,6 +676,12 @@ const (
 	WindowPointerAuto    = driver.WindowPointerAuto
 	WindowPointerNone    = driver.WindowPointerNone
 	WindowPointerPainted = driver.WindowPointerPainted
+)
+
+const (
+	WheelAny      = driver.WheelAny
+	WheelNotches  = driver.WheelNotches
+	WheelTouchpad = driver.WheelTouchpad
 )
 
 const (
@@ -954,6 +976,13 @@ const (
 	RoleColumnHeader = driver.RoleColumnHeader
 	RoleRowHeader    = driver.RoleRowHeader
 	RoleCell         = driver.RoleCell
+	// RoleTabPanel is the content a RoleTab shows; a tab that lists it in Controls names it unless it has a Label or LabelledBy of its own.
+	RoleTabPanel = driver.RoleTabPanel
+	// RoleList holds RoleListItems, which screen readers announce with their count; unlike RoleListbox, its items are not picked.
+	RoleList     = driver.RoleList
+	RoleListItem = driver.RoleListItem
+	// RoleTimer is a time that runs, such as a countdown: screen readers read it when they reach it and leave its ticks alone, unless LiveRegion says otherwise.
+	RoleTimer = driver.RoleTimer
 )
 
 const (
@@ -1256,6 +1285,12 @@ const (
 	FontWeightMedium   = driver.FontWeightMedium
 	FontWeightSemibold = driver.FontWeightSemibold
 	FontWeightBold     = driver.FontWeightBold
+)
+
+const (
+	LineBreakAuto     = driver.LineBreakAuto
+	LineBreakSpaces   = driver.LineBreakSpaces
+	LineBreakAnywhere = driver.LineBreakAnywhere
 )
 
 const (

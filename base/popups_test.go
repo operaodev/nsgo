@@ -474,6 +474,36 @@ func commandApp(t *testing.T, c base.Command) *nsgotest.App {
 	return nsgotest.Start(t, func(*core.Scope) core.Node { return c })
 }
 
+// Arrow keys reach every row, and show the start of rows taller than the
+// list, as they move past them.
+func TestCommandKeysRevealRowsTallerThanTheList(t *testing.T) {
+	var items []base.CommandItem
+	for i := range 8 {
+		items = append(items, base.CommandItem{ID: string(rune('a' + i)), Label: "Item " + string(rune('A'+i))})
+	}
+	app := commandApp(t, base.Command{AutoFocus: true,
+		Items: func() []base.CommandItem { return items },
+		RenderItem: func(e base.CommandEntry) core.Node {
+			h := core.Points(40)
+			if e.ID == "c" || e.ID == "d" {
+				h = 600
+			}
+			return core.View{Style: core.Style{Height: core.Pt(h)}, Children: []core.Node{core.Text{Content: e.Label}}}
+		}})
+	list := app.Find("role:listbox").Bounds()
+	for i := 1; i < len(items); i++ {
+		app.Key("down")
+		row := app.Find("role:option " + items[i].Label).Bounds()
+		top, bottom := row.Origin.Y, row.Origin.Y+row.Size.Height
+		if top < list.Origin.Y-1 || top > list.Origin.Y+list.Size.Height-1 {
+			t.Fatalf("%s starts at %v, out of the list %v", items[i].Label, top, list)
+		}
+		if row.Size.Height < list.Size.Height && bottom > list.Origin.Y+list.Size.Height+1 {
+			t.Fatalf("%s ends at %v, past the list %v", items[i].Label, bottom, list)
+		}
+	}
+}
+
 func TestCommandFilterNoFilterAndKeepsTheFieldWhileComposing(t *testing.T) {
 	var ran []string
 	var queries []string
@@ -718,6 +748,27 @@ func TestCommandRowPoolsKindsAndUpdatesInPlace(t *testing.T) {
 	}
 }
 
+// A row is one element for assistive technology, so what its second line says is the element's description, which follows the item as the row is reused.
+func TestCommandRowsAreDescribed(t *testing.T) {
+	app := commandApp(t, base.Command{Items: func() []base.CommandItem {
+		return []base.CommandItem{{ID: "1", Label: "example.com", Description: "Website"}, {ID: "2", Label: "example.com", Description: "Worker route"}, {ID: "3", Label: "acme"}}
+	}})
+	rows := func() (out []string) {
+		for _, n := range app.Query("role:option") {
+			out = append(out, n.Props.Label+": "+n.Props.Description)
+		}
+		return
+	}
+	if got, want := rows(), []string{"example.com: Website", "example.com: Worker route", "acme: "}; !slices.Equal(got, want) {
+		t.Fatalf("rows = %q, want %q", got, want)
+	}
+	app.Type("label:Search", "acme")
+	app.Settle()
+	if got, want := rows(), []string{"acme: "}; !slices.Equal(got, want) {
+		t.Fatalf("rows after a query = %q, want %q", got, want)
+	}
+}
+
 // The keyboard moving the focus onto a view shows its tooltip at once,
 // until the focus leaves or Escape is pressed; a press that focuses it
 // leaves it to the pointer.
@@ -859,6 +910,21 @@ func TestPopoverGivesTheFocusBackAsItCloses(t *testing.T) {
 	}
 }
 
+// Without an exit the popover and the focus in it go at once, and the trigger still gets the focus.
+func TestPopoverWithoutAnExitGivesTheFocusBack(t *testing.T) {
+	app := startKeyboard(t, func(cx *core.Scope) core.Node {
+		return base.Popover{TestID: "trigger", Trigger: core.Text{Content: "More"}, Children: []core.Node{
+			base.Button{TestID: "inside", OnPress: func(core.PressEvent) {}, Style: core.Style{Width: core.Pt(80), Height: core.Pt(20)}}}}
+	})
+	app.Focus("id:trigger")
+	app.Key("enter")
+	app.Focus("id:inside")
+	app.Key("escape")
+	if app.Exists("id:inside") || !app.Find("id:trigger").Focused {
+		t.Fatalf("Escape left the popover or the focus off its trigger\n%s", app.Dump())
+	}
+}
+
 // A popover's content follows its trigger in the Tab order, before what
 // comes after the trigger.
 func TestPopoverContentFollowsItsTriggerInTheTabOrder(t *testing.T) {
@@ -944,6 +1010,40 @@ func TestSheetStartingAndEndingStyles(t *testing.T) {
 	app.Settle()
 	if got := app.Find("id:sheet").Style.Opacity; got != 0.5 {
 		t.Errorf("going, the panel's opacity is %v, want the ending style's", got)
+	}
+}
+
+// A popup comes in from its StartingStyle even when what Open reads changes before its first frame: the wait for that frame outlives the change.
+func TestPopupEntersWhenOpenIsReadAgainBeforeItsFirstFrame(t *testing.T) {
+	for name, change := range map[string]func(app *nsgotest.App, open *core.Signal[bool], other *core.Signal[int]){
+		"what Open reads changes": func(_ *nsgotest.App, _ *core.Signal[bool], other *core.Signal[int]) { other.Set(1) },
+		"it closes and opens again": func(app *nsgotest.App, open *core.Signal[bool], _ *core.Signal[int]) {
+			open.Set(false)
+			app.Settle()
+			open.Set(true)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var open *core.Signal[bool]
+			var other *core.Signal[int]
+			app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+				open, other = core.NewSignal(cx, false), core.NewSignal(cx, 0)
+				return base.Dialog{TestID: "dialog", Open: func() bool { return open.Get() && other.Get() >= 0 }, Children: []core.Node{core.Text{Content: "inside"}},
+					PopupStyle:    core.Style{Transition: core.Transition{Duration: 100 * time.Millisecond}},
+					StartingStyle: core.Style{Opacity: core.Alpha(0.25)}, EndingStyle: core.Style{Opacity: core.Alpha(0.5)}}
+			}, nsgotest.ManualFrames())
+			open.Set(true)
+			app.Settle()
+			if got := app.Find("id:dialog").Style.Opacity; got != 0.25 {
+				t.Fatalf("before its first frame, the popup's opacity is %v, want the starting style's", got)
+			}
+			change(app, open, other)
+			app.Settle()
+			app.Advance(300 * time.Millisecond)
+			if got := app.Find("id:dialog").Style.Opacity; got != 1 {
+				t.Errorf("past its first frame, the popup's opacity is %v, want its own", got)
+			}
+		})
 	}
 }
 
@@ -1929,6 +2029,46 @@ func TestBottomSheetDismissesKeyboardOnClose(t *testing.T) {
 	})
 }
 
+// A sheet, menus and dropdowns presented as one too, takes the keyboard from the field behind it as it opens: its own field gets it, else it goes. Without a software keyboard the field keeps the focus.
+func TestSheetTakesTheKeyboardAsItOpens(t *testing.T) {
+	field := core.Input{AutoFocus: true, TestID: "field", Style: core.Style{Height: core.Pt(36)}}
+	sheet := func(kids ...core.Node) func(func() bool) core.Node {
+		return func(open func() bool) core.Node { return base.Sheet{Open: open, TestID: "sheet", Children: kids} }
+	}
+	for _, c := range []struct {
+		name     string
+		keyboard core.Points
+		layer    func(open func() bool) core.Node
+		want     string
+	}{
+		{"plain", 300, sheet(core.Text{Content: "plain"}), ""},
+		{"with a field", 300, sheet(field), "id:field"},
+		{"menu", 300, func(open func() bool) core.Node {
+			return base.Menu{Open: open, Trigger: core.Text{Content: "More"}, TestID: "sheet", Presentation: base.PresentSheet, Children: []core.Node{base.MenuItem{Children: []core.Node{core.Text{Content: "Copy"}}}}}
+		}, ""},
+		{"no software keyboard", 0, sheet(core.Text{Content: "plain"}), "id:outside"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			var open *core.Signal[bool]
+			app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+				open = core.NewSignal(cx, false)
+				return core.View{Children: []core.Node{core.Input{AutoFocus: true, TestID: "outside", Style: core.Style{Height: core.Pt(36)}}, c.layer(open.Get)}}
+			}, nsgotest.Environment(core.Environment{OS: core.OSIOS, Idiom: core.IdiomPhone, KeyboardHeight: c.keyboard}), nsgotest.Size(390, 844), nsgotest.ManualFrames())
+			if !app.Find("id:outside").Focused {
+				t.Fatal("the field of the page has no focus to begin with")
+			}
+			app.Post(func() { open.Set(true) })
+			app.Settle()
+			app.Find("id:sheet")
+			for _, id := range []string{"id:outside", "id:field"} {
+				if app.Exists(id) && app.Find(id).Focused != (id == c.want) {
+					t.Errorf("%s has the focus: %v", id, app.Find(id).Focused)
+				}
+			}
+		})
+	}
+}
+
 // An input in a ContextMenu's trigger opens its menu in place of the platform's, whose items run the input's edit actions through its Ref.
 func TestContextMenuTakesItsInputsMenus(t *testing.T) {
 	var ref core.Ref
@@ -2545,5 +2685,294 @@ func TestContextMenuWithoutTriggerWarnsAndWithTriggerDoesNot(t *testing.T) {
 		}
 	}); len(warns) != 0 {
 		t.Errorf("ContextMenu with Trigger produced warnings: %q", warns)
+	}
+}
+
+func TestContextMenuConsumeOutsidePress(t *testing.T) {
+	var outsidePressed int
+	var reasons []base.Reason
+	app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+		openA := core.NewSignal(cx, false)
+		openB := core.NewSignal(cx, false)
+		return core.View{
+			Style: core.Style{Width: core.Pt(300), Height: core.Pt(200)},
+			Children: []core.Node{
+				base.ContextMenu{
+					Open: openA.Get,
+					OnOpenChange: func(o bool, r base.Reason) {
+						openA.Set(o)
+						reasons = append(reasons, r)
+					},
+					AnchorAt:            func() core.Point { return core.Point{X: 10, Y: 10} },
+					ConsumeOutsidePress: func() bool { return true },
+					Trigger: core.View{
+						TestID:  "rowA",
+						Style:   core.Style{Height: core.Pt(100)},
+						OnPress: func(core.PressEvent) { openA.Set(true) },
+					},
+					Children: []core.Node{base.MenuItem{Children: []core.Node{core.Text{Content: "Menu A"}}}},
+				},
+				base.ContextMenu{
+					Open:         openB.Get,
+					OnOpenChange: func(o bool, _ base.Reason) { openB.Set(o) },
+					Trigger: core.View{
+						TestID:  "rowB",
+						Style:   core.Style{Height: core.Pt(80)},
+						OnPress: func(core.PressEvent) { outsidePressed++; openB.Set(true) },
+					},
+					Children: []core.Node{base.MenuItem{Children: []core.Node{core.Text{Content: "Menu B"}}}},
+				},
+			},
+		}
+	}, nsgotest.Environment(core.Environment{Idiom: core.IdiomDesktop}))
+
+	app.Press("id:rowA")
+	if !app.Exists("text:Menu A") {
+		t.Fatal("Menu A did not open")
+	}
+
+	// Backdrop overlay covers the root view and consumes outside presses.
+	root := app.Find("id:rowA").Parent.Parent.Parent
+	if len(root.Children) < 3 {
+		t.Fatalf("expected backdrop overlay and menu popup, got %d root children", len(root.Children))
+	}
+	backdrop := root.Children[1]
+	if !backdrop.Props.ElementsHidden || backdrop.Frame != root.Frame || len(backdrop.Children) != 1 || backdrop.Children[0].Events == 0 {
+		t.Fatalf("unexpected backdrop: hidden=%v frame=%v children=%d", backdrop.Props.ElementsHidden, backdrop.Frame, len(backdrop.Children))
+	}
+
+	// Pressing outside Menu A (at rowB's position) hits the backdrop:
+	// closes Menu A with ReasonPressOutside and does not reach rowB.
+	app.PressAt("id:rowB", core.Point{X: 10, Y: 10})
+	if app.Exists("text:Menu A") {
+		t.Fatal("Menu A did not close on backdrop press")
+	}
+	if outsidePressed != 0 || app.Exists("text:Menu B") {
+		t.Fatalf("outside press leaked to rowB: outsidePressed=%d menuB=%v", outsidePressed, app.Exists("text:Menu B"))
+	}
+	if len(reasons) == 0 || reasons[len(reasons)-1] != base.ReasonPressOutside {
+		t.Fatalf("reasons = %v, want last ReasonPressOutside", reasons)
+	}
+
+	// Next press on rowB now reaches rowB normally.
+	app.Press("id:rowB")
+	if outsidePressed != 1 || !app.Exists("text:Menu B") {
+		t.Fatalf("subsequent press on rowB failed: outsidePressed=%d menuB=%v", outsidePressed, app.Exists("text:Menu B"))
+	}
+}
+
+func TestMenuConsumeOutsidePressAndNoClosePrecedence(t *testing.T) {
+	var outsidePressed int
+	var noClose bool
+	app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+		return core.View{
+			Style: core.Style{Width: core.Pt(300), Height: core.Pt(200)},
+			Children: []core.Node{
+				base.Menu{
+					Trigger:               core.Text{Content: "Actions"},
+					ConsumeOutsidePress:   func() bool { return true },
+					NoCloseOnPressOutside: noClose,
+					Children:              []core.Node{base.MenuItem{Children: []core.Node{core.Text{Content: "Rename"}}}},
+				},
+				core.View{
+					TestID:  "under",
+					Style:   core.Style{Height: core.Pt(80)},
+					OnPress: func(core.PressEvent) { outsidePressed++ },
+				},
+			},
+		}
+	}, nsgotest.Environment(core.Environment{Idiom: core.IdiomDesktop}))
+
+	app.Press("text:Actions")
+	if !app.Exists("text:Rename") {
+		t.Fatal("Menu did not open")
+	}
+	app.PressAt("id:under", core.Point{X: 10, Y: 10})
+	if app.Exists("text:Rename") {
+		t.Fatal("Menu did not close on consumed outside press")
+	}
+	if outsidePressed != 0 {
+		t.Fatalf("outside press leaked to underlying view: outsidePressed=%d", outsidePressed)
+	}
+	app.Press("id:under")
+	if outsidePressed != 1 {
+		t.Fatalf("subsequent press did not reach underlying view: outsidePressed=%d", outsidePressed)
+	}
+}
+
+func TestContextMenuPreservesAnchorBoundsDuringExitTransition(t *testing.T) {
+	var open *core.Signal[bool]
+	var positions []core.OverlayPosition
+	app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+		open = core.NewSignal(cx, false)
+		return core.View{
+			Style: core.Style{Width: core.Pt(400), Height: core.Pt(300)},
+			Children: []core.Node{
+				base.ContextMenu{
+					Open:         open.Get,
+					OnOpenChange: func(o bool, _ base.Reason) { open.Set(o) },
+					AnchorAt:     func() core.Point { return core.Point{X: 15, Y: 25} },
+					OnPosition:   func(p core.OverlayPosition) { positions = append(positions, p) },
+					PopupStyle: core.Style{
+						Width:      core.Pt(80),
+						Height:     core.Pt(40),
+						Transition: core.Transition{Duration: 200 * time.Millisecond, Properties: core.TransitionOpacity},
+					},
+					EndingStyle: core.Style{Opacity: core.Alpha(0)},
+					Trigger: core.View{
+						TestID: "area",
+						Style:  core.Style{Width: core.Pt(400), Height: core.Pt(300)},
+					},
+					Children: []core.Node{base.MenuItem{TestID: "item", Children: []core.Node{core.Text{Content: "Copy"}}}},
+				},
+			},
+		}
+	}, nsgotest.Environment(core.Environment{Idiom: core.IdiomDesktop}), nsgotest.ManualFrames())
+
+	// Open from trigger at (180, 120).
+	app.RightClickAt("id:area", core.Point{X: 180, Y: 120})
+	app.Advance(60 * time.Millisecond)
+	if !app.Exists("id:item") {
+		t.Fatal("ContextMenu did not open on right click")
+	}
+	openOrigin := app.Find("role:menu").Frame.Origin
+	if openOrigin != (core.Point{X: 180, Y: 120}) {
+		t.Fatalf("opened menu origin = %v, want (180, 120)", openOrigin)
+	}
+
+	// Start closing: during the 200ms exit transition, the menu remains mounted
+	// and must keep its trigger anchor bounds rather than jumping to AnchorAt or (0, 0).
+	app.Key("escape")
+	if !app.Exists("id:item") {
+		t.Fatal("ContextMenu unmounted immediately instead of playing exit transition")
+	}
+	exitingOrigin := app.Find("role:menu").Frame.Origin
+	if exitingOrigin != openOrigin {
+		t.Fatalf("exiting menu origin jumped to %v, want preserved %v", exitingOrigin, openOrigin)
+	}
+
+	// Finish exit transition.
+	app.Advance(250 * time.Millisecond)
+	if app.Exists("id:item") {
+		t.Fatal("ContextMenu did not unmount after exit transition")
+	}
+
+	// Opening programmatically clears stale trigger anchorBounds and uses AnchorAt.
+	open.Set(true)
+	app.Settle()
+	if !app.Exists("id:item") {
+		t.Fatal("ContextMenu did not open programmatically")
+	}
+	progOrigin := app.Find("role:menu").Frame.Origin
+	if progOrigin != (core.Point{X: 15, Y: 25}) {
+		t.Fatalf("programmatic open menu origin = %v, want AnchorAt (15, 25)", progOrigin)
+	}
+}
+
+func TestContextMenuNoLongPressAndInputSelectionAnchor(t *testing.T) {
+	t.Run("NoLongPress suppresses touch hold while AnchorAt opens programmatically", func(t *testing.T) {
+		var open *core.Signal[bool]
+		app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+			open = core.NewSignal(cx, false)
+			return base.ContextMenu{
+				Open:         open.Get,
+				OnOpenChange: func(o bool, _ base.Reason) { open.Set(o) },
+				NoLongPress:  true,
+				AnchorAt:     func() core.Point { return core.Point{X: 40, Y: 60} },
+				PopupStyle:   core.Style{Width: core.Pt(80), Height: core.Pt(40)},
+				Trigger:      core.View{TestID: "row", Style: core.Style{Width: core.Pt(200), Height: core.Pt(60)}},
+				Children:     []core.Node{base.MenuItem{Children: []core.Node{core.Text{Content: "Select"}}}},
+			}
+		}, nsgotest.Environment(core.Environment{Idiom: core.IdiomPhone}))
+
+		f := app.Touch("id:row", core.Point{X: 20, Y: 20})
+		f.Hold(500 * time.Millisecond)
+		f.LiftAt(core.Point{X: 20, Y: 20})
+		if app.Exists("text:Select") {
+			t.Fatal("ContextMenu opened on touch hold despite NoLongPress: true")
+		}
+
+		open.Set(true)
+		app.Settle()
+		if !app.Exists("text:Select") {
+			t.Fatal("ContextMenu did not open programmatically")
+		}
+		if got := app.Find("role:menu").Frame.Origin; got != (core.Point{X: 40, Y: 60}) {
+			t.Fatalf("menu origin = %v, want (40, 60)", got)
+		}
+	})
+
+	t.Run("Input inside ContextMenu anchors beside field rather than occluding text", func(t *testing.T) {
+		app := nsgotest.Start(t, func(*core.Scope) core.Node {
+			return core.View{
+				Style: core.Style{Width: core.Pt(300), Height: core.Pt(200), Padding: core.Edges{Top: 20}},
+				Children: []core.Node{
+					base.ContextMenu{
+						PopupStyle: core.Style{Width: core.Pt(80), Height: core.Pt(40)},
+						Trigger: core.Input{
+							TestID:       "field",
+							DefaultValue: "selected text",
+							Style:        core.Style{Width: core.Pt(200), Height: core.Pt(36)},
+						},
+						Children: []core.Node{base.MenuItem{Children: []core.Node{core.Text{Content: "Paste"}}}},
+					},
+				},
+			}
+		}, nsgotest.Environment(core.Environment{Idiom: core.IdiomDesktop}))
+
+		// Right-click inside the middle of the 36pt-tall input (at local Y=10 -> page Y=30):
+		// the menu opens below the field's bottom (Y=56), not over the text at Y=30.
+		app.RightClickAt("id:field", core.Point{X: 50, Y: 10})
+		if !app.Exists("text:Paste") {
+			t.Fatal("input ContextMenu did not open")
+		}
+		if got := app.Find("role:menu").Frame.Origin; got != (core.Point{X: 50, Y: 56}) {
+			t.Fatalf("input ContextMenu origin = %v, want (50, 56) beside field bounds", got)
+		}
+	})
+}
+
+// TestDialogBusyAndTestIDFollowTheirSignals checks that Busy and TestIDFunc change on the dialog's own view while it is open, without mounting it or its content again.
+func TestDialogBusyAndTestIDFollowTheirSignals(t *testing.T) {
+	for name, dialog := range map[string]func(busy func() bool, id func() string, children []core.Node) core.Node{
+		"dialog": func(busy func() bool, id func() string, children []core.Node) core.Node {
+			return base.Dialog{Open: func() bool { return true }, Label: "Buy", Busy: busy, TestIDFunc: id, Children: children}
+		},
+		"sheet": func(busy func() bool, id func() string, children []core.Node) core.Node {
+			return base.Sheet{Open: func() bool { return true }, Label: "Buy", Busy: busy, TestIDFunc: id, Children: children}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var buying *core.Signal[bool]
+			mounts := 0
+			app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+				buying = core.NewSignal(cx, false)
+				id := func() string {
+					if buying.Get() {
+						return "buying"
+					}
+					return "confirming"
+				}
+				return dialog(buying.Get, id, []core.Node{core.Func(func(*core.Scope) core.Node { mounts++; return core.Text{Content: "Buy it?"} })})
+			})
+			app.Settle()
+			before := app.Find("id:confirming")
+			if before.Props.Busy || before.Props.Role != core.RoleDialog {
+				t.Fatalf("as it opens: busy %v, role %v", before.Props.Busy, before.Props.Role)
+			}
+			buying.Set(true)
+			app.Settle()
+			if got := app.Find("id:buying"); got.ID != before.ID || !got.Props.Busy || got.Props.Role != core.RoleDialog {
+				t.Errorf("while buying: view %v (was %v), busy %v, role %v", got.ID, before.ID, got.Props.Busy, got.Props.Role)
+			}
+			buying.Set(false)
+			app.Settle()
+			if got := app.Find("id:confirming"); got.ID != before.ID || got.Props.Busy {
+				t.Errorf("once bought: view %v (was %v), busy %v", got.ID, before.ID, got.Props.Busy)
+			}
+			if mounts != 1 {
+				t.Errorf("the content mounted %d times, want once", mounts)
+			}
+		})
 	}
 }

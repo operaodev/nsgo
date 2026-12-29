@@ -398,6 +398,7 @@ type timeConfig struct {
 	disabled      func() bool
 	invalid       func() bool
 	label         string
+	labelFunc     func() string
 	segment       part
 	separator     part
 	renderSegment func(TimeFieldSegmentEntry) core.Node
@@ -521,7 +522,7 @@ func timeField(cx *core.Scope, c timeConfig, value func() TimeOfDay, changed fun
 	}
 	tab := bindWhile(atEnd(true), core.KeyAlways, false, controlKey{"tab", false, move(1)})
 	shiftTab := bindWhile(atEnd(false), core.KeyAlways, false, controlKey{"shift+tab", false, move(-1)})
-	native := core.Input{Ref: field, Label: c.label, ReadonlyFunc: c.disabled, Disabled: c.disabled, Invalid: c.invalid, KeyboardType: core.KeyboardNumber, NoAutoCorrect: true,
+	native := core.Input{Ref: field, Label: c.label, LabelFunc: c.labelFunc, ReadonlyFunc: c.disabled, Disabled: c.disabled, Invalid: c.invalid, KeyboardType: core.KeyboardNumber, NoAutoCorrect: true,
 		AutoCapitalize: core.AutoCapitalizeNone, HideCaret: true,
 		Style: core.Style{Position: core.Absolute, Top: core.Pt(0), Right: core.Pt(0), Bottom: core.Pt(0), Left: core.Pt(0),
 			Padding: core.All(0), BorderWidth: 0, Background: core.Transparent, Color: core.Transparent,
@@ -610,6 +611,7 @@ type TimeField struct {
 	HourCycle    HourCycle
 	Disabled     func() bool
 	Label        string
+	LabelFunc    func() string
 
 	Class        string
 	Style        core.Style
@@ -624,9 +626,10 @@ type TimeField struct {
 
 	OnChange func(value TimeOfDay)
 	TestID   string
-	// OnLayout and Tooltip are its view's, as a core.View's.
-	OnLayout func(core.Bounds)
-	Tooltip  core.Node
+	// OnLayout, OnFocusIn, OnFocusOut and Tooltip are its view's, as a core.View's.
+	OnLayout              func(core.Bounds)
+	OnFocusIn, OnFocusOut func()
+	Tooltip               core.Node
 }
 
 // Render implements core.Node.
@@ -646,9 +649,9 @@ func (t TimeField) Render(cx *core.Scope) core.Node {
 			t.OnChange(v)
 		}
 	}
-	c := timeConfig{precision: t.Precision, cycle: t.HourCycle.of(cx), periods: dayPeriodsOf(i18n.Language(cx)), disabled: t.Disabled, invalid: t.Invalid, label: t.Label,
+	c := timeConfig{precision: t.Precision, cycle: t.HourCycle.of(cx), periods: dayPeriodsOf(i18n.Language(cx)), disabled: t.Disabled, invalid: t.Invalid, label: t.Label, labelFunc: t.LabelFunc,
 		segment:   parts.Of(t.SegmentClass, t.SegmentStyle, t.SegmentStyleFunc),
 		separator: part{Class: t.SeparatorClass, Style: t.SeparatorStyle}, renderSegment: t.RenderSegment}
 	return core.View{Class: t.Class, Style: calendarRow.Merge(t.Style), StyleFunc: t.StyleFunc, Disabled: t.Disabled, Invalid: t.Invalid, TestID: t.TestID,
-		OnLayout: t.OnLayout, Tooltip: t.Tooltip, Children: timeField(cx, c, value, changed)}
+		OnLayout: t.OnLayout, OnFocusIn: t.OnFocusIn, OnFocusOut: t.OnFocusOut, Tooltip: t.Tooltip, Children: timeField(cx, c, value, changed)}
 }

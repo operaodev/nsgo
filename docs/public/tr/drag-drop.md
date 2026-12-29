@@ -42,7 +42,7 @@ dragdrop.Area{Children: []core.Node{
 
 Sürükleme bir kısayoldur: aynı eylem için bir menü öğesi veya düğme sunun. `app.DragTo("id:poster", "id:playlist")` ile test edin ([test](testing.md)).
 
-Başka uygulamalardan bırakılan dosyalar `OnFileDrop` ile gelir.
+Başka uygulamalardan bırakılan dosyalar `OnFileDrop` ile gelir. `core.FileFromURL` bir dosyanın URL'sini `core.File` olarak, masaüstünde `core.DirectoryFromURL` ise bir klasörünkini, seçilen bir klasör gibi okunan bir `core.Directory` olarak açar.
 
 ## Dosyaları uygulamanın dışına
 
@@ -61,6 +61,7 @@ core.View{
 
 - Diğer uygulama dosyaları kopyalar; `DragFilesMove` onları taşımasına izin verir.
 - `OnDragFilesEnd`, `core.DragCopied`, `DragMoved`, `DragLinked` veya `DragCancelled` bildirir.
-- Telefonlar ve web bunu yok sayar.
+- iOS'ta sürükleme, görünüm basılı tutulup hareket ettirilince başlar; diğer uygulama her zaman kopyalar ve `IOS.LoadDragFile` bir dosyayı ancak o istediğinde yazar.
+- Android ve web bunu yok sayar.
 
 `app.DragFilesOut("id:recording", core.DragCopied)` ile test edin.

@@ -295,9 +295,19 @@ func dockArea(cx *core.Scope, area *dock.AreaRef, layout *core.Signal[dock.Layou
 		TabStyle:     core.Style{Group: "tab"},
 		ContentStyle: core.Style{FlexGrow: 1},
 		HandleLabel:  tr.DockResize(),
-		// A hairline that stays as it is; the thumb, a pill on it, grows
-		// in under the pointer and further while dragged.
-		HandleStyle:      core.Style{Background: ui.ColorLine},
+		// A hairline that lights up under the pointer and stays accented
+		// while pressed or dragged; on touch screens the thumb grows in too.
+		HandleStyle: core.Style{Background: ui.ColorLine},
+		HandleStyleOf: func(h dock.Handle) core.Style {
+			switch h.State {
+			case base.HandleHovered:
+				return core.Style{Background: core.ColorBorder}
+			case base.HandlePressed, base.HandleDragging:
+				return core.Style{Background: core.ColorAccent}
+			default:
+				return core.Style{}
+			}
+		},
 		HandleThumbStyle: ui.HandleThumb(cx), HandleThumbStyleFunc: ui.HandleThumbColor(cx),
 		DockStyle: core.Style{Background: ui.ColorInset},
 		DropIndicatorStyleFunc: func() core.Style {

@@ -24,6 +24,7 @@ func TestUnknownClasses(t *testing.T) {
 		"aspect-video object-cover object-top overflow-hidden overflow-y-auto whitespace-nowrap truncate",
 		"bg-gradient-to-r from-blue-500 via-purple-500 to-pink-500 bg-linear-to-b bg-radial",
 		"space-y-4 !p-4 p-4!",
+		"pointer-events-none pointer-events-auto dark:pointer-events-box-none",
 	}
 	for _, s := range valid {
 		if got := UnknownClasses(s); len(got) != 0 {
@@ -53,5 +54,67 @@ func TestUnknownClassesWithExtraColors(t *testing.T) {
 	extra := map[string]bool{"brand": true, "brand-foreground": true}
 	if got := UnknownClassesWithColors("bg-brand text-brand-foreground border-brand/50 bg-other", extra); !slices.Equal(got, []string{"bg-other"}) {
 		t.Errorf("got %q, want [bg-other]", got)
+	}
+}
+
+func TestEdgeCasesAndDispatchParity(t *testing.T) {
+	valid := []string{
+		// Every rounded side and size form
+		"rounded rounded-none rounded-full rounded-xs rounded-lg rounded-tl rounded-tl-md rounded-br-2xl rounded-t-sm rounded-s rounded-e-xl rounded-[10px]",
+		// Borders & rings & outlines
+		"border border-x border-y border-t border-r border-b border-l border-x-2 border-t-red-500 border-zinc-200/50",
+		"outline outline-2 outline-offset-4 outline-blue-500 ring ring-inset ring-2 ring-offset-2 inset-ring inset-ring-2 inset-ring-red-500",
+		// Theme kebab-case -> camelCase colors
+		"bg-field-border text-accent-fill border-on-light bg-surface-hover text-text-muted bg-(--field-border)",
+		// Filters and negative hue-rotate
+		"blur blur-xs brightness-125 contrast-90 saturate-150 grayscale-50 invert-100 sepia-50 hue-rotate-90 -hue-rotate-90 drop-shadow-md drop-shadow-none",
+		"backdrop-blur backdrop-opacity-50 backdrop-grayscale backdrop-invert backdrop-sepia -backdrop-hue-rotate-45",
+		// Arbitrary colors, gradients, shadows, bezier, grid
+		"bg-[#abc] bg-[#aabbccdd] text-[RGB(10,20,30)] border-[oklch(0.7_0.15_180/0.5)] fill-[color-mix(in_srgb,red,blue)] bg-[RebeccaPurple]",
+		"bg-[linear-gradient(90deg,red,blue)] shadow-[inset_0_2px_4px_1px_rgba(0,0,0,0.2)] ease-[cubic-bezier(0.25,0.1,0.25,1)]",
+		"grid-cols-[repeat(3,minmax(0,1fr))] grid-rows-[auto_1fr_fit-content(200px)] col-start-2 -col-end-1 row-3",
+		// Transforms, placement, sizing, spacing, typography
+		"-m-4 -mx-2 -top-4 -inset-x-2 -rotate-45 -rotate-y-12 -scale-x-50 -skew-y-6 -translate-y-4 -tracking-wide -underline-offset-2 -z-10",
+		"p-0 p-px p-0.5 p-12 m-auto max-w-prose max-w-2xl basis-sm indent-4 stroke-2 stroke-red-500 fill-blue-500",
+		"object-contain object-top-left object-[50%_25%] origin-top-left perspective-dramatic cursor-pointer mix-blend-multiply",
+		"bg-linear-45 bg-conic-180 from-10% via-50% to-90% transition-[opacity,transform]",
+	}
+	for _, s := range valid {
+		if got := UnknownClasses(s); len(got) != 0 {
+			t.Errorf("UnknownClasses(%q) = %q, want empty", s, got)
+		}
+	}
+
+	invalid := []string{
+		"-",
+		"-p-4",
+		"-bg-white",
+		"-bg-linear-to-r",
+		"-rounded-lg",
+		"-border-2",
+		"-opacity-50",
+		"-blur-sm",
+		"-brightness-100",
+		"-backdrop-blur-sm",
+		"roundedfoo",
+		"rounded-tl-nope",
+		"borderfoo",
+		"shadowfoo",
+		"text-shadow",
+		"text-shadowfoo",
+		"ease-[cubic-bezier(2,0,0,1)]",
+		"ease-[cubic-bezier(0,0,0)]",
+		"ease-[cubic-bezier(0,0,0,0,0)]",
+		"bg-[rgb(1,2)]",
+		"bg-[rgb(1,2,3,4,5)]",
+		"bg-[notacolor]",
+		"shadow-[0_0_0_0_0_red]",
+		"-translate-auto",
+		"object-nope",
+	}
+	for _, tok := range invalid {
+		if CheckToken(tok, nil) {
+			t.Errorf("CheckToken(%q) = true, want false", tok)
+		}
 	}
 }

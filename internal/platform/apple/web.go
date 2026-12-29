@@ -30,6 +30,11 @@ import (
 type Web struct {
 	// Dispatch reports the web view's events.
 	Dispatch func(driver.Event)
+	// ShowDialog shows the user d over the page and calls answer once with whether they accepted it, and prompt's text. It returns what closes the dialog, or nil, without calling answer, when the user cannot see the page.
+	ShowDialog func(d WebDialog, answer func(ok bool, text string)) (dismiss func())
+	// OpenFiles is ShowDialog for a file input: it answers with an NSArray of file URLs, or 0. Only macOS asks it.
+	OpenFiles func(multiple, directories bool, answer func(urls objc.ID)) (dismiss func())
+	asks      map[*webAsk]struct{} // what the page waits for the user to answer
 
 	holder        objc.ID
 	web           objc.ID
@@ -51,6 +56,7 @@ type Web struct {
 	htmlAnchor    objc.ID           // retained first native entry after that HTML
 	htmlShown     bool              // initial HTML is shown in place of its anchor
 	made          bool
+	trusted       driver.WebTrusted // the certificates the app accepted
 	// ruling is set while WebKit compiles the content rules of WebConfig.Subresources, and deferred the source a load asked for meanwhile, which waits for them.
 	ruling   bool
 	deferred *driver.WebSource
@@ -72,6 +78,10 @@ type Web struct {
 	// staleNav is the in-flight navigation interrupted by renderer termination so
 	// a late finish, commit or failure callback for it is ignored.
 	staleNav objc.ID
+	// fullScreen is whether an element of the page covers the screen, as last reported.
+	fullScreen bool
+	// finds are the searches findMarked asked that WebKit has not answered yet, oldest first.
+	finds []func(driver.WebFindResult, error)
 }
 
 var (
@@ -127,7 +137,7 @@ func loadWebKit() {
 				url = GoString(info.Send(sel("objectForKey:"), NSString("NSErrorFailingURLKey")).Send(sel("absoluteString")))
 			}
 			w.Dispatch(driver.Event{Kind: driver.EventError, Text: GoString(err.Send(sel("localizedDescription"))),
-				Data: &driver.WebFailure{Domain: domain, Code: code}, Navigation: &driver.WebNavigation{URL: url}})
+				Data: &driver.WebFailure{Domain: domain, Code: code, Certificate: refusedCertificate(domain, code, info)}, Navigation: &driver.WebNavigation{URL: url}})
 		}
 	}
 	var protocols []*objc.Protocol
@@ -137,7 +147,7 @@ func loadWebKit() {
 		}
 	}
 	classWebHandler = RegisterClass("NsgoWebHandler", Class("NSObject"), protocols,
-		[]objc.MethodDef{
+		append(append(append(webPointerLock(), webFindMarks()...), webDialogMethods(runtime.GOOS == "ios")...), []objc.MethodDef{
 			{Cmd: sel("webView:didStartProvisionalNavigation:"), Fn: func(self objc.ID, _ objc.SEL, _, navigation objc.ID) {
 				if w := webHandlers[self]; w != nil {
 					w.terminated = false
@@ -174,8 +184,13 @@ func loadWebKit() {
 			}},
 			{Cmd: sel("webView:didFailNavigation:withError:"), Fn: failed},
 			{Cmd: sel("webView:didFailProvisionalNavigation:withError:"), Fn: failed},
-			{Cmd: sel("observeValueForKeyPath:ofObject:change:context:"), Fn: func(self objc.ID, _ objc.SEL, _ objc.ID, web objc.ID, _ objc.ID, _ uintptr) {
+			{Cmd: sel("webView:didReceiveAuthenticationChallenge:completionHandler:"), Fn: webChallenge},
+			{Cmd: sel("observeValueForKeyPath:ofObject:change:context:"), Fn: func(self objc.ID, _ objc.SEL, key objc.ID, web objc.ID, _ objc.ID, _ uintptr) {
 				if w := webHandlers[self]; w != nil && w.web == web {
+					if GoString(key) == webFullScreenState {
+						w.fullScreenChanged()
+						return
+					}
 					w.queueStateChange()
 				}
 			}},
@@ -328,7 +343,7 @@ func loadWebKit() {
 						}
 					}
 				}
-				if w := webHandlers[self]; w != nil && w.config.DownloadDir != "" &&
+				if w := webHandlers[self]; w != nil && w.allowsDownloads() &&
 					objc.Send[bool](action, sel("respondsToSelector:"), sel("shouldPerformDownload")) && objc.Send[bool](action, sel("shouldPerformDownload")) {
 					policy = download
 				}
@@ -337,7 +352,7 @@ func loadWebKit() {
 			{Cmd: sel("webView:decidePolicyForNavigationResponse:decisionHandler:"), Fn: func(self objc.ID, _ objc.SEL, _, response, decide objc.ID) {
 				const allow, download = 1, 2 // WKNavigationResponsePolicy
 				policy := uintptr(allow)
-				if w := webHandlers[self]; w != nil && w.config.DownloadDir != "" && objc.Send[bool](response, sel("isForMainFrame")) &&
+				if w := webHandlers[self]; w != nil && w.allowsDownloads() && objc.Send[bool](response, sel("isForMainFrame")) &&
 					(!objc.Send[bool](response, sel("canShowMIMEType")) || attachment(response.Send(sel("response")))) {
 					policy = download
 				}
@@ -346,43 +361,85 @@ func loadWebKit() {
 			{Cmd: sel("webView:navigationAction:didBecomeDownload:"), Fn: becameDownload},
 			{Cmd: sel("webView:navigationResponse:didBecomeDownload:"), Fn: becameDownload},
 			{Cmd: sel("download:decideDestinationUsingResponse:suggestedFilename:completionHandler:"),
-				Fn: func(self objc.ID, _ objc.SEL, d, _, name, done objc.ID) {
+				Fn: func(self objc.ID, _ objc.SEL, d, response, name, done objc.ID) {
 					w, dl := webHandlers[self], downloads[d]
 					if w == nil || dl == nil {
 						CallBlock(done, 0)
 						return
 					}
-					dl.Filename = filepath.Base(GoString(name))
-					if dl.Filename == "." || dl.Filename == string(filepath.Separator) {
-						dl.Filename = "download"
+					dl.item.Filename = driver.SanitizeWebDownloadFilename(GoString(name))
+					if dl.item.URL == "" && response != 0 {
+						dl.item.URL = GoString(response.Send(sel("URL")).Send(sel("absoluteString")))
 					}
-					dir := filepath.Join(w.config.DownloadDir, dl.ID)
+					if w.config.DownloadStart {
+						mimeType := ""
+						totalBytes := int64(-1)
+						if response != 0 {
+							mimeType = GoString(response.Send(sel("MIMEType")))
+							totalBytes = objc.Send[int64](response, sel("expectedContentLength"))
+						}
+						dl.done = done.Send(sel("copy"))
+						w.Dispatch(driver.Event{
+							Kind: driver.EventWebDownloadStart,
+							Data: &driver.WebDownloadRequest{
+								ID:                dl.item.ID,
+								URL:               dl.item.URL,
+								SuggestedFilename: dl.item.Filename,
+								MIMEType:          mimeType,
+								TotalBytes:        totalBytes,
+							},
+						})
+						return
+					}
+					if w.config.DownloadDir == "" {
+						delete(downloads, d)
+						CallBlock(done, 0)
+						d.Send(sel("setDelegate:"), objc.ID(0))
+						d.Send(sel("release"))
+						return
+					}
+					dir := filepath.Join(w.config.DownloadDir, dl.item.ID)
 					if err := os.MkdirAll(dir, 0o755); err != nil {
-						dl.State, dl.Message = driver.WebDownloadFailed, err.Error()
+						dl.item.State, dl.item.Message = driver.WebDownloadFailed, err.Error()
 						w.download(d, dl)
 						CallBlock(done, 0)
 						return
 					}
-					dl.Path = filepath.Join(dir, dl.Filename)
-					w.download(d, &driver.WebDownload{State: driver.WebDownloadStarted, ID: dl.ID, URL: dl.URL, Filename: dl.Filename, Path: dl.Path})
-					CallBlock(done, uintptr(objc.ID(Class("NSURL")).Send(sel("fileURLWithPath:"), NSString(dl.Path))))
+					dl.item.Path = filepath.Join(dir, dl.item.Filename)
+					dl.item.State = driver.WebDownloadStarted
+					w.download(d, dl)
+					CallBlock(done, uintptr(objc.ID(Class("NSURL")).Send(sel("fileURLWithPath:"), NSString(dl.item.Path))))
 				}},
 			{Cmd: sel("downloadDidFinish:"), Fn: func(self objc.ID, _ objc.SEL, d objc.ID) {
 				if w, dl := webHandlers[self], downloads[d]; w != nil && dl != nil {
-					dl.State = driver.WebDownloadFinished
-					if info, err := os.Stat(dl.Path); err == nil {
-						dl.Bytes = info.Size()
+					if dl.stagePath != "" {
+						if err := os.Rename(dl.stagePath, dl.item.Path); err != nil {
+							os.Remove(dl.stagePath)
+							dl.stagePath = ""
+							dl.item.State, dl.item.Message = driver.WebDownloadFailed, err.Error()
+							w.download(d, dl)
+							return
+						}
+						dl.stagePath = ""
+					}
+					dl.item.State = driver.WebDownloadFinished
+					if info, err := os.Stat(dl.item.Path); err == nil {
+						dl.item.Bytes = info.Size()
 					}
 					w.download(d, dl)
 				}
 			}},
 			{Cmd: sel("download:didFailWithError:resumeData:"), Fn: func(self objc.ID, _ objc.SEL, d, err, _ objc.ID) {
 				if w, dl := webHandlers[self], downloads[d]; w != nil && dl != nil {
-					dl.State, dl.Message = driver.WebDownloadFailed, GoString(err.Send(sel("localizedDescription")))
+					if dl.stagePath != "" {
+						os.Remove(dl.stagePath)
+						dl.stagePath = ""
+					}
+					dl.item.State, dl.item.Message = driver.WebDownloadFailed, GoString(err.Send(sel("localizedDescription")))
 					w.download(d, dl)
 				}
 			}},
-		})
+		}...))
 }
 
 func appleWebCancellation(domain string, code int) bool {
@@ -423,12 +480,23 @@ func (w *Web) mayCapture(want driver.WebMedia) bool {
 	return true
 }
 
+type appleDownload struct {
+	item      driver.WebDownload
+	stagePath string
+	done      objc.ID // retained completionHandler block while waiting for WebDecideDownload
+	owner     *Web
+}
+
 // downloads are the downloads running, by their WKDownload, each
 // retained until it ends or its web view closes.
 var (
-	downloads   = map[objc.ID]*driver.WebDownload{}
+	downloads   = map[objc.ID]*appleDownload{}
 	downloadSeq int
 )
+
+func (w *Web) allowsDownloads() bool {
+	return w.config.DownloadDir != "" || w.config.DownloadStart
+}
 
 // becameDownload follows a navigation that became download d, which the
 // web view's handler then delegates.
@@ -438,12 +506,57 @@ func becameDownload(self objc.ID, _ objc.SEL, _, _, d objc.ID) {
 		return
 	}
 	downloadSeq++
-	dl := &driver.WebDownload{ID: strconv.FormatInt(time.Now().UnixMilli(), 36) + "-" + strconv.Itoa(downloadSeq)}
+	dl := &appleDownload{
+		item:  driver.WebDownload{ID: strconv.FormatInt(time.Now().UnixMilli(), 36) + "-" + strconv.Itoa(downloadSeq)},
+		owner: w,
+	}
 	if request := d.Send(sel("originalRequest")); request != 0 {
-		dl.URL = GoString(request.Send(sel("URL")).Send(sel("absoluteString")))
+		dl.item.URL = GoString(request.Send(sel("URL")).Send(sel("absoluteString")))
 	}
 	downloads[d.Send(sel("retain"))] = dl
 	d.Send(sel("setDelegate:"), w.handler)
+}
+
+// decideDownload answers a pending download's WKDownload destination completion
+// handler on the main thread, staging to a sibling temp path before atomic
+// rename on completion, or passing nil to cancel before writing the body.
+func (w *Web) decideDownload(dec driver.WebDownloadDecision) {
+	var target objc.ID
+	var dl *appleDownload
+	for d, cur := range downloads {
+		if cur.owner == w && cur.item.ID == dec.ID && cur.done != 0 {
+			target, dl = d, cur
+			break
+		}
+	}
+	if dl == nil {
+		return
+	}
+	done := dl.done
+	dl.done = 0
+	defer done.Send(sel("release"))
+	if dec.Path == "" {
+		delete(downloads, target)
+		CallBlock(done, 0)
+		target.Send(sel("setDelegate:"), objc.ID(0))
+		target.Send(sel("release"))
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(dec.Path), 0o755); err != nil {
+		dl.item.Path = dec.Path
+		dl.item.Filename = filepath.Base(dec.Path)
+		dl.item.State, dl.item.Message = driver.WebDownloadFailed, err.Error()
+		w.download(target, dl)
+		CallBlock(done, 0)
+		return
+	}
+	stagePath := driver.WebDownloadStagePath(dec.Path, dl.item.ID)
+	dl.stagePath = stagePath
+	dl.item.Path = dec.Path
+	dl.item.Filename = filepath.Base(dec.Path)
+	dl.item.State = driver.WebDownloadStarted
+	w.download(target, dl)
+	CallBlock(done, uintptr(objc.ID(Class("NSURL")).Send(sel("fileURLWithPath:"), NSString(stagePath))))
 }
 
 // attachment reports whether an HTTP response asks to be saved
@@ -457,11 +570,12 @@ func attachment(response objc.ID) bool {
 }
 
 // download reports dl, letting download d go once it ended.
-func (w *Web) download(d objc.ID, dl *driver.WebDownload) {
-	report := *dl
+func (w *Web) download(d objc.ID, dl *appleDownload) {
+	report := dl.item
 	w.Dispatch(driver.Event{Kind: driver.EventDownload, Data: &report})
-	if dl.State != driver.WebDownloadStarted {
+	if dl.item.State != driver.WebDownloadStarted {
 		delete(downloads, d)
+		d.Send(sel("setDelegate:"), objc.ID(0))
 		d.Send(sel("release"))
 	}
 }
@@ -469,9 +583,19 @@ func (w *Web) download(d objc.ID, dl *driver.WebDownload) {
 // cancelDownloads cancels and lets go the downloads w's handler
 // delegates, as w closes: once the handler goes, nothing would end them.
 func (w *Web) cancelDownloads() {
-	for d := range downloads {
-		if d.Send(sel("delegate")) == w.handler {
+	for d, dl := range downloads {
+		if dl.owner == w || (w.handler != 0 && d.Send(sel("delegate")) == w.handler) {
 			delete(downloads, d)
+			if dl.done != 0 {
+				done := dl.done
+				dl.done = 0
+				CallBlock(done, 0)
+				done.Send(sel("release"))
+			}
+			if dl.stagePath != "" {
+				os.Remove(dl.stagePath)
+				dl.stagePath = ""
+			}
 			d.Send(sel("setDelegate:"), objc.ID(0))
 			d.Send(sel("cancel:"), objc.ID(0))
 			d.Send(sel("release"))
@@ -526,6 +650,10 @@ func (w *Web) Configure(c *driver.WebConfig) {
 	if runtime.GOOS != "ios" {
 		w.web.Send(sel("setAllowsMagnification:"), c.PinchZoom)
 	}
+	// macOS 13.3 and iOS 16.4; Safari's Develop menu lists only such views.
+	if responds(w.web, "setInspectable:") {
+		w.web.Send(sel("setInspectable:"), c.Inspectable)
+	}
 	w.web.Send(sel("configuration")).Send(sel("defaultWebpagePreferences")).
 		Send(sel("setAllowsContentJavaScript:"), !c.NoJavaScript)
 	if runtime.GOOS == "ios" {
@@ -543,18 +671,27 @@ func (w *Web) Configure(c *driver.WebConfig) {
 	}
 }
 
+// ephemeral reports whether the view keeps its website data in memory: an incognito one, and one of the default store with a proxy, which a store shares among its views.
+func (w *Web) ephemeral() bool {
+	return w.config.Incognito || (w.config.DataStore == "" && w.config.Proxy.URL != "")
+}
+
 func (w *Web) make() {
 	loadWebKit()
 	config := objc.ID(Class("WKWebViewConfiguration")).Send(sel("new"))
 	// On macOS, only a script with a WebKit user gesture may request a
 	// new window. iOS already uses this pop-up policy.
 	config.Send(sel("preferences")).Send(sel("setJavaScriptCanOpenWindowsAutomatically:"), false)
+	allowWebFullScreen(config)
+	if w.config.RunInBackground {
+		runInBackground(config)
+	}
 	// WebKit appends the application name to its default user agent after a space, and a view reads it only as it is made; iOS's default name, such as Mobile/15E148, stays before the suffix.
 	if suffix := w.config.UserAgentSuffix; suffix != "" {
 		name := GoString(config.Send(sel("applicationNameForUserAgent")))
 		config.Send(sel("setApplicationNameForUserAgent:"), NSString(driver.WebUserAgent(name, suffix)))
 	}
-	ephemeral := w.config.Incognito || (w.config.DataStore == "" && w.config.Proxy.URL != "")
+	ephemeral := w.ephemeral()
 	var store objc.ID
 	if ephemeral {
 		store = objc.ID(Class("WKWebsiteDataStore")).Send(sel("nonPersistentDataStore"))
@@ -593,6 +730,7 @@ func (w *Web) make() {
 	for _, key := range webStateKeys {
 		w.web.Send(sel("addObserver:forKeyPath:options:context:"), w.handler, NSString(key), uint(0), uintptr(0))
 	}
+	w.observeFullScreen()
 	const flexibleSize = 2 | 16 // width and height, in AppKit and UIKit alike
 	w.web.Send(sel("setAutoresizingMask:"), uint(flexibleSize))
 	// WebKit paints white otherwise; on macOS a page without a
@@ -606,6 +744,15 @@ func (w *Web) make() {
 	w.made = true
 	if p := w.config.Subresources; p != nil {
 		w.restrictSubresources(p)
+	}
+}
+
+// runInBackground has WebKit leave pages made with config running while their view is out of its window or its window does not show, which it otherwise suspends.
+func runInBackground(config objc.ID) {
+	const none = 2 // WKInactiveSchedulingPolicyNone
+	// macOS 14 and iOS 17.
+	if prefs := config.Send(sel("preferences")); responds(prefs, "setInactiveSchedulingPolicy:") {
+		prefs.Send(sel("setInactiveSchedulingPolicy:"), none)
 	}
 }
 
@@ -904,7 +1051,42 @@ func (w *Web) Command(c driver.WebCommand, value string, data any) {
 			w.recovery.Loaded()
 			w.load(*src)
 		}
+	case driver.WebDecideDownload:
+		if dec, ok := data.(*driver.WebDownloadDecision); ok && dec != nil {
+			w.decideDownload(*dec)
+		}
+	case driver.WebTrustCertificate:
+		if trust, ok := data.(*driver.WebTrust); ok && trust != nil {
+			w.trusted.Add(*trust)
+		}
 	}
+}
+
+// webChallenge answers a page's request for credentials. A server certificate the app accepted is taken as it is, any other is the system's to judge, and every other request is refused, as WebKit does for a delegate without this method.
+func webChallenge(self objc.ID, _ objc.SEL, _, challenge, completion objc.ID) {
+	const useCredential, defaultHandling, rejectProtectionSpace = 0, 1, 3
+	space := challenge.Send(sel("protectionSpace"))
+	if GoString(space.Send(sel("authenticationMethod"))) != "NSURLAuthenticationMethodServerTrust" {
+		CallBlock(completion, rejectProtectionSpace, 0)
+		return
+	}
+	if w := webHandlers[self]; w != nil && len(w.trusted) > 0 {
+		trust := space.Send(sel("serverTrust"))
+		if w.trusted.Accepts(GoString(space.Send(sel("host"))), trustCertificate(trust)) {
+			CallBlock(completion, useCredential, uintptr(objc.ID(Class("NSURLCredential")).Send(sel("credentialForTrust:"), trust)))
+			return
+		}
+	}
+	CallBlock(completion, defaultHandling, 0)
+}
+
+// refusedCertificate returns the certificate behind a failure to trust the server, from the SecTrust in the NSError's info.
+func refusedCertificate(domain string, code int, info objc.ID) []byte {
+	// NSURLErrorSecureConnectionFailed, then ServerCertificateHasBadDate, Untrusted, HasUnknownRoot and NotYetValid.
+	if domain != "NSURLErrorDomain" || code > -1200 || code < -1204 {
+		return nil
+	}
+	return trustCertificate(info.Send(sel("objectForKey:"), NSString("NSURLErrorFailingURLPeerTrustErrorKey")))
 }
 
 // reload loads the current page again, replaying HTML bytes or falling back to
@@ -934,6 +1116,8 @@ func (w *Web) processGone() {
 	w.loading = 0
 	w.ownNavigation, w.ownStep, w.ownHTMLNav, w.committingOwn = false, "", 0, false
 	w.terminated = true
+	w.finds = nil // core answers them with the event below
+	w.endAsks()
 	w.processGen++
 	w.stateQueued = false
 	shown := w.web.Send(sel("URL"))
@@ -961,6 +1145,28 @@ func (w *Web) evaluate(script string) {
 	w.web.Send(sel("evaluateJavaScript:completionHandler:"), NSString(script), objc.ID(0))
 }
 
+// webClosed is when the last web view that keeps its website data closed.
+var webClosed time.Time
+
+// webStorageDelay is how long WebKit may take to write what a page put in localStorage: its network process commits half a second after the first change, and nothing public tells or asks it to sooner.
+const webStorageDelay = 600 * time.Millisecond
+
+// AwaitWebStorage keeps an app that ends, its web views closed, until WebKit has written what their pages last stored: launchd kills the app's network process as the app exits, and what it had not written is lost. Call it on the main thread.
+func AwaitWebStorage() {
+	if webClosed.IsZero() {
+		return
+	}
+	left := webStorageDelay - time.Since(webClosed)
+	if left <= 0 {
+		return
+	}
+	// The run loop lets go of the views, which WebKit does over several turns.
+	pool := objc.ID(Class("NSAutoreleasePool")).Send(sel("new"))
+	defer pool.Send(sel("drain"))
+	until := objc.ID(Class("NSDate")).Send(sel("dateWithTimeIntervalSinceNow:"), left.Seconds())
+	objc.ID(Class("NSRunLoop")).Send(sel("currentRunLoop")).Send(sel("runUntilDate:"), until)
+}
+
 // Close stops the page and lets the WKWebView go.
 func (w *Web) Close() {
 	if w.web != 0 {
@@ -975,6 +1181,8 @@ func (w *Web) close() {
 	w.staleNav = 0
 	w.ownHTMLNav = 0
 	w.loading = 0
+	w.endAsks()
+	w.finds = nil // core has answered them
 	// Detach delegate and handler registry before stopLoading so teardown
 	// never dispatches late cancellation, failure, or process-termination events.
 	// make observes the view's state with its handler; a view made elsewhere, as a test's, has neither, and removing an observer never added raises.
@@ -982,8 +1190,12 @@ func (w *Web) close() {
 		for _, key := range webStateKeys {
 			w.web.Send(sel("removeObserver:forKeyPath:context:"), w.handler, NSString(key), uintptr(0))
 		}
+		w.unobserveFullScreen()
 		delete(webHandlers, w.handler)
 		delete(schemeHandlers, w.handler)
+		if responds(w.web, "_setFindDelegate:") {
+			w.web.Send(sel("_setFindDelegate:"), objc.ID(0))
+		}
 	}
 	w.web.Send(sel("setNavigationDelegate:"), objc.ID(0))
 	w.web.Send(sel("setUIDelegate:"), objc.ID(0))
@@ -1002,6 +1214,9 @@ func (w *Web) close() {
 	w.web.Send(sel("removeFromSuperview"))
 	w.web.Send(sel("release"))
 	w.cancelDownloads()
+	if !w.ephemeral() {
+		webClosed = time.Now()
+	}
 	if w.handler != 0 {
 		w.handler.Send(sel("release"))
 	}

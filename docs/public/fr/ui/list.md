@@ -53,4 +53,4 @@ ui.List{
 
 ## Chargement et défilement
 
-`OnLoadMore` s'exécute près de la fin. `Ref` fait défiler avec `ScrollToIndex` et `ScrollToEnd`. Plus dans [Listes et défilement](../lists.md).
+`OnLoadMore` s'exécute près de la fin. `OnRefresh` et `Refreshing` ajoutent le tirer pour actualiser. `Ref` fait défiler avec `ScrollToIndex` et `ScrollToEnd`. Plus dans [Listes et défilement](../lists.md).

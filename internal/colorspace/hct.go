@@ -13,9 +13,9 @@ var yFromLinrgb = [3]float64{0.2126, 0.7152, 0.0722}
 // HCT returns c in HCT; c is clamped to the gamut first.
 func (c RGB) HCT() HCT {
 	c = c.Clamped()
-	lin := [3]float64{Linearize(c[0]) * 100, Linearize(c[1]) * 100, Linearize(c[2]) * 100}
-	_, chroma, hue := cam16(lin)
-	return HCT{H: hue, C: chroma, T: LstarFromY(c.Luminance() * 100)}
+	lr, lg, lb := Linearize(c[0]), Linearize(c[1]), Linearize(c[2])
+	_, chroma, hue := cam16([3]float64{lr * 100, lg * 100, lb * 100})
+	return HCT{H: hue, C: chroma, T: LstarFromY(LuminanceFromLinear(lr, lg, lb) * 100)}
 }
 
 // RGB returns c in sRGB. A color past the gamut becomes the one of its
@@ -44,9 +44,10 @@ func (c HCT) RGB() RGB {
 func findByJ(hue, chroma, y float64) ([3]float64, bool) {
 	vc := defaultViewing
 	j := math.Sqrt(y) * 11
-	tInner := 1 / math.Pow(1.64-math.Pow(0.29, vc.n), 0.73)
+	tInner := vc.tInner
 	eHue := 0.25 * (math.Cos(hue+2) + 3.8)
 	p1 := eHue * (50000.0 / 13) * vc.nc * vc.ncb
+	p1_23 := float64(23 * p1)
 	hSin, hCos := math.Sincos(hue)
 	for round := range 5 {
 		jn := j / 100
@@ -55,19 +56,19 @@ func findByJ(hue, chroma, y float64) ([3]float64, bool) {
 			alpha = chroma / math.Sqrt(jn)
 		}
 		t := math.Pow(alpha*tInner, 1/0.9)
-		p2 := vc.aw * math.Pow(jn, 1/vc.c/vc.z) / vc.nbb
-		gamma := 23 * (p2 + 0.305) * t / (23*p1 + 11*t*hCos + 108*t*hSin)
+		p2 := vc.aw * math.Pow(jn, vc.invCZ) / vc.nbb
+		gamma := 23 * (p2 + 0.305) * t / (p1_23 + float64(11*t*hCos) + float64(108*t*hSin))
 		a, b := gamma*hCos, gamma*hSin
-		rA := (460*p2 + 451*a + 288*b) / 1403
-		gA := (460*p2 - 891*a - 261*b) / 1403
-		bA := (460*p2 - 220*a - 6300*b) / 1403
+		rA := (float64(460*p2) + float64(451*a) + float64(288*b)) / 1403
+		gA := (float64(460*p2) - float64(891*a) - float64(261*b)) / 1403
+		bA := (float64(460*p2) - float64(220*a) - float64(6300*b)) / 1403
 		lin := mul3(linrgbFromScaledDiscount, [3]float64{
 			inverseChromaticAdaptation(rA), inverseChromaticAdaptation(gA), inverseChromaticAdaptation(bA),
 		})
 		if lin[0] < 0 || lin[1] < 0 || lin[2] < 0 {
 			return lin, false
 		}
-		fnj := yFromLinrgb[0]*lin[0] + yFromLinrgb[1]*lin[1] + yFromLinrgb[2]*lin[2]
+		fnj := float64(yFromLinrgb[0]*lin[0]) + float64(yFromLinrgb[1]*lin[1]) + float64(yFromLinrgb[2]*lin[2])
 		if fnj <= 0 {
 			return lin, false
 		}
@@ -167,13 +168,13 @@ func nthVertex(y float64, n int) ([3]float64, bool) {
 	var free float64
 	switch {
 	case n < 4:
-		free = (y - coordA*kG - coordB*kB) / kR
+		free = (y - float64(coordA*kG) - float64(coordB*kB)) / kR
 		v = [3]float64{free, coordA, coordB}
 	case n < 8:
-		free = (y - coordB*kR - coordA*kB) / kG
+		free = (y - float64(coordB*kR) - float64(coordA*kB)) / kG
 		v = [3]float64{coordB, free, coordA}
 	default:
-		free = (y - coordA*kR - coordB*kG) / kB
+		free = (y - float64(coordA*kR) - float64(coordB*kG)) / kB
 		v = [3]float64{coordA, coordB, free}
 	}
 	return v, free >= 0 && free <= 100
@@ -183,7 +184,7 @@ func nthVertex(y float64, n int) ([3]float64, bool) {
 func hueOf(linrgb [3]float64) float64 {
 	sd := mul3(scaledDiscount, linrgb)
 	rA, gA, bA := chromaticAdaptation(sd[0]), chromaticAdaptation(sd[1]), chromaticAdaptation(sd[2])
-	return math.Atan2((rA+gA-2*bA)/9, (11*rA-12*gA+bA)/11)
+	return math.Atan2((rA+gA-float64(2*bA))/9, (float64(11*rA)-float64(12*gA)+bA)/11)
 }
 
 // inCyclicOrder reports whether a, b and c, in radians, come in that
@@ -201,9 +202,9 @@ func sanitizeRadians(angle float64) float64 {
 func setCoordinate(source [3]float64, coordinate float64, target [3]float64, axis int) [3]float64 {
 	t := (coordinate - source[axis]) / (target[axis] - source[axis])
 	return [3]float64{
-		source[0] + (target[0]-source[0])*t,
-		source[1] + (target[1]-source[1])*t,
-		source[2] + (target[2]-source[2])*t,
+		source[0] + float64((target[0]-source[0])*t),
+		source[1] + float64((target[1]-source[1])*t),
+		source[2] + float64((target[2]-source[2])*t),
 	}
 }
 

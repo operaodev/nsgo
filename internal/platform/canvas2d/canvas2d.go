@@ -63,13 +63,14 @@ type Player struct {
 	// fill and stroke are the gradients painting, whose own transforms
 	// apply as they paint, and width the line width; saved and widths
 	// keep them for Restore.
-	fill, stroke           *driver.CanvasGradient
-	saved                  []*driver.CanvasGradient
-	width                  float64
-	widths                 []float64
-	tintSource, tintCanvas js.Value
-	tintColor              driver.Color
-	tintColorSpace         driver.ImageColorSpace
+	fill, stroke *driver.CanvasGradient
+	saved        []*driver.CanvasGradient
+	width        float64
+	widths       []float64
+	// reach follows the pixels the ops can reach, for meshes.
+	reach reach
+	// tints keeps the tinted copies of offscreen drawings for this play only (tintsOf).
+	tints tintCache
 	// lang is the language the text ops gave the context.
 	lang canvaslang.Lang
 }
@@ -77,7 +78,7 @@ type Player struct {
 // NewPlayer returns a player into ctx, whose canvas has ratio pixels per
 // point and a diagonal of size points.
 func NewPlayer(ctx js.Value, ratio, size float64) *Player {
-	return &Player{Ctx: ctx, Ratio: ratio, Size: size, width: 1}
+	return &Player{Ctx: ctx, Ratio: ratio, Size: size, width: 1, reach: newReach()}
 }
 
 // Depth is how many saves the ops played so far left unrestored.
@@ -87,6 +88,9 @@ func (p *Player) Depth() int { return len(p.saved) / 2 }
 func (p *Player) Play(op *driver.DrawOp) {
 	ctx := p.Ctx
 	f := func(x float32) float64 { return float64(x) }
+	if len(p.Drawing.Vertices) > 0 {
+		p.reach.play(ctx, op)
+	}
 	switch op.Kind {
 	case driver.DrawSave:
 		ctx.Call("save")
@@ -106,7 +110,7 @@ func (p *Player) Play(op *driver.DrawOp) {
 	case driver.DrawScale:
 		ctx.Call("scale", f(op.X), f(op.Y))
 	case driver.DrawRotate:
-		ctx.Call("rotate", f(op.A))
+		ctx.Call("rotate", f(op.A()))
 	case driver.DrawTransform:
 		ctx.Call("transform", f(op.X1), f(op.Y1), f(op.X2), f(op.Y2), f(op.X), f(op.Y))
 	case driver.DrawSetTransform:
@@ -123,13 +127,13 @@ func (p *Player) Play(op *driver.DrawOp) {
 	case driver.DrawCubicTo:
 		ctx.Call("bezierCurveTo", f(op.X1), f(op.Y1), f(op.X2), f(op.Y2), f(op.X), f(op.Y))
 	case driver.DrawArc:
-		ctx.Call("arc", f(op.X), f(op.Y), math.Max(f(op.R), 0), f(op.A0), f(op.A1), op.CCW)
+		ctx.Call("arc", f(op.X), f(op.Y), math.Max(f(op.R()), 0), f(op.A0()), f(op.A1()), op.CCW())
 	case driver.DrawRect:
 		ctx.Call("rect", f(op.X), f(op.Y), f(op.W), f(op.H))
 	case driver.DrawRoundRect:
 		// arcTo rather than roundRect, which older browsers lack.
 		x, y, w, h := f(op.X), f(op.Y), f(op.W), f(op.H)
-		r := math.Max(math.Min(f(op.R), math.Min(math.Abs(w), math.Abs(h))/2), 0)
+		r := math.Max(math.Min(f(op.R()), math.Min(math.Abs(w), math.Abs(h))/2), 0)
 		ctx.Call("moveTo", x+r, y)
 		ctx.Call("arcTo", x+w, y, x+w, y+h, r)
 		ctx.Call("arcTo", x+w, y+h, x, y+h, r)
@@ -138,17 +142,17 @@ func (p *Player) Play(op *driver.DrawOp) {
 		ctx.Call("closePath")
 	case driver.DrawEllipse:
 		x, y := f(op.X), f(op.Y)
-		ctx.Call("moveTo", x+math.Max(f(op.R), 0), y)
-		ctx.Call("ellipse", x, y, math.Max(f(op.R), 0), math.Max(f(op.RY), 0), 0, 0, 2*math.Pi)
+		ctx.Call("moveTo", x+math.Max(f(op.R()), 0), y)
+		ctx.Call("ellipse", x, y, math.Max(f(op.R()), 0), math.Max(f(op.RY()), 0), 0, 0, 2*math.Pi)
 		ctx.Call("closePath")
 	case driver.DrawClosePath:
 		ctx.Call("closePath")
 	case driver.DrawFill:
-		p.paint(p.fill, func() { ctx.Call("fill", rule(op.EvenOdd)) }, false)
+		p.paint(p.fill, func() { ctx.Call("fill", rule(op.EvenOdd())) }, false)
 	case driver.DrawStroke:
 		p.paint(p.stroke, func() { ctx.Call("stroke") }, true)
 	case driver.DrawClip:
-		ctx.Call("clip", rule(op.EvenOdd))
+		ctx.Call("clip", rule(op.EvenOdd()))
 	case driver.DrawFillColor:
 		p.fill = nil
 		ctx.Set("fillStyle", webstyle.Color(op.Color))
@@ -156,28 +160,32 @@ func (p *Player) Play(op *driver.DrawOp) {
 		p.stroke = nil
 		ctx.Set("strokeStyle", webstyle.Color(op.Color))
 	case driver.DrawFillGradient:
-		if g := p.gradient(op.Gradient); g.Truthy() {
-			p.fill = op.Gradient
-			ctx.Set("fillStyle", g)
+		if gr := p.Drawing.OpGradient(op); gr != nil {
+			if g := p.gradient(gr); g.Truthy() {
+				p.fill = gr
+				ctx.Set("fillStyle", g)
+			}
 		}
 	case driver.DrawStrokeGradient:
-		if g := p.gradient(op.Gradient); g.Truthy() {
-			p.stroke = op.Gradient
-			ctx.Set("strokeStyle", g)
+		if gr := p.Drawing.OpGradient(op); gr != nil {
+			if g := p.gradient(gr); g.Truthy() {
+				p.stroke = gr
+				ctx.Set("strokeStyle", g)
+			}
 		}
 	case driver.DrawLineWidth:
 		p.width = f(op.W)
 		ctx.Set("lineWidth", f(op.W))
 	case driver.DrawLineCap:
-		ctx.Set("lineCap", lineCaps[op.Cap])
+		ctx.Set("lineCap", lineCaps[op.Cap()])
 	case driver.DrawLineJoin:
-		ctx.Set("lineJoin", lineJoins[op.Join])
+		ctx.Set("lineJoin", lineJoins[op.Join()])
 	case driver.DrawMiterLimit:
 		ctx.Set("miterLimit", f(op.W))
 	case driver.DrawLineDash:
 		var dash []any
-		if op.Dash != nil {
-			for _, l := range *op.Dash {
+		if d := p.Drawing.OpDash(op); d != nil {
+			for _, l := range *d {
 				dash = append(dash, float64(l))
 			}
 		}
@@ -185,24 +193,26 @@ func (p *Player) Play(op *driver.DrawOp) {
 	case driver.DrawLineDashOffset:
 		ctx.Set("lineDashOffset", f(op.W))
 	case driver.DrawAlpha:
-		ctx.Set("globalAlpha", f(op.A))
+		ctx.Set("globalAlpha", f(op.A()))
 	case driver.DrawComposite:
-		ctx.Set("globalCompositeOperation", op.Composite.Name())
+		ctx.Set("globalCompositeOperation", op.Composite().Name())
 	case driver.DrawShadow:
 		// Shadows ignore the transform: their lengths are the canvas's
 		// pixels.
 		ctx.Set("shadowColor", webstyle.Color(op.Color))
 		ctx.Set("shadowOffsetX", f(op.X)*p.Ratio)
 		ctx.Set("shadowOffsetY", f(op.Y)*p.Ratio)
-		ctx.Set("shadowBlur", f(op.R)*p.Ratio)
+		ctx.Set("shadowBlur", f(op.R())*p.Ratio)
 	case driver.DrawFillText:
-		p.textFont(op.Font)
+		font := p.Drawing.OpFont(op)
+		p.textFont(font)
 		x, y := f(op.X+op.X1), f(op.Y+op.Y1)
-		p.paint(p.fill, func() { drawText(ctx, "fillText", op, x, y) }, false)
+		p.paint(p.fill, func() { drawText(ctx, "fillText", p.Drawing.OpText(op), font, op.TextRendering(), x, y) }, false)
 	case driver.DrawStrokeText:
-		p.textFont(op.Font)
+		font := p.Drawing.OpFont(op)
+		p.textFont(font)
 		x, y := f(op.X+op.X1), f(op.Y+op.Y1)
-		p.paint(p.stroke, func() { drawText(ctx, "strokeText", op, x, y) }, true)
+		p.paint(p.stroke, func() { drawText(ctx, "strokeText", p.Drawing.OpText(op), font, op.TextRendering(), x, y) }, true)
 	case driver.DrawClear:
 		ctx.Call("clearRect", f(op.X), f(op.Y), f(op.W), f(op.H))
 	case driver.DrawImage:
@@ -354,7 +364,7 @@ func (p *Player) image(op *driver.DrawOp) {
 	}
 	effSrc := *imgSrc
 	effSrc.ColorSpace = p.Drawing.ImageColorSpace(op)
-	tinted := op.Tinted && op.Color != 0xffffffff
+	tinted := op.Tinted() && op.Color != 0xffffffff
 	img, density, ok := p.Image(effSrc, tinted)
 	if !ok {
 		return
@@ -370,7 +380,7 @@ func (p *Player) image(op *driver.DrawOp) {
 		return
 	}
 	if tinted {
-		img = p.tintedImage(img, int(nw), int(nh), op.Color, effSrc.ColorSpace)
+		img = p.tintedImage(p.tintsOf(effSrc), img, int(nw), int(nh), op.Color, effSrc.ColorSpace)
 		if !img.Truthy() {
 			return
 		}
@@ -379,7 +389,7 @@ func (p *Player) image(op *driver.DrawOp) {
 	if w == 0 && h == 0 {
 		w, h = nw/density, nh/density
 	}
-	p.Ctx.Set("imageSmoothingEnabled", op.Sampling != driver.ImageSamplingNearest)
+	p.Ctx.Set("imageSmoothingEnabled", op.Sampling() != driver.ImageSamplingNearest)
 	if op.X2 == 0 && op.Y2 == 0 {
 		p.Ctx.Call("drawImage", img, f(op.X), f(op.Y), w, h)
 		return
@@ -388,11 +398,10 @@ func (p *Player) image(op *driver.DrawOp) {
 	p.Ctx.Call("drawImage", img, f(op.X1)*k, f(op.Y1)*k, f(op.X2)*k, f(op.Y2)*k, f(op.X), f(op.Y), w, h)
 }
 
-// tintedImage multiplies source pixels in their own canvas, then draws
-// through the player's current transform, clip and composition state.
-func (p *Player) tintedImage(img js.Value, w, h int, tint driver.Color, cs driver.ImageColorSpace) (canvas js.Value) {
-	if p.tintCanvas.Truthy() && p.tintSource.Equal(img) && p.tintColor == tint && p.tintColorSpace == cs {
-		return p.tintCanvas
+// tintedImage returns img multiplied by tint in a canvas of its own, which the caller draws through the player's current transform, clip and composition state, and keeps the copy in cache for the draws after it.
+func (p *Player) tintedImage(cache *tintCache, img js.Value, w, h int, tint driver.Color, cs driver.ImageColorSpace) (canvas js.Value) {
+	if kept := cache.get(img, w, h, tint, cs); kept.Truthy() {
+		return kept
 	}
 	// A browser raises a JS exception if a source denies pixel access.
 	defer func() {
@@ -423,7 +432,7 @@ func (p *Player) tintedImage(img js.Value, w, h int, tint driver.Color, cs drive
 	driver.TintImagePixels(pixels, pixels, tint, false, false)
 	js.CopyBytesToJS(buf, pixels)
 	ctx.Call("putImageData", data, 0, 0)
-	p.tintSource, p.tintCanvas, p.tintColor, p.tintColorSpace = img, scratch, tint, cs
+	cache.put(img, scratch, w, h, tint, cs)
 	return scratch
 }
 
@@ -467,25 +476,25 @@ func hasTabularNums(f driver.Font) bool {
 	return f.Variant&driver.FontTabularNums != 0
 }
 
-func drawText(ctx js.Value, method string, op *driver.DrawOp, x, y float64) {
-	if op.TextRendering == driver.TextRenderingGeometricPrecision {
+func drawText(ctx js.Value, method string, text string, font driver.Font, rendering driver.TextRendering, x, y float64) {
+	if rendering == driver.TextRenderingGeometricPrecision {
 		ctx.Set("textRendering", "geometricPrecision")
 		ctx.Call("save")
-		shearText(ctx, op.Text, x)
+		shearText(ctx, text, x)
 		defer func() {
 			ctx.Call("restore")
 			ctx.Set("textRendering", "auto")
 		}()
 	}
-	if !hasTabularNums(op.Font) || !strings.ContainsAny(op.Text, "0123456789") {
-		ctx.Call(method, op.Text, x, y)
+	if !hasTabularNums(font) || !strings.ContainsAny(text, "0123456789") {
+		ctx.Call(method, text, x, y)
 		return
 	}
 	var cell float64
 	for d := '0'; d <= '9'; d++ {
 		cell = max(cell, ctx.Call("measureText", string(d)).Get("width").Float())
 	}
-	rest := op.Text
+	rest := text
 	for rest != "" {
 		i := strings.IndexAny(rest, "0123456789")
 		if i != 0 {

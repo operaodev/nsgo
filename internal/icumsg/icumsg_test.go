@@ -87,10 +87,86 @@ func TestArgsPercentSkeleton(t *testing.T) {
 		"{n, number, ::#@}",
 		"{n, number, ::@@+#}",
 		"{n, number, ::@@@@@@@@@@@@@@@@@@@@@@}",
+		"{n, number, ::@@@@@@@@@@@@@@@@@@@@@@+}",
 		"{n, number, ::sign-unknown}",
 	} {
 		if _, err := Parse(bad); err == nil {
 			t.Errorf("Parse(%q) succeeded, want error", bad)
 		}
+	}
+	if _, err := Parse("{n, number, ::@@@@@@@@@@@@@@@@@@@@@+}"); err != nil {
+		t.Errorf("21-@ plus stem failed: %v", err)
+	}
+}
+
+func TestParseEdgeCasesAndParity(t *testing.T) {
+	if parts, err := Parse(""); err != nil || parts != nil {
+		t.Fatalf("Parse(\"\") = (%v, %v), want (nil, nil)", parts, err)
+	}
+	for _, tc := range []struct {
+		src  string
+		want string
+	}{
+		{"Plain ASCII text", "Plain ASCII text"},
+		{"Don't stop", "Don't stop"},
+		{"Trailing '", "Trailing '"},
+		{"Don''t '{quote}' and 'plain'", "Don't {quote} and 'plain'"},
+		{"Unclosed '{abc''def", "Unclosed {abc'def"},
+		{"# outside plural is literal", "# outside plural is literal"},
+	} {
+		parts, err := Parse(tc.src)
+		if err != nil {
+			t.Fatalf("Parse(%q) failed: %v", tc.src, err)
+		}
+		got, ok := ConstantText(parts)
+		if !ok || got != tc.want {
+			t.Errorf("Parse(%q) ConstantText = (%q, %v), want (%q, true)", tc.src, got, ok, tc.want)
+		}
+		order, uses := Args(parts)
+		if len(order) != 0 || len(uses) != 0 {
+			t.Errorf("Parse(%q) Args = (%v, %v), want empty", tc.src, order, uses)
+		}
+	}
+
+	// Multiple Text parts joined by ConstantText.
+	if s, ok := ConstantText([]Part{Text("a"), Text("b"), Text("c")}); !ok || s != "abc" {
+		t.Errorf("ConstantText multi = (%q, %v), want (\"abc\", true)", s, ok)
+	}
+	if s, ok := ConstantText(nil); !ok || s != "" {
+		t.Errorf("ConstantText(nil) = (%q, %v), want (\"\", true)", s, ok)
+	}
+
+	// ValidArgName / ValidIdent boundary checks.
+	for _, good := range []string{"0", "00", "42", "4294967295", "a", "_a", "name_1", "Z9"} {
+		if !ValidArgName(good) {
+			t.Errorf("ValidArgName(%q) = false, want true", good)
+		}
+	}
+	for _, bad := range []string{"", "4294967296", "99999999999999999999", "-1", "+1", "1a", "a-b", "a.b", "é"} {
+		if ValidArgName(bad) {
+			t.Errorf("ValidArgName(%q) = true, want false", bad)
+		}
+	}
+
+	// Select with >16 cases exercises map fallback + duplicate detection.
+	var b strings.Builder
+	b.WriteString("{k, select, ")
+	for i := range 20 {
+		b.WriteString("c")
+		b.WriteByte(byte('a' + i))
+		b.WriteString(" {val} ")
+	}
+	b.WriteString("other {def}}")
+	parts, err := Parse(b.String())
+	if err != nil {
+		t.Fatalf("20-case select failed: %v", err)
+	}
+	if len(parts) != 1 || len(parts[0].(Choice).Cases) != 21 {
+		t.Fatalf("20-case select got %d parts", len(parts))
+	}
+	// Duplicate after >16 cases must still error.
+	dup := strings.Replace(b.String(), "other {def}}", "ca {dup} other {def}}", 1)
+	if _, err := Parse(dup); err == nil || !strings.Contains(err.Error(), "twice") {
+		t.Errorf("duplicate >16 case error = %v, want twice", err)
 	}
 }

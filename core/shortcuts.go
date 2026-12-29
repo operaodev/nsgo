@@ -10,20 +10,23 @@ import (
 )
 
 // Shortcut is a dynamic app shortcut registered with the system (SetShortcuts):
-// a home-screen quick action on iOS (UIApplicationShortcutItem) or a dynamic
-// launcher shortcut on Android (ShortcutManager). Opening a shortcut delivers
-// Link through Scope.OnOpenLinks (and sets mobile.OpenedURL).
+// a home-screen quick action on iOS (UIApplicationShortcutItem), a dynamic
+// launcher shortcut on Android (ShortcutManager), a Dock menu shortcut on
+// macOS, a Jump List task on Windows, or a Unity launcher quicklist item on
+// Linux. Opening a shortcut delivers Link through Scope.OnOpenLinks (and sets
+// mobile.OpenedURL on mobile targets).
 type Shortcut struct {
 	// ID uniquely identifies the shortcut within the app.
 	ID string
 	// Title is the primary label shown by the home screen or launcher.
 	Title string
-	// Subtitle is optional secondary text shown beneath Title on iOS (and as
-	// the long label on Android when set).
+	// Subtitle is optional secondary text shown beneath Title on iOS and macOS,
+	// as the long label on Android, and as the Jump List tooltip on Windows.
 	Subtitle string
-	// Icon is an optional platform icon name: an SF Symbol name on iOS (such as
-	// "plus.circle" or "magnifyingglass"), or a drawable resource name on
-	// Android (empty uses the app's launcher icon).
+	// Icon is an optional platform icon name: an SF Symbol name on iOS and
+	// macOS (such as "plus.circle" or "magnifyingglass"), a drawable resource
+	// name on Android (empty uses the app's launcher icon), or a freedesktop
+	// icon theme name on Linux.
 	Icon string
 	// Link is the app URL delivered to Scope.OnOpenLinks when the user opens
 	// the shortcut.
@@ -32,7 +35,7 @@ type Shortcut struct {
 
 // ErrShortcutsUnavailable is what SetShortcuts reports where
 // Env.CanSetShortcuts is false.
-var ErrShortcutsUnavailable = fmt.Errorf("nsgo: dynamic app shortcuts need iOS or Android, and a started app: %w", errors.ErrUnsupported)
+var ErrShortcutsUnavailable = fmt.Errorf("nsgo: dynamic app shortcuts are unavailable on this target or before the app starts: %w", errors.ErrUnsupported)
 
 // ErrShortcut is what SetShortcuts reports for a shortcut without a unique ID,
 // a title or a valid link.
@@ -75,10 +78,11 @@ func SetShortcuts(shortcuts ...Shortcut) error {
 }
 
 // CanSetShortcuts reports whether SetShortcuts updates dynamic app shortcuts
-// here: on iOS (home-screen quick actions) and Android (ShortcutManager), or in
-// a test app with nsgotest.AppShortcuts. Elsewhere (macOS, tvOS, watchOS,
-// Windows, Linux, the web, HarmonyOS, mini programs and the terminal) it is
-// false.
+// here: on iOS (home-screen quick actions), Android (ShortcutManager), macOS
+// (Dock menu), Windows (Jump Lists), Linux (Unity launcher quicklists when an
+// app ID and session D-Bus are present), or in a test app with
+// nsgotest.AppShortcuts. Elsewhere (tvOS, watchOS, the web, HarmonyOS, mini
+// programs and the terminal) it is false.
 func (e *Env) CanSetShortcuts() bool {
 	return driver.CurrentAppShortcutsHost() != nil
 }

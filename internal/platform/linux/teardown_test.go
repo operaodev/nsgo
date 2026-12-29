@@ -251,10 +251,12 @@ func TestWindowPostRejectionTriggersImmediateResourceCleanup(t *testing.T) {
 func TestGSTVideoCloseDisconnectsAdapterSignalsBeforeRetiringPlay(t *testing.T) {
 	origDisconnect := gSignalHandlerDisconnect
 	origUnref := gObjectUnref
+	origElementState := gstElementGetState
 	orig := videoGST
 	t.Cleanup(func() {
 		gSignalHandlerDisconnect = origDisconnect
 		gObjectUnref = origUnref
+		gstElementGetState = origElementState
 		videoGST = orig
 	})
 
@@ -296,7 +298,7 @@ func TestGSTVideoCloseDisconnectsAdapterSignalsBeforeRetiringPlay(t *testing.T) 
 	}
 	videoGST.destroySource = func(s uintptr) { record("destroy source", s, 0) }
 	videoGST.pipeline = func(uintptr) uintptr { return pipeline }
-	videoGST.elementState = func(_ uintptr, state, pending *int32, _ uint64) int32 {
+	gstElementGetState = func(_ uintptr, state, pending *int32, _ uint64) int32 {
 		*state, *pending = 3, 0 // GST_STATE_PAUSED, GST_STATE_VOID_PENDING
 		return 1                // GST_STATE_CHANGE_SUCCESS
 	}
@@ -624,7 +626,7 @@ func TestVideoLoadTimeoutReportsErrorAndRetiresPlayer(t *testing.T) {
 	origFindSource := videoGST.findSource
 	origDestroySource := videoGST.destroySource
 	origPipeline := videoGST.pipeline
-	origElementState := videoGST.elementState
+	origElementState := gstElementGetState
 	origRunDispose := videoGST.runDispose
 	origPrerollTimeout := videoPrerollTimeout
 	t.Cleanup(func() {
@@ -643,7 +645,7 @@ func TestVideoLoadTimeoutReportsErrorAndRetiresPlayer(t *testing.T) {
 		videoGST.findSource = origFindSource
 		videoGST.destroySource = origDestroySource
 		videoGST.pipeline = origPipeline
-		videoGST.elementState = origElementState
+		gstElementGetState = origElementState
 		videoGST.runDispose = origRunDispose
 		videoPrerollTimeout = origPrerollTimeout
 	})
@@ -664,7 +666,7 @@ func TestVideoLoadTimeoutReportsErrorAndRetiresPlayer(t *testing.T) {
 	videoGST.findSource = func(uintptr, uintptr) uintptr { return 0 }
 	videoGST.destroySource = func(uintptr) {}
 	videoGST.pipeline = func(uintptr) uintptr { return 0x333 }
-	videoGST.elementState = func(_ uintptr, state, pending *int32, _ uint64) int32 {
+	gstElementGetState = func(_ uintptr, state, pending *int32, _ uint64) int32 {
 		*state, *pending = 3, 0
 		return 1
 	}

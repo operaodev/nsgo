@@ -64,3 +64,45 @@ func TestLinkOpenSystemAllowlistsSchemes(t *testing.T) {
 		t.Errorf("OpenedURLs = %v, want %v", app.OpenedURLs, wantOpened)
 	}
 }
+
+func TestLinkCurrent(t *testing.T) {
+	var active *core.Signal[string]
+	app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+		active = core.NewSignal(cx, "/docs")
+		item := func(id, href string) core.Node {
+			return base.Link{
+				TestID:   id,
+				Href:     href,
+				OpenWith: base.LinkOpenApp,
+				Current:  func() bool { return active.Get() == href },
+				OnOpen:   active.Set,
+				Style:    core.Style{Height: core.Pt(24)},
+				Children: []core.Node{core.Text{Content: id}},
+			}
+		}
+		return core.View{Children: []core.Node{
+			item("docs", "/docs"),
+			item("blog", "/blog"),
+			base.Link{TestID: "plain", Href: "/about", OpenWith: base.LinkOpenApp, Children: []core.Node{core.Text{Content: "about"}}},
+		}}
+	})
+
+	if got := app.Find("docs").Props.Current; got != core.AccessibilityCurrentPage {
+		t.Fatalf("docs Current = %v, want AccessibilityCurrentPage", got)
+	}
+	if got := app.Find("blog").Props.Current; got != core.AccessibilityCurrentNone {
+		t.Fatalf("blog Current = %v, want None", got)
+	}
+	if got := app.Find("plain").Props.Current; got != core.AccessibilityCurrentNone {
+		t.Fatalf("plain Current = %v, want None", got)
+	}
+
+	app.Press("blog")
+	app.Settle()
+	if got := app.Find("docs").Props.Current; got != core.AccessibilityCurrentNone {
+		t.Fatalf("docs Current after switch = %v, want None", got)
+	}
+	if got := app.Find("blog").Props.Current; got != core.AccessibilityCurrentPage {
+		t.Fatalf("blog Current after switch = %v, want AccessibilityCurrentPage", got)
+	}
+}

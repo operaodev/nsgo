@@ -3,8 +3,7 @@
 package linux
 
 import (
-	"image"
-	"math"
+	"fmt"
 	"runtime"
 	"strconv"
 	"sync"
@@ -14,6 +13,7 @@ import (
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
 	"github.com/nsgo-dev/nsgo/internal/logging"
+	"github.com/nsgo-dev/nsgo/internal/platform/canvasdither"
 	"github.com/nsgo-dev/nsgo/internal/platform/canvasshade"
 	"github.com/nsgo-dev/nsgo/internal/shaderir"
 	"github.com/nsgo-dev/nsgo/internal/shaderir/glsl"
@@ -60,9 +60,10 @@ type canvasGLState struct {
 	fbo      uint32
 	draw     uint32 // the framebuffer's texture
 	w, h     int32  // its size
-	programs map[*driver.ShaderProgram]*canvasGLProgram
+	programs map[canvasshade.Program]*canvasGLProgram
 	textures map[*picture]*canvasGLTexture
 	pass     uint64
+	starved  bool // the last pass ran out of memory
 }
 
 var (
@@ -82,7 +83,7 @@ var (
 )
 
 type canvasGLJob struct {
-	prog        *driver.ShaderProgram
+	prog        canvasshade.Program
 	w, h        int32
 	vertices    []float32
 	vertexCount int
@@ -93,7 +94,7 @@ type canvasGLJob struct {
 
 type canvasGLReply struct {
 	rgba []byte
-	ok   bool
+	err  error
 }
 
 // More of GL's enumerations.
@@ -125,9 +126,10 @@ type canvasGLTexture struct {
 	used uint64
 }
 
+// init makes the objects every pass uses, in the context current.
 func (s *canvasGLState) init(es bool) {
 	s.es = es
-	s.programs = map[*driver.ShaderProgram]*canvasGLProgram{}
+	s.programs = map[canvasshade.Program]*canvasGLProgram{}
 	s.textures = map[*picture]*canvasGLTexture{}
 	glGenVertexArrays(1, &s.vao)
 	glBindVertexArray(s.vao)
@@ -140,6 +142,25 @@ func (s *canvasGLState) init(es bool) {
 	}
 	glGenBuffers(1, &s.ubo)
 	glGenFramebuffers(1, &s.fbo)
+}
+
+// release lets go of what s holds in its context: the next pass starts
+// afresh.
+func (s *canvasGLState) release() {
+	for _, p := range s.programs {
+		if p != nil {
+			glDeleteProgram(p.prog)
+		}
+	}
+	for _, t := range s.textures {
+		glDeleteTextures(1, &t.id)
+	}
+	glDeleteTextures(1, &s.draw)
+	glDeleteFramebuffers(1, &s.fbo)
+	glDeleteBuffers(1, &s.ubo)
+	glDeleteBuffers(1, &s.vbo)
+	glDeleteVertexArrays(1, &s.vao)
+	*s = canvasGLState{es: s.es, starved: s.starved}
 }
 
 // canvasGL makes the display's context current once it exists, making it
@@ -162,6 +183,15 @@ func canvasGL() func() {
 			gdkGLContextClearCurrent()
 		}
 	}
+}
+
+// canvasShadersAvailable reports whether the display's canvases can shade (driver.Environment.CanvasShaders): OpenGL 3.3 or ES 3.0 loads and GTK, from 4.6, makes GL contexts for a display, as newCanvasGL needs. A display that refuses the context, which only making one on the main thread shows, still draws shaded images plain.
+func canvasShadersAvailable() bool {
+	if gtkLib == 0 || !loadGPU() {
+		return false
+	}
+	_, err := purego.Dlsym(gtkLib, "gdk_display_create_gl_context")
+	return err == nil
 }
 
 func newCanvasGL() uintptr {
@@ -228,8 +258,8 @@ func startHeadlessCanvasGL() chan canvasGLJob {
 			state.init(es)
 			started <- true
 			for job := range ch {
-				rgba, ok := state.renderPass(job.prog, job.w, job.h, job.vertices, job.vertexCount, job.pass, job.sources, false)
-				job.reply <- canvasGLReply{rgba: rgba, ok: ok}
+				rgba, err := state.renderPass(job.prog, job.w, job.h, job.vertices, job.vertexCount, job.pass, job.sources, false)
+				job.reply <- canvasGLReply{rgba: rgba, err: err}
 			}
 		}()
 		if <-started {
@@ -345,7 +375,7 @@ void main() {
 `
 
 // glCanvasMainSource runs the program's function with what the vertices
-// carry, multiplied by their color.
+// carry, multiplied by their color, as canvasdither.GLSL gives it out.
 const glCanvasMainSource = `
 in vec2 nsgoDst;
 in vec2 nsgoPos;
@@ -353,13 +383,13 @@ in vec4 nsgoTint;
 out vec4 nsgoColor;
 
 void main() {
-	nsgoColor = nsgoShader(vec4(nsgoDst, 0.0, 1.0), nsgoPos) * nsgoTint;
+	nsgoColor = nsgoOut(nsgoShader(vec4(nsgoDst, 0.0, 1.0), nsgoPos) * nsgoTint, gl_FragCoord);
 }
 `
 
 // program returns p linked in s's current context, or nil when it does
 // not link.
-func (s *canvasGLState) program(p *driver.ShaderProgram) *canvasGLProgram {
+func (s *canvasGLState) program(p canvasshade.Program) *canvasGLProgram {
 	if c, ok := s.programs[p]; ok {
 		return c
 	}
@@ -371,7 +401,8 @@ func (s *canvasGLState) program(p *driver.ShaderProgram) *canvasGLProgram {
 	ir := p.IR
 	// The vertices put the pass's first row at the framebuffer's bottom,
 	// so window y and the pass's y count the same way.
-	frag := head + "\n" + glsl.Fragment(ir, "nsgoShader", glsl.Options{Block: "NsgoUniforms"}) + glCanvasMainSource
+	frag := head + "\n" + glsl.Fragment(ir, "nsgoShader", glsl.Options{Block: "NsgoUniforms"}) +
+		canvasdither.GLSL(p.Dither) + glCanvasMainSource
 	compile := func(kind uint32, src string) uint32 {
 		sh := glCreateShader(kind)
 		cs := cstr(src)
@@ -503,14 +534,29 @@ func (st *canvasGLState) trimTextures() {
 }
 
 // renderPass runs one canvas shader pass in st's current GL context and
-// returns its w by h premultiplied RGBA pixels.
-func (st *canvasGLState) renderPass(progDef *driver.ShaderProgram, w, h int32, vertices []float32, vertexCount int, pass *canvasshade.Pass, sources []*shadeSource, cacheTextures bool) ([]byte, bool) {
+// returns its w by h premultiplied RGBA pixels: none when it cannot, with
+// an error when OpenGL ran out of memory, which leaves st empty.
+func (st *canvasGLState) renderPass(progDef canvasshade.Program, w, h int32, vertices []float32, vertexCount int, pass *canvasshade.Pass, sources []*shadeSource, cacheTextures bool) (rgba []byte, err error) {
 	if w <= 0 || h <= 0 || len(vertices) == 0 || vertexCount == 0 {
-		return nil, false
+		return nil, nil
+	}
+	if st.vao == 0 {
+		st.init(st.es)
+	}
+	outOfMemory := func() bool {
+		st.starved = glRanOutOfMemory()
+		if st.starved {
+			glBindFramebuffer(glFramebuffer, 0)
+			st.release()
+		}
+		return st.starved
 	}
 	prog := st.program(progDef)
 	if prog == nil {
-		return nil, false
+		if outOfMemory() {
+			return nil, errGLOutOfMemory
+		}
+		return nil, nil
 	}
 	st.pass++
 	sizes := make([][2]float64, prog.count)
@@ -531,8 +577,14 @@ func (st *canvasGLState) renderPass(progDef *driver.ShaderProgram, w, h int32, v
 	buf := make([]byte, max(prog.size, 16))
 	shaderir.PutLanes(buf, prog.offsets, prog.types, lanes, 4)
 
-	glBindFramebuffer(glFramebuffer, st.fbo)
-	if st.draw == 0 || st.w < w || st.h < h {
+	// Everything the pass allocates comes first, so that one question
+	// answers for all of it before anything is attached or drawn.
+	glBindBuffer(glUniformBuffer, st.ubo)
+	glBufferData(glUniformBuffer, len(buf), unsafe.Pointer(&buf[0]), glDynamicDraw)
+	glBindBuffer(glArrayBuffer, st.vbo)
+	glBufferData(glArrayBuffer, len(vertices)*4, unsafe.Pointer(&vertices[0]), glStreamDraw)
+	grown := st.draw == 0 || st.w < w || st.h < h
+	if grown {
 		if st.draw != 0 {
 			glDeleteTextures(1, &st.draw)
 		}
@@ -543,11 +595,17 @@ func (st *canvasGLState) renderPass(progDef *driver.ShaderProgram, w, h int32, v
 		glTexImage2D(glTexture2D, 0, glRGBA, st.w, st.h, 0, glRGBA, glUnsignedByte, nil)
 		glTexParameteri(glTexture2D, glMinFilter, glNearest)
 		glTexParameteri(glTexture2D, glMagFilter, glNearest)
+	}
+	if outOfMemory() {
+		return nil, errGLOutOfMemory
+	}
+	glBindFramebuffer(glFramebuffer, st.fbo)
+	if grown {
 		glFramebufferTexture2D(glFramebuffer, glColorAttachment0, glTexture2D, st.draw, 0)
 	}
 	if glCheckFramebufferStatus(glFramebuffer) != glFramebufferComplete {
 		glBindFramebuffer(glFramebuffer, 0)
-		return nil, false
+		return nil, nil
 	}
 	glViewport(0, 0, w, h)
 	glDisable(glScissorTest)
@@ -557,38 +615,24 @@ func (st *canvasGLState) renderPass(progDef *driver.ShaderProgram, w, h int32, v
 	glEnable(glBlend)
 	glBlendFuncSeparate(glOne, glOneMinusSrcAlpha, glOne, glOneMinusSrcAlpha)
 	glUseProgram(prog.prog)
-	glBindBuffer(glUniformBuffer, st.ubo)
-	glBufferData(glUniformBuffer, len(buf), unsafe.Pointer(&buf[0]), glDynamicDraw)
 	glBindBufferBase(glUniformBuffer, 0, st.ubo)
 	glBindVertexArray(st.vao)
-	glBindBuffer(glArrayBuffer, st.vbo)
-	glBufferData(glArrayBuffer, len(vertices)*4, unsafe.Pointer(&vertices[0]), glStreamDraw)
 	glDrawArrays(glTriangles, 0, int32(vertexCount))
 	glPixelStorei(glPackAlignment, 4)
-	rgba := make([]byte, int(w)*int(h)*4)
+	rgba = make([]byte, int(w)*int(h)*4)
 	glReadPixels(0, 0, w, h, glRGBA, glUnsignedByte, unsafe.Pointer(&rgba[0]))
+	// A driver may take memory only as it draws.
+	if outOfMemory() {
+		return nil, errGLOutOfMemory
+	}
 	glBindFramebuffer(glFramebuffer, 0)
 	if cacheTextures {
 		st.trimTextures()
 	}
-	return rgba, true
+	return rgba, nil
 }
 
-var (
-	canvasShadeCairoOnce        sync.Once
-	cairoSurfaceGetDeviceScale  func(surface uintptr, x, y *float64)
-	cairoSurfaceGetDeviceOffset func(surface uintptr, x, y *float64)
-	cairoGetTarget              func(cr uintptr) uintptr
-	cairoClipExtents            func(cr uintptr, x0, y0, x1, y1 *float64)
-)
-
 func (p *canvasPlayer) shade(op *driver.DrawOp) bool {
-	canvasShadeCairoOnce.Do(func() {
-		purego.RegisterLibFunc(&cairoSurfaceGetDeviceScale, cairoLib, "cairo_surface_get_device_scale")
-		purego.RegisterLibFunc(&cairoSurfaceGetDeviceOffset, cairoLib, "cairo_surface_get_device_offset")
-		purego.RegisterLibFunc(&cairoGetTarget, cairoLib, "cairo_get_target")
-		purego.RegisterLibFunc(&cairoClipExtents, cairoLib, "cairo_clip_extents")
-	})
 	var headlessCh chan canvasGLJob
 	if p.w != nil {
 		restore := canvasGL()
@@ -602,7 +646,6 @@ func (p *canvasPlayer) shade(op *driver.DrawOp) bool {
 			return false
 		}
 	}
-	sh := driver.PaintShader(op.Shader)
 	var first *shadeSource
 	var size canvasshade.Image
 	if op.Kind != driver.DrawShader {
@@ -616,33 +659,16 @@ func (p *canvasPlayer) shade(op *driver.DrawOp) bool {
 		size = canvasshade.Image{W: float64(first.points.Width), H: float64(first.points.Height),
 			PixelsW: float64(first.w), PixelsH: float64(first.h)}
 	}
-	// User space to the target's pixels: the matrix, then the surface's
-	// device scale and offset.
 	cr := p.cr
-	var ctm cairoMatrix
-	cairoGetMatrix(cr, &ctm)
-	target := cairoGetTarget(cr)
-	sx, sy, ox, oy := 1.0, 1.0, 0.0, 0.0
-	cairoSurfaceGetDeviceScale(target, &sx, &sy)
-	cairoSurfaceGetDeviceOffset(target, &ox, &oy)
-	device := cairoMatrix{xx: sx, yy: sy, x0: ox, y0: oy}
-	full := device.then(ctm)
-	m := canvasshade.Affine{A: full.xx, B: full.yx, C: full.xy, D: full.yy, E: full.x0, F: full.y0}
-	var x0, y0, x1, y1 float64
-	cairoClipExtents(cr, &x0, &y0, &x1, &y1)
-	cx0, cy0 := math.Inf(1), math.Inf(1)
-	cx1, cy1 := math.Inf(-1), math.Inf(-1)
-	for _, c := range [4][2]float64{{x0, y0}, {x1, y0}, {x0, y1}, {x1, y1}} {
-		x, y := m.Apply(c[0], c[1])
-		cx0, cy0, cx1, cy1 = min(cx0, x), min(cy0, y), max(cx1, x), max(cy1, y)
-	}
-	clip := image.Rect(int(math.Floor(cx0)), int(math.Floor(cy0)), int(math.Ceil(cx1)), int(math.Ceil(cy1)))
-	pass, ok := canvasshade.Plan(p.drawing, op, m, clip, size)
+	target := targetOf(cr)
+	m := canvasshade.Affine{A: target.user.xx, B: target.user.yx, C: target.user.xy, D: target.user.yy, E: target.user.x0, F: target.user.y0}
+	pass, ok := canvasshade.Plan(p.drawing, op, m, target.clip, size)
 	if !ok {
 		return true
 	}
 	w, h := int32(pass.Bounds.Dx()), int32(pass.Bounds.Dy())
-	texCount := sh.Program.IR.TextureCount
+	prog := canvasshade.ProgramOf(op)
+	texCount := prog.IR.TextureCount
 	sources := make([]*shadeSource, texCount)
 	for i := range texCount {
 		src := first
@@ -654,14 +680,22 @@ func (p *canvasPlayer) shade(op *driver.DrawOp) bool {
 		}
 		sources[i] = src
 	}
+	alpha := pass.Fade(op, p.st.alpha)
 	vertices := pass.Pack(nil, true)
-	var rgba []byte
+	var (
+		rgba []byte
+		err  error
+	)
 	if p.w != nil {
-		rgba, ok = gdkCanvasGL.renderPass(sh.Program, w, h, vertices, len(pass.Vertices), &pass, sources, true)
+		starved := gdkCanvasGL.starved
+		rgba, err = gdkCanvasGL.renderPass(prog, w, h, vertices, len(pass.Vertices), &pass, sources, true)
+		if err != nil && !starved {
+			logging.Errorf("nsgo: canvas shader: %v", err)
+		}
 	} else {
 		reply := make(chan canvasGLReply, 1)
 		headlessCh <- canvasGLJob{
-			prog:        sh.Program,
+			prog:        prog,
 			w:           w,
 			h:           h,
 			vertices:    vertices,
@@ -671,9 +705,12 @@ func (p *canvasPlayer) shade(op *driver.DrawOp) bool {
 			reply:       reply,
 		}
 		res := <-reply
-		rgba, ok = res.rgba, res.ok
+		rgba, err = res.rgba, res.err
+		if err != nil && p.fail != nil {
+			p.fail(fmt.Errorf("linux: canvas shader: %w", err))
+		}
 	}
-	if !ok {
+	if rgba == nil {
 		return false
 	}
 
@@ -695,12 +732,10 @@ func (p *canvasPlayer) shade(op *driver.DrawOp) bool {
 		}
 	}
 	cairoSurfaceMarkDirty(surf)
-	// Paint in the target's pixels: the inverse of its device transform.
-	px := cairoMatrix{xx: 1 / sx, yy: 1 / sy, x0: -ox / sx, y0: -oy / sy}
 	bx, by := float64(pass.Bounds.Min.X), float64(pass.Bounds.Min.Y)
 	saved := cairoCopyPath(cr)
 	cairoSave(cr)
-	cairoSetMatrix(cr, &px)
+	cairoSetMatrix(cr, &target.pixels)
 	cairoNewPath(cr)
 	cairoRectangle(cr, bx, by, float64(w), float64(h))
 	p.shadowed(func(cr uintptr) {
@@ -709,7 +744,7 @@ func (p *canvasPlayer) shade(op *driver.DrawOp) bool {
 		cairoSetSourceSurface(cr, surf, bx, by)
 		const cairoFilterNearest = 3
 		cairoPatternSetFilter(cairoGetSource(cr), cairoFilterNearest)
-		cairoPaintWithAlpha(cr, p.st.alpha)
+		cairoPaintWithAlpha(cr, alpha)
 		cairoRestore(cr)
 	})
 	cairoRestore(cr)

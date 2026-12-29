@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
@@ -237,5 +238,78 @@ func TestWebNavigationStateTracksPageEdits(t *testing.T) {
 		if len(loading) != 2 || !loading[0] || loading[1] {
 			t.Errorf("navigation snapshots for %s have Loading = %v, want [true false]", path, loading)
 		}
+	}
+}
+
+// TestWebStoppedLoadReportsThePageShown follows a link to a file and stops a page that does not answer: both start a load that no error ends, so OnNavigationStateChange has to say that the page before is still the one shown.
+func TestWebStoppedLoadReportsThePageShown(t *testing.T) {
+	if !inWebHistoryProcess(t) {
+		return
+	}
+	answer := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/file":
+			w.Header().Set("Content-Type", "application/octet-stream")
+			w.Header().Set("Content-Disposition", `attachment; filename="file.bin"`)
+			fmt.Fprint(w, "file")
+		case "/slow":
+			<-answer
+		default:
+			w.Header().Set("Content-Type", "text/html")
+			fmt.Fprint(w, "<!doctype html><title>Shown</title>")
+		}
+	}))
+	defer server.Close()
+	defer close(answer)
+
+	steps := []struct {
+		path    string
+		loading bool
+	}{{"/", true}, {"/", false}, {"/file", true}, {"/", false}, {"/slow", true}, {"/", false}}
+	at := 0
+	file := filepath.Join(t.TempDir(), "file.bin")
+	app := func(cx *core.Scope) core.Node {
+		var ref core.Ref
+		return core.WebView{
+			Source: core.WebSrc(server.URL + "/"), Ref: &ref,
+			Style:           core.Style{Width: core.Pt(300), Height: core.Pt(170)},
+			OnDownloadStart: func(_ core.WebDownloadRequest, decide func(string)) { decide(file) },
+			OnNavigationStateChange: func(nav core.WebNavigation) {
+				t.Logf("navigation: %+v", nav)
+				if at == len(steps) || nav.URL != server.URL+steps[at].path || nav.Loading != steps[at].loading {
+					return
+				}
+				at++
+				switch at {
+				case 2:
+					ref.InjectJavaScript(`location.href = "/file"`)
+				case 4:
+					ref.InjectJavaScript(`location.href = "/slow"`)
+				case 5:
+					cx.AfterFunc(200*time.Millisecond, ref.StopLoading)
+				case len(steps):
+					cx.Quit()
+				}
+			},
+			OnError: func(err error) {
+				t.Error(err)
+				cx.Quit()
+			},
+		}
+	}
+	done := make(chan struct{})
+	go func() {
+		runtime.LockOSThread()
+		defer close(done)
+		Run(app, Options{Title: "Web stopped load", Width: 300, Height: 170})
+	}()
+	select {
+	case <-done:
+	case <-time.After(30 * time.Second):
+		t.Fatalf("the web view reported %d of %d navigation states", at, len(steps))
+	}
+	if at != len(steps) {
+		t.Fatalf("the web view reported %d of %d navigation states", at, len(steps))
 	}
 }

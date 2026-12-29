@@ -3,7 +3,9 @@ package richeditor_test
 import (
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/nsgo-dev/nsgo/base"
 	"github.com/nsgo-dev/nsgo/base/richeditor"
 	"github.com/nsgo-dev/nsgo/core"
 	"github.com/nsgo-dev/nsgo/nsgotest"
@@ -87,6 +89,9 @@ func TestViewShowsAnInlineImage(t *testing.T) {
 
 // TestViewTouchSelectionHandlesUseThemeAccent checks that ui/richeditor styles touch selection handles with the theme accent and lets apps override them.
 func TestViewTouchSelectionHandlesUseThemeAccent(t *testing.T) {
+	if target := nsgotest.Target(); target != "" && target != "android" && !strings.HasPrefix(target, "ios") {
+		t.Skipf("touch selection and its handles are a phone's: %s has none", target)
+	}
 	s, err := richeditor.NewSession(richeditor.SessionConfig{
 		Extensions: richeditor.StarterKit(richeditor.StarterOptions{}),
 		Markdown:   "touch selection test\n"})
@@ -101,7 +106,7 @@ func TestViewTouchSelectionHandlesUseThemeAccent(t *testing.T) {
 			Style:  core.Style{Width: core.Pt(360), Height: core.Pt(200)}}
 	}, nsgotest.Environment(core.Environment{OS: core.OSIOS, Idiom: core.IdiomPhone}))
 	app.Settle()
-	r, ok := s.PageCoordsAtPos(3)
+	r, ok := coordsIn(app, s.PageCoordsAtPos, 3, 1)
 	if !ok {
 		t.Fatal("no page coords")
 	}
@@ -177,4 +182,72 @@ func TestViewForwardsAutoCapitalizeAndNoAutoCorrect(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestViewDrawsFolds draws a fold's content under its summary's text, and
+// closes it from the chevron.
+func TestViewDrawsFolds(t *testing.T) {
+	s, err := richeditor.NewSession(richeditor.SessionConfig{
+		Extensions: append(richeditor.StarterKit(richeditor.StarterOptions{}), richeditor.Details()),
+		Markdown:   "<details open>\n<summary>More</summary>\n\nbody\n\n</details>\n"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+		cx.SetTheme(core.DefaultTheme())
+		return uirich.View{Editor: s, Label: "Doc", Style: core.Style{Width: core.Pt(360), Height: core.Pt(400)}}
+	})
+	app.Settle()
+	line, ok := coordsIn(app, s.CoordsAtPos, 2, 1)
+	body, ok2 := coordsIn(app, s.CoordsAtPos, 9, 1)
+	if !ok || !ok2 || line.X != body.X || body.Y <= line.Y {
+		t.Fatalf("the summary's text is at %+v, the content's at %+v", line, body)
+	}
+	if marker := app.Find("id:rich-editor-details-marker").Frame; float64(marker.Size.Height) != 22 || marker.Size.Width != 24 {
+		t.Fatalf("the marker is %+v", marker)
+	}
+	app.Press("id:rich-editor-details-marker")
+	if app.Exists("text:body") {
+		t.Fatal("the chevron does not close the fold")
+	}
+}
+
+// TestViewLinkHintIsTheAppsToTurnOff rests the pointer on a link: ui's hint
+// shows, unless the app's LinkHint returns nil for a link card of its own.
+func TestViewLinkHintIsTheAppsToTurnOff(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		hint func(base.LinkHint) core.Node
+		want bool
+	}{
+		{"ui's", nil, true},
+		{"none", func(base.LinkHint) core.Node { return nil }, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, err := richeditor.NewSession(richeditor.SessionConfig{Extensions: richeditor.StarterKit(richeditor.StarterOptions{}), Markdown: "[link](https://example.test/docs)\n"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			app := nsgotest.Start(t, func(*core.Scope) core.Node {
+				return uirich.View{Editor: s, LinkHint: tc.hint, Style: core.Style{Width: core.Pt(400), Height: core.Pt(200)}}
+			}, nsgotest.Environment(core.Environment{OS: core.OSMacOS, Idiom: core.IdiomDesktop}))
+			app.Settle()
+			r, ok := coordsIn(app, s.CoordsAtPos, 2, 1)
+			if !ok {
+				t.Fatal("no coordinates in the link")
+			}
+			app.HoverAt("id:rich-editor-content", core.Point{X: core.Points(r.X), Y: core.Points(r.Y + r.Height/2)})
+			app.Advance(600 * time.Millisecond)
+			if got := app.Exists("id:link-hint-url"); got != tc.want {
+				t.Fatalf("hint shown: %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// coordsIn is at(pos, side), a session's CoordsAtPos or PageCoordsAtPos, on app's goroutine, which on a target is the platform's engine's.
+func coordsIn(app *nsgotest.App, at func(pos, side int) (richeditor.Rect2, bool), pos, side int) (r richeditor.Rect2, ok bool) {
+	app.Post(func() { r, ok = at(pos, side) })
+	app.Settle()
+	return r, ok
 }

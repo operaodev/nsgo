@@ -103,8 +103,8 @@ func gridAlignAndPositionItem(node Node, order uint32, gridArea Rect[float32], c
 		style.Inset.Top.resolveToOption(containingBlockSize.Height),
 		style.Inset.Bottom.resolveToOption(containingBlockSize.Height),
 	}
-	padding := rectResolveOrZero(style.padding(), Some(containingBlockSize.Width))
-	border := rectResolveOrZero(style.border(), Some(containingBlockSize.Width))
+	padding := rectResolveOrZero(style.Padding, Some(containingBlockSize.Width))
+	border := rectResolveOrZero(style.Border, Some(containingBlockSize.Width))
 	paddingBorderSize := rectSumAxes(rectAdd(padding, border))
 	var boxSizingAdjustment Size[float32]
 	if style.BoxSizing == ContentBox {
@@ -113,7 +113,7 @@ func gridAlignAndPositionItem(node Node, order uint32, gridArea Rect[float32], c
 
 	cbOpts := sizeSome(containingBlockSize)
 	sizeStyle := style.Size
-	styleSize := optsAddF(optsAspectRatio(sizeMaybeResolve(sizeStyle, cbOpts), aspectRatio), boxSizingAdjustment)
+	styleSize := optsAddF(resolveSize(sizeStyle, style.MinSize, style.MaxSize, cbOpts, aspectRatio), boxSizingAdjustment)
 	minSize := optsAspectRatio(optsMaxF(optsOr(optsAddF(sizeMaybeResolve(style.MinSize, cbOpts), boxSizingAdjustment),
 		sizeSome(paddingBorderSize)), paddingBorderSize), aspectRatio)
 	maxSize := optsAddF(optsAspectRatio(sizeMaybeResolve(style.MaxSize, cbOpts), aspectRatio), boxSizingAdjustment)

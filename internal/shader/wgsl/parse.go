@@ -1,6 +1,6 @@
 package wgsl
 
-import "slices"
+import "strings"
 
 // The syntax tree: what parse reads, with each node's byte offset in the
 // source, which check turns into the IR.
@@ -11,6 +11,11 @@ type (
 	identExpr struct {
 		name string
 		pos  int
+	}
+	// valueExpr is an operand the checker has evaluated already.
+	valueExpr struct {
+		v   value
+		pos int
 	}
 	litExpr   struct{ tok lexeme }
 	unaryExpr struct {
@@ -47,6 +52,7 @@ func (e *binaryExpr) at() int { return e.pos }
 func (e *callExpr) at() int   { return e.fn.pos }
 func (e *memberExpr) at() int { return e.pos }
 func (e *indexExpr) at() int  { return e.pos }
+func (e *valueExpr) at() int  { return e.pos }
 
 // typeExpr names a type, with its template's types and expressions
 // (vec3<f32>, array<vec4f, 4>).
@@ -200,9 +206,10 @@ type (
 )
 
 type parser struct {
-	toks     []lexeme
-	i        int
-	pipeline bool
+	toks      []lexeme
+	i         int
+	pipeline  bool
+	templates map[int]bool // templateLists of toks
 }
 
 func parse(src string) (*module, error) {
@@ -223,7 +230,7 @@ func parseWithOffset(src string, pipeline bool, posBase int) (*module, error) {
 			toks[i].pos += posBase
 		}
 	}
-	p := &parser{toks: toks, pipeline: pipeline}
+	p := &parser{toks: toks, pipeline: pipeline, templates: templateLists(toks)}
 	m := &module{}
 	err = catch(func() {
 		for p.peek().kind != tEOF {
@@ -297,7 +304,7 @@ func (p *parser) ident() lexeme {
 	if t.kind != tIdent {
 		fail(t.pos, "expected a name, found %s", describe(t))
 	}
-	if reserved[t.text] {
+	if isReserved(t.text) {
 		fail(t.pos, "%s is a reserved word", t.text)
 	}
 	return t
@@ -315,11 +322,15 @@ func describe(t lexeme) string {
 	return "the number " + t.text + t.suffix
 }
 
-var reserved = map[string]bool{
-	"let": true, "var": true, "const": true, "fn": true, "struct": true, "return": true, "if": true, "else": true,
-	"for": true, "while": true, "loop": true, "break": true, "continue": true, "continuing": true, "switch": true,
-	"case": true, "default": true, "discard": true, "true": true, "false": true, "alias": true, "override": true,
-	"enable": true, "requires": true, "diagnostic": true, "const_assert": true,
+func isReserved(s string) bool {
+	switch s {
+	case "let", "var", "const", "fn", "struct", "return", "if", "else",
+		"for", "while", "loop", "break", "continue", "continuing", "switch",
+		"case", "default", "discard", "true", "false", "alias", "override",
+		"enable", "requires", "diagnostic", "const_assert":
+		return true
+	}
+	return false
 }
 
 func (p *parser) attrs() []attr {
@@ -481,12 +492,16 @@ func (p *parser) structDecl() *structDecl {
 	return s
 }
 
-// templateNames take a template list after their name in an expression.
-var templateNames = map[string]bool{
-	"vec2": true, "vec3": true, "vec4": true, "array": true, "bitcast": true, "ptr": true, "atomic": true,
-	"mat2x2": true, "mat2x3": true, "mat2x4": true, "mat3x2": true, "mat3x3": true, "mat3x4": true,
-	"mat4x2": true, "mat4x3": true, "mat4x4": true, "texture_2d": true, "texture_3d": true, "texture_cube": true,
-	"texture_2d_array": true, "texture_multisampled_2d": true, "texture_storage_2d": true, "sampler": false,
+// isTemplateName reports whether name takes a template list after it in an expression.
+func isTemplateName(name string) bool {
+	switch name {
+	case "vec2", "vec3", "vec4", "array", "bitcast", "ptr", "atomic",
+		"mat2x2", "mat2x3", "mat2x4", "mat3x2", "mat3x3", "mat3x4",
+		"mat4x2", "mat4x3", "mat4x4", "texture_2d", "texture_3d", "texture_cube",
+		"texture_2d_array", "texture_multisampled_2d", "texture_storage_2d", "texture_storage_3d":
+		return true
+	}
+	return false
 }
 
 func (p *parser) typ() *typeExpr {
@@ -504,10 +519,11 @@ func (p *parser) template() []any {
 	p.expect("<")
 	var args []any
 	for {
-		if t := p.peek(); t.kind == tIdent && !reserved[t.text] && !p.isCallAfterIdent() && t.text != "true" && t.text != "false" {
+		if t := p.peek(); t.kind == tIdent && !isReserved(t.text) && !p.isCallAfterIdent() && t.text != "true" && t.text != "false" {
 			args = append(args, p.typ())
 		} else {
-			args = append(args, p.binary(precAdditive))
+			x, _ := p.binary(precAdditive)
+			args = append(args, x)
 		}
 		if !p.accept(",") {
 			break
@@ -540,9 +556,9 @@ func (p *parser) closeTemplate() {
 		p.i++
 		return
 	}
-	rest := lexeme{kind: tPunct, text: t.text[1:], pos: t.pos + 1}
-	p.toks = slices.Insert(p.toks, p.i+1, rest)
-	p.i++
+	// Replace the token in place with its suffix and keep the cursor on it
+	// so the next read consumes the remaining '>' or '=' in O(1).
+	p.toks[p.i] = lexeme{kind: tPunct, text: t.text[1:], pos: t.pos + 1}
 }
 
 func (p *parser) block() *block {
@@ -781,26 +797,137 @@ const (
 	precMultiplicative
 )
 
-var binaryPrec = map[string]int{
-	"||": precOrOr, "&&": precAndAnd, "|": precOr, "^": precXor, "&": precAnd,
-	"==": precRelational, "!=": precRelational, "<": precRelational, "<=": precRelational, ">": precRelational, ">=": precRelational,
-	"<<": precShift, ">>": precShift, "+": precAdditive, "-": precAdditive, "*": precMultiplicative, "/": precMultiplicative, "%": precMultiplicative,
+func binaryPrecedence(op string) (int, bool) {
+	switch op {
+	case "||":
+		return precOrOr, true
+	case "&&":
+		return precAndAnd, true
+	case "|":
+		return precOr, true
+	case "^":
+		return precXor, true
+	case "&":
+		return precAnd, true
+	case "==", "!=", "<", "<=", ">", ">=":
+		return precRelational, true
+	case "<<", ">>":
+		return precShift, true
+	case "+", "-":
+		return precAdditive, true
+	case "*", "/", "%":
+		return precMultiplicative, true
+	}
+	return 0, false
 }
 
-func (p *parser) expr() expr { return p.binary(precOrOr) }
+func (p *parser) expr() expr {
+	x, _ := p.binary(precOrOr)
+	return x
+}
 
-func (p *parser) binary(min int) expr {
+// binary reads operators as tight as min or tighter, and returns with the expression its last operator outside parentheses, whose text is empty for none.
+func (p *parser) binary(min int) (expr, lexeme) {
 	x := p.unary()
+	var last lexeme
 	for {
 		t := p.peek()
-		prec, ok := binaryPrec[t.text]
-		if t.kind != tPunct || !ok || prec < min {
-			return x
+		if t.kind != tPunct {
+			return x, last
+		}
+		prec, ok := binaryPrecedence(t.text)
+		if !ok || prec < min {
+			return x, last
+		}
+		if !takesBare(t.text, last.text) {
+			failMix(t.pos, last, t)
 		}
 		p.next()
-		y := p.binary(prec + 1)
-		x = &binaryExpr{op: t.text, x: x, y: y, pos: t.pos}
+		y, right := p.binary(prec + 1)
+		if !takesBare(t.text, right.text) {
+			failMix(right.pos, t, right)
+		}
+		if next := p.peek(); p.templates[t.pos] {
+			if nextPrec, ok := binaryPrecedence(next.text); next.kind != tPunct || !ok || nextPrec != precRelational {
+				fail(t.pos, "WGSL reads this < and the > after it as a template list: add parentheses around the comparison")
+			}
+		}
+		x, last = &binaryExpr{op: t.text, x: x, y: y, pos: t.pos}, t
 	}
+}
+
+// takesBare reports whether WGSL's grammar lets op take an operand whose operator is inner, empty for none, without parentheses (#6799).
+func takesBare(op, inner string) bool {
+	if inner == "" {
+		return true
+	}
+	opPrec, _ := binaryPrecedence(op)
+	prec, _ := binaryPrecedence(inner)
+	switch opPrec {
+	case precOrOr, precAndAnd:
+		return op == inner || prec >= precRelational
+	case precOr, precXor, precAnd:
+		return op == inner
+	case precRelational:
+		return prec > precRelational
+	case precShift:
+		return false
+	}
+	return true
+}
+
+// failMix fails at pos as first and second, in the order of the source, need parentheses.
+func failMix(pos int, first, second lexeme) {
+	if first.text == second.text {
+		fail(pos, "%s cannot follow %s without parentheses: add them around the one to evaluate first", second.text, first.text)
+	}
+	fail(pos, "%s and %s cannot be mixed without parentheses: add them around the one to evaluate first", first.text, second.text)
+}
+
+// templateLists returns the positions of the < that open a template list by WGSL's rules, which look only at the tokens: a < after an identifier with a > to match, whatever the identifier names.
+func templateLists(toks []lexeme) map[int]bool {
+	type open struct{ pos, depth int }
+	found := map[int]bool{}
+	var pending []open
+	depth := 0
+	drop := func() {
+		for len(pending) > 0 && pending[len(pending)-1].depth >= depth {
+			pending = pending[:len(pending)-1]
+		}
+	}
+	for i, t := range toks {
+		if t.kind != tPunct {
+			continue
+		}
+		switch t.text {
+		case "<":
+			if i > 0 && toks[i-1].kind == tIdent {
+				pending = append(pending, open{t.pos, depth})
+			}
+		case ">", ">>", ">=", ">>=":
+			closed := false
+			for range strings.Count(t.text, ">") {
+				n := len(pending)
+				if closed = n > 0 && pending[n-1].depth == depth; closed {
+					found[pending[n-1].pos] = true
+					pending = pending[:n-1]
+				}
+			}
+			if closed && strings.HasSuffix(t.text, "=") {
+				pending, depth = pending[:0], 0 // the = left is an assignment's
+			}
+		case "(", "[":
+			depth++
+		case ")", "]":
+			drop()
+			depth = max(depth-1, 0)
+		case "&&", "||":
+			drop()
+		case "=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ";", "{", ":":
+			pending, depth = pending[:0], 0
+		}
+	}
+	return found
 }
 
 func (p *parser) unary() expr {
@@ -831,7 +958,7 @@ func (p *parser) primary() expr {
 		}
 		p.next()
 		fn := &typeExpr{name: t.text, pos: t.pos}
-		if templateNames[t.text] && p.is("<") {
+		if isTemplateName(t.text) && p.is("<") {
 			fn.args = p.template()
 		}
 		if p.is("(") {
@@ -840,7 +967,7 @@ func (p *parser) primary() expr {
 		if fn.args != nil {
 			fail(t.pos, "the type %s is not called", t.text)
 		}
-		if reserved[t.text] {
+		if isReserved(t.text) {
 			fail(t.pos, "expected an expression, found %s", describe(t))
 		}
 		return &identExpr{name: t.text, pos: t.pos}

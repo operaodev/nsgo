@@ -3,11 +3,14 @@ package glgpu
 import (
 	"bytes"
 	"encoding/binary"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
 	"github.com/nsgo-dev/nsgo/internal/shader/wgsl"
+	"github.com/nsgo-dev/nsgo/internal/shaderir"
+	"github.com/nsgo-dev/nsgo/internal/shaderir/glsl"
 )
 
 type mockComputeDispatch struct {
@@ -19,10 +22,13 @@ type mockComputeDispatch struct {
 }
 
 type mockImageBind struct {
-	unit   uint32
-	tex    uint32
-	access uint32
-	format uint32
+	unit    uint32
+	tex     uint32
+	level   int32
+	layered bool
+	layer   int32
+	access  uint32
+	format  uint32
 }
 
 type mockSSBOBind struct {
@@ -51,6 +57,7 @@ type mockComputeGL struct {
 	imageBinds     []mockImageBind
 	ssboBinds      []mockSSBOBind
 	texStorage2Ds  [][4]int32 // {levels, internalFmt, w, h}
+	texStorage3Ds  [][5]int32 // {levels, internalFmt, w, h, d}
 	mapReadOffsets [][2]int
 }
 
@@ -133,13 +140,18 @@ func (m *mockComputeGL) MemoryBarrier(barriers uint32) {
 }
 
 func (m *mockComputeGL) BindImageTexture(unit, texture uint32, level int32, layered bool, layer int32, access, format uint32) {
-	m.imageBinds = append(m.imageBinds, mockImageBind{unit: unit, tex: texture, access: access, format: format})
+	m.imageBinds = append(m.imageBinds, mockImageBind{unit: unit, tex: texture, level: level, layered: layered, layer: layer, access: access, format: format})
 	m.execLog = append(m.execLog, "bind_image")
 }
 
 func (m *mockComputeGL) TexStorage2D(target uint32, levels int32, internalFormat uint32, width, height int32) {
 	m.texStorage2Ds = append(m.texStorage2Ds, [4]int32{levels, int32(internalFormat), width, height})
 	m.execLog = append(m.execLog, "tex_storage_2d")
+}
+
+func (m *mockComputeGL) TexStorage3D(target uint32, levels int32, internalFormat uint32, width, height, depth int32) {
+	m.texStorage3Ds = append(m.texStorage3Ds, [5]int32{levels, int32(internalFormat), width, height, depth})
+	m.execLog = append(m.execLog, "tex_storage_3d")
 }
 
 func (m *mockComputeGL) MapBufferRangeRead(target uint32, offset, length int) ([]byte, bool) {
@@ -408,6 +420,354 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation
 			ctx.destroyAll()
 			if len(m.livePrograms) != 0 {
 				t.Errorf("livePrograms after destroyAll = %d, want 0", len(m.livePrograms))
+			}
+		})
+	}
+}
+
+func TestCompilePipelineGLSLStorageCachedArtifactsAndDraw(t *testing.T) {
+	const src = `
+@group(0) @binding(0) var<storage, read> palette: array<vec4<f32>>;
+@group(0) @binding(1) var outImg: texture_storage_2d<rgba8unorm, write>;
+
+@vertex
+fn vs_main(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+	return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+}
+
+@fragment
+fn fs_main() -> @location(0) vec4<f32> {
+	let c = palette[0];
+	textureStore(outImg, vec2<i32>(0, 0), c);
+	return c;
+}
+`
+	prog, err := wgsl.CompilePipeline(src)
+	if err != nil {
+		t.Fatalf("wgsl.CompilePipeline: %v", err)
+	}
+
+	var compileCalls int
+	orig := glslCompilePipeline
+	glslCompilePipeline = func(p *shaderir.Program, ver glsl.GLSLVersion) (glsl.PipelineSource, error) {
+		compileCalls++
+		return orig(p, ver)
+	}
+	t.Cleanup(func() { glslCompilePipeline = orig })
+
+	toSBs := func(in []glsl.StorageBufferSlot) []driver.GPUPipelineStorageBuffer {
+		out := make([]driver.GPUPipelineStorageBuffer, len(in))
+		for i, sb := range in {
+			out[i] = driver.GPUPipelineStorageBuffer{
+				Group: sb.Group, Binding: sb.Binding, BlockName: sb.BlockName, Slot: sb.Slot, ReadOnly: sb.ReadOnly,
+			}
+		}
+		return out
+	}
+	toSIs := func(in []glsl.StorageImageSlot) []driver.GPUPipelineStorageImage {
+		out := make([]driver.GPUPipelineStorageImage, len(in))
+		for i, si := range in {
+			out[i] = driver.GPUPipelineStorageImage{
+				Group: si.Group, Binding: si.Binding, Name: si.Name, Slot: si.Slot, Access: uint8(si.Access),
+			}
+		}
+		return out
+	}
+
+	for _, tc := range []struct {
+		name         string
+		es           bool
+		major, minor int32
+		ver          glsl.GLSLVersion
+		wantHeader   string
+		wrongHeader  string
+	}{
+		{"GL43", false, 4, 3, glsl.GLSLVersion430, "#version 430 core", "#version 330 core"},
+		{"GLES31", true, 3, 1, glsl.GLSLVersionES310, "#version 310 es", "#version 300 es"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			compileCalls = 0
+			cold, err := compilePipelineGLSL(&driver.GPUPipelineDesc{
+				Vertex:   driver.GPUShaderStage{IR: prog.IR, EntryPoint: "vs_main"},
+				Fragment: driver.GPUShaderStage{IR: prog.IR, EntryPoint: "fs_main"},
+			}, tc.ver)
+			if err != nil {
+				t.Fatalf("cold compilePipelineGLSL: %v", err)
+			}
+			if compileCalls != 1 {
+				t.Fatalf("cold compileCalls = %d, want 1", compileCalls)
+			}
+			if !strings.HasPrefix(cold.VertexSource, tc.wantHeader) || !strings.HasPrefix(cold.FragmentSource, tc.wantHeader) {
+				t.Fatalf("cold sources missing %s", tc.wantHeader)
+			}
+
+			art := &driver.GPUPipelineArtifacts{}
+			if tc.es {
+				art.GLESVertexSource = cold.VertexSource
+				art.GLESFragmentSource = cold.FragmentSource
+				art.GLESStorageBuffers = toSBs(cold.StorageBuffers)
+				art.GLESStorageImages = toSIs(cold.StorageImages)
+			} else {
+				art.GLSLVertexSource = cold.VertexSource
+				art.GLSLFragmentSource = cold.FragmentSource
+				art.GLSLStorageBuffers = toSBs(cold.StorageBuffers)
+				art.GLSLStorageImages = toSIs(cold.StorageImages)
+			}
+
+			// Warm cache hit uses CachedArtifacts with 0 IR compilations and preserves StorageBuffers/StorageImages.
+			compileCalls = 0
+			warm, err := compilePipelineGLSL(&driver.GPUPipelineDesc{
+				Vertex:          driver.GPUShaderStage{IR: prog.IR, EntryPoint: "vs_main"},
+				Fragment:        driver.GPUShaderStage{IR: prog.IR, EntryPoint: "fs_main"},
+				CachedArtifacts: art,
+			}, tc.ver)
+			if err != nil {
+				t.Fatalf("warm compilePipelineGLSL: %v", err)
+			}
+			if compileCalls != 0 {
+				t.Fatalf("warm compileCalls = %d, want 0", compileCalls)
+			}
+			if warm.VertexSource != cold.VertexSource || warm.FragmentSource != cold.FragmentSource ||
+				!slices.Equal(warm.StorageBuffers, cold.StorageBuffers) || !slices.Equal(warm.StorageImages, cold.StorageImages) {
+				t.Fatalf("warm mismatch:\n got  %+v\n want %+v", warm, cold)
+			}
+
+			// Missing storage slot metadata falls back to IR compilation instead of silently dropping bindings.
+			missingSlots := *art
+			missingSlots.GLSLStorageBuffers, missingSlots.GLSLStorageImages = nil, nil
+			missingSlots.GLESStorageBuffers, missingSlots.GLESStorageImages = nil, nil
+			compileCalls = 0
+			if _, err := compilePipelineGLSL(&driver.GPUPipelineDesc{
+				Vertex:          driver.GPUShaderStage{IR: prog.IR, EntryPoint: "vs_main"},
+				Fragment:        driver.GPUShaderStage{IR: prog.IR, EntryPoint: "fs_main"},
+				CachedArtifacts: &missingSlots,
+			}, tc.ver); err != nil {
+				t.Fatalf("missing-slots fallback: %v", err)
+			}
+			if compileCalls != 1 {
+				t.Fatalf("missing-slots fallback compileCalls = %d, want 1", compileCalls)
+			}
+
+			// Wrong #version header falls back to IR compilation.
+			wrongVer := *art
+			if tc.es {
+				wrongVer.GLESVertexSource = strings.Replace(cold.VertexSource, tc.wantHeader, tc.wrongHeader, 1)
+			} else {
+				wrongVer.GLSLVertexSource = strings.Replace(cold.VertexSource, tc.wantHeader, tc.wrongHeader, 1)
+			}
+			compileCalls = 0
+			if _, err := compilePipelineGLSL(&driver.GPUPipelineDesc{
+				Vertex:          driver.GPUShaderStage{IR: prog.IR, EntryPoint: "vs_main"},
+				Fragment:        driver.GPUShaderStage{IR: prog.IR, EntryPoint: "fs_main"},
+				CachedArtifacts: &wrongVer,
+			}, tc.ver); err != nil {
+				t.Fatalf("wrong-version fallback: %v", err)
+			}
+			if compileCalls != 1 {
+				t.Fatalf("wrong-version fallback compileCalls = %d, want 1", compileCalls)
+			}
+
+			// PreciseMath on GLSL 4.30 bypasses fast-math CachedArtifacts.
+			if !tc.es {
+				precise, err := compilePipelineGLSL(&driver.GPUPipelineDesc{
+					Vertex:          driver.GPUShaderStage{IR: prog.IR, EntryPoint: "vs_main"},
+					Fragment:        driver.GPUShaderStage{IR: prog.IR, EntryPoint: "fs_main"},
+					PreciseMath:     true,
+					CachedArtifacts: art,
+				}, tc.ver)
+				if err != nil {
+					t.Fatalf("precise fallback: %v", err)
+				}
+				if !strings.Contains(precise.FragmentSource, "precise ") {
+					t.Fatalf("PreciseMath should bypass fast-math artifacts and emit precise qualifier:\n%s", precise.FragmentSource)
+				}
+			}
+
+			// End-to-end mock GL execution: create pipeline from CachedArtifacts (0 IR compiles) and draw with SSBO + storage image bound.
+			m := newMockComputeGL(tc.es, tc.major, tc.minor)
+			ctx := newGLGPUContext(m, tc.es, 1, driver.DefaultGPULimits(), driver.GPUFeatures{})
+			compileCalls = 0
+			_, errs := ctx.executeFrame(driver.GPUFrame{
+				Ops: []driver.GPUResourceOp{
+					{Kind: driver.GPUOpCreateBuffer, ID: 1, Buffer: &driver.GPUBufferDesc{
+						Size:  16,
+						Usage: driver.GPUBufferStorage,
+						Data:  make([]byte, 16),
+					}},
+					{Kind: driver.GPUOpCreateTexture, ID: 2, Texture: &driver.GPUTextureDesc{
+						Width: 4, Height: 4, Depth: 1, MipLevels: 1, SampleCount: 1,
+						Dimension: driver.GPUDim2D, Format: driver.GPUFormatRGBA8Unorm, Usage: driver.GPUTextureStorage,
+					}},
+					{Kind: driver.GPUOpCreateBindGroupLayout, ID: 3, BindGroupLayout: &driver.GPUBindGroupLayoutDesc{
+						Entries: []driver.GPUBindGroupLayoutEntry{
+							{Binding: 0, Visibility: driver.GPUStageFragment, Type: driver.GPUBindingStorageRead},
+							{Binding: 1, Visibility: driver.GPUStageFragment, Type: driver.GPUBindingStorageTexture},
+						},
+					}},
+					{Kind: driver.GPUOpCreateBindGroup, ID: 4, BindGroup: &driver.GPUBindGroupDesc{
+						Layout: 3,
+						Entries: []driver.GPUBindGroupEntry{
+							{Binding: 0, Buffer: 1, Size: 16},
+							{Binding: 1, Texture: 2},
+						},
+					}},
+					{Kind: driver.GPUOpCreatePipeline, ID: 5, Pipeline: &driver.GPUPipelineDesc{
+						Vertex:          driver.GPUShaderStage{IR: prog.IR, EntryPoint: "vs_main"},
+						Fragment:        driver.GPUShaderStage{IR: prog.IR, EntryPoint: "fs_main"},
+						Layouts:         []driver.GPUID{3},
+						Targets:         []driver.GPUColorTargetState{{Format: driver.GPUFormatRGBA8Unorm, WriteMask: driver.GPUColorWriteAll}},
+						SampleCount:     1,
+						CachedArtifacts: art,
+					}},
+				},
+				Passes: []driver.GPUPass{{
+					Commands: []driver.GPUCommand{
+						{Kind: driver.GPUCmdSetPipeline, ID: 5},
+						{Kind: driver.GPUCmdSetBindGroup, Slot: 0, ID: 4},
+						{Kind: driver.GPUCmdDraw, U0: 3, U1: 1},
+					},
+				}},
+			}, 0, 16, 16)
+			if len(errs) > 0 {
+				t.Fatalf("executeFrame errors: %+v", errs)
+			}
+			if compileCalls != 0 {
+				t.Fatalf("executeFrame with CachedArtifacts compileCalls = %d, want 0", compileCalls)
+			}
+			if len(m.ssboBinds) != 1 || m.ssboBinds[0].slot != 0 || m.ssboBinds[0].buf != ctx.buffers[1].glID {
+				t.Errorf("ssboBinds = %+v, want slot 0 bound to buffer 1", m.ssboBinds)
+			}
+			if len(m.imageBinds) != 1 || m.imageBinds[0].unit != 0 || m.imageBinds[0].tex != ctx.textures[2].glID {
+				t.Errorf("imageBinds = %+v, want unit 0 bound to texture 2", m.imageBinds)
+			}
+		})
+	}
+}
+
+// A texture_storage_3d binding compiles to an image3D written at ivec3 coordinates, and its Dim3D texture is immutable storage bound layered so every depth slice is addressable (#5317).
+func TestGLComputeStorageTexture3D(t *testing.T) {
+	prog, err := wgsl.CompilePipeline(`
+@group(0) @binding(0) var vol: texture_storage_3d<rgba16float, write>;
+@compute @workgroup_size(4, 4, 4)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+	let size = textureDimensions(vol);
+	if (gid.x < size.x && gid.y < size.y && gid.z < size.z) {
+		textureStore(vol, vec3<i32>(gid), vec4<f32>(vec3<f32>(gid), 1.0));
+	}
+}
+`)
+	if err != nil {
+		t.Fatalf("wgsl.CompilePipeline: %v", err)
+	}
+	for _, tc := range []struct {
+		name         string
+		es           bool
+		major, minor int32
+	}{
+		{"DesktopGL43", false, 4, 3},
+		{"GLES31", true, 3, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := newMockComputeGL(tc.es, tc.major, tc.minor)
+			ctx := newGLGPUContext(m, tc.es, 1, driver.DefaultGPULimits(), driver.GPUFeatures{})
+			_, errs := ctx.executeFrame(driver.GPUFrame{
+				Ops: []driver.GPUResourceOp{
+					{Kind: driver.GPUOpCreateTexture, ID: 1, Texture: &driver.GPUTextureDesc{Dimension: driver.GPUDim3D, Width: 8, Height: 4, Depth: 2, MipLevels: 1, Format: driver.GPUFormatRGBA16Float, Usage: driver.GPUTextureStorage | driver.GPUTextureSampled}},
+					{Kind: driver.GPUOpCreateBindGroupLayout, ID: 2, BindGroupLayout: &driver.GPUBindGroupLayoutDesc{
+						Entries: []driver.GPUBindGroupLayoutEntry{{Binding: 0, Visibility: driver.GPUStageCompute, Type: driver.GPUBindingStorageTexture}},
+					}},
+					{Kind: driver.GPUOpCreateBindGroup, ID: 3, BindGroup: &driver.GPUBindGroupDesc{Layout: 2, Entries: []driver.GPUBindGroupEntry{{Binding: 0, Texture: 1}}}},
+					{Kind: driver.GPUOpCreateComputePipeline, ID: 4, ComputePipeline: &driver.GPUComputePipelineDesc{
+						Compute: driver.GPUShaderStage{IR: prog.IR, EntryPoint: "main"},
+						Layouts: []driver.GPUID{2},
+					}},
+				},
+				Passes: []driver.GPUPass{{
+					IsCompute: true,
+					Commands: []driver.GPUCommand{
+						{Kind: driver.GPUCmdSetComputePipeline, ID: 4},
+						{Kind: driver.GPUCmdSetBindGroup, Slot: 0, ID: 3},
+						{Kind: driver.GPUCmdDispatch, U0: 2, U1: 1, U2: 1},
+					},
+				}},
+			}, 0, 16, 16)
+			if len(errs) > 0 {
+				t.Fatalf("executeFrame errors: %+v", errs)
+			}
+			if len(m.shaderSources) != 1 {
+				t.Fatalf("shader sources = %d, want 1", len(m.shaderSources))
+			}
+			src := m.shaderSources[0]
+			for _, want := range []string{"uniform image3D B0;", "imageStore(B0, ivec3(", "uvec3(imageSize(B0))"} {
+				if !strings.Contains(src, want) {
+					t.Errorf("compute shader missing %q:\n%s", want, src)
+				}
+			}
+			if tc.es && !strings.Contains(src, "precision highp image3D;") {
+				t.Errorf("GLES compute shader missing image3D precision:\n%s", src)
+			}
+			if len(m.texStorage3Ds) != 1 || m.texStorage3Ds[0] != [5]int32{1, gpuGLRGBA16F, 8, 4, 2} {
+				t.Errorf("texStorage3Ds = %v, want [[1 RGBA16F 8 4 2]]", m.texStorage3Ds)
+			}
+			if len(m.imageBinds) != 1 || !m.imageBinds[0].layered || m.imageBinds[0].access != gpuGLWriteOnly || m.imageBinds[0].format != gpuGLRGBA16F {
+				t.Errorf("imageBinds = %+v, want layered write-only RGBA16F", m.imageBinds)
+			}
+		})
+	}
+}
+
+// A storage binding of a mip level and array layer binds that one level and layer of an immutable 2D-array texture, not layered (#6023).
+func TestGLComputeStorageTextureSubresource(t *testing.T) {
+	prog, err := wgsl.CompilePipeline(`
+@group(0) @binding(0) var dst: texture_storage_2d<rgba8unorm, write>;
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+	textureStore(dst, vec2<i32>(gid.xy), vec4<f32>(1.0));
+}
+`)
+	if err != nil {
+		t.Fatalf("wgsl.CompilePipeline: %v", err)
+	}
+	for _, tc := range []struct {
+		name         string
+		es           bool
+		major, minor int32
+	}{
+		{"DesktopGL43", false, 4, 3},
+		{"GLES31", true, 3, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := newMockComputeGL(tc.es, tc.major, tc.minor)
+			ctx := newGLGPUContext(m, tc.es, 1, driver.DefaultGPULimits(), driver.GPUFeatures{})
+			_, errs := ctx.executeFrame(driver.GPUFrame{
+				Ops: []driver.GPUResourceOp{
+					{Kind: driver.GPUOpCreateTexture, ID: 1, Texture: &driver.GPUTextureDesc{Dimension: driver.GPUDim2DArray, Width: 8, Height: 8, Layers: 3, MipLevels: 4, Format: driver.GPUFormatRGBA8Unorm, Usage: driver.GPUTextureStorage | driver.GPUTextureSampled}},
+					{Kind: driver.GPUOpCreateBindGroupLayout, ID: 2, BindGroupLayout: &driver.GPUBindGroupLayoutDesc{
+						Entries: []driver.GPUBindGroupLayoutEntry{{Binding: 0, Visibility: driver.GPUStageCompute, Type: driver.GPUBindingStorageTexture}},
+					}},
+					{Kind: driver.GPUOpCreateBindGroup, ID: 3, BindGroup: &driver.GPUBindGroupDesc{Layout: 2, Entries: []driver.GPUBindGroupEntry{{Binding: 0, Texture: 1, MipLevel: 2, ArrayLayer: 1}}}},
+					{Kind: driver.GPUOpCreateComputePipeline, ID: 4, ComputePipeline: &driver.GPUComputePipelineDesc{
+						Compute: driver.GPUShaderStage{IR: prog.IR, EntryPoint: "main"},
+						Layouts: []driver.GPUID{2},
+					}},
+				},
+				Passes: []driver.GPUPass{{
+					IsCompute: true,
+					Commands: []driver.GPUCommand{
+						{Kind: driver.GPUCmdSetComputePipeline, ID: 4},
+						{Kind: driver.GPUCmdSetBindGroup, Slot: 0, ID: 3},
+						{Kind: driver.GPUCmdDispatch, U0: 2, U1: 2, U2: 1},
+					},
+				}},
+			}, 0, 16, 16)
+			if len(errs) > 0 {
+				t.Fatalf("executeFrame errors: %+v", errs)
+			}
+			if len(m.texStorage3Ds) != 1 || m.texStorage3Ds[0] != [5]int32{4, gpuGLRGBA8, 8, 8, 3} {
+				t.Errorf("texStorage3Ds = %v, want [[4 RGBA8 8 8 3]]", m.texStorage3Ds)
+			}
+			if len(m.imageBinds) != 1 || m.imageBinds[0].level != 2 || m.imageBinds[0].layered || m.imageBinds[0].layer != 1 {
+				t.Errorf("imageBinds = %+v, want level 2, layer 1, not layered", m.imageBinds)
 			}
 		})
 	}

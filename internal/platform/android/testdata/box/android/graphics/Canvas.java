@@ -34,6 +34,20 @@ public class Canvas {
     private int depth;
 
     public int save() { return depth++; }
+    public void restore() { depth--; }
+    public int getSaveCount() { return depth; }
+    public boolean isHardwareAccelerated() { return true; }
+    /** The nodes drawn, each a "node" in draws. */
+    public final List<RenderNode> nodes = new ArrayList<>();
+    public void drawRenderNode(RenderNode node) {
+        nodes.add(node);
+        draws.add(new Draw("node", null, 0, 0, false, false, false, 0, 0, 0, 0));
+    }
+    public int saveLayer(RectF bounds, Paint paint) { return save(); }
+    public int saveLayer(float left, float top, float right, float bottom, Paint paint) {
+        draws.add(new Draw("saveLayer", null, 0, 0, false, false, false, left, top, right, bottom));
+        return save();
+    }
     public void restoreToCount(int count) { depth = count; }
     public void translate(float dx, float dy) {}
 
@@ -52,6 +66,16 @@ public class Canvas {
     public boolean clipRect(float left, float top, float right, float bottom) {
         draws.add(new Draw("clip", null, 0, 0, false, false, false, left, top, right, bottom));
         return true;
+    }
+
+    public boolean clipRect(Rect r) {
+        return clipRect(r.left, r.top, r.right, r.bottom);
+    }
+
+    public void drawPaint(Paint paint) {
+        draws.add(new Draw("paint", paint.style, paint.color, paint.strokeWidth,
+                paint.shader != null, paint.maskFilter != null, paint.pathEffect != null,
+                0, 0, 0, 0));
     }
 
     public void drawRect(float left, float top, float right, float bottom, Paint paint) {

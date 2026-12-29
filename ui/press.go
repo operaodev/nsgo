@@ -21,12 +21,19 @@ type Press struct {
 	// LabelFunc replaces Label, as a View's does.
 	Label     string
 	LabelFunc func() string
+	// KeyShortcuts tells assistive technology which keys press it, as core.View's; it binds none.
+	KeyShortcuts     string
+	KeyShortcutsFunc func() string
 	// Tooltip shows above it once the pointer rests on it, as a View's.
 	Tooltip  core.Node
 	Selected func() bool
 	HitSlop  core.Points
 	TestID   string
-	Children []core.Node
+	// TestIDFunc replaces TestID and follows the signals it reads.
+	TestIDFunc func() string
+	// OnFocusIn and OnFocusOut are its view's, as a core.View's.
+	OnFocusIn, OnFocusOut func()
+	Children              []core.Node
 }
 
 // Render implements core.Node.
@@ -45,10 +52,10 @@ func (p Press) Render(cx *core.Scope) core.Node {
 	}
 	style := p.Style
 	style.Animated = &core.AnimatedStyle{Scale: s}
-	style.Disabled = &core.Style{Opacity: core.Alpha(0.4)}
+	style.Disabled = &buttonDisabledStyle
 	return base.Button{OnPress: onPress, OnLongPress: onLongPress, Disabled: p.Disabled, Selected: p.Selected,
 		OnPressDown: func(core.PressEvent) { Spring(cx, s, scale, pressSpring) },
 		OnPressUp:   func(core.PressEvent) { Spring(cx, s, 1, pressSpring) },
-		Role:        p.Role, Label: p.Label, LabelFunc: p.LabelFunc, HitSlop: core.All(p.HitSlop), TestID: p.TestID, Tooltip: p.Tooltip,
+		Role:        p.Role, Label: p.Label, LabelFunc: p.LabelFunc, KeyShortcuts: p.KeyShortcuts, KeyShortcutsFunc: p.KeyShortcutsFunc, HitSlop: core.All(p.HitSlop), TestID: p.TestID, TestIDFunc: p.TestIDFunc, OnFocusIn: p.OnFocusIn, OnFocusOut: p.OnFocusOut, Tooltip: p.Tooltip,
 		Style: style, StyleFunc: p.StyleFunc, Children: p.Children}
 }

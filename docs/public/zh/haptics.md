@@ -31,4 +31,4 @@ mobile.PlayHapticPattern(cx, mobile.HapticPattern{
 })
 ```
 
-`cx.Env().CanPlayHapticPattern()` 说明是否支持：iOS、Android 和 Android 上的浏览器。空序列停止播放。测试读取 `app.HapticPatterns`。
+`cx.Env().CanPlayHapticPattern()` 说明是否支持：iOS、Android 和 Android 上的浏览器。空序列停止播放。测试读取 `app.Haptics` 和 `app.HapticPatterns`。

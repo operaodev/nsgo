@@ -1,9 +1,9 @@
-<h1 align="center">
+<p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset=".github/banner/en-dark.webp">
     <img src=".github/banner/en-light.webp" alt="NSGo: native UI on every platform, written in Go" width="100%">
   </picture>
-</h1>
+</p>
 
 <p align="center">
   <strong>English</strong> | <a href="docs/readme/README.zh-CN.md">简体中文</a> | <a href="docs/readme/README.zh-TW.md">繁體中文</a> | <a href="docs/readme/README.ja.md">日本語</a> | <a href="docs/readme/README.ko.md">한국어</a> | <a href="docs/readme/README.es.md">Español</a> | <a href="docs/readme/README.fr.md">Français</a> | <a href="docs/readme/README.de.md">Deutsch</a> | <a href="docs/readme/README.pt.md">Português</a> | <a href="docs/readme/README.ru.md">Русский</a> | <a href="docs/readme/README.it.md">Italiano</a> | <a href="docs/readme/README.vi.md">Tiếng Việt</a> | <a href="docs/readme/README.id.md">Bahasa Indonesia</a> | <a href="docs/readme/README.tr.md">Türkçe</a>
@@ -57,7 +57,7 @@ func main() { nsgo.Run(Root) }
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/screens/desktop-en-dark.jpg">
-    <img src="docs/assets/screens/desktop-en-light.jpg" alt="The gallery's Stocks demo on macOS" width="75%">
+    <img src="docs/assets/screens/desktop-en-light.jpg" alt="The gallery's welcome page on a desktop" width="75%">
   </picture>
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/screens/phone-en-dark.jpg">
@@ -96,7 +96,7 @@ func TestClick(t *testing.T) {
 
 ## Status
 
-NSGo is early, and its API is not stable yet. [Releases](https://github.com/nsgo-dev/nsgo/releases) list what each release changed, and the [roadmap](docs/roadmap.md) what is still missing.
+NSGo is early, and its API is not stable yet. [Releases](https://github.com/nsgo-dev/nsgo/releases) list what each release changed, and [issues](https://github.com/nsgo-dev/nsgo/issues) track what is still missing.
 
 ## Documentation
 
@@ -116,7 +116,7 @@ Run `go tool nsgo check` and `go tool nsgo test` on the commit you push, then fi
 
 ## Community
 
-Questions, ideas and what you build with NSGo are welcome in the Telegram group [@nsgo_dev](https://t.me/nsgo_dev); report bugs and propose changes in [issues](https://github.com/nsgo-dev/nsgo/issues). Follow the author on [GitHub](https://github.com/oneo-me), [blog](https://oneo.me) and [X](https://x.com/oneo666), or sponsor on [GitHub Sponsors](https://github.com/sponsors/oneo-me).
+Questions, ideas and what you build with NSGo are welcome in the Telegram group [@nsgo_dev](https://t.me/nsgo_dev); report bugs and propose changes in [issues](https://github.com/nsgo-dev/nsgo/issues). Visit [nsgo.dev](https://nsgo.dev) or support development on [nsgo.dev/sponsors](https://nsgo.dev/sponsors/).
 
 ## Sponsors
 

@@ -4,6 +4,7 @@ package windows
 
 import (
 	"fmt"
+	"image"
 	"math"
 	"strings"
 	"testing"
@@ -648,9 +649,19 @@ func TestRichEditFirstLineMatchesTextBaseline(t *testing.T) {
 		w.paint()
 	})
 
-	img, err := captureClient(hwnd)
-	if err != nil {
-		t.Fatalf("captureClient: %v", err)
+	// The capture is black until the system composed the window's first frame.
+	var img *image.RGBA
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		var err error
+		if img, err = captureClient(hwnd); err != nil {
+			t.Fatalf("captureClient: %v", err)
+		}
+		if img.RGBAAt(img.Rect.Dx()-2, img.Rect.Dy()-2).R > 250 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the window's first frame was not composed")
+		}
 	}
 	firstInk := func(row int) (top, bottom float64) {
 		top, bottom = -1, -1
@@ -753,4 +764,395 @@ func TestRichEditCaretAtRightEdge(t *testing.T) {
 			t.Errorf("text %q: rightmost caret pixel at x=%d, want [%d,%d)", text, rightmost, left, right)
 		}
 	}
+}
+
+// TestRichEditAlignedLeadingSpaceCursorAndSelection verifies that hovering,
+// clicking, Shift-clicking, double-clicking, dragging, and dropping text in the
+// leading blank space of right-aligned, centered, and RTL-aligned windowless
+// RichEdit inputs keeps the I-beam cursor and places or extends character
+// selections cleanly instead of triggering RichEdit's reverse-arrow
+// whole-line selection margin (#5063).
+func TestRichEditAlignedLeadingSpaceCursorAndSelection(t *testing.T) {
+	if testing.Short() {
+		t.Skip("opens a window")
+	}
+	if !richEditAvailable() {
+		t.Skip("msftedit.dll windowless RichEdit unavailable on this architecture")
+	}
+
+	getCursor := user32.NewProc("GetCursor")
+	oleGetClipboard := ole32.NewProc("OleGetClipboard")
+
+	const title = "nsgo-richedit-aligned-click"
+	hwnd := startApp(t, title, func(cx *core.Scope) core.Node {
+		return core.View{
+			Style: core.Style{Direction: core.Column, Padding: core.All(10), Gap: 6, Background: core.RGB(0xffffff)},
+			Children: []core.Node{
+				core.Input{
+					TestID: "empty-end", DefaultValue: "", AutoFocus: true, NoAutoCorrect: true,
+					OnFocus: func() { cx.SetTitle(title + "|ready") },
+					Style:   core.Style{Width: core.Pt(260), Height: core.Pt(32), Padding: core.Symmetric(10, 4), TextAlign: core.TextAlignEnd},
+				},
+				core.Input{
+					TestID: "ltr-end", DefaultValue: "1234 67890", NoAutoCorrect: true,
+					Style: core.Style{Width: core.Pt(260), Height: core.Pt(32), Padding: core.Symmetric(10, 4), TextAlign: core.TextAlignEnd},
+				},
+				core.Input{
+					TestID: "ltr-center", DefaultValue: "1234 67890", NoAutoCorrect: true,
+					Style: core.Style{Width: core.Pt(260), Height: core.Pt(32), TextAlign: core.TextAlignCenter},
+				},
+				core.Input{
+					TestID: "rtl-start", DefaultValue: "שלום עולם", NoAutoCorrect: true,
+					Style: core.Style{Width: core.Pt(260), Height: core.Pt(32), LayoutDirection: core.DirectionRTL, TextAlign: core.TextAlignStart},
+				},
+				core.Input{
+					TestID: "rtl-center", DefaultValue: "שלום עולם", NoAutoCorrect: true,
+					Style: core.Style{Width: core.Pt(260), Height: core.Pt(32), LayoutDirection: core.DirectionRTL, TextAlign: core.TextAlignCenter},
+				},
+				core.Input{
+					TestID: "rtl-end", DefaultValue: "שלום עולם", NoAutoCorrect: true,
+					Style: core.Style{Width: core.Pt(260), Height: core.Pt(32), LayoutDirection: core.DirectionRTL, TextAlign: core.TextAlignEnd},
+				},
+				core.Input{
+					TestID: "rtl-digits-end", DefaultValue: "1234567890", NoAutoCorrect: true,
+					Style: core.Style{Width: core.Pt(260), Height: core.Pt(32), LayoutDirection: core.DirectionRTL, TextAlign: core.TextAlignEnd},
+				},
+				core.Input{
+					TestID: "multi-end", Multiline: true, NoAutoCorrect: true,
+					DefaultValue: "first\nsecond line here that wraps onto two lines easily\n\nfourth\nfifth\nsixth\nseventh",
+					Style:        core.Style{Width: core.Pt(260), Height: core.Pt(110), TextAlign: core.TextAlignEnd},
+				},
+			},
+		}
+	}, 320, 440)
+	waitForTitle(t, hwnd, title+"|ready", 5*time.Second)
+	waitForDropTarget(t, hwnd)
+
+	onMain(t, hwnd, func(w *window) {
+		w.redrawAll()
+		w.paint()
+		ibeam := systemCursor(driver.CursorText)
+		arrow := systemCursor(driver.CursorDefault)
+
+		find := func(id string) *textInput {
+			for _, v := range w.views {
+				if v != nil && v.viewProps().TestID == id && v.field != nil {
+					return v.field
+				}
+			}
+			t.Fatalf("missing field %q", id)
+			return nil
+		}
+		assertCursor := func(label string, pt driver.Point, want uintptr) {
+			t.Helper()
+			setCursor.Call(0)
+			if !w.fieldCursorAt(pt) {
+				t.Errorf("%s: fieldCursorAt(%+v) = false, want true", label, pt)
+				return
+			}
+			if got, _, _ := getCursor.Call(); got != want {
+				t.Errorf("%s: cursor at %+v = %#x, want %#x (ibeam=%#x arrow=%#x)", label, pt, got, want, ibeam, arrow)
+			}
+		}
+		clickAt := func(pt driver.Point, clicks int, shift bool) (int, int) {
+			t.Helper()
+			if !w.fieldDown(pt, clicks, shift) {
+				t.Fatalf("fieldDown(%+v) = false", pt)
+			}
+			w.fieldUp(pt)
+			in := w.focusedField()
+			sel := in.selectionUnits()
+			return sel.Start, sel.End
+		}
+
+		// 1. Unfocused hover over leading blank space (and padding) of initialized RichEdit fields shows I-beam.
+		for _, id := range []string{"empty-end", "ltr-end", "ltr-center", "rtl-start", "rtl-center", "rtl-end", "rtl-digits-end", "multi-end"} {
+			in := find(id)
+			if in.ensureRichEdit() == nil {
+				t.Fatalf("%s: missing RichEdit host", id)
+			}
+			b, _ := w.surfaceBounds(in.v)
+			midY := b.Origin.Y + 14
+			for _, dx := range []driver.Points{3, 25, 130, 235, 257} {
+				assertCursor(id+"-initial-"+fmt.Sprint(dx), driver.Point{X: b.Origin.X + dx, Y: midY}, ibeam)
+			}
+		}
+
+		// 2. Empty right-aligned field: clicking in leading blank space or padding keeps 0..0 and I-beam.
+		{
+			in := find("empty-end")
+			b, _ := w.surfaceBounds(in.v)
+			for _, dx := range []driver.Points{4, 30, 130} {
+				pt := driver.Point{X: b.Origin.X + dx, Y: b.Origin.Y + 16}
+				if s, e := clickAt(pt, 1, false); s != 0 || e != 0 {
+					t.Errorf("empty-end click dx=%v: sel=%d..%d, want 0..0", dx, s, e)
+				}
+				assertCursor("empty-end-focused", pt, ibeam)
+			}
+		}
+
+		// 3. Single-line right-aligned ("1234 67890") at both native scale and 175% DPI scale (#5063):
+		{
+			in := find("ltr-end")
+			origScale := w.scale
+			for _, testScale := range []float64{origScale, 1.75} {
+				w.scale = testScale
+				in.re.syncYOffset(true)
+				b, _ := w.surfaceBounds(in.v)
+				y := b.Origin.Y + b.Size.Height/2
+				padLeftPt := driver.Point{X: b.Origin.X + 3, Y: y}
+				leadPt := driver.Point{X: b.Origin.X + 30, Y: y}
+
+				// Compute a point over character 2 ("3") and character 6 ("7") from EM_POSFROMCHAR.
+				charPt := func(cp int) driver.Point {
+					var p point
+					in.re.sendMessage(emPosFromChar, uintptr(unsafe.Pointer(&p)), uintptr(cp))
+					c := in.config.Content.Origin
+					return driver.Point{
+						X: b.Origin.X + c.X + driver.Points(float64(p.X)/testScale) + 2,
+						Y: y,
+					}
+				}
+
+				// Hover & single click when unselected, and when 0..10 is selected (as after Tab).
+				in.selectAll()
+				assertCursor(fmt.Sprintf("ltr-end@%.2f-lead-with-all-selected", testScale), leadPt, ibeam)
+				assertCursor(fmt.Sprintf("ltr-end@%.2f-pad-with-all-selected", testScale), padLeftPt, ibeam)
+				// Hovering directly over selected glyphs still shows the standard arrow.
+				assertCursor(fmt.Sprintf("ltr-end@%.2f-over-selected-glyph", testScale), charPt(2), arrow)
+
+				if s, e := clickAt(leadPt, 1, false); s != 0 || e != 0 {
+					t.Errorf("ltr-end@%.2f click leading blank space: sel=%d..%d, want 0..0", testScale, s, e)
+				}
+				in.selectAll()
+				if s, e := clickAt(padLeftPt, 1, false); s != 0 || e != 0 {
+					t.Errorf("ltr-end@%.2f click left padding: sel=%d..%d, want 0..0", testScale, s, e)
+				}
+
+				// Shift+click in leading blank space from collapsed caret, forward selection (2..6), and backward selection (6->2).
+				in.selectRange(driver.TextRange{Start: 6, End: 6})
+				if s, e := clickAt(leadPt, 1, true); s != 0 || e != 6 {
+					t.Errorf("ltr-end@%.2f shift-click from 6: sel=%d..%d, want 0..6", testScale, s, e)
+				}
+				in.selectRange(driver.TextRange{Start: 2, End: 6})
+				if s, e := clickAt(leadPt, 1, true); s != 0 || e != 2 {
+					t.Errorf("ltr-end@%.2f shift-click from 2..6: sel=%d..%d, want 0..2", testScale, s, e)
+				}
+				p6, p2 := charPt(6), charPt(2)
+				w.fieldDown(p6, 1, false)
+				w.fieldMove(p2)
+				w.fieldUp(p2)
+				if s, e := clickAt(leadPt, 1, true); s != 0 || e != 6 {
+					t.Errorf("ltr-end@%.2f shift-click from backward 6->2: sel=%d..%d, want 0..6", testScale, s, e)
+				}
+
+				// Drag from leading blank space into text (even starting from 0..10 selected!) selects 0..k char-by-char.
+				in.selectAll()
+				p4 := charPt(4)
+				w.fieldDown(leadPt, 1, false)
+				if sel := in.selectionUnits(); sel.Start != 0 || sel.End != 0 {
+					t.Errorf("ltr-end@%.2f fieldDown in leading space kept selection %d..%d, want 0..0", testScale, sel.Start, sel.End)
+				}
+				w.fieldMove(p4)
+				w.fieldUp(p4)
+				if sel := in.selectionUnits(); sel.Start != 0 || sel.End < 3 || sel.End > 5 {
+					t.Errorf("ltr-end@%.2f drag leading->char4: sel=%d..%d, want ~0..4", testScale, sel.Start, sel.End)
+				}
+
+				// Drag from inside text into leading blank space selects 0..k.
+				w.fieldDown(p6, 1, false)
+				w.fieldMove(leadPt)
+				w.fieldUp(leadPt)
+				if sel := in.selectionUnits(); sel.Start != 0 || sel.End < 5 || sel.End > 7 {
+					t.Errorf("ltr-end@%.2f drag char6->leading: sel=%d..%d, want ~0..6", testScale, sel.Start, sel.End)
+				}
+
+				// Double-click in leading blank space selects first word ("1234 " -> 0..5), not whole line 0..10; triple-click selects 0..10.
+				clickAt(leadPt, 1, false)
+				if s, e := clickAt(leadPt, 2, false); s != 0 || e >= 10 || e < 4 {
+					t.Errorf("ltr-end@%.2f double-click leading space: sel=%d..%d, want first word (0..4 or 0..5), not whole line", testScale, s, e)
+				}
+				if s, e := clickAt(leadPt, 3, false); s != 0 || e != 10 {
+					t.Errorf("ltr-end@%.2f triple-click leading space: sel=%d..%d, want 0..10", testScale, s, e)
+				}
+			}
+			w.scale = origScale
+			in.re.syncYOffset(true)
+		}
+
+		// 4. Centered LTR input ("1234 67890"): leading left blank space -> 0..0, trailing right blank space -> 10..10, I-beam on both.
+		{
+			in := find("ltr-center")
+			b, _ := w.surfaceBounds(in.v)
+			y := b.Origin.Y + b.Size.Height/2
+			leftPt := driver.Point{X: b.Origin.X + 12, Y: y}
+			rightPt := driver.Point{X: b.Origin.X + b.Size.Width - 12, Y: y}
+			in.selectAll()
+			assertCursor("ltr-center-left", leftPt, ibeam)
+			assertCursor("ltr-center-right", rightPt, ibeam)
+			if s, e := clickAt(leftPt, 1, false); s != 0 || e != 0 {
+				t.Errorf("ltr-center left click: sel=%d..%d, want 0..0", s, e)
+			}
+			if s, e := clickAt(rightPt, 1, false); s != 10 || e != 10 {
+				t.Errorf("ltr-center right click: sel=%d..%d, want 10..10", s, e)
+			}
+		}
+
+		// 5. RTL alignments ("שלום עולם", length 9, and "1234567890", length 10):
+		for _, tc := range []struct {
+			id        string
+			blankLeft bool
+			blankRght bool
+			leftWant  int
+			rightWant int
+		}{
+			{"rtl-start", true, false, 9, 0},
+			{"rtl-center", true, true, 9, 0},
+			{"rtl-end", false, true, 9, 0},
+			{"rtl-digits-end", false, true, 0, 10},
+		} {
+			in := find(tc.id)
+			b, _ := w.surfaceBounds(in.v)
+			y := b.Origin.Y + b.Size.Height/2
+			leftPt := driver.Point{X: b.Origin.X + 1, Y: y}
+			if tc.blankLeft {
+				leftPt.X = b.Origin.X + 12
+			}
+			rightPt := driver.Point{X: b.Origin.X + b.Size.Width - 1, Y: y}
+			if tc.blankRght {
+				rightPt.X = b.Origin.X + b.Size.Width - 12
+			}
+			// With collapsed selection, both sides show I-beam.
+			in.selectRange(driver.TextRange{Start: 0, End: 0})
+			assertCursor(tc.id+"-unselected-left", leftPt, ibeam)
+			assertCursor(tc.id+"-unselected-right", rightPt, ibeam)
+			// Even with all text selected, blank margins still show I-beam (never reverse arrow).
+			in.selectAll()
+			if tc.blankLeft {
+				assertCursor(tc.id+"-selected-blank-left", leftPt, ibeam)
+			}
+			if tc.blankRght {
+				assertCursor(tc.id+"-selected-blank-right", rightPt, ibeam)
+			}
+			if s, e := clickAt(leftPt, 1, false); s != tc.leftWant || e != tc.leftWant {
+				t.Errorf("%s left click: sel=%d..%d, want %d..%d", tc.id, s, e, tc.leftWant, tc.leftWant)
+			}
+			in.selectAll()
+			if s, e := clickAt(rightPt, 1, false); s != tc.rightWant || e != tc.rightWant {
+				t.Errorf("%s right click: sel=%d..%d, want %d..%d", tc.id, s, e, tc.rightWant, tc.rightWant)
+			}
+		}
+
+		// 6. Multiline right-aligned: line 0, soft-wrapped continuation line, empty line, cross-line Shift+click/drag, and scrolled click with off-screen selection.
+		{
+			in := find("multi-end")
+			re := in.re
+			b, _ := w.surfaceBounds(in.v)
+			lines, _ := re.sendMessage(emGetLineCount, 0, 0)
+			if int(lines) < 7 {
+				t.Fatalf("multi-end expected wrapped + multiple lines, got %d", lines)
+			}
+			linePos := func(l int) (li int, pt point) {
+				idx, _ := re.sendMessage(emLineIndex, uintptr(l), 0)
+				re.sendMessage(emPosFromChar, uintptr(unsafe.Pointer(&pt)), idx)
+				return int(idx), pt
+			}
+			// Verify clicking in leading blank space on line 0, wrapped line 2, empty line 3, and line 4 places collapsed caret at each line's start.
+			for _, l := range []int{0, 2, 3, 4} {
+				in.selectAll()
+				in.setScroll(0, false)
+				li, lp := linePos(l)
+				clickPt := driver.Point{
+					X: b.Origin.X + 12,
+					Y: b.Origin.Y + driver.Points(float32(lp.Y)/float32(w.scale)+re.yOffset) + 4,
+				}
+				assertCursor(fmt.Sprintf("multi-end-line%d", l), clickPt, ibeam)
+				s, e := clickAt(clickPt, 1, false)
+				if s != li || e != li {
+					t.Errorf("multi-end line %d leading click: sel=%d..%d, want %d..%d", l, s, e, li, li)
+				}
+				// Ensure soft-wrapped / empty line caret stays vertically on line l (not end of line l-1).
+				if _, cy, _, ok := re.caretRect(); ok {
+					wantY := float32(lp.Y)/float32(w.scale) + re.yOffset
+					if math.Abs(float64(cy-wantY)) > 4 {
+						t.Errorf("multi-end line %d caret Y = %.1f, want ~%.1f", l, cy, wantY)
+					}
+				}
+			}
+
+			// Shift+click from line 0 index 3 into leading blank space of line 4 selects 3..linePos(4), not whole line 4.
+			in.selectRange(driver.TextRange{Start: 3, End: 3})
+			in.setScroll(0, false)
+			li4, lp4 := linePos(4)
+			pt4 := driver.Point{
+				X: b.Origin.X + 12,
+				Y: b.Origin.Y + driver.Points(float32(lp4.Y)/float32(w.scale)+re.yOffset) + 4,
+			}
+			if s, e := clickAt(pt4, 1, true); s != 3 || e != li4 {
+				t.Errorf("multi-end shift-click 3 -> line 4 leading space: sel=%d..%d, want 3..%d", s, e, li4)
+			}
+
+			// Drag straight down in leading blank space from line 0 to line 2 selects 0..linePos(2).
+			_, lp0 := linePos(0)
+			li2, lp2 := linePos(2)
+			pt0 := driver.Point{X: b.Origin.X + 12, Y: b.Origin.Y + driver.Points(float32(lp0.Y)/float32(w.scale)+re.yOffset) + 4}
+			pt2 := driver.Point{X: b.Origin.X + 12, Y: b.Origin.Y + driver.Points(float32(lp2.Y)/float32(w.scale)+re.yOffset) + 4}
+			w.fieldDown(pt0, 1, false)
+			w.fieldMove(pt2)
+			w.fieldUp(pt2)
+			if sel := in.selectionUnits(); sel.Start != 0 || sel.End != li2 {
+				t.Errorf("multi-end drag line 0 -> line 2 leading space: sel=%d..%d, want 0..%d", sel.Start, sel.End, li2)
+			}
+
+			// Off-screen selection on line 0 (0..5) + scrolled down + click leading blank space of last visible line keeps scroll and collapses caret.
+			in.selectRange(driver.TextRange{Start: 0, End: 5})
+			if in.wheelScroll(-3) && in.scroll > 0 {
+				savedScroll := in.scroll
+				lastLine := int(lines) - 1
+				liLast, lpLast := linePos(lastLine)
+				ptLast := driver.Point{
+					X: b.Origin.X + 12,
+					Y: b.Origin.Y + driver.Points(float32(lpLast.Y)/float32(w.scale)+re.yOffset) + 4,
+				}
+				if s, e := clickAt(ptLast, 1, false); s != liLast || e != liLast {
+					t.Errorf("multi-end scrolled leading click: sel=%d..%d, want %d..%d", s, e, liLast, liLast)
+				}
+				if math.Abs(float64(in.scroll-savedScroll)) > 1 {
+					t.Errorf("multi-end scrolled leading click jumped scroll from %.1f to %.1f", savedScroll, in.scroll)
+				}
+			}
+		}
+
+		// 7. OLE text drop into leading blank space of right-aligned ltr-end inserts at index 0.
+		{
+			in := find("ltr-end")
+			in.setText("1234")
+			b, _ := w.surfaceBounds(in.v)
+			if err := w.writeClipboardText("ab", "", false); err != nil {
+				t.Fatalf("writeClipboardText: %v", err)
+			}
+			var data *comObject
+			if hr, _, _ := oleGetClipboard.Call(uintptr(unsafe.Pointer(&data))); failed(hr) {
+				t.Fatalf("OleGetClipboard: %#x", hr)
+			}
+			defer data.release()
+			at := point{
+				X: int32(math.Round(float64(b.Origin.X+25) * w.scale)),
+				Y: int32(math.Round(float64(b.Origin.Y+b.Size.Height/2) * w.scale)),
+			}
+			clientToScreen.Call(hwnd, uintptr(unsafe.Pointer(&at)))
+			w.drop.keys = mkLButton
+			effect := uint32(dropEffectCopy)
+			w.drop.enter(data, at, &effect)
+			over := uint32(dropEffectCopy)
+			w.drop.over(at, &over)
+			dropped := uint32(dropEffectCopy)
+			w.drop.keys = 0
+			w.drop.drop(data, at, &dropped)
+			if over != dropEffectCopy || dropped != dropEffectCopy || in.re.getText() != "ab1234" {
+				t.Errorf("OLE drop in leading blank space: over=%d dropped=%d text=%q, want copy & %q",
+					over, dropped, in.re.getText(), "ab1234")
+			}
+		}
+	})
 }

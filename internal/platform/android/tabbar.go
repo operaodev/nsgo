@@ -4,6 +4,7 @@ package android
 
 import (
 	"encoding/json"
+	"sync/atomic"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
 	"github.com/nsgo-dev/nsgo/mobile/locales"
@@ -12,14 +13,25 @@ import (
 // tabBar is core.TabBar's component, which the backend registers itself
 // as NSH's TabBarComponent.java: the runtime's TabBar, a Material 3
 // navigation bar, reporting the user's choice as "change".
-type tabBar struct{ cx *driver.NativeContext }
+type tabBar struct {
+	cx                 *driver.NativeContext
+	canvasTextLanguage *atomic.Bool
+}
 
 // tabBarHeight is Material 3's navigation bar's content height. The runtime reports a taller natural size only where the bar overlaps system navigation.
 const tabBarHeight driver.Points = 80
 
 func newTabBar(cx *driver.NativeContext) driver.NativeComponent {
+	return newTabBarWith(cx, nil)
+}
+
+func (s *surface) newTabBar(cx *driver.NativeContext) driver.NativeComponent {
+	return newTabBarWith(cx, &s.canvasTextLanguageCap)
+}
+
+func newTabBarWith(cx *driver.NativeContext, canvasTextLanguage *atomic.Bool) driver.NativeComponent {
 	cx.SetSize(driver.Size{Height: tabBarHeight})
-	return &tabBar{cx: cx}
+	return &tabBar{cx: cx, canvasTextLanguage: canvasTextLanguage}
 }
 
 func (*tabBar) View() any { return "dev.oneo.nsgo.TabBar" }
@@ -28,7 +40,7 @@ func (*tabBar) SetProp(string, any) {}
 
 // ViewProps implements driver.AndroidPropMapper: the items cross as one
 // JSON string.
-func (*tabBar) ViewProps(name string, value any) []driver.AndroidViewProp {
+func (t *tabBar) ViewProps(name string, value any) []driver.AndroidViewProp {
 	color := func(v any) []driver.AndroidViewProp {
 		c, _ := v.(float64)
 		rgba := uint32(c)
@@ -36,7 +48,7 @@ func (*tabBar) ViewProps(name string, value any) []driver.AndroidViewProp {
 	}
 	switch name {
 	case "items":
-		data, err := tabBarItems(value)
+		data, err := tabBarItems(value, t.canvasTextLanguage != nil && t.canvasTextLanguage.Load())
 		if err != nil {
 			return nil
 		}

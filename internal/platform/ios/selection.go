@@ -288,31 +288,69 @@ func selectHandle(_ objc.ID, _ objc.SEL, r objc.ID) {
 		sl.dragging = h
 		sl.grab = driver.Point{X: p.X - driver.Points(x), Y: p.Y - driver.Points(top+height/2)}
 		sl.hideMenu()
+		sl.updateLoupe(p)
 	case stateChanged:
 		sl.list()
 		s0, e0, _ := sl.model.Bounds()
-		if !sl.model.MoveHandle(sl, sl.dragging, driver.Point{X: p.X - sl.grab.X, Y: p.Y - sl.grab.Y}) && sl.sameApplied() {
-			return
-		}
-		if s1, e1, ok := sl.model.Bounds(); ok {
-			swapped := sl.dragging == driver.HandleStart && s1 == e0 && e1 != e0 ||
-				sl.dragging == driver.HandleEnd && e1 == s0 && s1 != s0
-			if swapped {
-				sl.dragging = 1 - sl.dragging
-				sl.handles[0], sl.handles[1] = sl.handles[1], sl.handles[0]
-				for i, h := range sl.handles {
-					if h != 0 {
-						h.Send(sel("setTag:"), i)
+		if sl.model.MoveHandle(sl, sl.dragging, driver.Point{X: p.X - sl.grab.X, Y: p.Y - sl.grab.Y}) || !sl.sameApplied() {
+			if s1, e1, ok := sl.model.Bounds(); ok {
+				swapped := sl.dragging == driver.HandleStart && s1 == e0 && e1 != e0 ||
+					sl.dragging == driver.HandleEnd && e1 == s0 && s1 != s0
+				if swapped {
+					sl.dragging = 1 - sl.dragging
+					sl.handles[0], sl.handles[1] = sl.handles[1], sl.handles[0]
+					for i, h := range sl.handles {
+						if h != 0 {
+							h.Send(sel("setTag:"), i)
+						}
 					}
 				}
 			}
+			sl.show()
 		}
-		sl.show()
-	case stateEnded, stateCancelled:
+		sl.updateLoupe(p)
+	case stateEnded, stateCancelled, stateFailed:
+		sl.endLoupe()
 		if !sl.model.IsEmpty() {
 			sl.showMenu()
 		}
 	}
+}
+
+// focusHandle returns the selection handle matching the active focus endpoint
+// (HandleEnd when selecting a word or extending forward, HandleStart when
+// extending backward past the anchor).
+func (s *selection) focusHandle() driver.SelectionHandle {
+	if s.model.Focus(s).Caret.Affinity == driver.Downstream {
+		return driver.HandleStart
+	}
+	return driver.HandleEnd
+}
+
+// updateLoupe presents or moves UIKit's native text selection loupe over the
+// dragged handle's caret while the user drags a selection handle or sweeps a
+// long-press selection.
+func (s *selection) updateLoupe(p driver.Point) {
+	if s.area == nil {
+		return
+	}
+	x, top, height, ok := s.caret(s.dragging)
+	var caret driver.Bounds
+	if ok {
+		caret = driver.Bounds{
+			Origin: driver.Point{X: driver.Points(x - handleBar/2), Y: driver.Points(top)},
+			Size:   driver.Size{Width: handleBar, Height: driver.Points(height)},
+		}
+	}
+	s.area.surface.showLoupe(s.area, s.area.native, 0, p, caret)
+}
+
+// endLoupe dismisses the selection area's text selection loupe.
+func (s *selection) endLoupe() {
+	if s.area == nil {
+		return
+	}
+	s.area.surface.endLoupe(s.area)
 }
 
 // setSelected sets the UTF-16 range a text highlights.
@@ -488,22 +526,24 @@ func selectReceives(_ objc.ID, _ objc.SEL, r, touch objc.ID) bool {
 	}
 	for n := touch.Send(selView); n != 0 && n != stop; n = n.Send(selSuperview) {
 		if v := views[n]; v != nil && v.native == n && (v.kind == driver.KindInput || v.kind == driver.KindWeb || v.pan != 0 ||
-			v.events.Has(driver.EventLongPress)) {
+			v.viewProps().TouchResponder || v.events.Has(driver.EventLongPress) || !isTap(r) && v.hasContextMenuAtTouch(touch)) {
 			return false
 		}
 	}
 	return true
 }
 
-// selectLongPress selects the word under a long press and follows its
-// drag by words, then shows the edit menu.
+// selectLongPress selects the word under a long press, presents the native
+// loupe over the active selection endpoint while the finger remains down or
+// sweeps by words, and dismisses the loupe before showing the edit menu on lift.
 func selectLongPress(_ objc.ID, _ objc.SEL, r objc.ID) {
 	v := views[r.Send(selView)]
 	if v == nil {
 		return
 	}
 	s := v.surface
-	switch objc.Send[int](r, selState) {
+	state := objc.Send[int](r, selState)
+	switch state {
 	case stateBegan:
 		if t := s.firstText(); t != nil {
 			t.resignText()
@@ -514,20 +554,37 @@ func selectLongPress(_ objc.ID, _ objc.SEL, r objc.ID) {
 			s.selecting = &selection{area: area}
 		}
 		sl := s.selecting
+		sl.hideMenu()
 		sl.list()
-		sl.model.SelectWordAt(sl, sl.point(r))
+		p := sl.point(r)
+		sl.model.SelectWordAt(sl, p)
 		sl.show()
+		if !sl.model.IsEmpty() {
+			sl.dragging = sl.focusHandle()
+			sl.updateLoupe(p)
+		} else {
+			sl.endLoupe()
+		}
 	case stateChanged:
 		if sl := s.selecting; sl != nil {
 			sl.list()
-			if !sl.model.Drag(sl, sl.point(r)) && sl.sameApplied() {
-				return
+			p := sl.point(r)
+			if sl.model.Drag(sl, p) || !sl.sameApplied() {
+				sl.show()
 			}
-			sl.show()
+			if !sl.model.IsEmpty() {
+				sl.dragging = sl.focusHandle()
+				sl.updateLoupe(p)
+			} else {
+				sl.endLoupe()
+			}
 		}
-	case stateEnded:
-		if sl := s.selecting; sl != nil && !sl.model.IsEmpty() {
-			sl.showMenu()
+	case stateEnded, stateCancelled, stateFailed:
+		if sl := s.selecting; sl != nil {
+			sl.endLoupe()
+			if state == stateEnded && !sl.model.IsEmpty() {
+				sl.showMenu()
+			}
 		}
 	}
 }
@@ -657,6 +714,7 @@ func (s *surface) clearSelection() {
 	if sl == nil {
 		return
 	}
+	sl.endLoupe()
 	sl.applied.Clear((*view).setSelected)
 	sl.tell(driver.Bounds{})
 	for _, h := range sl.handles {

@@ -409,9 +409,13 @@ func (h *Headless) writeBindGroupDescriptors(bg *vkBindGroup) error {
 			if tex == nil {
 				return fmt.Errorf("binding %d references missing storage texture %d", e.Binding, e.Texture)
 			}
+			view, err := h.storageView(tex, e.MipLevel, e.ArrayLayer)
+			if err != nil {
+				return fmt.Errorf("binding %d: %w", e.Binding, err)
+			}
 			idx := len(imgInfos)
 			imgInfos = append(imgInfos, vkDescriptorImageInfo{
-				imageView:   tex.view,
+				imageView:   view,
 				imageLayout: vkImageLayoutGeneral,
 			})
 			w.pImageInfo = uintptr(unsafe.Pointer(&imgInfos[idx]))
@@ -488,8 +492,10 @@ func (h *Headless) createComputePipeline(id driver.GPUID, desc *driver.GPUComput
 		delete(h.pipelines, id)
 	}
 
+	preserveNaNInf := desc.PreciseMath && h.preservesNaNInf
 	mod, err := spirv.CompileComputeWithOptions(desc.Compute.IR, spirv.CompileOptions{
-		PreciseMath: desc.PreciseMath,
+		PreciseMath:    desc.PreciseMath,
+		PreserveNaNInf: preserveNaNInf,
 	})
 	if err != nil {
 		h.fail(driver.GPUErrorShaderCompile, "CreateComputePipeline %d: SPIR-V compile failed: %v", id, err)
@@ -608,10 +614,11 @@ func (h *Headless) createComputePipeline(id driver.GPUID, desc *driver.GPUComput
 		blobCache = h.diskCache
 		cacheKey = spirvCacheKey(mod.Words, mod.EntryPoint, desc.PreciseMath)
 	}
+	blobKind := pipelineBlobKind(preserveNaNInf)
 	var cachedBytes []byte
 	cacheHit := false
 	if blobCache != nil && cacheKey != "" {
-		if b, ok := blobCache.GetBackendBlob(cacheKey, "vulkan"); ok && len(b) > 0 {
+		if b, ok := blobCache.GetBackendBlob(cacheKey, blobKind); ok && len(b) > 0 {
 			cachedBytes = b
 			cacheHit = true
 		}
@@ -665,7 +672,7 @@ func (h *Headless) createComputePipeline(id driver.GPUID, desc *driver.GPUComput
 		if int32(vkCall(h.fn.getPipeCacheData, h.device, uintptr(pipeCache), uintptr(unsafe.Pointer(&dataSize)), 0)) == vkSuccess && dataSize > 0 && dataSize <= (32<<20) {
 			buf := make([]byte, dataSize)
 			if int32(vkCall(h.fn.getPipeCacheData, h.device, uintptr(pipeCache), uintptr(unsafe.Pointer(&dataSize)), uintptr(unsafe.Pointer(&buf[0])))) == vkSuccess && dataSize > 0 {
-				_ = blobCache.PutBackendBlob(cacheKey, "vulkan", buf[:dataSize])
+				_ = blobCache.PutBackendBlob(cacheKey, blobKind, buf[:dataSize])
 			}
 		}
 	}

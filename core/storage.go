@@ -3,10 +3,12 @@ package core
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
 
+	"github.com/nsgo-dev/nsgo/internal/appdirs"
 	"github.com/nsgo-dev/nsgo/internal/logging"
 )
 
@@ -55,7 +57,7 @@ type StorageChange struct {
 // StorageBackend keeps a host's entries for NewStore.
 type StorageBackend interface {
 	// Load returns the entries kept, read once when the store is first used.
-	// An error leaves the store unreadable and prevents changes to it.
+	// An error then leaves the store unreadable and prevents changes to it.
 	Load() (map[string]string, error)
 	// Write keeps change. Calls are serialized in change order, on the
 	// goroutine that made each change. Legacy backends may queue writes.
@@ -70,6 +72,54 @@ type StorageBackendWithErrors interface {
 	WriteErr(change StorageChange) error
 }
 
+// StorageBackendWithChanges is optionally implemented by a backend whose
+// entries others change too, as the tabs of a web app do. The store reads
+// again what the backend reports changed, so its entries end up as the
+// backend keeps them whatever order writes and reports came in.
+type StorageBackendWithChanges interface {
+	StorageBackend
+	// Watch is called once, before the first Load. The backend then calls
+	// changed after others changed entries: with their keys, or with none
+	// when any entry may have changed, for which the store calls Load
+	// again. changed only takes note, so it may be called on any goroutine
+	// and from callbacks that must not block.
+	Watch(changed func(keys ...string))
+	// Read returns the value the backend now keeps for key and whether it
+	// has one. Calls are serialized with Load and Write.
+	Read(key string) (value string, ok bool, err error)
+}
+
+// StorageBackendWithDamage optionally reports storage files the backend set
+// aside because they were damaged. Damaged returns nil when none were.
+type StorageBackendWithDamage interface {
+	StorageBackend
+	Damaged() error
+}
+
+// StorageDamagedError reports a storage file that could not be read and was
+// set aside instead of failing the load. Path is the damaged file and Copy is
+// where it was kept. Err is why it could not be read, when known.
+type StorageDamagedError struct {
+	Path string
+	Copy string
+	Err  error
+}
+
+func (e *StorageDamagedError) Error() string {
+	if e.Copy == "" {
+		if e.Err != nil {
+			return fmt.Sprintf("%s is damaged: %v", e.Path, e.Err)
+		}
+		return fmt.Sprintf("%s is damaged", e.Path)
+	}
+	if e.Err != nil {
+		return fmt.Sprintf("%s is damaged (%v); a copy was set aside as %s", e.Path, e.Err, e.Copy)
+	}
+	return fmt.Sprintf("%s is damaged; a copy was set aside as %s", e.Path, e.Copy)
+}
+
+func (e *StorageDamagedError) Unwrap() error { return e.Err }
+
 // Store holds an app's entries in memory, loaded from its backend on first
 // use. Graphs given the same Store share its entries and quota, and each
 // sees the others' changes through its signals. Hosts make one per app
@@ -82,7 +132,18 @@ type Store struct {
 	quota    int
 	loadErr  error
 	writeErr error
+	damaged  error
 	watchers []*storageWatch
+
+	// stale is what the backend reported changed (StorageBackendWithChanges)
+	// and refresh has not read again yet. Its lock is never held while the
+	// backend works, as mu is.
+	stale struct {
+		sync.Mutex
+		all     bool
+		keys    []string
+		running bool
+	}
 }
 
 // NewStore returns a store kept by backend, or only in memory when backend
@@ -121,16 +182,109 @@ func (s *Store) load() {
 	if s.backend == nil {
 		return
 	}
+	if b, ok := s.backend.(StorageBackendWithChanges); ok {
+		// Before loading, so a change made meanwhile is read again.
+		b.Watch(s.changedElsewhere)
+	}
 	entries, err := s.backend.Load()
 	if err != nil {
 		s.loadErr = err
 		logging.Errorf("nsgo: the app's storage could not be read: %v", err)
 		return
 	}
+	s.refreshDamaged()
 	for k, v := range entries {
 		s.entries[k] = v
 		s.bytes += len(k) + len(v)
 	}
+}
+
+// changedElsewhere notes keys, or every key when there are none, for refresh.
+func (s *Store) changedElsewhere(keys ...string) {
+	s.stale.Lock()
+	defer s.stale.Unlock()
+	s.stale.all = s.stale.all || len(keys) == 0
+	s.stale.keys = append(s.stale.keys, keys...)
+	if !s.stale.running {
+		s.stale.running = true
+		go s.refresh()
+	}
+}
+
+// refresh reads again what changedElsewhere noted until nothing is left.
+func (s *Store) refresh() {
+	for {
+		s.stale.Lock()
+		all, keys := s.stale.all, s.stale.keys
+		s.stale.all, s.stale.keys = false, nil
+		if !all && len(keys) == 0 {
+			s.stale.running = false
+			s.stale.Unlock()
+			return
+		}
+		s.stale.Unlock()
+		if err := s.reread(all, keys); err != nil {
+			logging.Errorf("nsgo: a change to the app's storage made elsewhere could not be read: %v", err)
+		}
+	}
+}
+
+// reread takes keys, or every entry, as the backend keeps them now, telling
+// the graphs of each that differs. A change of this store's own is in the
+// backend before mu is released, so what is read is never older than it.
+func (s *Store) reread(all bool, keys []string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.loadErr != nil {
+		return nil
+	}
+	b := s.backend.(StorageBackendWithChanges)
+	if !all {
+		slices.Sort(keys)
+		var errs []error
+		for _, k := range slices.Compact(keys) {
+			v, ok, err := b.Read(k)
+			if err != nil {
+				errs = append(errs, err)
+				continue
+			}
+			s.follow(k, v, ok)
+		}
+		return errors.Join(errs...)
+	}
+	kept, err := b.Load()
+	if err != nil {
+		return err
+	}
+	for _, k := range slices.Sorted(maps.Keys(s.entries)) {
+		if _, ok := kept[k]; !ok {
+			s.follow(k, "", false)
+		}
+	}
+	for _, k := range slices.Sorted(maps.Keys(kept)) {
+		s.follow(k, kept[k], true)
+	}
+	return nil
+}
+
+// follow makes key's entry what the backend keeps, whatever the quota, as
+// loading does. The caller holds mu.
+func (s *Store) follow(key, value string, ok bool) {
+	old, had := s.entries[key]
+	if had == ok && old == value {
+		return
+	}
+	if had {
+		s.bytes -= len(key) + len(old)
+	}
+	if !ok {
+		delete(s.entries, key)
+		s.tell(StorageChange{Op: StorageRemove, Key: key}, nil)
+		return
+	}
+	s.entries[key] = value
+	s.bytes += len(key) + len(value)
+	s.tell(StorageChange{Op: StorageSet, Key: key, Value: value}, nil)
 }
 
 func (s *Store) get(key string) (string, bool) {
@@ -245,12 +399,22 @@ func (s *Store) change(c StorageChange, from *runtime, part partition) (bool, []
 func (s *Store) persist(c StorageChange) error {
 	if backend, ok := s.backend.(StorageBackendWithErrors); ok {
 		s.writeErr = backend.WriteErr(c)
+		s.refreshDamaged()
 		return s.writeErr
 	}
 	if s.backend != nil {
 		s.backend.Write(c)
 	}
+	s.refreshDamaged()
 	return nil
+}
+
+// refreshDamaged takes the backend's damaged files, if it reports any. The
+// caller holds mu.
+func (s *Store) refreshDamaged() {
+	if backend, ok := s.backend.(StorageBackendWithDamage); ok {
+		s.damaged = backend.Damaged()
+	}
 }
 
 // tell reports c to the other graphs watching. The caller holds mu.
@@ -379,6 +543,15 @@ func (w *storageWatch) removed(keys []string) {
 // memory after the first use loads the store. Reading in a computation
 // subscribes it to changes. Use Storage where the app's code runs:
 // components, handlers, effects and posted functions.
+//
+// On the web the tabs of an app share its storage, and each follows what the
+// others write: a computation that read a key another tab changed runs again.
+// The browser reports a change some time after it is made, and until then a
+// tab reads the old value. Nothing locks storage between tabs, so reading,
+// merging and writing back is not atomic: it keeps every change reported
+// before the read, and overwrites one still on its way. When two tabs write a
+// key at once, the last write is kept and every tab ends up reading it. Keys
+// of their own for what tabs add apart need no merge.
 type Storage struct {
 	store *Store
 	watch *storageWatch
@@ -532,6 +705,22 @@ func (s Storage) GetItem(key string) (string, bool) {
 // for the life of the store and prevents all mutations.
 func (s Storage) Err() error { return s.store.err() }
 
+// Damaged loads storage if necessary and reports files the backend set aside
+// because they were damaged, nil when none were. Each *StorageDamagedError in
+// the result names where its copy is. Unlike Err, damaged files do not fail
+// the load or prevent mutations.
+func (s Storage) Damaged() error { return s.store.Damaged() }
+
+// Damaged reports files the backend set aside because they were damaged, nil
+// when none were, loading the store if necessary. Unlike Err, damaged files
+// do not fail the load or prevent mutations.
+func (s *Store) Damaged() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.load()
+	return s.damaged
+}
+
 // SetItem sets key to value. It fails if key contains NUL, if storage
 // could not be loaded or written, or with a *StorageFullError if it would
 // grow past the quota. On failure it leaves the previous value intact.
@@ -597,3 +786,46 @@ func (cx *Scope) LogsDir() string { return cx.rt.logsDir }
 
 // ConfigDir returns the directory for the app's settings, which the user may keep or share apart from its data: $XDG_CONFIG_HOME/<id> on Linux (~/.config by default), following the XDG Base Directory specification, and DataDir on the platforms that keep no settings apart from data, macOS, iOS, Windows and Android among them. A host's data directory and nsgotest move it with DataDir. It is "" on the web, which has none.
 func (cx *Scope) ConfigDir() string { return cx.rt.configDir }
+
+// AppDirectories holds the standard per-OS directories for an app ID.
+type AppDirectories struct {
+	Data   string
+	Cache  string
+	Logs   string
+	Config string
+}
+
+// AppDirs returns the standard per-OS directories for app id on this system
+// without requiring a Scope, for pre-nsgo.Run CLI subcommands.
+//
+// It shares the same platform rules and app ID sanitization as Scope.DataDir,
+// Scope.CacheDir, Scope.LogsDir and Scope.ConfigDir:
+//   - macOS: ~/Library/Application Support/<id>, ~/Library/Caches/<id>,
+//     ~/Library/Logs/<id>, and Config equal to Data
+//   - iOS / watchOS: Application Support and Caches under HOME, Logs under
+//     Data/logs, and Config equal to Data
+//   - Windows: %APPDATA%\<id>, %LOCALAPPDATA%\<id>, %LOCALAPPDATA%\<id>\Logs,
+//     and Config equal to Data
+//   - Linux and other XDG systems: $XDG_DATA_HOME/<id> (~/.local/share),
+//     $XDG_CACHE_HOME/<id> (~/.cache), $XDG_STATE_HOME/<id> (~/.local/state),
+//     and $XDG_CONFIG_HOME/<id> (~/.config), ignoring relative XDG or HOME paths
+//   - Android: $NSGO_DATA_DIR, $NSGO_CACHE_DIR, Logs under Data/logs, and
+//     Config equal to Data
+//   - Web (js/wasm): all fields are ""
+//
+// An empty or unsafe app ID (".", "..", or one containing "/", "\\", ":" or
+// NUL) falls back to "default".
+//
+// AppDirs reads only the OS environment and does not see runtime overrides such
+// as nsgo.DataDir, iOS App Group containers, or nsgotest's isolated test
+// directories. Inside a running app, prefer Scope.DataDir, Scope.CacheDir,
+// Scope.LogsDir and Scope.ConfigDir.
+func AppDirs(id string) AppDirectories {
+	d := appdirs.For(id)
+	return AppDirectories{
+		Data:   d.Data,
+		Cache:  d.Cache,
+		Logs:   d.Logs,
+		Config: d.Config,
+	}
+}

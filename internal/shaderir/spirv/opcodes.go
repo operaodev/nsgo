@@ -214,6 +214,7 @@ const (
 	capImageQuery                     uint32 = 50
 	capStorageImageReadWithoutFormat  uint32 = 55
 	capStorageImageWriteWithoutFormat uint32 = 56
+	capSignedZeroInfNanPreserve       uint32 = 4466
 	capRayQueryKHR                    uint32 = 4472
 )
 
@@ -225,8 +226,9 @@ const (
 
 // SPIR-V execution models and modes.
 const (
-	execModelGLCompute uint32 = 5
-	execModeLocalSize  uint32 = 17
+	execModelGLCompute               uint32 = 5
+	execModeLocalSize                uint32 = 17
+	execModeSignedZeroInfNanPreserve uint32 = 4461
 )
 
 // SPIR-V storage classes.
@@ -380,11 +382,22 @@ func encodeWord(op uint16, wordCount int) uint32 {
 	return uint32(wordCount)<<16 | uint32(op)
 }
 
-func encodeString(s string) []uint32 {
-	n := len(s) + 1 // null-terminated
-	words := make([]uint32, (n+3)/4)
-	for i := 0; i < len(s); i++ {
-		words[i/4] |= uint32(s[i]) << (8 * uint(i%4))
+func encodedStringWords(s string) int {
+	return (len(s) + 4) / 4
+}
+
+func appendEncodedString(dst []uint32, s string) []uint32 {
+	wc := encodedStringWords(s)
+	base := len(dst)
+	for range wc {
+		dst = append(dst, 0)
 	}
-	return words
+	for i := 0; i < len(s); i++ {
+		dst[base+i/4] |= uint32(s[i]) << (8 * uint(i%4))
+	}
+	return dst
+}
+
+func encodeString(s string) []uint32 {
+	return appendEncodedString(make([]uint32, 0, encodedStringWords(s)), s)
 }

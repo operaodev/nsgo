@@ -1,6 +1,9 @@
 package harmonyos
 
-import "github.com/nsgo-dev/nsgo/internal/driver"
+import (
+	"github.com/nsgo-dev/nsgo/desktop/locales"
+	"github.com/nsgo-dev/nsgo/internal/driver"
+)
 
 // harmonyAccess is the accessibility state sent to Index.ets in op "vp".
 type harmonyAccess struct {
@@ -14,7 +17,18 @@ type harmonyAccess struct {
 // harmonyAccessOf maps ViewProps to ArkUI's accessibilityText,
 // accessibilityDescription, enabled, accessibilityLevel and accessibilityGroup.
 func harmonyAccessOf(p *driver.ViewProps) harmonyAccess {
+	return harmonyAccessOfIn(p, "")
+}
+
+func harmonyAccessOfIn(p *driver.ViewProps, lang string) harmonyAccess {
 	desc := p.HelpText()
+	if cur := locales.CurrentState(lang, p.Current); cur != "" {
+		if desc == "" {
+			desc = cur
+		} else {
+			desc += locales.In(lang).SpokenSeparator() + cur
+		}
+	}
 	if p.Invalid {
 		if desc == "" {
 			desc = "invalid data"

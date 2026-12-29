@@ -31,4 +31,4 @@ mobile.PlayHapticPattern(cx, mobile.HapticPattern{
 })
 ```
 
-`cx.Env().CanPlayHapticPattern()` cho biết có hoạt động không: trên iOS, Android và trình duyệt Android. Chuỗi rỗng dừng việc phát. Kiểm thử đọc `app.HapticPatterns`.
+`cx.Env().CanPlayHapticPattern()` cho biết có hoạt động không: trên iOS, Android và trình duyệt Android. Chuỗi rỗng dừng việc phát. Kiểm thử đọc `app.Haptics` và `app.HapticPatterns`.

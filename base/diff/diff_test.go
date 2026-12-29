@@ -384,16 +384,21 @@ func TestWrapStartsBreakAfterSpaces(t *testing.T) {
 	if got := wrapStarts("一二三四五六", 4, two); !slices.Equal(got, []int{0, 6, 12}) {
 		t.Errorf("wide breaks %v", got)
 	}
-	// Leading short white space before a run ending in a wide character still
-	// hard-breaks when the run after the space overflows the limit.
-	if got := wrapStarts(" bcde一", 5, two); !slices.Equal(got, []int{0, 1, 5}) {
-		t.Errorf("leading space + wide %v, want [0 1 5]", got)
+	// A first word too long to stand beside the indentation breaks there.
+	if got := wrapStarts(" bcde一", 5, two); !slices.Equal(got, []int{0, 5}) {
+		t.Errorf("leading space + wide %v, want [0 5]", got)
 	}
-	if got := wrapStarts(" bcde😀", 5, two); !slices.Equal(got, []int{0, 1, 5}) {
-		t.Errorf("leading space + emoji %v, want [0 1 5]", got)
+	if got := wrapStarts(" bcde😀", 5, two); !slices.Equal(got, []int{0, 5}) {
+		t.Errorf("leading space + emoji %v, want [0 5]", got)
 	}
-	if got := wrapStarts(" bcde😀fghi", 5, two); !slices.Equal(got, []int{0, 1, 5, 12}) {
-		t.Errorf("leading space + emoji run %v, want [0 1 5 12]", got)
+	if got := wrapStarts(" bcde😀fghi", 5, two); !slices.Equal(got, []int{0, 5, 12}) {
+		t.Errorf("leading space + emoji run %v, want [0 5 12]", got)
+	}
+	if got := wrapStarts("\t\"a/long/path\"", 10, two); !slices.Equal(got, []int{0, 7}) {
+		t.Errorf("tab + long word %v, want [0 7]", got)
+	}
+	if got := wrapStarts("\tab cdefgh ij", 10, two); !slices.Equal(got, []int{0, 4}) {
+		t.Errorf("tab + words %v, want [0 4]", got)
 	}
 	// Tabs count as four columns alongside wide characters.
 	if got := wrapStarts("\t一二三", 5, two); !slices.Equal(got, []int{0, 1, 7}) {

@@ -168,8 +168,15 @@ func gapArrow(v *Session, axis string, dir int) bool {
 			start = st.Doc.Resolve(start.Before(start.Depth))
 		}
 	}
+	hidden := v.hidden()
+	if h, ok := hidden.at(start.Pos + 1); ok && dir > 0 {
+		start = st.Doc.Resolve(h.to)
+	}
 	found := FindGapCursorFrom(start, dir, mustMove)
 	if found == nil {
+		return false
+	}
+	if _, ok := hidden.at(found.Pos); ok {
 		return false
 	}
 	v.Dispatch(st.Tr().SetSelection(NewGapCursor(found)).ScrollIntoView())
@@ -191,12 +198,12 @@ func (v *Session) endOfTextblock(axis string, dir int) bool {
 	if axis == "horiz" || head.Pos == edge {
 		return head.Pos == edge
 	}
-	g := v.geometry()
-	if g == nil {
+	h := v.view()
+	if h == nil {
 		return false
 	}
-	at, ok1 := g.CoordsAtPos(head.Pos)
-	end, ok2 := g.CoordsAtPos(edge)
+	at, ok1 := h.caretAt(head.Pos)
+	end, ok2 := h.caretAt(edge)
 	if !ok1 || !ok2 {
 		return false
 	}

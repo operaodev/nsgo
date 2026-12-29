@@ -31,4 +31,4 @@ mobile.PlayHapticPattern(cx, mobile.HapticPattern{
 })
 ```
 
-`cx.Env().CanPlayHapticPattern()` で対応状況がわかります（iOS、Android、Android のブラウザ）。空のパターンで止めます。テストでは `app.HapticPatterns` を読みます。
+`cx.Env().CanPlayHapticPattern()` で対応状況がわかります（iOS、Android、Android のブラウザ）。空のパターンで止めます。テストでは `app.Haptics` と `app.HapticPatterns` を読みます。

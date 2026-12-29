@@ -94,9 +94,10 @@ type ColorPicker struct {
 	Class       string
 	Style       core.Style
 	TestID      string
-	// OnLayout and Tooltip are its view's, as a core.View's.
-	OnLayout func(core.Bounds)
-	Tooltip  core.Node
+	// OnLayout, OnFocusIn, OnFocusOut and Tooltip are its view's, as a core.View's.
+	OnLayout              func(core.Bounds)
+	OnFocusIn, OnFocusOut func()
+	Tooltip               core.Node
 }
 
 // Render implements core.Node.
@@ -134,7 +135,7 @@ func (p ColorPicker) Render(cx *core.Scope) core.Node {
 		})
 	}
 	colorKey.Provide(cx, s)
-	return core.View{Class: p.Class, Style: p.Style, Disabled: p.Disabled, Invalid: p.Invalid, TestID: p.TestID, OnLayout: p.OnLayout, Tooltip: p.Tooltip, Children: p.Children}
+	return core.View{Class: p.Class, Style: p.Style, Disabled: p.Disabled, Invalid: p.Invalid, TestID: p.TestID, OnLayout: p.OnLayout, OnFocusIn: p.OnFocusIn, OnFocusOut: p.OnFocusOut, Tooltip: p.Tooltip, Children: p.Children}
 }
 
 // colorDragging is what a thumb shows while it moves.
@@ -201,7 +202,7 @@ var colorActions = []core.AccessibilityAction{{Name: "increment"}, {Name: "decre
 var colorFill = core.Style{Position: core.Absolute, Top: core.Pt(0), Right: core.Pt(0), Bottom: core.Pt(0), Left: core.Pt(0)}
 
 // colorThumb centers a thumb on the point its Left and Top name.
-var colorThumb = core.Style{Position: core.Absolute, Transform: core.Transform{TranslateXPercent: -50, TranslateYPercent: -50}}
+var colorThumb = core.Style{Position: core.Absolute, PhysicalEdges: sliderEdges, Transform: core.Transform{TranslateXPercent: -50, TranslateYPercent: -50}}
 
 // Checkerboard draws squares of size in color over its parent, under a
 // color with alpha, none while color is 0.

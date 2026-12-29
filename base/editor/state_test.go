@@ -198,6 +198,31 @@ func TestSoftWrapBreaksAfterSpaces(t *testing.T) {
 	}
 }
 
+// TestSoftWrapKeepsTheFirstWordByItsIndentation breaks a first word too long to stand beside the line's indentation, rather than leaving the indentation a row of its own.
+func TestSoftWrapKeepsTheFirstWordByItsIndentation(t *testing.T) {
+	inlays := []inlay{{at: 1, cols: 2}}
+	for _, c := range []struct {
+		text   string
+		inlays []inlay
+		want   [][2]int
+	}{
+		{"\t\"a/long/path\"", nil, [][2]int{{0, 7}, {7, 14}}},
+		{"    \"a/long/path\"", nil, [][2]int{{0, 10}, {10, 17}}},
+		{"\t\"a/long/path\"", inlays, [][2]int{{0, 5}, {5, 14}}},
+		{"\t中文路径很长", nil, [][2]int{{0, 10}, {10, 19}}},
+		// Later words still move down whole.
+		{"\tab cdefgh ij", nil, [][2]int{{0, 4}, {4, 13}}},
+		{"\tab cdefgh ij", inlays, [][2]int{{0, 4}, {4, 13}}},
+		{"\t中 cdefgh ij", nil, [][2]int{{0, 5}, {5, 14}}},
+		// Indentation past the edge leaves the word no room beside it.
+		{"\t\t\tab", nil, [][2]int{{0, 2}, {2, 5}}},
+	} {
+		if got := wrapLine(c.text, 10, 4, c.inlays); !slices.Equal(got, c.want) {
+			t.Errorf("wrapLine(%q, inlays %v) = %v, want %v", c.text, c.inlays, got, c.want)
+		}
+	}
+}
+
 func TestReplaceTextKeepsWhatStays(t *testing.T) {
 	s := goState("one\ntwo\nthree")
 	s.setSels([]selection{caret(pos{2, 3})})

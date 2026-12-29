@@ -17,6 +17,7 @@ nsgo build -target harmonyos -run
 
 - 앱의 `id`를 번들 이름으로 쓰려면 `hvigorw`를 `PATH`에 두고 `OHOS_BASE_SDK_HOME`을 API 26의 OpenHarmony SDK로 정합니다. SDK가 없으면 `build.harmonyos_bundles`가 id를 채웁니다.
 - `harmonyos.permissions`는 앱이 요청하는 `MICROPHONE` 같은 권한을 나열합니다.
+- `harmonyos.min_sdk`(20~26)는 HAP의 최소 API 버전(`compatibleSdkVersion`)을 높이고, `harmonyos.orientation`은 `EntryAbility`의 초기 실행 방향을 `landscape`나 `auto_rotation_landscape` 등으로 정합니다.
 - [아키텍처 노트](https://github.com/nsgo-dev/nsgo/blob/main/docs/architecture/harmonyos.md)에 ArkUI가 그리는 것이 있습니다.
 
 ## 서명된 HAP

@@ -1,6 +1,8 @@
 package hlsl_test
 
 import (
+	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -269,13 +271,13 @@ fn color(part: Inner) -> vec3f {
 		"B0.GetDimensions(size); return (max(size, base) - base) / stride;",
 		"__len_B0(80u, 16u)",
 		"__len_B1(0u, 4u)",
-		"asfloat(B0.Load3((uint(__in.__vertex_id) * 16u + 80u)))",
+		"asfloat(B0.Load3((uint((__in.__vertex_id + __base_vertex)) * 16u + 80u)))",
 		"asfloat(B0.Load3(48u))",
 		"asint(B0.Load(at))",
 		"transpose(float2x3(asfloat(B0.Load3(at)), asfloat(B0.Load3((at + 16u)))))",
 		"B0.Load2(at + i * 8u)",
-		"asint(B1.Load(uint(__in.__vertex_id) * 4u))",
-		"asint(B2.Load2((uint(min(__in.__vertex_id, 1u)) * 8u + 16u)))",
+		"asint(B1.Load(uint((__in.__vertex_id + __base_vertex)) * 4u))",
+		"asint(B2.Load2((uint(min((__in.__vertex_id + __base_vertex), 1u)) * 8u + 16u)))",
 		"asfloat(B3.Load(0u))",
 	} {
 		if !strings.Contains(out.VertexSource, want) {
@@ -1079,4 +1081,174 @@ fn shade(uv: vec2f) -> vec4f {
 			}
 		}
 	})
+}
+
+// The vertex and fragment stages' UAVs share one row of slots with the color targets, so their registers stay clear of the targets' and of each other's, while the compute stage's start at u0 (#6156).
+func TestGraphicsStorageRegisters(t *testing.T) {
+	prog, err := wgsl.CompilePipeline(`
+@group(0) @binding(0) var<storage, read_write> kernelOnly: array<u32>;
+@group(0) @binding(1) var dst: texture_storage_2d<rgba8unorm, write>;
+@group(0) @binding(2) var<storage, read_write> counts: array<u32>;
+@group(0) @binding(3) var<storage, read_write> seen: array<u32>;
+@group(0) @binding(4) var<uniform> tint: vec4<f32>;
+
+fn count(i: u32) { counts[i] = 1u; }
+
+@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+	seen[i] = i;
+	return vec4<f32>(0.0);
+}
+@fragment fn fs(@builtin(position) at: vec4<f32>) -> @location(0) vec4<f32> {
+	textureStore(dst, vec2<i32>(at.xy), tint);
+	count(3u);
+	return tint;
+}
+@compute @workgroup_size(1) fn cs() {
+	kernelOnly[0] = 1u;
+	count(0u);
+}
+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := hlsl.CompilePipeline(prog.IR)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const (
+		buffer  = shaderir.BindingStorageBufferReadWrite
+		texture = shaderir.BindingStorageTexture
+	)
+	tint := hlsl.RegisterBinding{Binding: 4, Kind: shaderir.BindingUniformBuffer}
+	drawBase := hlsl.RegisterBinding{Group: shaderir.DrawBaseGroup, Kind: shaderir.BindingUniformBuffer, Register: 1}
+	for _, tc := range []struct {
+		stage string
+		got   []hlsl.RegisterBinding
+		want  []hlsl.RegisterBinding
+	}{
+		{"vertex", out.VertexRegisters, []hlsl.RegisterBinding{{Binding: 3, Kind: buffer, Register: 63}, tint, drawBase}},
+		{"pixel", out.PixelRegisters, []hlsl.RegisterBinding{{Binding: 1, Kind: texture, Register: 7}, {Binding: 2, Kind: buffer, Register: 6}, tint}},
+		{"compute", out.Registers, []hlsl.RegisterBinding{{Binding: 0, Kind: buffer}, {Binding: 1, Kind: texture, Register: 1}, {Binding: 2, Kind: buffer, Register: 2}, {Binding: 3, Kind: buffer, Register: 3}, tint}},
+	} {
+		if !slices.Equal(tc.got, tc.want) {
+			t.Errorf("%s registers = %+v, want %+v", tc.stage, tc.got, tc.want)
+		}
+	}
+	graphics := []string{"RWByteAddressBuffer B0 : register(u8);", "RWTexture2D<float4> B1 : register(u7);", "RWByteAddressBuffer B2 : register(u6);", "RWByteAddressBuffer B3 : register(u63);"}
+	for _, tc := range []struct {
+		stage, source string
+		want          []string
+	}{
+		{"vertex", out.VertexSource, graphics},
+		{"pixel", out.PixelSource, graphics},
+		{"compute", out.ComputeSource, []string{"RWByteAddressBuffer B0 : register(u0);", "RWTexture2D<float4> B1 : register(u1);", "RWByteAddressBuffer B2 : register(u2);", "RWByteAddressBuffer B3 : register(u3);"}},
+	} {
+		for _, want := range tc.want {
+			if !strings.Contains(tc.source, want) {
+				t.Errorf("the %s source lacks %q:\n%s", tc.stage, want, tc.source)
+			}
+		}
+	}
+}
+
+// TestDrawBasesOnlyWhereRead checks that a vertex stage has the constant buffer of a draw's bases only if it reads vertex_index or instance_index, and that one without a register to spare is refused.
+func TestDrawBasesOnlyWhereRead(t *testing.T) {
+	compile := func(src string) (hlsl.PipelineSource, error) {
+		t.Helper()
+		prog, err := wgsl.CompilePipeline(src)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return hlsl.CompilePipeline(prog.IR)
+	}
+	out, err := compile(`@vertex fn vs(@location(0) p: vec4<f32>) -> @builtin(position) vec4<f32> { return p; }`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(out.VertexSource, "__NSGoDrawBase") || len(out.VertexRegisters) != 0 {
+		t.Errorf("a shader that reads no index has registers %v:\n%s", out.VertexRegisters, out.VertexSource)
+	}
+	for _, index := range []string{"vertex_index", "instance_index"} {
+		out, err := compile(`@vertex fn vs(@builtin(` + index + `) i: u32) -> @builtin(position) vec4<f32> { return vec4<f32>(f32(i)); }`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(out.VertexSource, "cbuffer __NSGoDrawBase : register(b0) {\n\tuint2 __draw_args;\n\tuint __base_vertex;\n\tuint __first_instance;\n};") {
+			t.Errorf("%s: no draw bases in\n%s", index, out.VertexSource)
+		}
+	}
+	var full, sum strings.Builder
+	for i := range 14 {
+		fmt.Fprintf(&full, "@group(%d) @binding(%d) var<uniform> u%d: vec4<f32>;\n", i/8, i%8, i)
+		fmt.Fprintf(&sum, " + u%d", i)
+	}
+	if _, err := compile(full.String() + `@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> { return vec4<f32>(f32(i))` + sum.String() + `; }`); err == nil || !strings.Contains(err.Error(), "vertex_index") {
+		t.Errorf("14 uniform buffers and vertex_index: %v, want an error that names it", err)
+	}
+}
+
+func TestCompilePipelinePrunesUnreachedStageHelpers(t *testing.T) {
+	const src = `
+@group(0) @binding(0) var<storage, read_write> out: array<f32>;
+var<workgroup> tile: array<f32, 4>;
+
+fn maybe_drop(x: f32) {
+	if (x < 0.0) {
+		discard;
+	}
+}
+
+fn frag_helper(x: f32) -> vec4<f32> {
+	maybe_drop(x);
+	return vec4<f32>(dpdx(x), 0.0, 0.0, 1.0);
+}
+
+fn touch_wg(i: u32) -> f32 {
+	return tile[i];
+}
+
+@vertex
+fn vs_main(@location(0) p: vec2<f32>) -> @builtin(position) vec4<f32> {
+	return vec4<f32>(p, 0.0, 1.0);
+}
+
+@fragment
+fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+	return frag_helper(pos.x);
+}
+
+@compute @workgroup_size(4)
+fn cs_main(@builtin(local_invocation_index) idx: u32) {
+	tile[idx] = 1.0;
+	workgroupBarrier();
+	out[idx] = touch_wg(idx);
+}
+`
+	prog, err := wgsl.CompilePipeline(src)
+	if err != nil {
+		t.Fatalf("wgsl.CompilePipeline: %v", err)
+	}
+	out, err := hlsl.CompilePipeline(prog.IR)
+	if err != nil {
+		t.Fatalf("hlsl.CompilePipeline: %v", err)
+	}
+	for _, forbidden := range []string{"discard;", "ddx(", "W0["} {
+		if strings.Contains(out.VertexSource, forbidden) {
+			t.Errorf("vertex source contains %q:\n%s", forbidden, out.VertexSource)
+		}
+	}
+	if !strings.Contains(out.PixelSource, "discard;") || !strings.Contains(out.PixelSource, "ddx(") {
+		t.Errorf("pixel source missing discard or ddx:\n%s", out.PixelSource)
+	}
+	if strings.Contains(out.PixelSource, "W0[") {
+		t.Errorf("pixel source contains workgroup access:\n%s", out.PixelSource)
+	}
+	for _, forbidden := range []string{"discard;", "ddx("} {
+		if strings.Contains(out.ComputeSource, forbidden) {
+			t.Errorf("compute source contains %q:\n%s", forbidden, out.ComputeSource)
+		}
+	}
+	if !strings.Contains(out.ComputeSource, "W0[") {
+		t.Errorf("compute source missing workgroup helper:\n%s", out.ComputeSource)
+	}
 }

@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
+	"github.com/nsgo-dev/nsgo/internal/platform/textselect"
 )
 
 func selectionScrollFixture() (*window, *view, *view) {
@@ -110,7 +111,7 @@ func TestSelectionScrollNestedPort(t *testing.T) {
 	outer.children, inner.children, text.parent = []*view{inner}, []*view{text}, inner
 	w.views = append(w.views, inner)
 	port, ok := w.selectionScrollPort(inner)
-	if !ok || port != (rectF{20, 30, 220, 140}) {
+	if !ok || port != (rectF{0, 50, 200, 160}) {
 		t.Fatalf("clipped inner viewport = %v, %v", port, ok)
 	}
 	p := driver.Point{X: 100, Y: 31}
@@ -138,7 +139,7 @@ func TestSelectionScrollClippedPort(t *testing.T) {
 	sc.frame = driver.Bounds{Origin: driver.Point{X: -20, Y: -30}, Size: driver.Size{Width: 200, Height: 200}}
 	w.views = append(w.views, clip)
 	port, ok := w.selectionScrollPort(sc)
-	if !ok || port != (rectF{24, 44, 176, 136}) {
+	if !ok || port != (rectF{24, 34, 176, 126}) {
 		t.Fatalf("clipped padding box = %v, %v", port, ok)
 	}
 	if v, to := w.selectionScrollTarget(text, driver.Point{X: 100, Y: 45}, frameInterval); v != sc || to.Y >= sc.offset.Y {
@@ -151,11 +152,11 @@ func TestSelectionScrollClippedPort(t *testing.T) {
 }
 
 func TestSelectionEdgeSpeed(t *testing.T) {
-	if selectionEdgeSpeed(50, 100) != 0 || selectionEdgeSpeed(0, 0) != 0 || selectionEdgeSpeed(0, -1) != 0 {
+	if textselect.EdgeSpeed(50, 100) != 0 || textselect.EdgeSpeed(0, 0) != 0 || textselect.EdgeSpeed(0, -1) != 0 {
 		t.Error("interior or empty viewport has edge speed")
 	}
-	near, far := selectionEdgeSpeed(-1, 100), selectionEdgeSpeed(-1000, 100)
-	if near >= 0 || far >= near || far != -4000 || selectionEdgeSpeed(101, 100) != -near {
-		t.Errorf("edge ramp: near=%g far=%g opposite=%g", near, far, selectionEdgeSpeed(101, 100))
+	near, far := textselect.EdgeSpeed(-1, 100), textselect.EdgeSpeed(-1000, 100)
+	if near >= 0 || far >= near || far != -4000 || textselect.EdgeSpeed(101, 100) != -near {
+		t.Errorf("edge ramp: near=%g far=%g opposite=%g", near, far, textselect.EdgeSpeed(101, 100))
 	}
 }

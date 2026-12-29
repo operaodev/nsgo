@@ -235,6 +235,53 @@ func TestWebAudioSounds(t *testing.T) {
 	}
 }
 
+// TestWebAudioPlaysLouderAboveUnity plays one sound at volume 1 and at 1.3 together and checks, from what each voice renders, that the louder one peaks 1.3 times as high: a GainNode amplifies past 1.
+func TestWebAudioPlaysLouderAboveUnity(t *testing.T) {
+	doc := js.Global().Get("document")
+	loaded := false
+	a := newWebAudio(doc, func(e driver.Event) { loaded = loaded || e.Data.(*driver.AudioEvent).Phase == driver.AudioLoaded }, false)
+	defer a.close()
+	a.handle(1, &driver.AudioRequest{Command: driver.AudioLoad, Source: driver.ImageSource{Data: audioWAV(2 * time.Second)},
+		MaxBytes: driver.MaxSoundBytes, MaxDuration: driver.MaxSoundDuration})
+	audioWait(t, "sound load", func() bool { return loaded })
+	var analysers []js.Value
+	pressAudio(t, doc, a, func() {
+		for _, volume := range []float32{1, 1.3} {
+			a.play(1, &driver.AudioRequest{Volume: volume, Rate: 1})
+			if len(a.voices) == 0 {
+				return
+			}
+			analyser := a.output.Call("createAnalyser")
+			analyser.Set("fftSize", 2048)
+			a.voices[len(a.voices)-1].gain.Call("connect", analyser)
+			analysers = append(analysers, analyser)
+		}
+	})
+	if len(analysers) != 2 {
+		t.Fatal("the trusted gesture played no sound")
+	}
+	defer a.stop(1)
+	// peaks are the voices' highest samples over the reads so far; each read holds 2048 frames, several periods of the 440 Hz tone, so its highest sample is the tone's amplitude times the voice's gain.
+	peaks := make([]float64, len(analysers))
+	samples := js.Global().Get("Float32Array").New(2048)
+	read := func() {
+		for i, analyser := range analysers {
+			analyser.Call("getFloatTimeDomainData", samples)
+			for j := range samples.Length() {
+				peaks[i] = max(peaks[i], math.Abs(samples.Index(j).Float()))
+			}
+		}
+	}
+	audioWait(t, "both voices to render", func() bool { read(); return peaks[0] > 0.1 && peaks[1] > 0.1 })
+	for until := time.Now().Add(200 * time.Millisecond); time.Now().Before(until); time.Sleep(20 * time.Millisecond) {
+		read()
+	}
+	t.Logf("peaks at volume 1 %.4f and 1.3 %.4f", peaks[0], peaks[1])
+	if ratio := peaks[1] / peaks[0]; math.Abs(ratio-1.3) > 0.02 {
+		t.Fatalf("the voice at volume 1.3 peaked %.3f times as high as at 1, want 1.3", ratio)
+	}
+}
+
 // onsetTap posts the context frame of every sample above the threshold that follows at least options.silence quiet frames; a tone's zero crossings are much shorter. An unconnected input renders no channels and counts as one quiet render quantum.
 const onsetTap = `registerProcessor("nsgo-onset-tap", class extends AudioWorkletProcessor {
 	constructor(options) {
@@ -309,17 +356,42 @@ func TestWebAudioSchedulesStarts(t *testing.T) {
 	defer report.Release()
 	tap.Get("port").Set("onmessage", report)
 	defer tap.Get("port").Set("onmessage", js.Null())
-	first := time.Now().Add(300 * time.Millisecond)
-	a.play(2, &driver.AudioRequest{Volume: 1, Rate: 1, StartAt: first})
-	a.voices[len(a.voices)-1].gain.Call("connect", tap)
-	// The second voice is scheduled in a later turn, after the context's clock moved on.
-	time.Sleep(70 * time.Millisecond)
-	a.play(2, &driver.AudioRequest{Volume: 1, Rate: 1, StartAt: first.Add(500 * time.Millisecond)})
-	a.voices[len(a.voices)-1].gain.Call("connect", tap)
-	audioWait(t, "two scheduled starts", func() bool { return len(onsets) >= 2 })
-	if gap := onsets[1] - onsets[0]; math.Abs(gap-0.5) > 0.001 {
-		t.Fatalf("scheduled starts %.4fs apart in the output, want 0.5s within 1ms", gap)
+	// starts schedules two voices 500 ms apart, the second in a later turn after between, and measures their spacing in the output.
+	starts := func(what string, before, between func()) {
+		t.Helper()
+		from := len(onsets)
+		before()
+		first := time.Now().Add(600 * time.Millisecond)
+		a.play(2, &driver.AudioRequest{Volume: 1, Rate: 1, StartAt: first})
+		a.voices[len(a.voices)-1].gain.Call("connect", tap)
+		between()
+		a.play(2, &driver.AudioRequest{Volume: 1, Rate: 1, StartAt: first.Add(500 * time.Millisecond)})
+		a.voices[len(a.voices)-1].gain.Call("connect", tap)
+		audioWait(t, what, func() bool { return len(onsets) >= from+2 })
+		if gap := onsets[from+1] - onsets[from]; math.Abs(gap-0.5) > 0.001 {
+			t.Fatalf("%s %.4fs apart in the output, want 0.5s within 1ms", what, gap)
+		}
 	}
+	currentTime := func() float64 { return a.output.Get("currentTime").Float() }
+	// The second voice is scheduled after the context's clock moved on. Chrome may not have rendered when the first is, as it starts rendering once a source plays, while the context already reports running.
+	starts("scheduled starts", func() {}, func() { time.Sleep(70 * time.Millisecond) })
+	// The first voice is scheduled on a suspended clock that then stays stopped for over 150 ms, past the 100 ms the anchor lets currentTime fall behind: both starts still land on the Go clock once it runs.
+	starts("starts scheduled on a stopped clock", func() {
+		if _, err := await(a.output.Call("suspend")); err != nil {
+			t.Fatalf("suspend the output: %v", err)
+		}
+	}, func() {
+		// Playing resumed the output: suspend it again for the stop.
+		if _, err := await(a.output.Call("suspend")); err != nil {
+			t.Fatalf("suspend the output: %v", err)
+		}
+		stopped := currentTime()
+		time.Sleep(150 * time.Millisecond)
+		if _, err := await(a.output.Call("resume")); err != nil {
+			t.Fatalf("resume the output: %v", err)
+		}
+		audioWait(t, "the clock to run again", func() bool { return currentTime() > stopped })
+	})
 }
 
 func TestWebAudioPlayer(t *testing.T) {
@@ -562,11 +634,12 @@ func TestWebAudioThroughApp(t *testing.T) {
 		t.Fatal("the muted playback did not keep its live rate")
 	}
 	scope.Post(func() {
-		playback.SetVolume(0.25)
+		// 1.3, a cue boosted over the others, passes unity gain.
+		playback.SetVolume(1.3)
 		playback.SetRate(1)
 	})
 	audioWait(t, "live playback controls", func() bool {
-		return voice.gain.Get("gain").Get("value").Float() == 0.25 && voice.source.Get("playbackRate").Get("value").Float() == 1
+		return voice.gain.Get("gain").Get("value").Float() == float64(float32(1.3)) && voice.source.Get("playbackRate").Get("value").Float() == 1
 	})
 	audioWait(t, "the app's playback completion", playback.Ended)
 	if len(s.audio.voices) != 0 {
@@ -1059,7 +1132,7 @@ func TestWebAudioSoundLoopsARegion(t *testing.T) {
 	}
 	buffer.Call("copyToChannel", samples, 0)
 	voice := &webSoundVoice{buffer: buffer, loop: true, rate: 1}
-	voice.loopStart, voice.loopEnd = loopRegion(buffer, loopStart, loopEnd)
+	voice.loopStart, voice.loopEnd, _, _ = playRegion(buffer, &driver.AudioRequest{Loop: true, LoopStart: loopStart, LoopEnd: loopEnd})
 	source := offline.Call("createBufferSource")
 	voice.setSource(source)
 	source.Call("connect", offline.Get("destination"))
@@ -1112,6 +1185,144 @@ func TestWebAudioSoundLoopsARegion(t *testing.T) {
 	if got := v.source.Get("loopEnd").Float(); !v.source.Get("loop").Bool() || math.Abs(got-loopEnd.Seconds()) > 1e-9 ||
 		math.Abs(v.source.Get("loopStart").Float()-loopStart.Seconds()) > 1e-9 {
 		t.Fatalf("the resumed voice loops from %v to %v s", v.source.Get("loopStart"), got)
+	}
+	a.handle(1, &driver.AudioRequest{Command: driver.AudioStop})
+}
+
+// TestWebAudioSoundFadesIn renders a sound of one level played with a 10 ms FadeIn in an offline context, whose frames start where the voice does, and checks that the output rises linearly from silence to that level over 10 ms and then holds it: once, looping a sound shorter than the fade, and paused and resumed halfway through it.
+func TestWebAudioSoundFadesIn(t *testing.T) {
+	const sampleRate, ramp = 48000, 480 // 10 ms
+	for _, tc := range []struct {
+		name   string
+		length time.Duration
+		loop   bool
+		// pauseAt pauses the voice at this frame and resumes it at once, 0 for none; the offline context suspends at render quanta of 128 frames.
+		pauseAt int
+	}{
+		{"once", time.Second, false, 0},
+		{"looping a shorter sound", 4 * time.Millisecond, true, 0},
+		{"paused halfway", time.Second, false, 256},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			loaded := false
+			a := newWebAudio(js.Global().Get("document"), func(e driver.Event) { loaded = loaded || e.Data.(*driver.AudioEvent).Phase == driver.AudioLoaded }, false)
+			a.handle(1, &driver.AudioRequest{Command: driver.AudioLoad, Source: driver.ImageSource{Data: levelWAV(sampleRate, wavLevel{tc.length, 0.5})},
+				MaxBytes: driver.MaxSoundBytes, MaxDuration: driver.MaxSoundDuration})
+			audioWait(t, "sound load", func() bool { return loaded })
+			offline := js.Global().Get("OfflineAudioContext")
+			output := offline.New(2, 3*ramp, sampleRate)
+			// An offline context resumes only once it renders, so the voice's resumeOutput finds it resumed rather than ending it as refused.
+			resolved := js.FuncOf(func(js.Value, []js.Value) any { return js.Global().Get("Promise").Call("resolve") })
+			defer resolved.Release()
+			output.Set("resume", resolved)
+			output.Set("close", resolved)
+			a.output, a.activated = output, true
+			defer a.close()
+			a.play(1, &driver.AudioRequest{Command: driver.AudioPlay, Playback: 1, Volume: 1, Rate: 1, Loop: tc.loop, FadeIn: 10 * time.Millisecond})
+			paused := false
+			if tc.pauseAt > 0 {
+				pause := js.FuncOf(func(js.Value, []js.Value) any {
+					paused = len(a.voices) == 1 && a.voices[0].fadeDone == 0
+					a.handle(1, &driver.AudioRequest{Command: driver.AudioPlaybackPause, Playback: 1})
+					paused = paused && a.voices[0].paused && a.voices[0].fadeDone > 0 && a.voices[0].fadeDone < 1
+					a.handle(1, &driver.AudioRequest{Command: driver.AudioPlaybackResume, Playback: 1})
+					offline.Get("prototype").Get("resume").Call("call", output)
+					return nil
+				})
+				defer pause.Release()
+				output.Call("suspend", float64(tc.pauseAt)/sampleRate).Call("then", pause)
+			}
+			rendered, err := await(output.Call("startRendering"))
+			if err != nil {
+				t.Fatalf("render: %v", err)
+			}
+			if tc.pauseAt > 0 && !paused {
+				t.Fatal("the voice did not pause within its fade")
+			}
+			left := rendered.Call("getChannelData", 0)
+			out := make([]float32, left.Length())
+			for i := range out {
+				out[i] = float32(left.Index(i).Float())
+			}
+			level := float64(out[2*ramp])
+			if level < 0.1 {
+				t.Fatalf("the voice played at %.4f", level)
+			}
+			for k, v := range out {
+				if want := level * min(float64(k)/ramp, 1); math.Abs(float64(v)-want) > 0.01*level {
+					t.Fatalf("frame %d of the fade = %.4f, want %.4f (%.4f at full level); frames: %v", k, v, want, level, out[max(k-4, 0):min(len(out), k+4)])
+				}
+			}
+		})
+	}
+}
+
+// TestWebAudioSoundStartsAtItsOffset renders offline a buffer source started where playRegion puts a playback 150 ms into a sound of a 100 ms intro at one level and a 300 ms body at another: the output plays the body alone, for the 250 ms left of it. A looping playback past its loop's end starts inside the loop, and through the backend a playback at its offset keeps it while one past the end of its sound ends without a voice.
+func TestWebAudioSoundStartsAtItsOffset(t *testing.T) {
+	const rate = 8000
+	offline := js.Global().Get("OfflineAudioContext").New(1, rate*4/10, rate)
+	buffer := offline.Call("createBuffer", 1, rate*4/10, rate)
+	samples := js.Global().Get("Float32Array").New(rate * 4 / 10)
+	for i := range rate * 4 / 10 {
+		samples.SetIndex(i, 0.25)
+		if i < rate/10 {
+			samples.SetIndex(i, 0.5)
+		}
+	}
+	buffer.Call("copyToChannel", samples, 0)
+	_, _, offset, ok := playRegion(buffer, &driver.AudioRequest{Position: 150 * time.Millisecond})
+	if !ok || math.Abs(offset-0.15) > 1e-9 {
+		t.Fatalf("a playback 150 ms in starts at %v s (ok %v), want 0.15", offset, ok)
+	}
+	voice := &webSoundVoice{buffer: buffer, rate: 1}
+	source := offline.Call("createBufferSource")
+	voice.setSource(source)
+	source.Call("connect", offline.Get("destination"))
+	source.Call("start", 0, offset)
+	rendered, err := await(offline.Call("startRendering"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := rendered.Call("getChannelData", 0)
+	for i := range out.Length() {
+		level := math.Abs(out.Index(i).Float())
+		switch {
+		case i < rate/4-rate/100 && (level < 0.2 || level > 0.3):
+			t.Fatalf("the playback played level %v %v in, want the body's 0.25", level, time.Duration(i)*time.Second/rate)
+		case i > rate/4+rate/100 && level > 0.05:
+			t.Fatalf("the playback played level %v %v in, past the end of its sound", level, time.Duration(i)*time.Second/rate)
+		}
+	}
+	loopStart, loopEnd, offset, ok := playRegion(buffer, &driver.AudioRequest{Loop: true, LoopStart: 100 * time.Millisecond, LoopEnd: 300 * time.Millisecond, Position: 350 * time.Millisecond})
+	if !ok || math.Abs(loopStart-0.1) > 1e-9 || math.Abs(loopEnd-0.3) > 1e-9 || math.Abs(offset-0.15) > 1e-9 {
+		t.Fatalf("a looping playback 350 ms in over 0.1 to 0.3 s loops from %v to %v and starts at %v (ok %v), want 0.15 s in", loopStart, loopEnd, offset, ok)
+	}
+	if _, _, _, ok := playRegion(buffer, &driver.AudioRequest{Position: 400 * time.Millisecond}); ok {
+		t.Fatal("a playback at the end of its sound would play")
+	}
+
+	doc := js.Global().Get("document")
+	loaded := false
+	var ended []uint32
+	a := newWebAudio(doc, func(e driver.Event) {
+		switch ev := e.Data.(*driver.AudioEvent); ev.Phase {
+		case driver.AudioLoaded:
+			loaded = true
+		case driver.AudioPlaybackEnded:
+			ended = append(ended, ev.Playback)
+		}
+	}, false)
+	defer a.close()
+	a.handle(1, &driver.AudioRequest{Command: driver.AudioLoad, Source: driver.ImageSource{Data: audioWAV(600 * time.Millisecond)},
+		MaxBytes: driver.MaxSoundBytes, MaxDuration: driver.MaxSoundDuration})
+	audioWait(t, "sound load", func() bool { return loaded })
+	pressAudio(t, doc, a, func() {
+		a.handle(1, &driver.AudioRequest{Command: driver.AudioPlay, Playback: 1, Volume: 0.1, Rate: 1, Position: 250 * time.Millisecond})
+		a.handle(1, &driver.AudioRequest{Command: driver.AudioPlay, Playback: 2, Volume: 0.1, Rate: 1, Position: 700 * time.Millisecond})
+	})
+	audioWait(t, "the playback past the end to end", func() bool { return slices.Contains(ended, 2) })
+	if len(a.voices) != 1 || a.voices[0].playback != 1 || math.Abs(a.voices[0].offset-0.25) > 1e-3 {
+		t.Fatalf("voices %+v, want playback 1 alone, 0.25 s in", a.voices)
 	}
 	a.handle(1, &driver.AudioRequest{Command: driver.AudioStop})
 }

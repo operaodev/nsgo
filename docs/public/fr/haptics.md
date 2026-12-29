@@ -31,4 +31,4 @@ mobile.PlayHapticPattern(cx, mobile.HapticPattern{
 })
 ```
 
-`cx.Env().CanPlayHapticPattern()` dit si cela fonctionne : sur iOS, Android et les navigateurs Android. Un motif vide arrête la lecture. Les tests lisent `app.HapticPatterns`.
+`cx.Env().CanPlayHapticPattern()` dit si cela fonctionne : sur iOS, Android et les navigateurs Android. Un motif vide arrête la lecture. Les tests lisent `app.Haptics` et `app.HapticPatterns`.

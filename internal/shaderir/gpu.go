@@ -179,14 +179,73 @@ func (p *Program) IsPipeline() bool {
 	return len(p.Bindings) > 0 || len(p.Workgroups) > 0 || len(p.AttributeMeta) > 0 || len(p.VaryingMeta) > 0 || len(p.FragmentOutputs) > 0 || p.FragmentVoid || p.VertexEntry != "" || p.FragmentEntry != "" || p.ComputeEntry != "" || p.ComputeFunc.Block != nil
 }
 
-// UsesRayQuery reports whether p binds an acceleration structure, holds a ray_query/acceleration_structure value, or calls a ray query built-in.
+// DrawBaseGroup is the bind group, past the four a device gives apps, under which the GLSL and HLSL translators' binding tables list the constant buffer of a draw's base vertex and first instance. OpenGL's and Direct3D 11's vertex and instance IDs leave those out where WGSL's vertex_index and instance_index include them, so the vertex stage adds them itself; one that reads neither index has no such buffer.
+const DrawBaseGroup = 7
+
+// VertexReads reports whether p's vertex entry point reads the built-in b.
+func (p *Program) VertexReads(b StageBuiltin) bool {
+	found := false
+	walkExprs(func(e *Expr) {
+		found = found || e.Type == BuiltinInput && StageBuiltin(e.Index) == b
+	}, p.VertexFunc.Block)
+	return found
+}
+
+// FragDepthOutput returns the index in FragmentOutputs of the fragment's @builtin(frag_depth) output, which replaces the rasterized depth, or -1 when the fragment writes no depth.
+func (p *Program) FragDepthOutput() int {
+	for i, m := range p.FragmentOutputMeta {
+		if m.Builtin == BuiltinFragDepth {
+			return i
+		}
+	}
+	return -1
+}
+
+// UsesRayQuery reports whether p binds an acceleration structure, holds a ray_query/acceleration_structure value, or calls a ray query built-in. It returns the answer MemoizeRayQuery stored for p, and walks p otherwise.
 func (p *Program) UsesRayQuery() bool {
+	if p.rayQueryOf == p {
+		return p.rayQuery
+	}
+	return p.walkRayQuery()
+}
+
+// MemoizeRayQuery walks p once and stores the answer UsesRayQuery returns, which every pipeline creation and each backend asks for. Call it after building p and before sharing it: storing it later would race with readers, and a Program must not change after it. A copy of p (such as `q := *p`) does not inherit the answer, so a builder that copies a Program and changes the copy calls it again on the copy.
+func (p *Program) MemoizeRayQuery() {
+	p.rayQuery = p.walkRayQuery()
+	p.rayQueryOf = p
+}
+
+// walkRayQuery reports whether p uses ray queries. Backends emit every function of p, reached or not, so it looks at the entry points and all of p.Funcs.
+func (p *Program) walkRayQuery() bool {
 	for _, b := range p.Bindings {
 		if b.Kind == BindingAccelerationStructure {
 			return true
 		}
 	}
-	return p.callsRayQuery(p.ComputeFunc.Block, p.VertexFunc.Block, p.FragmentFunc.Block) || p.callsRayQuery(nil)
+	blocks := []*Block{p.ComputeFunc.Block, p.VertexFunc.Block, p.FragmentFunc.Block}
+	if slices.ContainsFunc(blocks, blockUsesRayQueryType) {
+		return true
+	}
+	for i := range p.Funcs {
+		if funcUsesRayQueryType(&p.Funcs[i]) {
+			return true
+		}
+		blocks = append(blocks, p.Funcs[i].Block)
+	}
+	// Every function is walked as a root, so calls need not be followed, and an acceleration structure binding already returned above.
+	found := false
+	visit := func(e *Expr) {
+		if e.Type == BuiltinFuncExpr && strings.HasPrefix(string(e.BuiltinFunc), "rayQuery") {
+			found = true
+		}
+	}
+	for _, b := range blocks {
+		walkExprs(visit, b)
+		if found {
+			return true
+		}
+	}
+	return false
 }
 
 func typeUsesRayQuery(t Type) bool {
@@ -222,49 +281,141 @@ func funcUsesRayQueryType(f *Func) bool {
 	return blockUsesRayQueryType(f.Block)
 }
 
-// callsRayQuery reports whether roots, or the functions they reach, use a ray query built-in, ray_query/acceleration_structure type, or acceleration_structure binding; with a nil root, whether any function of p does.
-func (p *Program) callsRayQuery(roots ...*Block) bool {
-	funcs := make(map[int]*Func, len(p.Funcs))
-	for i := range p.Funcs {
-		funcs[p.Funcs[i].Index] = &p.Funcs[i]
-	}
-	all := len(roots) == 1 && roots[0] == nil
-	if all {
-		roots = roots[:0]
-		for i := range p.Funcs {
-			if funcUsesRayQueryType(&p.Funcs[i]) {
-				return true
-			}
-			roots = append(roots, p.Funcs[i].Block)
-		}
-	}
-	seen := map[int]bool{}
-	found := false
+// SampledTextures reports, for each binding, whether p may read it through a sampler. A texture passed to a function counts, because what the function does with it is not followed.
+func (p *Program) SampledTextures() []bool {
+	sampled := make([]bool, len(p.Bindings))
 	var visit func(e *Expr)
 	visit = func(e *Expr) {
-		switch {
-		case e.Type == BuiltinFuncExpr && strings.HasPrefix(string(e.BuiltinFunc), "rayQuery"):
-			found = true
-		case e.Type == BindingVariable && e.Index >= 0 && e.Index < len(p.Bindings) && p.Bindings[e.Index].Kind == BindingAccelerationStructure:
-			found = true
-		case e.Type == FunctionExpr && !all && !seen[e.Index]:
-			seen[e.Index] = true
-			if fn := funcs[e.Index]; fn != nil {
-				if funcUsesRayQueryType(fn) {
-					found = true
-					return
-				}
-				walkExprs(visit, fn.Block)
+		if e.Type != Call || len(e.Exprs) == 0 {
+			return
+		}
+		if fn := e.Exprs[0]; fn.Type == BuiltinFuncExpr && (fn.BuiltinFunc == TextureLoad || fn.BuiltinFunc == TextureDimensions) {
+			return
+		}
+		for _, arg := range e.Exprs[1:] {
+			if arg.Type == BindingVariable && arg.Index >= 0 && arg.Index < len(sampled) && p.Bindings[arg.Index].Kind == BindingTexture {
+				sampled[arg.Index] = true
 			}
 		}
 	}
-	for _, b := range roots {
-		if blockUsesRayQueryType(b) {
-			return true
-		}
+	for _, b := range []*Block{p.VertexFunc.Block, p.FragmentFunc.Block, p.ComputeFunc.Block} {
 		walkExprs(visit, b)
 	}
-	return found
+	for i := range p.Funcs {
+		walkExprs(visit, p.Funcs[i].Block)
+	}
+	return sampled
+}
+
+// UsedBindings reports, for each binding, whether entry, the block of an entry point, or a function it reaches names it.
+func (p *Program) UsedBindings(entry *Block) []bool {
+	used := make([]bool, len(p.Bindings))
+	visit := func(e *Expr) {
+		if e.Type == BindingVariable && e.Index >= 0 && e.Index < len(used) {
+			used[e.Index] = true
+		}
+	}
+	walkExprs(visit, entry)
+	for _, f := range p.ReachableFuncsFromBlock(entry) {
+		walkExprs(visit, f.Block)
+	}
+	return used
+}
+
+// ComputeOnlyHelpers reports, by Func.Index, which of p.Funcs touch workgroup
+// variables or barriers, themselves or through a function they call.
+func (p *Program) ComputeOnlyHelpers() map[int]bool {
+	return p.transitiveHelpers(func(*Stmt) bool { return false }, func(e *Expr) bool {
+		if e.Type == WorkgroupVariable {
+			return true
+		}
+		return e.Type == BuiltinFuncExpr && (e.BuiltinFunc == WorkgroupBarrier || e.BuiltinFunc == StorageBarrier)
+	})
+}
+
+// FragmentOnlyHelpers reports, by Func.Index, which of p.Funcs discard or call
+// fragment-only derivative or implicit-LOD built-ins, themselves or through a
+// function they call. Vertex and compute stages in GLSL and HLSL omit them.
+func (p *Program) FragmentOnlyHelpers() map[int]bool {
+	return p.transitiveHelpers(func(s *Stmt) bool {
+		return s.Type == Discard
+	}, func(e *Expr) bool {
+		if e.Type == BuiltinInput && StageBuiltin(e.Index) == BuiltinFrontFacing {
+			return true
+		}
+		if e.Type != BuiltinFuncExpr {
+			return false
+		}
+		switch e.BuiltinFunc {
+		case DiscardF, FrontFacing,
+			Dfdx, Dfdy, Fwidth,
+			DfdxCoarse, DfdyCoarse, FwidthCoarse,
+			DfdxFine, DfdyFine, FwidthFine,
+			TextureSample, TextureSampleBias, TextureSampleCompare:
+			return true
+		}
+		return false
+	})
+}
+
+func (p *Program) transitiveHelpers(matchStmt func(*Stmt) bool, matchExpr func(*Expr) bool) map[int]bool {
+	if len(p.Funcs) == 0 {
+		return nil
+	}
+	matched := map[int]bool{}
+	callees := map[int][]int{}
+	var walkExpr func(fnIdx int, e *Expr)
+	walkExpr = func(fnIdx int, e *Expr) {
+		if matchExpr(e) {
+			matched[fnIdx] = true
+		}
+		if e.Type == FunctionExpr {
+			callees[fnIdx] = append(callees[fnIdx], e.Index)
+		}
+		for i := range e.Exprs {
+			walkExpr(fnIdx, &e.Exprs[i])
+		}
+	}
+	var walkBlock func(fnIdx int, b *Block)
+	walkBlock = func(fnIdx int, b *Block) {
+		if b == nil {
+			return
+		}
+		for i := range b.Stmts {
+			s := &b.Stmts[i]
+			if matchStmt(s) {
+				matched[fnIdx] = true
+			}
+			for j := range s.Exprs {
+				walkExpr(fnIdx, &s.Exprs[j])
+			}
+			for _, sub := range s.Blocks {
+				walkBlock(fnIdx, sub)
+			}
+		}
+	}
+	for i := range p.Funcs {
+		walkBlock(p.Funcs[i].Index, p.Funcs[i].Block)
+	}
+	if len(matched) == 0 {
+		return nil
+	}
+	for changed := true; changed; {
+		changed = false
+		for fnIdx, list := range callees {
+			if matched[fnIdx] {
+				continue
+			}
+			for _, c := range list {
+				if matched[c] {
+					matched[fnIdx] = true
+					changed = true
+					break
+				}
+			}
+		}
+	}
+	return matched
 }
 
 // FuncsInCallOrder returns p.Funcs with every function after the functions it calls, otherwise in source order. WGSL lets a function call one declared later, but MSL, HLSL and GLSL need a function declared before its first call, so their pipeline backends emit functions in this order. WGSL forbids recursion; a cycle, which the front end rejects, keeps the order in which it is first reached.

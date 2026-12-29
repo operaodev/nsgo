@@ -26,7 +26,9 @@ type svgVector struct {
 	aspectAX, aspectAY         float32
 	aspectUniform, aspectSlice bool
 	// ops draw the document in its viewBox; a Color of 0 is currentColor.
-	ops []DrawOp
+	ops       []DrawOp
+	gradients []*CanvasGradient
+	dashes    []*LineDash
 	// texts hold parsed <text> elements in painter's order, interleaved
 	// with ops at each entry's at index when drawn into a Drawing.
 	texts []svgTextOp
@@ -50,13 +52,21 @@ func parseSVGVector(data []byte) (*svgVector, error) {
 // Only asset generators need to reject unsupported features. Keep their
 // validation out of binaries that just display SVGs.
 func readSVGVector(data []byte, check func(*svgParser, *svgNode) error) (*svgVector, error) {
-	root, err := parseSVGTree(data, check != nil)
+	root, hasIDs, hasMarkers, err := parseSVGTree(data, check != nil)
 	if err != nil {
 		return nil, err
 	}
 	v := &svgVector{}
-	p := &svgParser{ids: map[string]*svgNode{}}
-	p.index(root, nil)
+	p := &svgParser{
+		ops:   make([]DrawOp, 0, 16),
+		local: make([]DrawOp, 0, 16),
+	}
+	if hasIDs || hasMarkers {
+		if hasIDs {
+			p.ids = make(map[string]*svgNode, 8)
+		}
+		p.index(root, nil)
+	}
 	if check != nil {
 		if err := check(p, root); err != nil {
 			return nil, err
@@ -98,6 +108,16 @@ func (s *svgVector) drawAt(d *Drawing, x, y, w, h float32, color Color) {
 		DrawOp{Kind: DrawScale, X: sx, Y: sy},
 		DrawOp{Kind: DrawTranslate, X: -s.box.x, Y: -s.box.y},
 	)
+	if len(s.texts) == 0 && len(s.gradients) == 0 && len(s.dashes) == 0 {
+		for _, op := range s.ops {
+			if (op.Kind == DrawFillColor || op.Kind == DrawStrokeColor) && op.Color == 0 {
+				op.Color = color
+			}
+			d.Ops = append(d.Ops, op)
+		}
+		d.Ops = append(d.Ops, DrawOp{Kind: DrawRestore})
+		return
+	}
 	ti := 0
 	for i, op := range s.ops {
 		for ti < len(s.texts) && s.texts[ti].at == i {
@@ -109,6 +129,14 @@ func (s *svgVector) drawAt(d *Drawing, x, y, w, h float32, color Color) {
 			if op.Color == 0 {
 				op.Color = color
 			}
+		case DrawFillGradient, DrawStrokeGradient:
+			if op.data > 0 && int(op.data) <= len(s.gradients) {
+				op.data = d.addGradient(s.gradients[op.data-1])
+			}
+		case DrawLineDash:
+			if op.data > 0 && int(op.data) <= len(s.dashes) {
+				op.data = d.addDash(s.dashes[op.data-1])
+			}
 		}
 		d.Ops = append(d.Ops, op)
 	}
@@ -118,20 +146,57 @@ func (s *svgVector) drawAt(d *Drawing, x, y, w, h float32, color Color) {
 	d.Ops = append(d.Ops, DrawOp{Kind: DrawRestore})
 }
 
+type svgAttr struct {
+	name, value string
+}
+
+// svgAttrList stores an element's attributes in a flat slice, avoiding
+// per-element hash map allocations during SVG parsing.
+type svgAttrList []svgAttr
+
+func (a svgAttrList) get(name string) string {
+	for i := range a {
+		if a[i].name == name {
+			return a[i].value
+		}
+	}
+	return ""
+}
+
+func (a svgAttrList) lookup(name string) (string, bool) {
+	for i := range a {
+		if a[i].name == name {
+			return a[i].value, true
+		}
+	}
+	return "", false
+}
+
+func (a *svgAttrList) set(name, value string) {
+	s := *a
+	for i := range s {
+		if s[i].name == name {
+			s[i].value = value
+			return
+		}
+	}
+	*a = append(s, svgAttr{name: name, value: value})
+}
+
 // svgNode is an element or character-data node of the document.
 type svgNode struct {
 	// name is the element's local name, empty for elements outside the
 	// SVG namespace, which are never drawn.
 	name     string
 	isText   bool
-	attrs    map[string]string
+	attrs    svgAttrList
 	children []*svgNode
 	text     string // a style element's sheet or a text node's characters
 }
 
 // parseSVGTree reads the document's elements, with each element's style
 // sheet rules and style attribute folded into its attributes.
-func parseSVGTree(data []byte, strict bool) (*svgNode, error) {
+func parseSVGTree(data []byte, strict bool) (root *svgNode, hasIDs, hasMarkers bool, err error) {
 	dec := xml.NewDecoder(bytes.NewReader(data))
 	if !strict {
 		// Exporters declare entities (Illustrator's xmlns="&ns_svg;") and
@@ -140,39 +205,53 @@ func parseSVGTree(data []byte, strict bool) (*svgNode, error) {
 		dec.Strict = false
 		dec.CharsetReader = func(_ string, r io.Reader) (io.Reader, error) { return r, nil }
 	}
-	var root *svgNode
-	var stack []*svgNode
+	var stackBuf [16]*svgNode
+	stack := stackBuf[:0]
 	var sheets []string
+	attrArena := make([]svgAttr, 0, 32)
+	hasInlineStyle := false
 	for strict || root == nil || len(stack) > 0 {
 		tok, err := dec.Token()
 		if errors.Is(err, io.EOF) {
 			if root == nil {
-				return nil, errors.New("svg: no svg element")
+				return nil, false, false, errors.New("svg: no svg element")
 			}
 			if len(stack) == 0 {
 				break
 			}
 		}
 		if err != nil {
-			return nil, fmt.Errorf("svg: %w", err)
+			return nil, false, false, fmt.Errorf("svg: %w", err)
 		}
 		switch tok := tok.(type) {
 		case xml.StartElement:
 			if root != nil && len(stack) == 0 {
-				return nil, errors.New("svg: multiple root elements")
+				return nil, false, false, errors.New("svg: multiple root elements")
 			}
-			n := &svgNode{name: tok.Name.Local, attrs: svgAttrs(tok)}
+			var attrs svgAttrList
+			var idFound, styleFound bool
+			attrs, attrArena, idFound, styleFound = appendSVGAttrs(attrArena, tok.Attr)
+			if idFound {
+				hasIDs = true
+			}
+			if styleFound {
+				hasInlineStyle = true
+			}
+			n := &svgNode{name: tok.Name.Local, attrs: attrs}
 			if space := tok.Name.Space; space != "" && space != "http://www.w3.org/2000/svg" && !strings.HasPrefix(space, "&") {
 				n.name = ""
 			}
+			if n.name == "marker" {
+				hasMarkers = true
+			}
 			if root == nil {
 				if tok.Name.Local != "svg" {
-					return nil, fmt.Errorf("svg: root element is %q, not svg", tok.Name.Local)
+					return nil, false, false, fmt.Errorf("svg: root element is %q, not svg", tok.Name.Local)
 				}
 				root = n
 			} else {
 				if len(stack) >= maxSVGDepth {
-					return nil, errors.New("svg: elements nested too deeply")
+					return nil, false, false, errors.New("svg: elements nested too deeply")
 				}
 				parent := stack[len(stack)-1]
 				parent.children = append(parent.children, n)
@@ -186,11 +265,11 @@ func parseSVGTree(data []byte, strict bool) (*svgNode, error) {
 			stack = stack[:len(stack)-1]
 		case xml.ProcInst:
 			if strict && tok.Target == "xml-stylesheet" {
-				return nil, errors.New("svg: unsupported external stylesheet")
+				return nil, false, false, errors.New("svg: unsupported external stylesheet")
 			}
 		case xml.CharData:
 			if strict && len(stack) == 0 && len(bytes.TrimSpace(bytes.TrimPrefix(tok, []byte("\xef\xbb\xbf")))) != 0 {
-				return nil, errors.New("svg: text outside the root element")
+				return nil, false, false, errors.New("svg: text outside the root element")
 			}
 			if len(stack) > 0 {
 				top := stack[len(stack)-1]
@@ -205,47 +284,89 @@ func parseSVGTree(data []byte, strict bool) (*svgNode, error) {
 			}
 		}
 	}
-	rules, err := parseCSSRules(sheets, strict)
-	if err != nil {
-		return nil, err
-	}
-	var style func(n *svgNode)
-	style = func(n *svgNode) {
-		if n.isText {
-			return
+	var rules []cssRule
+	if len(sheets) > 0 {
+		rules, err = parseCSSRules(sheets, strict)
+		if err != nil {
+			return nil, false, false, err
 		}
-		applyCSSRules(n, rules)
-		if v, ok := n.attrs["style"]; ok {
-			for _, d := range parseCSSDeclarations(v) {
-				setCSSDeclaration(n.attrs, d[0], d[1])
+	}
+	if len(rules) > 0 || hasInlineStyle {
+		var style func(n *svgNode)
+		style = func(n *svgNode) {
+			if n.isText {
+				return
+			}
+			if len(rules) > 0 {
+				applyCSSRules(n, rules)
+			}
+			if v, ok := n.attrs.lookup("style"); ok {
+				for _, d := range parseCSSDeclarations(v) {
+					setCSSDeclaration(&n.attrs, d[0], d[1])
+				}
+			}
+			for _, c := range n.children {
+				style(c)
 			}
 		}
-		for _, c := range n.children {
-			style(c)
-		}
+		style(root)
 	}
-	style(root)
-	return root, nil
+	return root, hasIDs, hasMarkers, nil
 }
 
-// svgAttrs reads an element's attributes, keeping their case. Of the
-// namespaced ones, xlink:href is read as href and xml:space as xml:space.
-func svgAttrs(el xml.StartElement) map[string]string {
-	a := make(map[string]string, len(el.Attr))
-	for _, attr := range el.Attr {
+// appendSVGAttrs reads an element's attributes into arena, keeping their case.
+// Of the namespaced ones, xlink:href is read as href and xml:space as xml:space.
+func appendSVGAttrs(arena []svgAttr, src []xml.Attr) (attrs svgAttrList, nextArena []svgAttr, hasID, hasStyle bool) {
+	if len(src) == 0 {
+		return nil, arena, false, false
+	}
+	start := len(arena)
+	for _, attr := range src {
+		name := attr.Name.Local
 		if attr.Name.Space != "" {
-			if attr.Name.Local == "href" && attr.Name.Space != "xmlns" {
-				if _, ok := a["href"]; !ok {
-					a["href"] = attr.Value
+			if name == "href" && attr.Name.Space != "xmlns" {
+				if _, ok := svgAttrList(arena[start:]).lookup("href"); !ok {
+					arena = append(arena, svgAttr{name: "href", value: attr.Value})
 				}
-			} else if attr.Name.Local == "space" && (attr.Name.Space == "xml" || attr.Name.Space == "http://www.w3.org/XML/1998/namespace") {
-				a["xml:space"] = attr.Value
+			} else if name == "space" && (attr.Name.Space == "xml" || attr.Name.Space == "http://www.w3.org/XML/1998/namespace") {
+				updated := false
+				for i := start; i < len(arena); i++ {
+					if arena[i].name == "xml:space" {
+						arena[i].value = attr.Value
+						updated = true
+						break
+					}
+				}
+				if !updated {
+					arena = append(arena, svgAttr{name: "xml:space", value: attr.Value})
+				}
 			}
 			continue
 		}
-		a[attr.Name.Local] = attr.Value
+		if name == "id" {
+			hasID = true
+		} else if name == "style" {
+			hasStyle = true
+		}
+		// Update in place if an earlier attribute had the same name (rare).
+		updated := false
+		for i := start; i < len(arena); i++ {
+			if arena[i].name == name {
+				arena[i].value = attr.Value
+				updated = true
+				break
+			}
+		}
+		if !updated {
+			arena = append(arena, svgAttr{name: name, value: attr.Value})
+		}
 	}
-	return a
+	end := len(arena)
+	if end == start {
+		return nil, arena, hasID, hasStyle
+	}
+	// Cap capacity so later CSS overrides on one node never overwrite a sibling's attributes.
+	return svgAttrList(arena[start:end:end]), arena, hasID, hasStyle
 }
 
 // svgPaint is a fill or a stroke: none, the current color, a fixed color or
@@ -326,9 +447,11 @@ func defaultSVGStyle() svgStyle {
 type svgParser struct {
 	ids map[string]*svgNode
 	// vw and vh are the viewBox's size, which percentages are of.
-	vw, vh float32
-	ops    []DrawOp
-	texts  []svgTextOp
+	vw, vh    float32
+	ops       []DrawOp
+	gradients []*CanvasGradient
+	dashes    []*LineDash
+	texts     []svgTextOp
 	// local is the shape being read, in its own coordinates.
 	local []DrawOp
 	// joins are the indices in local of the curves that continue an arc, whose starts are not vertices for markers.
@@ -349,9 +472,11 @@ func (p *svgParser) index(n *svgNode, ancestors []*svgNode) {
 	if n.isText {
 		return
 	}
-	if id := strings.TrimSpace(n.attrs["id"]); id != "" {
-		if _, ok := p.ids[id]; !ok {
-			p.ids[id] = n
+	if p.ids != nil {
+		if id := strings.TrimSpace(n.attrs.get("id")); id != "" {
+			if _, ok := p.ids[id]; !ok {
+				p.ids[id] = n
+			}
 		}
 	}
 	if n.name == "marker" {
@@ -369,10 +494,10 @@ func (p *svgParser) index(n *svgNode, ancestors []*svgNode) {
 // root reads the svg element's size and draws its children into s.
 func (p *svgParser) root(el *svgNode, s *svgVector) error {
 	attrs := el.attrs
-	vb, hasBox := attrs["viewBox"]
-	wStr, hasW := attrs["width"]
-	hStr, hasH := attrs["height"]
-	box, width, height, ax, ay, uniform, slice, err := svgRootMetrics(vb, hasBox, wStr, hasW, hStr, hasH, attrs["preserveAspectRatio"])
+	vb, hasBox := attrs.lookup("viewBox")
+	wStr, hasW := attrs.lookup("width")
+	hStr, hasH := attrs.lookup("height")
+	box, width, height, ax, ay, uniform, slice, err := svgRootMetrics(vb, hasBox, wStr, hasW, hStr, hasH, attrs.get("preserveAspectRatio"))
 	if err != nil {
 		return err
 	}
@@ -389,6 +514,8 @@ func (p *svgParser) root(el *svgNode, s *svgVector) error {
 		return errSVGTooComplex
 	}
 	s.ops = p.ops
+	s.gradients = p.gradients
+	s.dashes = p.dashes
 	s.texts = p.texts
 	return nil
 }
@@ -413,18 +540,18 @@ func (p *svgParser) element(el *svgNode, style svgStyle, root bool) error {
 		return errSVGTooComplex
 	}
 	a := el.attrs
-	if strings.TrimSpace(a["display"]) == "none" {
+	if strings.TrimSpace(a.get("display")) == "none" {
 		return nil
 	}
 	if err := style.apply(a); err != nil {
 		return err
 	}
-	if v, ok := a["transform"]; ok {
+	if v, ok := a.lookup("transform"); ok {
 		if m, ok := parseSVGTransform(v); ok {
 			style.ctm = style.ctm.mul(m)
 		}
 	}
-	if v, ok := a["opacity"]; ok {
+	if v, ok := a.lookup("opacity"); ok {
 		style.opacity *= svgOpacity(v)
 	}
 	if style.opacity <= 0 {
@@ -441,7 +568,7 @@ func (p *svgParser) element(el *svgNode, style svgStyle, root bool) error {
 		}
 		style.ctm = style.ctm.mul(svgTranslate(x, y))
 	}
-	if v, ok := a["clip-path"]; ok {
+	if v, ok := a.lookup("clip-path"); ok {
 		clipped, visible, err := p.clip(v, style)
 		if err != nil || !visible {
 			return err
@@ -486,7 +613,7 @@ func (p *svgParser) shape(el *svgNode) error {
 	a := el.attrs
 	switch el.name {
 	case "path":
-		if d, ok := a["d"]; ok {
+		if d, ok := a.lookup("d"); ok {
 			if err := p.path(d); err != nil {
 				return fmt.Errorf("svg: path: %w", err)
 			}
@@ -529,13 +656,13 @@ func (p *svgParser) use(el *svgNode, style svgStyle) error {
 		return p.element(target, style, false)
 	}
 	// A symbol draws as a group; its viewBox is not read.
-	if strings.TrimSpace(target.attrs["display"]) == "none" {
+	if strings.TrimSpace(target.attrs.get("display")) == "none" {
 		return nil
 	}
 	if err := style.apply(target.attrs); err != nil {
 		return err
 	}
-	if v, ok := target.attrs["opacity"]; ok {
+	if v, ok := target.attrs.lookup("opacity"); ok {
 		style.opacity *= svgOpacity(v)
 	}
 	for _, c := range target.children {
@@ -556,12 +683,12 @@ func (p *svgParser) clip(v string, style svgStyle) (clipped, visible bool, err e
 		return false, true, nil
 	}
 	cp := p.ids[id]
-	if cp == nil || cp.name != "clipPath" || strings.TrimSpace(cp.attrs["clipPathUnits"]) == "objectBoundingBox" {
+	if cp == nil || cp.name != "clipPath" || strings.TrimSpace(cp.attrs.get("clipPathUnits")) == "objectBoundingBox" {
 		return false, true, nil
 	}
 	base := defaultSVGStyle()
 	base.ctm = style.ctm
-	if t, ok := cp.attrs["transform"]; ok {
+	if t, ok := cp.attrs.lookup("transform"); ok {
 		if m, ok := parseSVGTransform(t); ok {
 			base.ctm = base.ctm.mul(m)
 		}
@@ -590,7 +717,7 @@ func (p *svgParser) clip(v string, style svgStyle) (clipped, visible bool, err e
 			if err := cs.apply(child.attrs); err != nil {
 				return false, false, err
 			}
-			if t, ok := child.attrs["transform"]; ok {
+			if t, ok := child.attrs.lookup("transform"); ok {
 				if m, ok := parseSVGTransform(t); ok {
 					cs.ctm = cs.ctm.mul(m)
 				}
@@ -603,13 +730,13 @@ func (p *svgParser) clip(v string, style svgStyle) (clipped, visible bool, err e
 		default:
 			continue
 		}
-		if strings.TrimSpace(child.attrs["display"]) == "none" {
+		if strings.TrimSpace(child.attrs.get("display")) == "none" {
 			continue
 		}
 		if err := cs.apply(child.attrs); err != nil {
 			return false, false, err
 		}
-		if t, ok := child.attrs["transform"]; ok {
+		if t, ok := child.attrs.lookup("transform"); ok {
 			if m, ok := parseSVGTransform(t); ok {
 				cs.ctm = cs.ctm.mul(m)
 			}
@@ -632,7 +759,7 @@ func (p *svgParser) clip(v string, style svgStyle) (clipped, visible bool, err e
 		return false, false, nil
 	}
 	// Several shapes clip to their union, which nonzero comes closest to.
-	p.op(DrawOp{Kind: DrawClip, EvenOdd: evenOdd && shapes == 1})
+	p.op(DrawOp{Kind: DrawClip, flags: drawFlags(evenOdd && shapes == 1)})
 	return true, true, nil
 }
 
@@ -653,21 +780,21 @@ func (p *svgParser) paint(style svgStyle) error {
 	p.emitPath(style.ctm, true)
 	painted := false
 	if ok, restore := p.setPaint(fill, style, style.fillOpacity, true); ok {
-		p.op(DrawOp{Kind: DrawFill, EvenOdd: style.evenOdd})
+		p.op(DrawOp{Kind: DrawFill, flags: drawFlags(style.evenOdd)})
 		if restore {
 			p.op(DrawOp{Kind: DrawRestore})
 		}
 		painted = true
 	}
 	if ok, restore := p.setPaint(stroke, style, style.strokeOpacity, false); ok {
-		det := style.ctm.a*style.ctm.d - style.ctm.b*style.ctm.c
+		det := float64(style.ctm.a*style.ctm.d) - float64(style.ctm.b*style.ctm.c)
 		width := style.width
 		if style.ctm != svgIdentity {
 			width = float32(float64(width) * math.Sqrt(math.Abs(det)))
 		}
 		p.op(DrawOp{Kind: DrawLineWidth, W: width})
-		p.op(DrawOp{Kind: DrawLineCap, Cap: style.cap})
-		p.op(DrawOp{Kind: DrawLineJoin, Join: style.join})
+		p.op(DrawOp{Kind: DrawLineCap, attr: uint8(style.cap)})
+		p.op(DrawOp{Kind: DrawLineJoin, attr: uint8(style.join)})
 		dashed := len(style.dash) > 0
 		if dashed {
 			scale := width / style.width
@@ -675,7 +802,8 @@ func (p *svgParser) paint(style svgStyle) error {
 			for i, l := range style.dash {
 				d[i] = l * scale
 			}
-			p.op(DrawOp{Kind: DrawLineDash, Dash: &d})
+			p.dashes = append(p.dashes, &d)
+			p.op(DrawOp{Kind: DrawLineDash, data: int32(len(p.dashes))})
 			p.op(DrawOp{Kind: DrawLineDashOffset, W: style.dashOffset * scale})
 		}
 		p.op(DrawOp{Kind: DrawStroke})
@@ -745,7 +873,8 @@ func (p *svgParser) setPaint(paint svgPaint, style svgStyle, alpha float32, fill
 				fallback = 1 // transparent but not currentColor
 			}
 			p.op(DrawOp{Kind: colorKind, Color: fallback})
-			p.op(DrawOp{Kind: gradientKind, Gradient: g})
+			p.gradients = append(p.gradients, g)
+			p.op(DrawOp{Kind: gradientKind, data: int32(len(p.gradients))})
 			return true, false
 		}
 	}
@@ -756,7 +885,7 @@ func (p *svgParser) setPaint(paint svgPaint, style svgStyle, alpha float32, fill
 	case paintCurrent:
 		if alpha < 1 {
 			p.op(DrawOp{Kind: DrawSave})
-			p.op(DrawOp{Kind: DrawAlpha, A: alpha})
+			p.op(DrawOp{Kind: DrawAlpha, X1: alpha})
 			restore = true
 		}
 		p.op(DrawOp{Kind: colorKind})
@@ -777,7 +906,8 @@ func svgAlpha(c Color, alpha float32) Color {
 	if alpha >= 1 {
 		return c
 	}
-	a := float32(c&0xff) * alpha
+	// Rounded before the add, so arm64 cannot fuse the two and the alpha matches amd64's (#6079).
+	a := float32(float32(c&0xff) * alpha)
 	return Color(uint32(c)&^0xff | uint32(a+0.5))
 }
 
@@ -823,8 +953,8 @@ func (p *svgParser) emitPath(m svgMatrix, begin bool) {
 		case DrawRect, DrawRoundRect:
 			if aligned && (op.Kind == DrawRect || sx == sy) {
 				x0, y0 := m.apply(op.X, op.Y)
-				op.X, op.Y = min(x0, x0+float32(m.a)*op.W), min(y0, y0+float32(m.d)*op.H)
-				op.W, op.H, op.R = op.W*sx, op.H*sy, op.R*sx
+				op.X, op.Y = min(x0, x0+float32(float32(m.a)*op.W)), min(y0, y0+float32(float32(m.d)*op.H))
+				op.W, op.H, op.X1 = op.W*sx, op.H*sy, op.R()*sx
 				p.op(op)
 				continue
 			}
@@ -836,18 +966,18 @@ func (p *svgParser) emitPath(m svgMatrix, begin bool) {
 					{Kind: DrawLineTo, X: op.X, Y: op.Y + op.H},
 					{Kind: DrawClosePath}}
 			} else {
-				path = roundRectPath(nil, op.X, op.Y, op.W, op.H, op.R, op.R)
+				path = roundRectPath(nil, op.X, op.Y, op.W, op.H, op.R(), op.R())
 			}
 			p.emitOps(path, m)
 		case DrawEllipse:
 			if aligned {
 				op.X, op.Y = m.apply(op.X, op.Y)
-				op.R, op.RY = op.R*sx, op.RY*sy
+				op.X1, op.Y1 = op.R()*sx, op.RY()*sy
 				p.op(op)
 				continue
 			}
-			path := []DrawOp{{Kind: DrawMoveTo, X: op.X + op.R, Y: op.Y}}
-			path = appendCorner(path, op.X, op.Y, op.R, op.RY, 0, 360)
+			path := []DrawOp{{Kind: DrawMoveTo, X: op.X + op.R(), Y: op.Y}}
+			path = appendCorner(path, op.X, op.Y, op.R(), op.RY(), 0, 360)
 			path = append(path, DrawOp{Kind: DrawClosePath})
 			p.emitOps(path, m)
 		default:
@@ -865,15 +995,19 @@ func (p *svgParser) emitOps(ops []DrawOp, m svgMatrix) {
 }
 
 // apply reads the presentation attributes on an element.
-func (s *svgStyle) apply(a map[string]string) error {
-	if v, ok := a["font"]; ok {
+func (s *svgStyle) apply(a svgAttrList) error {
+	if len(a) == 0 {
+		return nil
+	}
+	if v, ok := a.lookup("font"); ok {
 		v = strings.TrimSpace(v)
 		if v != "" && v != "inherit" {
 			s.applyFontShorthand(v)
 		}
 	}
-	for name, value := range a {
-		value = strings.TrimSpace(value)
+	for i := range a {
+		name := a[i].name
+		value := strings.TrimSpace(a[i].value)
 		if value == "inherit" {
 			continue
 		}
@@ -1062,8 +1196,8 @@ func svgOpacity(v string) float32 {
 // length reads a coordinate or length attribute, resolving percentages
 // against the viewBox: its width for x coordinates and widths, its height
 // for y coordinates and heights, and its normalized diagonal otherwise.
-func (p *svgParser) length(a map[string]string, name string) (float32, error) {
-	v, ok := a[name]
+func (p *svgParser) length(a svgAttrList, name string) (float32, error) {
+	v, ok := a.lookup(name)
 	if !ok || strings.TrimSpace(v) == "" {
 		return 0, nil
 	}
@@ -1074,7 +1208,7 @@ func (p *svgParser) length(a map[string]string, name string) (float32, error) {
 	case "y", "y1", "y2", "cy", "ry", "height", "fy":
 		ref = p.vh
 	default:
-		ref = float32(math.Sqrt(float64(p.vw*p.vw+p.vh*p.vh) / 2))
+		ref = float32(math.Sqrt(float64(float32(p.vw*p.vw)+float32(p.vh*p.vh)) / 2))
 	}
 	n, err := svgLengthOf(v, ref)
 	if err != nil {

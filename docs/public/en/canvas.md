@@ -33,6 +33,28 @@ d.SetFillGradient(core.CanvasLinear(0, 0, float32(size.Width), 0,
 - `FillFromView` and `StrokeFromView` take colors from the theme.
 - `Em` sizes a canvas in the font's ems, so it scales with text.
 
+### Soft shadows and gradients
+
+A wide, faint shadow or gradient can show steps, as a screen's colors have 256 levels a channel. `SetDither(true)` hides them with a fixed pattern of less than one level:
+
+```go
+d.Save().SetDither(true).SetShadow(core.RGBA(0x1e1b4b, 0.1), 0, 20, 60).
+	SetFillColor(core.RGB(0xffffff)).FillRect(40, 40, 240, 140).Restore()
+```
+
+It is off by default. What it dithers depends on the platform; the rest is drawn as without it:
+
+| Platform | Shadows | Gradients | Shader paints |
+| --- | --- | --- | --- |
+| Linux | Yes | Yes | Yes |
+| Apple platforms | Yes | The system does already | Yes |
+| Windows | No | No | Yes |
+| Web | No | Up to the browser | Yes |
+| Android, HarmonyOS, mini programs | No | No | No |
+
+- Solid colors stay exact. A translucent color that a gradient or shader keeps constant may alternate between its two nearest levels.
+- On Apple platforms, a shadow is dithered only under the default composite operation, source-over.
+
 ## Text and images
 
 - `FillTextBox` wraps text at a width; `MeasureText` measures it with the app's fonts.
@@ -50,7 +72,7 @@ d.DrawSVGIn(badge, 12, 12, 180, 60)
 - `SetImageSmoothing(false)` keeps pixel art sharp.
 - `cx.Env().CanvasBackend()` names the 2D API that draws the canvas: `core.CanvasBackendCoreGraphics` on Apple's platforms, `CanvasBackendDirect2D` on Windows, `CanvasBackendCairo` on Linux, `CanvasBackendSkia` on Android, `CanvasBackendCanvas2D` on the web, mini programs and HarmonyOS, and `CanvasBackendTerminal` in a terminal.
 - `ImageSource.ColorSpace` and `Drawing.SetColorSpace` tag pixel buffers and canvas image draws as `core.ImageColorSpaceSRGB` (the default), `core.ImageColorSpaceDisplayP3` or `core.ImageColorSpaceExtendedLinearSRGB` on Apple, Windows, Android and the web; Linux (Cairo) draws sRGB only. Check `cx.Env().WideColor()` to see whether the current surface can display colors outside sRGB.
-- `DrawAtlas` draws many sprites from one image with per-sprite 2×3 affine transforms (`core.AtlasTransform`, including mirroring) and multiply tint colors (`core.AtlasSprite`); `DrawVertices` draws a textured mesh; `DrawTintedImage` tints one.
+- `DrawAtlas` draws many sprites from one image with per-sprite 2×3 affine transforms (`core.AtlasTransform`, including mirroring) and multiply tint colors (`core.AtlasSprite`); `DrawVertices` draws a textured mesh; `DrawTintedImage` tints one. Transparent black, such as `core.RGBA(0x000000, 0)` or `core.ParseColor("transparent")`, is the zero `core.Color`, which `AtlasSprite.Color` and `CanvasVertex.Color` take as opaque white: use `core.RGBA(0xffffff, 0)` to draw nothing.
 - `SetTextRendering(core.TextRenderingGeometricPrecision)` lets moving text glide instead of snapping to pixels.
 
 ## Accessibility
@@ -59,16 +81,17 @@ d.DrawSVGIn(badge, 12, 12, 180, 60)
 
 ```go
 d.Node(core.CanvasNode{
-	ID:        "volume",
-	Bounds:    core.Bounds{Origin: core.Point{X: x, Y: y}, Size: core.Size{Width: w, Height: h}},
-	Role:      core.RoleAdjustable,
-	Label:     "Volume",
-	Hint:      "Swipe up or down to adjust",
-	Value:     level,
-	Min:       0,
-	Max:       100,
-	Step:      10,
-	ValueText: fmt.Sprintf("%.0f%%", level),
+	ID:          "volume",
+	Bounds:      core.Bounds{Origin: core.Point{X: x, Y: y}, Size: core.Size{Width: w, Height: h}},
+	Role:        core.RoleAdjustable,
+	Label:       "Volume",
+	Hint:        "Swipe up or down to adjust",
+	Value:       level,
+	Min:         0,
+	Max:         100,
+	Step:        10,
+	ValueText:   fmt.Sprintf("%.0f%%", level),
+	Orientation: core.AccessibilityVertical,
 })
 ```
 
@@ -142,6 +165,7 @@ core.Shader{
 ```
 
 - `RenderScale` draws the frames at a share of the view's pixels a side, from above 0 to 1, stretched over the box: a soft background, such as a gradient or clouds, looks the same at half the pixels for a quarter of the GPU's work.
+- `FrameRate` caps how many times a second a WGSL program's `nsh.time` moves, so a slow background redraws less often: the animation keeps its speed, and a change of size, uniforms or images still draws at once. It steps on display frames, so 24 draws 20 times a second on a 60 Hz screen.
 - A canvas can shade too: `d.DrawShader` shades a rectangle, and `d.SetShader` shades the images drawn after it, such as glyphs from a distance-field atlas:
 
 ```go
@@ -164,9 +188,11 @@ d.ClearShader()
 ```
 
 - `core.ShaderEffect` and `core.ScreenEffect` draw children or the whole surface through a Kage (`core.CompileShader`) or WGSL (`core.CompileWGSL`) program: WGSL samples `sample_content(uv)`, while Kage samples the captured picture as `image0At`, auxiliary `Images` as `image1At` to `image3At`, and an optional `var Progress float` from `Progress`. `core.ShaderTransition`, `core.ScreenTransition` and `core.TransitionShader` animate between two pictures (`sample_from`/`sample_to` in WGSL, `image0At`/`image1At` and `var Progress float` in Kage) for value changes, navigation and dialogs, and report unavailable or incompatible programs through `OnError`.
-- Android, HarmonyOS, watchOS and mini programs do not shade canvases.
+- Android, HarmonyOS, watchOS and mini programs do not shade canvases, nor does a browser without WebGL 2 or a device without the GPU API the platform shades with: they draw shaded images plain and `DrawShader` nothing. `cx.Env().SupportsCanvasShaders()` reports it, so draw the effect another way where it is false, and test that path headless with `nsgotest.NoCanvasShaders()`.
 
 `core.CompileWGSL` takes up to 64 KiB of WGSL source for views and effects. For full render or compute pipelines, `gpu.CompileWGSL` takes up to 256 KiB to leave room for composed shader libraries. Both limits count all source bytes, including comments, whitespace and unused helpers.
+
+WGSL refuses some operators beside each other without parentheses, and so does NSGo on every platform: write `(a && b) || c`, `(flags & 1u) == 0u` and `(x + 1u) << 2u`.
 
 ### Precompiling shaders
 
@@ -185,4 +211,14 @@ Use `core.LoadShaderIR` / `core.MustLoadShaderIR` for view, canvas and effect sh
 
 ## Exporting a drawing
 
-`cx.RenderDrawing(d, size, scale, done)` turns a drawing into an `image.Image` without a window, ready to save as PNG. `cx.Env().CanRenderDrawings()` says whether the platform supports it.
+`cx.RenderDrawing(d, size, scale, done)` turns a drawing into an `image.Image` without a window, ready to save as PNG. `cx.Env().CanRenderDrawings()` says whether the platform supports it. Record the drawing with `cx.NewDrawing()`, which measures text with the platform's fonts as a canvas does, so centered and wrapped text lands where it would on screen.
+
+```go
+d := cx.NewDrawing()
+d.SetTextAlign(core.TextAlignCenter).FillText("Score 1200", 300, 50, core.Font{Size: 32})
+cx.RenderDrawing(d, core.Size{Width: 600, Height: 100}, 2, func(img image.Image, err error) {
+	if err == nil {
+		saveCard(img)
+	}
+})
+```

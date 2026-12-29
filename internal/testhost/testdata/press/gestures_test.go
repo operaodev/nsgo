@@ -10,8 +10,8 @@ import (
 )
 
 func TestHoverAtCarriesHeldButton(t *testing.T) {
-	if target := nsgotest.Target(); target != "" && target != "macos" {
-		t.Skip("checks AppKit's scripted drag against headless input")
+	if target := nsgotest.Target(); target != "" && target != "macos" && target != "windows" && target != "linux" {
+		t.Skip("checks desktop scripted drag against headless input")
 	}
 	type move struct {
 		view   string
@@ -44,7 +44,7 @@ func TestHoverAtCarriesHeldButton(t *testing.T) {
 			t.Fatalf("moves = %v, want %v", moves, want)
 		}
 	}
-	for _, b := range []core.MouseButton{core.MouseButtonLeft, core.MouseButtonRight} {
+	for _, b := range []core.MouseButton{core.MouseButtonLeft, core.MouseButtonRight, core.MouseButtonMiddle, core.MouseButtonBack, core.MouseButtonForward} {
 		app.MouseDownAt("drag", core.Point{X: 120, Y: 120}, b)
 		hover(b)
 		app.MouseUpAt("drag", core.Point{X: 250, Y: 250}, b)
@@ -53,6 +53,13 @@ func TestHoverAtCarriesHeldButton(t *testing.T) {
 		}
 		hover(core.MouseButtonNone)
 	}
+	app.MouseDownAt("drag", core.Point{X: 120, Y: 120}, core.MouseButtonRight)
+	app.MouseDownAt("drag", core.Point{X: 120, Y: 120}, core.MouseButtonLeft)
+	hover(core.MouseButtonLeft)
+	app.MouseUpAt("drag", core.Point{X: 250, Y: 250}, core.MouseButtonLeft)
+	hover(core.MouseButtonRight)
+	app.MouseUpAt("drag", core.Point{X: 250, Y: 250}, core.MouseButtonRight)
+	hover(core.MouseButtonNone)
 	app.MouseDown("drag", core.MouseButtonLeft)
 	app.BlurWindow()
 	hover(core.MouseButtonNone)
@@ -92,6 +99,80 @@ func TestPanEndsAtTheLastOffset(t *testing.T) {
 	dx, dy := end.Translation.X-last.X, end.Translation.Y-last.Y
 	if end.Phase != core.GestureEnded || math.Hypot(float64(dx), float64(dy)) > 1 {
 		t.Fatalf("last pan = %+v, want an end at %v", end, last)
+	}
+}
+
+// TestPanPositionFollowsTheViewsAround reads each pan's point in the panned view through the offsets, scrolling and transforms of the views around it.
+func TestPanPositionFollowsTheViewsAround(t *testing.T) {
+	desktopPointer(t)
+	var scroll core.Ref
+	var events []core.PanEvent
+	panned := func(style core.Style) core.Node {
+		return core.View{TestID: "pan", Style: style, OnPan: func(e core.PanEvent) { events = append(events, e) }}
+	}
+	at := func(x, y, w, h core.Points) core.Style {
+		return core.Style{Position: core.Absolute, Left: core.Pt(x), Top: core.Pt(y), Width: core.Pt(w), Height: core.Pt(h)}
+	}
+	turned := at(100, 100, 80, 80)
+	turned.Transform = core.Transform{Rotate: 90, Scale: 2}
+	for _, c := range []struct {
+		name   string
+		around core.Node
+		local  func(page core.Point) core.Point
+		end    core.Point
+	}{
+		{
+			"nested",
+			core.View{Style: core.Style{Padding: core.All(12)}, Children: []core.Node{
+				core.View{Style: core.Style{Height: core.Pt(34)}},
+				core.View{Style: core.Style{Padding: core.All(20)}, Children: []core.Node{panned(core.Style{Width: core.Pt(80), Height: core.Pt(60)})}},
+			}},
+			func(p core.Point) core.Point { return core.Point{X: p.X - 32, Y: p.Y - 66} },
+			core.Point{X: 40 + 30, Y: 30 + 16},
+		},
+		{
+			"scrolled",
+			core.Scroll{Ref: &scroll, Style: at(20, 30, 200, 150), Children: []core.Node{
+				core.View{Style: core.Style{Height: core.Pt(300), FlexShrink: core.NoShrink}},
+				panned(core.Style{Width: core.Pt(100), Height: core.Pt(80), FlexShrink: core.NoShrink}),
+				core.View{Style: core.Style{Height: core.Pt(300), FlexShrink: core.NoShrink}},
+			}},
+			func(p core.Point) core.Point { return core.Point{X: p.X - 20, Y: p.Y - 90} },
+			core.Point{X: 50 + 30, Y: 40 + 16},
+		},
+		{
+			"transformed",
+			core.View{Style: turned, Children: []core.Node{panned(at(5, 10, 40, 30))}},
+			// A quarter turn clockwise and twice the size about (140, 140).
+			func(p core.Point) core.Point {
+				return core.Point{X: 40 + (p.Y-140)/2 - 5, Y: 40 - (p.X-140)/2 - 10}
+			},
+			core.Point{X: 20 + 8, Y: 15 - 15},
+		},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			events = nil
+			app := nsgotest.Start(t, func(*core.Scope) core.Node {
+				return core.View{Style: core.Style{FlexGrow: 1}, Children: []core.Node{c.around}}
+			}, nsgotest.Size(400, 400))
+			if c.name == "scrolled" {
+				app.Post(func() { scroll.ScrollTo(core.Point{Y: 240}, false) })
+				app.Settle()
+			}
+			app.Pan("id:pan", core.Point{X: 14, Y: 8}, core.Point{X: 30, Y: 16})
+			near := func(a, b core.Point) bool { return math.Hypot(float64(a.X-b.X), float64(a.Y-b.Y)) <= 1 }
+			for _, e := range events {
+				if want := c.local(e.PagePosition); !near(e.Position, want) {
+					t.Errorf("phase %v at %v on the page is %v in the view, want %v", e.Phase, e.PagePosition, e.Position, want)
+				}
+			}
+			if len(events) < 3 || events[0].Phase != core.GestureBegan || events[len(events)-1].Phase != core.GestureEnded {
+				t.Fatalf("events = %+v, want a pan from its start to its end", events)
+			}
+			if end := events[len(events)-1]; !near(end.Position, c.end) {
+				t.Errorf("the pan ended at %v in the view, want %v", end.Position, c.end)
+			}
+		})
 	}
 }
 

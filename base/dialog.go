@@ -16,6 +16,8 @@ type Dialog struct {
 	OnCancel     func()
 	// OnConfirm, when set, is the default action: Return runs it while the dialog is the topmost modal, then asks to close with ReasonSelect, once however often Return is pressed as it goes. A focused button, menu row or text input inside keeps Return for itself (core.KeyAuto). Without it Return does what it did.
 	OnConfirm func()
+	// NoAutoFocus opens it with no control focused. Without it, on desktops, its first enabled control takes the keyboard focus, unless the app focuses another as it opens or OnConfirm is set, whose Return a focused control would keep.
+	NoAutoFocus bool
 
 	Animation core.ModalAnimation
 	// TransitionShader, when set, is how the dialog comes and goes
@@ -70,7 +72,11 @@ type Dialog struct {
 	Role                         core.Role
 	AccessibilityDescription     string
 	AccessibilityDescriptionFunc func() string
-	TestID                       string
+	// Busy says the dialog is still loading, as while a request it confirmed runs.
+	Busy   func() bool
+	TestID string
+	// TestIDFunc replaces TestID and follows the signals it reads.
+	TestIDFunc func() string
 }
 
 // Render implements core.Node.
@@ -103,7 +109,7 @@ func (d Dialog) Render(cx *core.Scope) core.Node {
 			}
 		}
 	}
-	m := core.Modal{Animation: d.Animation, TransitionShader: d.TransitionShader, Presentation: d.Presentation, NoCloseOnSwipe: d.NoCloseOnSwipe,
+	m := core.Modal{Animation: d.Animation, TransitionShader: d.TransitionShader, Presentation: d.Presentation, NoCloseOnSwipe: d.NoCloseOnSwipe, NoAutoFocus: d.NoAutoFocus || d.OnConfirm != nil,
 		NoCloseOnEscape: d.NoCloseOnEscape, NoCloseOnBackdropPress: d.NoCloseOnBackdropPress,
 		IOS: d.IOS, Android: d.Android, StatusBar: d.StatusBar, StatusBarFunc: d.StatusBarFunc, Class: d.LayerClass,
 		OnShown: report(d.OnOpen), OnDismissed: report(d.OnClose),

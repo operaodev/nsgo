@@ -21,6 +21,8 @@ type vkTexture struct {
 	layers    uint32
 	mipLevels uint32
 	layout    uint32
+	// storageViews holds the single-level, single-layer views storage bindings made, keyed by mip level << 32 | array layer.
+	storageViews map[uint64]uint64
 }
 
 func vkTextureFormat(f driver.GPUTextureFormat) (uint32, bool) {
@@ -39,6 +41,16 @@ func vkTextureFormat(f driver.GPUTextureFormat) (uint32, bool) {
 		return vkFormatR8Unorm, true
 	case driver.GPUFormatRGBA16Float:
 		return vkFormatR16G16B16A16Sfloat, true
+	case driver.GPUFormatR16Unorm:
+		return vkFormatR16Unorm, true
+	case driver.GPUFormatRG16Unorm:
+		return vkFormatR16G16Unorm, true
+	case driver.GPUFormatRGBA16Unorm:
+		return vkFormatR16G16B16A16Unorm, true
+	case driver.GPUFormatR16Float:
+		return vkFormatR16Sfloat, true
+	case driver.GPUFormatRG16Float:
+		return vkFormatR16G16Sfloat, true
 	case driver.GPUFormatRGBA32Float:
 		return vkFormatR32G32B32A32Sfloat, true
 	case driver.GPUFormatR32Float:
@@ -47,14 +59,100 @@ func vkTextureFormat(f driver.GPUTextureFormat) (uint32, bool) {
 		return vkFormatB10G11R11UfloatPack32, true
 	case driver.GPUFormatRGB10A2Unorm:
 		return vkFormatA2B10G10R10UnormPack32, true
+	case driver.GPUFormatBC1RGBAUnorm:
+		return vkFormatBC1RGBAUnormBlock, true
+	case driver.GPUFormatBC1RGBAUnormSRGB:
+		return vkFormatBC1RGBASrgbBlock, true
+	case driver.GPUFormatBC3RGBAUnorm:
+		return vkFormatBC3UnormBlock, true
+	case driver.GPUFormatBC3RGBAUnormSRGB:
+		return vkFormatBC3SrgbBlock, true
+	case driver.GPUFormatBC4RUnorm:
+		return vkFormatBC4UnormBlock, true
+	case driver.GPUFormatBC5RGUnorm:
+		return vkFormatBC5UnormBlock, true
+	case driver.GPUFormatBC6HRGBUfloat:
+		return vkFormatBC6HUfloatBlock, true
+	case driver.GPUFormatBC6HRGBFloat:
+		return vkFormatBC6HSfloatBlock, true
+	case driver.GPUFormatBC7RGBAUnorm:
+		return vkFormatBC7UnormBlock, true
+	case driver.GPUFormatBC7RGBAUnormSRGB:
+		return vkFormatBC7SrgbBlock, true
+	case driver.GPUFormatETC2RGB8Unorm:
+		return vkFormatETC2R8G8B8UnormBlock, true
+	case driver.GPUFormatETC2RGB8UnormSRGB:
+		return vkFormatETC2R8G8B8SrgbBlock, true
+	case driver.GPUFormatETC2RGBA8Unorm:
+		return vkFormatETC2R8G8B8A8UnormBlock, true
+	case driver.GPUFormatETC2RGBA8UnormSRGB:
+		return vkFormatETC2R8G8B8A8SrgbBlock, true
+	case driver.GPUFormatEACR11Unorm:
+		return vkFormatEACR11UnormBlock, true
+	case driver.GPUFormatEACRG11Unorm:
+		return vkFormatEACR11G11UnormBlock, true
+	case driver.GPUFormatASTC4x4Unorm:
+		return vkFormatASTC4x4UnormBlock, true
+	case driver.GPUFormatASTC4x4UnormSRGB:
+		return vkFormatASTC4x4SrgbBlock, true
 	default:
 		return 0, false
 	}
 }
 
+// formatUsages is what a device does with the 16-bit formats, whose normalized ones Vulkan leaves optional, by the optimal-tiling format features formatFeatures reports. This device runs no render passes, so it draws to none of them.
+func formatUsages(formatFeatures func(vkFormat uint32) uint32) map[driver.GPUTextureFormat]driver.GPUFormatUsage {
+	const need = vkFormatFeatureSampledImageBit | vkFormatFeatureTransferSrcBit | vkFormatFeatureTransferDstBit
+	usages := map[driver.GPUTextureFormat]driver.GPUFormatUsage{}
+	for _, f := range driver.GPU16BitFormats() {
+		vkFmt, _ := vkTextureFormat(f)
+		have := formatFeatures(vkFmt)
+		if have&need != need {
+			continue
+		}
+		usages[f] = driver.GPUFormatSampled
+		if have&vkFormatFeatureFilterLinearBit != 0 {
+			usages[f] |= driver.GPUFormatFilterable
+		}
+	}
+	return usages
+}
+
+// compressedFormatSupport returns the texture compression flags and formats of a device with the features feats enabled, whose optimal-tiling format features formatFeatures reports. A format counts when its family's feature is enabled and the device samples it and copies it both ways, as every texture here is a transfer source and destination; a family's flag is set when any of its formats counts.
+func compressedFormatSupport(feats vkPhysicalDeviceFeatures, formatFeatures func(vkFormat uint32) uint32) driver.GPUFeatures {
+	family := driver.GPUFeatures{
+		TextureCompressionBC:   feats.flags[vkFeatureTextureCompressionBC] != 0,
+		TextureCompressionETC2: feats.flags[vkFeatureTextureCompressionETC2] != 0,
+		TextureCompressionASTC: feats.flags[vkFeatureTextureCompressionASTCLDR] != 0,
+	}
+	all := driver.GPUFeatures{TextureCompressionBC: true, TextureCompressionETC2: true, TextureCompressionASTC: true}
+	const need = vkFormatFeatureSampledImageBit | vkFormatFeatureTransferSrcBit | vkFormatFeatureTransferDstBit
+	var out driver.GPUFeatures
+	for _, f := range all.SupportedCompressedFormats() {
+		vkFmt, ok := vkTextureFormat(f)
+		if !ok || !family.SupportsCompressedFormat(f) || formatFeatures(vkFmt)&need != need {
+			continue
+		}
+		out.CompressedFormats = append(out.CompressedFormats, f)
+		switch {
+		case (driver.GPUFeatures{TextureCompressionBC: true}).SupportsCompressedFormat(f):
+			out.TextureCompressionBC = true
+		case (driver.GPUFeatures{TextureCompressionETC2: true}).SupportsCompressedFormat(f):
+			out.TextureCompressionETC2 = true
+		default:
+			out.TextureCompressionASTC = true
+		}
+	}
+	return out
+}
+
 func (h *Headless) destroyTextureImmediate(t *vkTexture) {
 	if t == nil {
 		return
+	}
+	for k, v := range t.storageViews {
+		vkCall(h.fn.destroyImageView, h.device, uintptr(v), 0)
+		delete(t.storageViews, k)
 	}
 	if t.view != 0 && h.fn.destroyImageView != 0 {
 		vkCall(h.fn.destroyImageView, h.device, uintptr(t.view), 0)
@@ -221,6 +319,49 @@ func (h *Headless) createTexture(fc *frameCtx, id driver.GPUID, desc *driver.GPU
 	}
 }
 
+// storageView returns the image view a storage binding of mip level mip and array layer layer reads and writes: the texture's own view for a single-level 2D or 3D image, else a 2D (or, for a volume, 3D) view of that one level and layer, which lives as long as the texture.
+func (h *Headless) storageView(t *vkTexture, mip, layer uint32) (uint64, error) {
+	is3D := t.dimension == driver.GPUDim3D
+	if t.mipLevels == 1 && (is3D || t.dimension == driver.GPUDim2D) {
+		return t.view, nil
+	}
+	if mip >= t.mipLevels || layer >= t.layers {
+		return 0, fmt.Errorf("storage view mip %d, layer %d is outside a texture of %d mips and %d layers", mip, layer, t.mipLevels, t.layers)
+	}
+	key := uint64(mip)<<32 | uint64(layer)
+	if v, ok := t.storageViews[key]; ok {
+		return v, nil
+	}
+	viewType := uint32(vkImageViewType2D)
+	if is3D {
+		viewType = vkImageViewType3D
+	}
+	vci := vkImageViewCreateInfo{
+		sType:    vkStructImageViewCreateInfo,
+		image:    t.image,
+		viewType: viewType,
+		format:   t.vkFormat,
+		subresourceRange: vkImageSubresourceRange{
+			aspectMask:     vkImageAspectColorBit,
+			baseMipLevel:   mip,
+			levelCount:     1,
+			baseArrayLayer: layer,
+			layerCount:     1,
+		},
+	}
+	var view uint64
+	r := int32(vkCall(h.fn.createImageView, h.device, uintptr(unsafe.Pointer(&vci)), 0, uintptr(unsafe.Pointer(&view))))
+	runtime.KeepAlive(&vci)
+	if r != vkSuccess || view == 0 {
+		return 0, fmt.Errorf("vkCreateImageView for storage mip %d, layer %d failed (VkResult %d)", mip, layer, r)
+	}
+	if t.storageViews == nil {
+		t.storageViews = map[uint64]uint64{}
+	}
+	t.storageViews[key] = view
+	return view, nil
+}
+
 func (h *Headless) transitionImage(cmd uintptr, t *vkTexture, newLayout uint32) {
 	if t == nil || t.layout == newLayout {
 		return
@@ -259,29 +400,31 @@ func (h *Headless) writeTexture(fc *frameCtx, op *driver.GPUResourceOp) {
 	if len(op.Data) == 0 {
 		return
 	}
-	bpp := tex.format.BytesPerPixel()
-	if bpp == 0 {
+	// Rows, row pitches and RowsPerImage count blocks: one texel for uncompressed formats, 4x4 texels for compressed ones.
+	bw, bh := tex.format.BlockSize()
+	bpb := tex.format.BytesPerBlock()
+	if bw == 0 || bh == 0 || bpb == 0 {
 		h.fail(driver.GPUErrorUnsupported, "WriteTexture: unsupported format %s", tex.format)
 		return
 	}
 	mipW, mipH, mipD := driver.GPUMipSize3D(tex.width, tex.height, tex.depth, op.TextureDst.MipLevel)
 	w := mipW - min(op.TextureDst.OriginX, mipW)
 	if op.DataLayout.BytesPerRow > 0 {
-		if rowTexels := op.DataLayout.BytesPerRow / bpp; rowTexels > 0 && rowTexels < w {
+		if rowTexels := op.DataLayout.BytesPerRow / bpb * bw; rowTexels > 0 && rowTexels < w {
 			w = rowTexels
 		}
 	}
 	rowPitch := op.DataLayout.BytesPerRow
 	if rowPitch == 0 {
-		rowPitch = w * bpp
+		rowPitch = (w + bw - 1) / bw * bpb
 	}
-	rowsAvail := uint32(len(op.Data)) / max(rowPitch, 1)
-	rows := min(rowsAvail, mipH-min(op.TextureDst.OriginY, mipH))
+	blockRowsAvail := uint32(len(op.Data)) / max(rowPitch, 1)
+	rows := min(blockRowsAvail*bh, mipH-min(op.TextureDst.OriginY, mipH))
 	slices := uint32(1)
 	if tex.dimension == driver.GPUDim3D {
 		rowsPerImg := op.DataLayout.RowsPerImage
 		if rowsPerImg == 0 {
-			rowsPerImg = mipH
+			rowsPerImg = (mipH + bh - 1) / bh
 		}
 		if rowsPerImg > 0 && rowPitch > 0 {
 			slices = max(uint32(len(op.Data))/max(rowsPerImg*rowPitch, 1), 1)
@@ -305,8 +448,8 @@ func (h *Headless) writeTexture(fc *frameCtx, op *driver.GPUResourceOp) {
 	h.transitionImage(cmd, tex, vkImageLayoutTransferDstOptimal)
 	region := vkBufferImageCopy{
 		bufferOffset:      off,
-		bufferRowLength:   rowPitch / bpp,
-		bufferImageHeight: op.DataLayout.RowsPerImage,
+		bufferRowLength:   rowPitch / bpb * bw,
+		bufferImageHeight: op.DataLayout.RowsPerImage * bh,
 		imageSubresource: vkImageSubresourceLayers{
 			aspectMask:     vkImageAspectColorBit,
 			mipLevel:       op.TextureDst.MipLevel,
@@ -322,6 +465,19 @@ func (h *Headless) writeTexture(fc *frameCtx, op *driver.GPUResourceOp) {
 	fc.markTransferWrite()
 }
 
+// copyImages are the subresource, offset and extent of a copy of layers images of t from c on. Vulkan counts a 3D image's slices in the extent's depth, beside one layer.
+func (t *vkTexture) copyImages(c driver.GPUTextureCopy, layers uint32) (sub vkImageSubresourceLayers, offset vkOffset3D, depth uint32) {
+	sub = vkImageSubresourceLayers{aspectMask: vkImageAspectColorBit, mipLevel: c.MipLevel, baseArrayLayer: c.ArrayLayer, layerCount: max(layers, 1)}
+	offset = vkOffset3D{x: int32(c.OriginX), y: int32(c.OriginY)}
+	depth = 1
+	if t.dimension == driver.GPUDim3D {
+		depth = sub.layerCount
+		sub.baseArrayLayer, sub.layerCount = 0, 1
+		offset.z = int32(c.OriginZ)
+	}
+	return sub, offset, depth
+}
+
 func (h *Headless) copyBufferToTexture(fc *frameCtx, cp *driver.GPUCopyOp) {
 	src := h.buffers[cp.SrcID]
 	dst := h.textures[cp.DstID]
@@ -329,8 +485,9 @@ func (h *Headless) copyBufferToTexture(fc *frameCtx, cp *driver.GPUCopyOp) {
 		h.fail(driver.GPUErrorInvalidDescriptor, "CopyBufferToTexture: missing resource src=%d dst=%d", cp.SrcID, cp.DstID)
 		return
 	}
-	bpp := dst.format.BytesPerPixel()
-	if bpp == 0 {
+	bw, bh := dst.format.BlockSize()
+	bpb := dst.format.BytesPerBlock()
+	if bw == 0 || bh == 0 || bpb == 0 {
 		return
 	}
 	cmd, err := fc.ensureCmd()
@@ -339,19 +496,15 @@ func (h *Headless) copyBufferToTexture(fc *frameCtx, cp *driver.GPUCopyOp) {
 		return
 	}
 	h.transitionImage(cmd, dst, vkImageLayoutTransferDstOptimal)
-	rowLen := cp.SrcLayout.BytesPerRow / bpp
+	sub, offset, depth := dst.copyImages(cp.DstTex, cp.Layers)
+	// The buffer's row pitch and RowsPerImage count blocks; Vulkan takes both in texels.
 	region := vkBufferImageCopy{
 		bufferOffset:      cp.SrcLayout.Offset,
-		bufferRowLength:   rowLen,
-		bufferImageHeight: cp.SrcLayout.RowsPerImage,
-		imageSubresource: vkImageSubresourceLayers{
-			aspectMask:     vkImageAspectColorBit,
-			mipLevel:       cp.DstTex.MipLevel,
-			baseArrayLayer: cp.DstTex.ArrayLayer,
-			layerCount:     max(cp.Layers, 1),
-		},
-		imageOffset: vkOffset3D{x: int32(cp.DstTex.OriginX), y: int32(cp.DstTex.OriginY), z: int32(cp.DstTex.OriginZ)},
-		imageExtent: vkExtent3D{width: max(cp.Width, 1), height: max(cp.Height, 1), depth: 1},
+		bufferRowLength:   cp.SrcLayout.BytesPerRow / bpb * bw,
+		bufferImageHeight: cp.SrcLayout.RowsPerImage * bh,
+		imageSubresource:  sub,
+		imageOffset:       offset,
+		imageExtent:       vkExtent3D{width: max(cp.Width, 1), height: max(cp.Height, 1), depth: depth},
 	}
 	vkCall(h.fn.cmdCopyBufToImg, cmd, uintptr(src.handle), uintptr(dst.image), vkImageLayoutTransferDstOptimal, 1, uintptr(unsafe.Pointer(&region)))
 	runtime.KeepAlive(&region)
@@ -373,23 +526,12 @@ func (h *Headless) copyTextureToTexture(fc *frameCtx, cp *driver.GPUCopyOp) {
 	}
 	h.transitionImage(cmd, src, vkImageLayoutTransferSrcOptimal)
 	h.transitionImage(cmd, dst, vkImageLayoutTransferDstOptimal)
-	region := vkImageCopy{
-		srcSubresource: vkImageSubresourceLayers{
-			aspectMask:     vkImageAspectColorBit,
-			mipLevel:       cp.SrcTex.MipLevel,
-			baseArrayLayer: cp.SrcTex.ArrayLayer,
-			layerCount:     max(cp.Layers, 1),
-		},
-		srcOffset: vkOffset3D{x: int32(cp.SrcTex.OriginX), y: int32(cp.SrcTex.OriginY), z: int32(cp.SrcTex.OriginZ)},
-		dstSubresource: vkImageSubresourceLayers{
-			aspectMask:     vkImageAspectColorBit,
-			mipLevel:       cp.DstTex.MipLevel,
-			baseArrayLayer: cp.DstTex.ArrayLayer,
-			layerCount:     max(cp.Layers, 1),
-		},
-		dstOffset: vkOffset3D{x: int32(cp.DstTex.OriginX), y: int32(cp.DstTex.OriginY), z: int32(cp.DstTex.OriginZ)},
-		extent:    vkExtent3D{width: max(cp.Width, 1), height: max(cp.Height, 1), depth: 1},
-	}
+	region := vkImageCopy{extent: vkExtent3D{width: max(cp.Width, 1), height: max(cp.Height, 1)}}
+	var srcDepth, dstDepth uint32
+	region.srcSubresource, region.srcOffset, srcDepth = src.copyImages(cp.SrcTex, cp.Layers)
+	region.dstSubresource, region.dstOffset, dstDepth = dst.copyImages(cp.DstTex, cp.Layers)
+	// Between a 3D image and an array, one end counts slices and the other layers.
+	region.extent.depth = max(srcDepth, dstDepth)
 	vkCall(h.fn.cmdCopyImage, cmd, uintptr(src.image), vkImageLayoutTransferSrcOptimal, uintptr(dst.image), vkImageLayoutTransferDstOptimal, 1, uintptr(unsafe.Pointer(&region)))
 	runtime.KeepAlive(&region)
 	h.transitionImage(cmd, src, vkImageLayoutGeneral)
@@ -464,7 +606,7 @@ func (h *Headless) recordReadTexture(fc *frameCtx, op *driver.GPUResourceOp) {
 	rb.width = w
 	rb.height = ht
 	rb.bpp = bpp
-	rb.swapBGRA = tex.format == driver.GPUFormatBGRA8Unorm || tex.format == driver.GPUFormatBGRA8UnormSRGB
+	rb.swapBGRA = tex.format.IsBGRA()
 	fc.readbacks = append(fc.readbacks, rb)
 }
 

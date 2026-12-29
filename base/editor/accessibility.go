@@ -12,6 +12,7 @@ func (e *ed) accessibleDocument() core.AccessibilityDocument {
 	e.editRev.Get()
 	e.selRev.Get()
 	e.marksRev.Get()
+	e.imeRev.Get()
 	w := e.rowSlots.window.Get()
 	count := e.rowSlots.count.Get()
 	r := e.st.r()

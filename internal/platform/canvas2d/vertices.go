@@ -20,7 +20,20 @@ func (p *Player) vertices(op *driver.DrawOp) {
 		p.image(&draw)
 		return
 	}
-	if p.MeshCanvas == nil || p.Texture == nil {
+	m, ok := transformOf(p.Ctx)
+	view := canvasmesh.Everywhere()
+	if ok {
+		view = p.view()
+	} else {
+		// A scale alone, as nothing tells where the pixels land.
+		m = [6]float64{p.Ratio, 0, 0, p.Ratio, math.NaN(), math.NaN()}
+	}
+	// A pixel more, for the edges the browser smooths.
+	shown := canvasmesh.Map(m, canvasmesh.Rect{X0: float64(op.X), Y0: float64(op.Y), X1: float64(op.X) + float64(op.W), Y1: float64(op.Y) + float64(op.H)}).Grow(1).Intersect(view)
+	if ok && shown.Empty() && !p.clearsAround() {
+		return
+	}
+	if p.quads(op, *imgSrc, m, ok, shown) || p.MeshCanvas == nil || p.Texture == nil {
 		return
 	}
 	tex := p.Texture(*imgSrc)
@@ -28,27 +41,86 @@ func (p *Player) vertices(op *driver.DrawOp) {
 		return
 	}
 	// Without rotation or skew, the raster's pixels are the canvas's, so compositing it copies them rather than resampling them.
-	dst, aligned := canvasmesh.Bounds(p.Drawing, op, tex, p.Ratio), false
-	if p.Ctx.Get("getTransform").Type() == js.TypeFunction {
-		m := p.Ctx.Call("getTransform")
-		a, b, c, d := m.Get("a").Float(), m.Get("b").Float(), m.Get("c").Float(), m.Get("d").Float()
-		dst = canvasmesh.Bounds(p.Drawing, op, tex, max(math.Hypot(a, b), math.Hypot(c, d)))
-		if b == 0 && c == 0 {
-			dst, aligned = canvasmesh.Device(p.Drawing, op, tex, a, d, m.Get("e").Float(), m.Get("f").Float())
-		}
-	}
+	dst, aligned := canvasmesh.Visible(p.Drawing, op, tex, m, view)
 	if dst.Width == 0 {
-		return
+		if !p.clearsAround() {
+			return
+		}
+		// One pixel of the raster, which does not show, clears as much as all of it.
+		if dst = canvasmesh.Bounds(p.Drawing, op, tex, p.Ratio); dst.Width == 0 {
+			return
+		}
+		dst.Width, dst.Height = 1, 1
 	}
-	pix := image.NewRGBA(image.Rect(0, 0, dst.Width, dst.Height))
-	dst.Pix, dst.Stride = pix.Pix, pix.Stride
-	canvasmesh.Draw(dst, p.Drawing, op, tex)
 	c := p.MeshCanvas()
-	if !WritePixels(c, pix) {
+	r := rasterFor(c, dst.Width, dst.Height, aligned)
+	if r == nil {
 		return
 	}
-	p.Ctx.Set("imageSmoothingEnabled", !aligned && op.Sampling != driver.ImageSamplingNearest)
-	p.Ctx.Call("drawImage", c, dst.X, dst.Y, float64(dst.Width)/dst.ScaleX, float64(dst.Height)/dst.ScaleY)
+	dst.Pix, dst.Stride = r.pix, r.width*4
+	canvasmesh.Draw(dst, p.Drawing, op, tex)
+	r.put(dst.Width, dst.Height)
+	p.Ctx.Set("imageSmoothingEnabled", !aligned && op.Sampling() != driver.ImageSamplingNearest)
+	x, y := dst.X+float64(dst.Left)/dst.ScaleX, dst.Y+float64(dst.Top)/dst.ScaleY
+	w, h := float64(dst.Width)/dst.ScaleX, float64(dst.Height)/dst.ScaleY
+	if aligned {
+		p.Ctx.Call("drawImage", c, 0, 0, dst.Width, dst.Height, x, y, w, h)
+		return
+	}
+	p.Ctx.Call("drawImage", c, x, y, w, h)
+}
+
+// raster is the pixels meshes are drawn into on their way to a mesh canvas, kept between draws so that an animation allocates none each frame: an ImageData of width by height pixels, and Go's copy of them.
+type raster struct {
+	width, height   int
+	pix             []byte
+	ctx, data, view js.Value
+}
+
+// kept is the raster of the last mesh. The pixels it holds are the size of the last mesh's, so one large mesh does not keep its memory once smaller ones follow.
+var kept raster
+
+// rasterStep is what a raster's sides are rounded up to, so a mesh whose bounds change a little each frame, as particles' do, keeps its raster.
+const rasterStep = 64
+
+// rasterFor returns cleared pixels for a mesh of w by h and sizes canvas for them: exactly, or to the raster's size when loose, for a draw that takes only its part of the canvas. It is nil for a context without ImageData, as some mini program runtimes' are.
+func rasterFor(canvas js.Value, w, h int, loose bool) *raster {
+	width, height := (w+rasterStep-1)&^(rasterStep-1), (h+rasterStep-1)&^(rasterStep-1)
+	cw, ch := w, h
+	if loose {
+		cw, ch = width, height
+	}
+	if canvas.Get("width").Int() != cw || canvas.Get("height").Int() != ch {
+		canvas.Set("width", cw)
+		canvas.Set("height", ch)
+	}
+	ctx := Context2D(canvas, driver.ImageColorSpaceSRGB)
+	if !drawsPixels(ctx) {
+		return nil
+	}
+	if kept.width != width || kept.height != height || !kept.ctx.Equal(ctx) {
+		data := createImageDataInSpace(ctx, width, height, driver.ImageColorSpaceSRGB)
+		pix := kept.pix
+		if n := width * height * 4; cap(pix) >= n && cap(pix) <= 4*n {
+			pix = pix[:n]
+		} else {
+			pix = make([]byte, n)
+		}
+		kept = raster{width: width, height: height, pix: pix, ctx: ctx, data: data, view: pixelBytes(data.Get("data"))}
+	}
+	clear(kept.pix[:h*width*4])
+	return &kept
+}
+
+// put writes the raster's first w by h pixels, premultiplied, to its canvas.
+func (r *raster) put(w, h int) {
+	pix := r.pix[:h*r.width*4]
+	for y := range h {
+		row := pix[y*r.width*4:][:w*4]
+		straighten(row, row)
+	}
+	js.CopyBytesToJS(r.view, pix)
+	r.ctx.Call("putImageData", r.data, 0, 0, 0, 0, w, h)
 }
 
 // ReadTexture snapshots a native image's premultiplied pixels. Canvas
@@ -96,24 +168,35 @@ func WritePixelsInSpace(canvas js.Value, pix *image.RGBA, cs driver.ImageColorSp
 	canvas.Set("width", w)
 	canvas.Set("height", h)
 	ctx := Context2D(canvas, cs)
-	if w == 0 || h == 0 || !ctx.Truthy() || ctx.Get("createImageData").Type() != js.TypeFunction || ctx.Get("putImageData").Type() != js.TypeFunction {
+	if w == 0 || h == 0 || !drawsPixels(ctx) {
 		return false
 	}
 	straight := make([]byte, w*h*4)
-	for i := 0; i+3 < len(straight) && i+3 < len(pix.Pix); i += 4 {
-		a := uint32(pix.Pix[i+3])
-		straight[i+3] = byte(a)
-		if a == 0 {
-			continue
-		}
-		for c := range 3 {
-			straight[i+c] = byte(min(uint32(pix.Pix[i+c])*255/a, 255))
-		}
-	}
+	straighten(straight, pix.Pix)
 	data := createImageDataInSpace(ctx, w, h, cs)
 	js.CopyBytesToJS(pixelBytes(data.Get("data")), straight)
 	ctx.Call("putImageData", data, 0, 0)
 	return true
+}
+
+// drawsPixels reports whether ctx has ImageData, which some mini program runtimes' contexts lack.
+func drawsPixels(ctx js.Value) bool {
+	return ctx.Truthy() && ctx.Get("createImageData").Type() == js.TypeFunction && ctx.Get("putImageData").Type() == js.TypeFunction
+}
+
+// straighten writes the premultiplied RGBA pixels of src to dst, which may be src, with straight alpha.
+func straighten(dst, src []byte) {
+	for i := 0; i+3 < len(dst) && i+3 < len(src); i += 4 {
+		a := uint32(src[i+3])
+		dst[i+3] = byte(a)
+		if a == 0 {
+			dst[i], dst[i+1], dst[i+2] = 0, 0, 0
+			continue
+		}
+		for c := range 3 {
+			dst[i+c] = byte(min(uint32(src[i+c])*255/a, 255))
+		}
+	}
 }
 
 // Context2D requests a 2D rendering context for canvas in color space cs,

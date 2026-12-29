@@ -40,6 +40,11 @@ func TestScreenTapsPressInAndOut(t *testing.T) {
 	if h.events[2].ID != 2 || h.events[2].Point != (driver.Point{X: 23, Y: 32}) {
 		t.Fatalf("tap = %+v", h.events[2])
 	}
+	for i, ev := range h.events {
+		if ev.Pointer != driver.PointerTouch {
+			t.Fatalf("event[%d] (%v) Pointer = %v, want PointerTouch", i, ev.Kind, ev.Pointer)
+		}
+	}
 }
 
 func TestScreenDragIsNoTap(t *testing.T) {
@@ -168,6 +173,15 @@ func TestScreenScrollSpringsBackFromTheEdge(t *testing.T) {
 	in.touch(driver.GestureChanged, at(1, 100, 300), at(1, 100, 300), 500*time.Millisecond)
 	if v.offset.Y != 0 {
 		t.Fatalf("a view that does not bounce went past its top: %v", v.offset.Y)
+	}
+}
+
+// A border is no content to scroll over.
+func TestScreenScrollRangeLeavesOutTheBorder(t *testing.T) {
+	m, _, in := scrolling(driver.ScrollBehavior{})
+	m.mount(&driver.MountBatch{Items: []driver.MountItem{{Kind: driver.ItemViewStyle, ID: 1, ViewStyle: &driver.ViewStyle{Opacity: 1, BorderWidth: 5}}}})
+	if got, want := in.limit(m.view(1)), (driver.Point{Y: 1400}); got != want {
+		t.Errorf("scrolls as far as %+v, want %+v", got, want)
 	}
 }
 

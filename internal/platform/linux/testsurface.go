@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 	"unsafe"
 
 	"github.com/ebitengine/purego"
@@ -38,6 +39,8 @@ type testSurface struct {
 	heldNames map[uint32]bool
 	// heldCodes are the physical positions KeyCodeDown holds, with the keyval and name each went down with.
 	heldCodes map[string]heldPosition
+	// heldButtons are the pointer-state bits of the mouse buttons MouseDown holds; the GTK loop thread reads and writes it.
+	heldButtons uint32
 }
 
 // heldPosition is a position KeyCodeDown holds: the keyval and key name it went down with, which its up carries again.
@@ -169,17 +172,26 @@ func (t *testSurface) RightClick(at driver.Point) error {
 
 // MouseDown implements testhost.MouseButtonSurface for all five mouse buttons.
 func (t *testSurface) MouseDown(at driver.Point, button driver.MouseButton, mods driver.Modifiers) error {
+	if _, ok := scriptedButtonBit(button); !ok {
+		return fmt.Errorf("unsupported mouse button %s", button)
+	}
 	t.scripted(func() {
+		t.heldButtons, _ = updateScriptedButtonMask(t.heldButtons, button, true)
 		t.w.engine.InputModality(driver.ModalityPointer)
 		t.w.pressAux(button, 0, at)
 		t.w.mouseButtonDown(button, at, mods)
+		t.w.pressOutside(at)
 	})
 	return nil
 }
 
 // MouseUp implements testhost.MouseButtonSurface for all five mouse buttons.
 func (t *testSurface) MouseUp(at driver.Point, button driver.MouseButton, mods driver.Modifiers) error {
+	if _, ok := scriptedButtonBit(button); !ok {
+		return fmt.Errorf("unsupported mouse button %s", button)
+	}
 	t.scripted(func() {
+		t.heldButtons, _ = updateScriptedButtonMask(t.heldButtons, button, false)
 		t.w.mouseButtonUp(button, at, mods)
 		t.w.releaseAux(button, 0, at, mods)
 	})
@@ -189,6 +201,8 @@ func (t *testSurface) MouseUp(at driver.Point, button driver.MouseButton, mods d
 // BlurWindow implements testhost.BlurWindowSurface, releasing held keys and mouse buttons as window focus loss does.
 func (t *testSurface) BlurWindow() error {
 	t.onLoop(func() {
+		t.heldButtons = 0
+		t.w.pointerState &^= linuxAllMouseButtonBits
 		t.w.releaseKeys()
 		t.w.aux.Cancel()
 		t.w.releaseMouseButtons()
@@ -222,8 +236,9 @@ func (t *testSurface) Drag(path []driver.Point) error {
 		at = to
 	}
 	t.scripted(func() {
-		t.w.pointerUp(at)
+		// GTK ends the drag gesture before the click gesture reports the release.
 		dragEndCallback(0, float64(at.X-path[0].X), float64(at.Y-path[0].Y), t.w.handle)
+		t.w.pointerUp(at)
 	})
 	return nil
 }
@@ -361,7 +376,7 @@ func (t *testSurface) Hover(at driver.Point) error {
 			leaveCallback(0, t.w.handle)
 			return
 		}
-		motionCallback(0, float64(at.X), float64(at.Y), t.w.handle)
+		t.w.motionAt(at, scriptedMotionState(t.mods, t.heldButtons))
 	})
 	return nil
 }
@@ -472,7 +487,7 @@ func (t *testSurface) Commit(text string) error {
 var keyvals = map[string]uint32{
 	"enter": 0xff0d, "return": 0xff0d, "escape": 0xff1b, "backspace": 0xff08, "tab": 0xff09, "space": 0x20,
 	"left": 0xff51, "up": 0xff52, "right": 0xff53, "down": 0xff54, "home": 0xff50, "end": 0xff57,
-	"pageup": 0xff55, "pagedown": 0xff56, "delete": 0xffff,
+	"pageup": 0xff55, "pagedown": 0xff56, "delete": 0xffff, "insert": gdkInsert, "printscreen": gdkPrint, "contextmenu": gdkMenuKey,
 	"shift": 0xffe1, "ctrl": 0xffe3, "control": 0xffe3, "mod": 0xffe3, "alt": 0xffe9, "option": 0xffe9,
 	"meta": 0xffeb, "super": 0xffeb, "cmd": 0xffeb,
 	"+": gdkKPAdd,
@@ -699,6 +714,24 @@ func (t *testSurface) keyAt(name string, keyval, identity, state uint32, press, 
 			gSignalEmitByName(edit, cstr("backspace"))
 		case state == 0 && (name == "enter" || name == "return") && v.textView == 0:
 			gSignalEmitByName(v.entry, cstr("activate"))
+		case state&^(gdkShift|gdkAlt) == 0 && (name == "enter" || name == "return") && v.textView != 0 && !v.fs.Composing():
+			// The text view's own key controller answers Return (areaKeyCallback), which no key GTK did not deliver reaches.
+			if t.w.areaReturn(v, state) {
+				enter(v, "\n")
+			}
+		case state&^gdkShift == 0 && v == t.w.focus && !v.inputConfig().Readonly && !v.inputConfig().Disabled:
+			// GTK's own key binding for text needs an event, which GTK 4 takes from no program, so the character is entered as Type enters it. With Shift only a letter's is known without the keyboard layout.
+			r := keyvalRune(keyval)
+			if state != 0 {
+				if !unicode.IsLetter(r) {
+					return
+				}
+				r = unicode.ToUpper(r)
+			}
+			if !unicode.IsPrint(r) {
+				return
+			}
+			enter(v, string(r))
 		default:
 			return
 		}
@@ -710,33 +743,36 @@ func (t *testSurface) keyAt(name string, keyval, identity, state uint32, press, 
 	return nil
 }
 
-// Back is Escape, with the field the test focused left first, so that no key goes to it afterwards.
-func (t *testSurface) Back() error {
-	var editing bool
-	t.onLoop(func() { editing = t.focused() != nil })
-	if editing {
-		t.onLoop(func() { t.w.focusEntry(nil); t.field = nil })
-	}
-	return t.Key("escape")
+// LeaveField implements testhost.LeaveFieldSurface: Back leaves the field the test focused first, so that no key goes to it afterwards.
+func (t *testSurface) LeaveField() bool {
+	left := false
+	t.onLoop(func() {
+		if left = t.focused() != nil; left {
+			t.w.focusEntry(nil)
+			t.field = nil
+		}
+	})
+	return left
 }
 
+// Back is Escape.
+func (t *testSurface) Back() error { return t.Key("escape") }
+
+var gActionGetParameterType func(action uintptr) uintptr
+
 var (
-	hostWindowGetToplevels func() uintptr
-	gtkButtonGetLabel      func(b uintptr) uintptr
-	gtkButtonType          func() uintptr
-	gTypeCheckInstanceIs   func(instance, gtype uintptr) int32
-	hostWindowTransientFor func(uintptr) uintptr
+	gtkButtonGetLabel    func(b uintptr) uintptr
+	gtkButtonType        func() uintptr
+	gTypeCheckInstanceIs func(instance, gtype uintptr) int32
 )
 
 func loadDialogs() {
-	if hostWindowGetToplevels != nil {
+	if gtkButtonType != nil {
 		return
 	}
-	purego.RegisterLibFunc(&hostWindowGetToplevels, gtkLib, "gtk_window_get_toplevels")
 	purego.RegisterLibFunc(&gtkButtonGetLabel, gtkLib, "gtk_button_get_label")
 	purego.RegisterLibFunc(&gtkButtonType, gtkLib, "gtk_button_get_type")
 	purego.RegisterLibFunc(&gTypeCheckInstanceIs, gobjectLib, "g_type_check_instance_is_a")
-	purego.RegisterLibFunc(&hostWindowTransientFor, gtkLib, "gtk_window_get_transient_for")
 }
 
 // findButton finds the button labelled label under widget.
@@ -785,21 +821,17 @@ func (t *testSurface) answer(id uint32, index int) (done bool, err error) {
 				}
 			}
 		}
-		tops := hostWindowGetToplevels()
-		for i := range gListModelGetNItems(tops) {
-			win := gListModelGetItem(tops, i)
-			if hostWindowTransientFor(win) != t.w.toplevel() {
-				gObjectUnref(win)
-				continue
-			}
+		if label == "" && !dismissible(&a) {
+			err = fmt.Errorf("the alert %d closes only by one of its buttons", id)
+			return
+		}
+		for _, win := range t.w.dialogs() {
 			if label == "" {
 				gtkWindowClose(win)
-				gObjectUnref(win)
 				done = true
 				return
 			}
 			b := findButton(win, label)
-			gObjectUnref(win)
 			if b != 0 {
 				gSignalEmitByName(b, cstr("clicked"))
 				done = true
@@ -830,7 +862,7 @@ func (t *testSurface) Screenshot() ([]byte, error) {
 			cr := cairoCreate(surface)
 			painted := w.paint(cr)
 			limit := 2 * time.Second
-			transparent := w.transparent && displayComposites()
+			transparent := w.transparent && w.material == driver.WindowMaterialNone && displayComposites()
 			if transparent {
 				limit = 200 * time.Millisecond
 			}
@@ -906,7 +938,10 @@ func (t *testSurface) Animating() bool {
 }
 
 func (t *testSurface) Resize(size driver.Size) error {
-	t.onLoop(func() { gtkWindowSetDefaultSize(t.w.win, int32(size.Width), int32(size.Height)) })
+	t.onLoop(func() {
+		t.w.runTasks()
+		t.w.setContentSize(size)
+	})
 	return nil
 }
 
@@ -929,9 +964,10 @@ func (t *testSurface) ChooseMenu(id uint32) error {
 			err = testhost.ErrNoMenu
 			return
 		}
+		t.w.validateMenuBar()
 		for action, r := range t.w.actionRefs {
 			if r.id == id {
-				gActionActivate(action, 0)
+				activateMenuAction(action)
 				return
 			}
 		}
@@ -940,23 +976,42 @@ func (t *testSurface) ChooseMenu(id uint32) error {
 	return err
 }
 
+// activateMenuAction activates a menu item's action as GTK's menus do: a radio's with the item's target, since GTK refuses to activate an action that takes a parameter without one.
+func activateMenuAction(action uintptr) {
+	if gActionGetParameterType == nil {
+		purego.RegisterLibFunc(&gActionGetParameterType, gioLib, "g_action_get_parameter_type")
+	}
+	var target uintptr
+	if gActionGetParameterType(action) != 0 {
+		// The action sinks the floating variant.
+		target = gVariantNewString(cstr(radioTarget))
+	}
+	gActionActivate(action, target)
+}
+
 // ChooseDockMenu implements testhost.Surface through the exported quicklist's selection path.
 func (t *testSurface) ChooseDockMenu(id uint32) error {
 	var err error
 	t.onLoop(func() {
-		m := t.w.launcherRoot().dockMenu
+		root := t.w.launcherRoot()
+		m := root.dockMenu
 		if m == nil {
 			err = testhost.ErrNoMenu
 			return
 		}
 		for nativeID, item := range m.menu.items {
-			if item.entry.ID == id && m.choose(nativeID) {
+			if item.entry.ID == id && m.choose(root, nativeID) {
 				return
 			}
 		}
 		err = fmt.Errorf("the launcher menu has no item %d", id)
 	})
 	return err
+}
+
+// OpenLinks implements testhost.OpenLinksSurface, delivering links to the app's engine.
+func (t *testSurface) OpenLinks(links []string) {
+	t.w.engine.Dispatch(driver.Event{Kind: driver.EventOpenLinks, Data: links})
 }
 
 var _ testhost.TraySurface = (*testSurface)(nil)
@@ -1029,7 +1084,7 @@ func (t *testSurface) ChoosePopup(id uint32) error {
 		if id != 0 {
 			for action, r := range w.popupRefs {
 				if r.id == id {
-					gActionActivate(action, 0)
+					activateMenuAction(action)
 				}
 			}
 		}

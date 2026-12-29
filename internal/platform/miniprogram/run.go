@@ -22,6 +22,7 @@ func Run(app engine.App, opts Options) {
 	s.text = NewTextEngine(measurer{s.bridge})
 	s.m = newMounter(s)
 	s.m.frame = func() { s.engine.Frame() }
+	s.m.clock = func() time.Duration { return time.Since(s.started) }
 	s.appearance = opts.Appearance
 	s.env = s.environment()
 	s.m.reduce = s.env.ReduceMotion
@@ -40,6 +41,7 @@ func Run(app engine.App, opts Options) {
 	updater := s.initUpdates(opts)
 	s.engine = engine.Start(s, app, engine.Options{
 		Size: size, Environment: s.env, Appearance: opts.Appearance,
+		Host:              engine.HostOptions{OnError: opts.OnError},
 		Updater:           updater,
 		Storage:           engine.NewStorage(&storage{api: s.api, prefix: "nsgo:" + id + ":"}),
 		Secrets:           s.secretsStore(),

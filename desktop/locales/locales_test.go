@@ -50,7 +50,9 @@ func TestDesktopLocalesKeyCompleteness(t *testing.T) {
 	}
 
 	required := []string{
-		"ok",
+		"ok", "file", "view", "speech",
+		"stateCurrent", "stateCurrentPage", "stateCurrentStep",
+		"stateCurrentLocation", "stateCurrentDate", "stateCurrentTime",
 		"keyEnter", "keyEscape", "keyTab", "keyBackspace",
 		"keyDelete", "keyHome", "keyEnd", "keyPageUp", "keyPageDown", "keySpace",
 	}
@@ -76,6 +78,9 @@ func TestDesktopLocalesKeyCompleteness(t *testing.T) {
 	xa := locales.In(i18n.PseudoAccents)
 	for name, pair := range map[string][2]string{
 		"Ok":           {en.Ok(), xa.Ok()},
+		"File":         {en.File(), xa.File()},
+		"View":         {en.View(), xa.View()},
+		"Speech":       {en.Speech(), xa.Speech()},
 		"KeyEnter":     {en.KeyEnter(), xa.KeyEnter()},
 		"KeyEscape":    {en.KeyEscape(), xa.KeyEscape()},
 		"KeyTab":       {en.KeyTab(), xa.KeyTab()},
@@ -263,5 +268,39 @@ func TestBuiltInAlertDismissLabelsMatchCatalog(t *testing.T) {
 		if got, want := driver.AlertDismissLabel(tag), locales.In(tag).Ok(); got != want {
 			t.Errorf("driver.AlertDismissLabel(%q) = %q, want the catalog's %q", tag, got, want)
 		}
+	}
+}
+
+func TestCurrentStateLocales(t *testing.T) {
+	kinds := []core.AccessibilityCurrent{
+		core.AccessibilityCurrentNone,
+		core.AccessibilityCurrentTrue,
+		core.AccessibilityCurrentPage,
+		core.AccessibilityCurrentStep,
+		core.AccessibilityCurrentLocation,
+		core.AccessibilityCurrentDate,
+		core.AccessibilityCurrentTime,
+	}
+	cases := []struct {
+		lang string
+		want [7]string
+	}{
+		{"", [7]string{"", "current", "current page", "current step", "current location", "current date", "current time"}},
+		{"en-US", [7]string{"", "current", "current page", "current step", "current location", "current date", "current time"}},
+		{"zh-Hans", [7]string{"", "当前", "当前页面", "当前步骤", "当前位置", "当前日期", "当前时间"}},
+		{"zh-CN", [7]string{"", "当前", "当前页面", "当前步骤", "当前位置", "当前日期", "当前时间"}},
+		{"zh-Hant", [7]string{"", "目前", "目前頁面", "目前步驟", "目前位置", "目前日期", "目前時間"}},
+		{"zh-HK", [7]string{"", "目前", "目前頁面", "目前步驟", "目前位置", "目前日期", "目前時間"}},
+		{"ja-JP", [7]string{"", "現在", "現在のページ", "現在のステップ", "現在の場所", "現在の日付", "現在の時刻"}},
+	}
+	for _, tc := range cases {
+		for i, k := range kinds {
+			if got := locales.CurrentState(tc.lang, k); got != tc.want[i] {
+				t.Errorf("CurrentState(%q, %v) = %q, want %q", tc.lang, k, got, tc.want[i])
+			}
+		}
+	}
+	if got := locales.CurrentState("en", core.AccessibilityCurrent(99)); got != "" {
+		t.Errorf("unknown AccessibilityCurrent = %q, want empty", got)
 	}
 }

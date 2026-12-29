@@ -136,8 +136,40 @@ type KeyEvent struct {
 // KeyEncoder encodes keys as the terminal's modes ask: legacy sequences,
 // xterm's modifyOtherKeys or the Kitty keyboard protocol.
 type KeyEncoder struct {
-	h, ev uintptr
-	buf   [128]byte
+	h, ev    uintptr
+	args     [6]uintptr
+	buf      [128]byte
+	textBuf  [16]byte
+	n        uintptr
+	optAsAlt int32
+}
+
+func (e *KeyEncoder) call2(fn, a0, a1 uintptr) uintptr {
+	e.args[0] = a0
+	e.args[1] = a1
+	res := callSlice(fn, e.args[:2])
+	runtime.KeepAlive(e)
+	return res
+}
+
+func (e *KeyEncoder) call3(fn, a0, a1, a2 uintptr) uintptr {
+	e.args[0] = a0
+	e.args[1] = a1
+	e.args[2] = a2
+	res := callSlice(fn, e.args[:3])
+	runtime.KeepAlive(e)
+	return res
+}
+
+func (e *KeyEncoder) call5(fn, a0, a1, a2, a3, a4 uintptr) uintptr {
+	e.args[0] = a0
+	e.args[1] = a1
+	e.args[2] = a2
+	e.args[3] = a3
+	e.args[4] = a4
+	res := callSlice(fn, e.args[:5])
+	runtime.KeepAlive(e)
+	return res
 }
 
 // NewKeyEncoder makes a key encoder.
@@ -191,9 +223,9 @@ type KeyEncoderOptions struct {
 
 // Sync takes the terminal's modes, and whether Option is Alt on macOS.
 func (e *KeyEncoder) Sync(t *Terminal, optionAsAlt bool) {
-	call(fnKeyEncoderSetFromTerminal, e.h, t.h)
-	v := int32(b2u(optionAsAlt))
-	call(fnKeyEncoderSet, e.h, keyEncoderOptMacOSOptionAsAlt, uintptr(unsafe.Pointer(&v)))
+	e.call2(fnKeyEncoderSetFromTerminal, e.h, t.h)
+	e.optAsAlt = int32(b2u(optionAsAlt))
+	e.call3(fnKeyEncoderSet, e.h, keyEncoderOptMacOSOptionAsAlt, uintptr(unsafe.Pointer(&e.optAsAlt)))
 }
 
 // SetOptions configures the encoder's terminal modes explicitly.
@@ -211,38 +243,44 @@ func (e *KeyEncoder) SetOptions(o KeyEncoderOptions) {
 // Encode returns the bytes the program reads for k, valid until the next
 // call; nil for keys that send nothing.
 func (e *KeyEncoder) Encode(k KeyEvent) []byte {
-	call(fnKeyEventSetAction, e.ev, uintptr(k.Action))
-	call(fnKeyEventSetKey, e.ev, uintptr(k.Key))
-	call(fnKeyEventSetMods, e.ev, uintptr(k.Mods))
-	call(fnKeyEventSetConsumedMods, e.ev, uintptr(k.Consumed))
-	call(fnKeyEventSetComposing, e.ev, b2u(k.Composing))
-	call(fnKeyEventSetUnshifted, e.ev, uintptr(k.Unshifted))
+	e.call2(fnKeyEventSetAction, e.ev, uintptr(k.Action))
+	e.call2(fnKeyEventSetKey, e.ev, uintptr(k.Key))
+	e.call2(fnKeyEventSetMods, e.ev, uintptr(k.Mods))
+	e.call2(fnKeyEventSetConsumedMods, e.ev, uintptr(k.Consumed))
+	e.call2(fnKeyEventSetComposing, e.ev, b2u(k.Composing))
+	e.call2(fnKeyEventSetUnshifted, e.ev, uintptr(k.Unshifted))
 	// The event keeps the text's address until it is encoded.
 	var pin runtime.Pinner
-	defer pin.Unpin()
-	text := []byte(k.Text)
-	if len(text) > 0 {
-		pin.Pin(&text[0])
-		keyEventSetUTF8(e.ev, cBytes(text))
+	if len(k.Text) > 0 {
+		if len(k.Text) <= len(e.textBuf) {
+			n := copy(e.textBuf[:], k.Text)
+			keyEventSetUTF8(e.ev, cBytes(e.textBuf[:n]))
+		} else {
+			text := []byte(k.Text)
+			pin.Pin(&text[0])
+			defer pin.Unpin()
+			keyEventSetUTF8(e.ev, cBytes(text))
+		}
 	} else {
 		keyEventSetUTF8(e.ev, cString{})
 	}
-	var n uintptr
-	r := call(fnKeyEncoderEncode, e.h, e.ev, uintptr(unsafe.Pointer(&e.buf[0])), uintptr(len(e.buf)), uintptr(unsafe.Pointer(&n)))
-	if Result(int32(r)) == OutOfSpace && n > 0 {
-		big := make([]byte, n)
-		r = call(fnKeyEncoderEncode, e.h, e.ev, uintptr(unsafe.Pointer(&big[0])), n, uintptr(unsafe.Pointer(&n)))
+	e.n = 0
+	r := e.call5(fnKeyEncoderEncode, e.h, e.ev, uintptr(unsafe.Pointer(&e.buf[0])), uintptr(len(e.buf)), uintptr(unsafe.Pointer(&e.n)))
+	if Result(int32(r)) == OutOfSpace && e.n > 0 {
+		big := make([]byte, e.n)
+		r = e.call5(fnKeyEncoderEncode, e.h, e.ev, uintptr(unsafe.Pointer(&big[0])), e.n, uintptr(unsafe.Pointer(&e.n)))
+		runtime.KeepAlive(big)
 		keyEventSetUTF8(e.ev, cString{})
 		if !ok(r) {
 			return nil
 		}
-		return big[:n]
+		return big[:e.n]
 	}
 	keyEventSetUTF8(e.ev, cString{})
-	if !ok(r) || n == 0 {
+	if !ok(r) || e.n == 0 {
 		return nil
 	}
-	return e.buf[:n]
+	return e.buf[:e.n]
 }
 
 // MouseAction is what the pointer did.

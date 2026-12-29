@@ -2,6 +2,7 @@ package editor
 
 import (
 	"cmp"
+	"math"
 	"slices"
 	"sort"
 	"unicode/utf8"
@@ -190,14 +191,40 @@ func (e *ed) colAtEdge(line, b int, edge colEdge) int {
 // columns, replaced ones keep the columns their text took, inlays take
 // theirs, and a tab counts to the next stop in the shown columns.
 func colOf(l string, shapes []shape, inlays []inlay, tab, b int, edge colEdge) int {
+	return colOfComp(l, shapes, inlays, rowComp{}, 0, tab, b, edge)
+}
+
+// colOfComp is colOf with an optional inline IME composition rc on the row;
+// when rc.text != "" and b == rc.at && edge == edgeCaret, innerU16 selects the
+// caret's UTF-16 offset within rc.text.
+func colOfComp(l string, shapes []shape, inlays []inlay, rc rowComp, innerU16, tab, b int, edge colEdge) int {
 	b = min(max(b, 0), len(l))
 	col, i, si, ii := 0, 0, 0, 0
+	compDone := rc.text == ""
 	for {
 		for ii < len(inlays) && inlays[ii].at < i {
 			ii++
 		}
+		for ; ii < len(inlays) && inlays[ii].at == i && inlays[ii].before; ii++ {
+			if i == b && edge == edgeStart {
+				return col
+			}
+			col += inlays[ii].cols
+		}
+		if !compDone && i == rc.at {
+			compDone = true
+			if i == b && edge == edgeStart {
+				return col
+			}
+			if i == b && edge == edgeCaret {
+				cCols, _, _ := compPrefixMetrics(rc.text, col, tab, 0, 0, innerU16)
+				return col + cCols
+			}
+			cCols, _, _ := compPrefixMetrics(rc.text, col, tab, 0, 0, math.MaxInt)
+			col += cCols
+		}
 		for ; ii < len(inlays) && inlays[ii].at == i; ii++ {
-			if i == b && (edge == edgeStart || edge == edgeCaret && !inlays[ii].before) {
+			if i == b && (edge == edgeStart || edge == edgeCaret) {
 				return col
 			}
 			col += inlays[ii].cols
@@ -222,6 +249,10 @@ func colOf(l string, shapes []shape, inlays []inlay, tab, b int, edge colEdge) i
 // target: a hidden range has no column of its own, so a target at or inside
 // it lands after it, and a target on inlays lands at their place.
 func (e *ed) byteAtShownCol(line, from, to, target int) int {
+	return e.byteAtShownColComp(line, from, to, target, rowComp{})
+}
+
+func (e *ed) byteAtShownColComp(line, from, to, target int, rc rowComp) int {
 	r := e.st.r()
 	if line < 0 || line >= r.lines() {
 		return 0
@@ -230,11 +261,20 @@ func (e *ed) byteAtShownCol(line, from, to, target int) int {
 	from = min(max(from, 0), len(l))
 	to = min(max(to, from), len(l))
 	shapes, inlays := e.shapesIn(line), e.inlaysIn(line)
-	col := colOf(l, shapes, inlays, e.st.tab, from, edgeStart)
+	col := colOfComp(l, shapes, inlays, rc, 0, e.st.tab, from, edgeStart)
 	i, si, ii := from, 0, 0
+	compDone := rc.text == ""
 	for {
 		for ii < len(inlays) && inlays[ii].at < i {
 			ii++
+		}
+		for ; ii < len(inlays) && inlays[ii].at == i && inlays[ii].before; ii++ {
+			col += inlays[ii].cols
+		}
+		if !compDone && i == rc.at {
+			compDone = true
+			cCols, _, _ := compPrefixMetrics(rc.text, col, e.st.tab, 0, 0, math.MaxInt)
+			col += cCols
 		}
 		for ; ii < len(inlays) && inlays[ii].at == i; ii++ {
 			col += inlays[ii].cols
@@ -275,6 +315,7 @@ func (e *ed) replacementList() []replacement {
 	e.textRev.Get()
 	e.marksRev.Get()
 	e.geoRev.Get()
+	e.imeRev.Get()
 	if !e.hasShapes {
 		return nil
 	}
@@ -299,7 +340,8 @@ func (e *ed) replacementList() []replacement {
 		}
 		rowEnd := min(dr.end, len(l))
 		start := min(max(dr.start, 0), rowEnd)
-		ascii := rowIsRenderedASCII(l, start, rowEnd, shapes)
+		rc := e.rowCompOn(row, dr, l)
+		ascii := rowIsRenderedASCIIComp(l, start, rowEnd, shapes, rc)
 		cw := e.lineCharW(dr.line)
 		inlays := e.inlaysIn(dr.line)
 		base := -1
@@ -311,15 +353,15 @@ func (e *ed) replacementList() []replacement {
 			if sh.from < start || sh.to > rowEnd {
 				continue
 			}
-			left := colOf(l, shapes, inlays, e.st.tab, sh.from, edgeChar)
-			cols := colOf(l, shapes, inlays, e.st.tab, sh.to, edgeStart) - left
+			left := colOfComp(l, shapes, inlays, rc, 0, e.st.tab, sh.from, edgeChar)
+			cols := colOfComp(l, shapes, inlays, rc, 0, e.st.tab, sh.to, edgeStart) - left
 			if cols <= 0 {
 				continue
 			}
 			var x float32
 			if ascii {
 				if base < 0 {
-					base = colOf(l, shapes, inlays, e.st.tab, start, edgeStart)
+					base = colOfComp(l, shapes, inlays, rc, 0, e.st.tab, start, edgeStart)
 				}
 				x = pad + float32(left-base)*cw
 			} else {

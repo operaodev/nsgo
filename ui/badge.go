@@ -34,20 +34,52 @@ func (v BadgeVariant) tint() (core.Color, bool) {
 	return 0, false
 }
 
-// A tinted badge's text leans to the text's color, and its rim to the page's.
-func (v BadgeVariant) boxStyle() core.Style {
-	if tint, ok := v.tint(); ok {
-		return core.Style{Background: Mix(core.ColorBackground, tint, 0.12), BorderColor: Mix(core.ColorBackground, tint, 0.3)}
+var (
+	badgeBaseBoxStyle  = core.Style{Padding: core.Symmetric(2, 8), AlignSelf: core.AlignStart, CornerRadius: 12, JustifyContent: core.JustifyCenter, BorderWidth: 1}
+	badgeBaseTextStyle = core.Style{FontSize: 11, FontWeight: Medium}
+
+	badgeBoxColorStyles  [5]core.Style
+	badgeFullBoxStyles   [5]core.Style
+	badgeTextColors      [5]core.Color
+	badgeTextColorStyles [5]core.Style
+	badgeFullTextStyles  [5]core.Style
+)
+
+func init() {
+	for i := range badgeBoxColorStyles {
+		v := BadgeVariant(i)
+		var box core.Style
+		var tc core.Color
+		if tint, ok := v.tint(); ok {
+			box = core.Style{Background: Mix(core.ColorBackground, tint, 0.12), BorderColor: Mix(core.ColorBackground, tint, 0.3)}
+			tc = Mix(tint, core.ColorText, 0.3)
+		} else {
+			box = core.Style{Background: core.ColorSurface, BorderColor: core.ColorBorder}
+			tc = core.ColorText
+		}
+		badgeBoxColorStyles[i] = box
+		fullBox := badgeBaseBoxStyle
+		fullBox.Background, fullBox.BorderColor = box.Background, box.BorderColor
+		badgeFullBoxStyles[i] = fullBox
+		badgeTextColors[i] = tc
+		badgeTextColorStyles[i] = core.Style{Color: tc}
+		fullText := badgeBaseTextStyle
+		fullText.Color = tc
+		badgeFullTextStyles[i] = fullText
 	}
-	return core.Style{Background: core.ColorSurface, BorderColor: core.ColorBorder}
 }
 
-func (v BadgeVariant) textColor() core.Color {
-	if tint, ok := v.tint(); ok {
-		return Mix(tint, core.ColorText, 0.3)
+func (v BadgeVariant) idx() int {
+	if int(v) < len(badgeBoxColorStyles) {
+		return int(v)
 	}
-	return core.ColorText
+	return int(BadgeNeutral)
 }
+
+// A tinted badge's text leans to the text's color, and its rim to the page's.
+func (v BadgeVariant) boxStyle() core.Style { return badgeBoxColorStyles[v.idx()] }
+
+func (v BadgeVariant) textColor() core.Color { return badgeTextColors[v.idx()] }
 
 // Badge is a small label in a capsule: Text, or what TextFunc returns, in Variant, or the one VariantFunc returns. Style is merged over the capsule's, its colors included, and TestID names the capsule for tests.
 type Badge struct {
@@ -62,30 +94,46 @@ type Badge struct {
 // Render implements core.Node.
 func (b Badge) Render(_ *core.Scope) core.Node {
 	txt, txtFn := textPair(b.Text, b.TextFunc)
-	base := core.Style{Padding: core.Symmetric(2, 8), AlignSelf: core.AlignStart, CornerRadius: 12, JustifyContent: core.JustifyCenter, BorderWidth: 1}
-	textStyle := core.Style{FontSize: 11, FontWeight: Medium}
+	hasStyle := !b.Style.IsZero()
 	if b.VariantFunc == nil {
+		idx := b.Variant.idx()
+		box := badgeFullBoxStyles[idx]
+		if hasStyle {
+			box = box.Merge(b.Style)
+		}
 		return core.View{
 			TestID: b.TestID,
-			Style:  base.Merge(b.Variant.boxStyle()).Merge(b.Style),
+			Style:  box,
 			Children: []core.Node{core.Text{
 				Content:     txt,
 				ContentFunc: txtFn,
-				Style:       textStyle.Merge(core.Style{Color: b.Variant.textColor()}),
+				Style:       badgeFullTextStyles[idx],
 			}},
 		}
 	}
+	variantFn := b.VariantFunc
+	base := badgeBaseBoxStyle
+	var boxStyleFunc func() core.Style
+	if hasStyle {
+		style := b.Style
+		base = base.Merge(style)
+		boxStyleFunc = func() core.Style {
+			return badgeBoxColorStyles[variantFn().idx()].Merge(style)
+		}
+	} else {
+		boxStyleFunc = func() core.Style {
+			return badgeBoxColorStyles[variantFn().idx()]
+		}
+	}
 	return core.View{
-		TestID: b.TestID,
-		Style:  base.Merge(b.Style),
-		StyleFunc: func() core.Style {
-			return b.VariantFunc().boxStyle().Merge(b.Style)
-		},
+		TestID:    b.TestID,
+		Style:     base,
+		StyleFunc: boxStyleFunc,
 		Children: []core.Node{core.Text{
 			Content:     txt,
 			ContentFunc: txtFn,
-			Style:       textStyle,
-			StyleFunc:   func() core.Style { return core.Style{Color: b.VariantFunc().textColor()} },
+			Style:       badgeBaseTextStyle,
+			StyleFunc:   func() core.Style { return badgeTextColorStyles[variantFn().idx()] },
 		}},
 	}
 }

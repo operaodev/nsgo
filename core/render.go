@@ -3,7 +3,6 @@ package core
 import (
 	"errors"
 	"image"
-	"slices"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
 )
@@ -12,6 +11,8 @@ import (
 // off the screen, and calls done with it on the engine's goroutine.
 // Env.CanRenderDrawings says whether the platform can; elsewhere done receives
 // an error with CodeUnavailable without asking the platform.
+//
+// Record d with cx.NewDrawing, which measures text with the platform's engine, so its centered, end-aligned and wrapped text is placed as a Canvas places it.
 //
 // Size and scale must be finite and positive, with at most 16 Mi output pixels.
 // The drawing must have resolved its view paints and animation slots; image
@@ -33,12 +34,9 @@ func (cx *Scope) RenderDrawing(d *Drawing, size Size, scale float64, done func(i
 	var snapshot Drawing
 	if driver.DrawingHasDeferredColors(d) {
 		p, text := owner.paletteUntracked()
-		snapshot = *driver.PaintDrawing(d, &driver.PaintStyle{}, text, p.lookup())
-		snapshot.Images = slices.Clone(snapshot.Images)
+		snapshot = *driver.CloneDrawing(driver.PaintDrawing(d, &driver.PaintStyle{}, text, p.lookup()))
 	} else {
-		snapshot = *d
-		snapshot.Ops = slices.Clone(d.Ops)
-		snapshot.Images = slices.Clone(d.Images)
+		snapshot = *driver.CloneDrawing(d)
 	}
 	t.pickDrawingScales(&snapshot)
 	if t.rt.restricted {

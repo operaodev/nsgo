@@ -2,6 +2,7 @@ package windowsinstaller
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"fmt"
 	"os"
@@ -39,7 +40,7 @@ func comCall(object *comObject, index int, args ...any) uintptr {
 
 func hresult(value uintptr) error {
 	if int32(value) < 0 {
-		return fmt.Errorf("Windows returned HRESULT %#x", uint32(value))
+		return hresultError(uint32(value))
 	}
 	return nil
 }
@@ -76,15 +77,16 @@ func shortcut(file, target string, remove bool) error {
 		if _, err := os.Stat(file); os.IsNotExist(err) {
 			return nil
 		}
-		if err := hresult(comCall(persist, 5, ptr(wide(file)), 0)); err != nil {
-			return err
+		deadline := time.Now().Add(busyTimeout)
+		if err := waitWhileBusy(deadline, func() error { return hresult(comCall(persist, 5, ptr(wide(file)), 0)) }); err != nil {
+			return fmt.Errorf("reading the shortcut %s: %w", file, err)
 		}
 		var found [32768]uint16
 		if err := hresult(comCall(link, 3, ptr(&found[0]), uintptr(len(found)), 0, 4)); err != nil {
 			return err
 		}
 		if strings.EqualFold(filepath.Clean(syscall.UTF16ToString(found[:])), filepath.Clean(target)) {
-			return os.Remove(file)
+			return waitWhileBusy(deadline, func() error { return os.Remove(file) })
 		}
 		return nil
 	}
@@ -100,7 +102,10 @@ func shortcut(file, target string, remove bool) error {
 	if err := hresult(comCall(link, 17, ptr(wide(target)), 0)); err != nil {
 		return err
 	}
-	return hresult(comCall(persist, 6, ptr(wide(file)), 1))
+	if err := waitWhileBusy(time.Now().Add(busyTimeout), func() error { return hresult(comCall(persist, 6, ptr(wide(file)), 1)) }); err != nil {
+		return fmt.Errorf("writing the shortcut %s: %w", file, err)
+	}
+	return nil
 }
 func shellFolder(id uintptr) (string, error) {
 	var value [260]uint16
@@ -183,8 +188,21 @@ func imageInDirectory(handle uintptr, dir string) bool {
 		return false
 	}
 	relative, err := filepath.Rel(dir, syscall.UTF16ToString(data[:size]))
-	// The temporary uninstaller must leave its waiting original alive.
-	return err == nil && filepath.IsLocal(relative) && !strings.EqualFold(relative, "Uninstall.exe")
+	// The temporary uninstaller must leave its waiting original alive, and so must an installer that runs before the original has exited.
+	return err == nil && filepath.IsLocal(relative) && !strings.EqualFold(relative, "Uninstall.exe") && !strings.HasPrefix(relative, retiredUninstaller)
+}
+
+// retiredUninstaller starts the name of an installed uninstaller that finished and waits for its deletion.
+const retiredUninstaller = "Uninstall.exe.nsgo-old-"
+
+// retireUninstaller renames the uninstaller in dir to a name no installation uses and returns its new path. The caller holds the installation lock: the batch that deletes the file outlives the lock, and by the old name it would delete the uninstaller of an installation that follows at once. Windows lets a running image be renamed, though not deleted. One that cannot be renamed keeps its name, so it is still deleted.
+func retireUninstaller(dir string) string {
+	installed := filepath.Join(dir, "Uninstall.exe")
+	retired := filepath.Join(dir, retiredUninstaller+rand.Text())
+	if err := waitWhileBusy(time.Now().Add(busyTimeout), func() error { return os.Rename(installed, retired) }); err != nil {
+		return installed
+	}
+	return retired
 }
 
 // temporaryUninstaller keeps Windows' image lock off the installed files. The original waits for the child's result; a bounded batch then removes the two locked images.
@@ -212,6 +230,10 @@ func temporaryUninstaller(self, dir string, silent bool, language uint16) error 
 	}
 	command.Dir = filepath.Dir(temp) // Do not hold the directory the cleanup must remove.
 	command.SysProcAttr = &syscall.SysProcAttr{CreationFlags: 0x08000000}
+	// The copy does the work and reports its errors, a silent uninstall's included, to whoever started the original. A process without a standard error passes none (a nil *os.File would make a non-nil Writer).
+	if os.Stderr != nil {
+		command.Stderr = os.Stderr
+	}
 	if err := command.Run(); err != nil {
 		os.RemoveAll(temp)
 		return err

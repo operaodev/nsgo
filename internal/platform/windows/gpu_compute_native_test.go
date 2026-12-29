@@ -30,12 +30,18 @@ type d3dTestRunner struct {
 
 func newD3DTestRunner(t *testing.T, w, h uint32) *d3dTestRunner {
 	t.Helper()
+	return newD3DTestRunnerAt(t, w, h, d3dFeatureLevels[:])
+}
+
+// newD3DTestRunnerAt is newD3DTestRunner on a device of the highest of levels.
+func newD3DTestRunnerAt(t *testing.T, w, h uint32, levels []uint32) *d3dTestRunner {
+	t.Helper()
 	if !gpuAvailable() {
 		t.Skip("Direct3D 11 or D3DCompile unavailable")
 	}
-	d3d, err := createD3D(d3dDriverHardware)
+	d3d, err := createD3DAt(d3dDriverHardware, levels)
 	if err != nil {
-		d3d, err = createD3D(d3dDriverWARP)
+		d3d, err = createD3DAt(d3dDriverWARP, levels)
 		if err != nil {
 			t.Skipf("no Direct3D 11 device: %v", err)
 		}
@@ -120,6 +126,11 @@ func (r *d3dTestRunner) readUint32s(id driver.GPUID, n int) []uint32 {
 
 func (r *d3dTestRunner) readTexture(id driver.GPUID, surface bool, w, h uint32) []byte {
 	r.t.Helper()
+	return r.readTextureRegion(id, surface, driver.GPUTextureRegion{Width: w, Height: h})
+}
+
+func (r *d3dTestRunner) readTextureRegion(id driver.GPUID, surface bool, region driver.GPUTextureRegion) []byte {
+	r.t.Helper()
 	r.rbSeq++
 	rid := r.rbSeq
 	r.submit(driver.GPUFrame{
@@ -128,7 +139,7 @@ func (r *d3dTestRunner) readTexture(id driver.GPUID, surface bool, w, h uint32) 
 			ID:              id,
 			ReadbackID:      rid,
 			ReadbackSurface: surface,
-			ReadbackRegion:  driver.GPUTextureRegion{Width: w, Height: h},
+			ReadbackRegion:  region,
 		}},
 	})
 	ev := r.rb[rid]
@@ -778,6 +789,200 @@ fn fill(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) 
 		}
 	})
 
+	// A storage binding writes the one mip level and array layer it names (#6023).
+	t.Run("storage_texture_mip_levels", func(t *testing.T) {
+		prog, err := wgsl.CompilePipeline(`
+@group(0) @binding(0) var dst: texture_storage_2d<rgba8unorm, write>;
+@group(0) @binding(1) var<uniform> marker: vec4<u32>;
+
+@compute @workgroup_size(4, 4)
+fn fill(@builtin(global_invocation_id) gid: vec3<u32>) {
+	let size = textureDimensions(dst);
+	if (gid.x < size.x && gid.y < size.y) {
+		textureStore(dst, vec2<i32>(gid.xy), vec4<f32>(f32(size.x), f32(size.y), f32(gid.x * 16u + gid.y), f32(marker.x)) / 255.0);
+	}
+}
+`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		const w, h, layers, levels = 8, 4, 2, 4
+		r := newD3DTestRunner(t, 4, 4)
+		tex, layout, pipe := r.id(), r.id(), r.id()
+		ops := []driver.GPUResourceOp{
+			{Kind: driver.GPUOpCreateTexture, ID: tex, Texture: &driver.GPUTextureDesc{Dimension: driver.GPUDim2DArray, Width: w, Height: h, Layers: layers, MipLevels: levels, Format: driver.GPUFormatRGBA8Unorm, Usage: driver.GPUTextureStorage | driver.GPUTextureCopySrc}},
+			{Kind: driver.GPUOpCreateBindGroupLayout, ID: layout, BindGroupLayout: &driver.GPUBindGroupLayoutDesc{
+				Entries: []driver.GPUBindGroupLayoutEntry{
+					{Binding: 0, Visibility: driver.GPUStageCompute, Type: driver.GPUBindingStorageTexture},
+					{Binding: 1, Visibility: driver.GPUStageCompute, Type: driver.GPUBindingUniform},
+				},
+			}},
+			{Kind: driver.GPUOpCreateComputePipeline, ID: pipe, ComputePipeline: &driver.GPUComputePipelineDesc{
+				Compute: driver.GPUShaderStage{IR: prog.IR, EntryPoint: "fill"},
+				Layouts: []driver.GPUID{layout},
+			}},
+		}
+		commands := []driver.GPUCommand{{Kind: driver.GPUCmdSetComputePipeline, ID: pipe}}
+		marker := func(layer, level uint32) uint32 { return layer*levels + level + 1 }
+		for layer := range uint32(layers) {
+			for level := range uint32(levels) {
+				buf, group := r.id(), r.id()
+				ops = append(ops,
+					driver.GPUResourceOp{Kind: driver.GPUOpCreateBuffer, ID: buf, Buffer: &driver.GPUBufferDesc{Usage: driver.GPUBufferUniform, Data: packU32(marker(layer, level), 0, 0, 0)}},
+					driver.GPUResourceOp{Kind: driver.GPUOpCreateBindGroup, ID: group, BindGroup: &driver.GPUBindGroupDesc{
+						Layout:  layout,
+						Entries: []driver.GPUBindGroupEntry{{Binding: 0, Texture: tex, MipLevel: level, ArrayLayer: layer}, {Binding: 1, Buffer: buf, Size: 16}},
+					}},
+				)
+				commands = append(commands,
+					driver.GPUCommand{Kind: driver.GPUCmdSetBindGroup, Slot: 0, ID: group},
+					driver.GPUCommand{Kind: driver.GPUCmdDispatch, U0: w / 4, U1: h / 4, U2: 1},
+				)
+			}
+		}
+		r.submit(driver.GPUFrame{Ops: ops, Passes: []driver.GPUPass{{IsCompute: true, Commands: commands}}})
+		for layer := range uint32(layers) {
+			for level := range uint32(levels) {
+				lw, lh := max(uint32(w)>>level, 1), max(uint32(h)>>level, 1)
+				px := r.readTextureRegion(tex, false, driver.GPUTextureRegion{MipLevel: level, ArrayLayer: layer, Width: lw, Height: lh})
+				if len(px) != int(lw*lh*4) {
+					t.Fatalf("level %d layer %d readback = %d bytes, want %d", level, layer, len(px), lw*lh*4)
+				}
+				for i := range lw * lh {
+					x, y := i%lw, i/lw
+					if got, want := [4]byte(px[i*4:]), [4]byte{byte(lw), byte(lh), byte(x*16 + y), byte(marker(layer, level))}; got != want {
+						t.Fatalf("level %d layer %d texel (%d,%d) = %v, want %v (size, coordinates, marker)", level, layer, x, y, got, want)
+					}
+				}
+			}
+		}
+	})
+
+	// Each level is made from the previous one, read through a sampled binding of the texture the storage binding writes: Direct3D 11 unbinds an SRV that overlaps a bound UAV, so the sampled binding must cover only the levels before the written one (#6023).
+	t.Run("storage_texture_mip_chain_from_previous_level", func(t *testing.T) {
+		prog, err := wgsl.CompilePipeline(`
+@group(0) @binding(0) var src: texture_2d<f32>;
+@group(0) @binding(1) var dst: texture_storage_2d<rgba8unorm, write>;
+@group(0) @binding(2) var<uniform> level: vec4<u32>;
+
+@compute @workgroup_size(4, 4)
+fn down(@builtin(global_invocation_id) gid: vec3<u32>) {
+	let size = textureDimensions(dst);
+	if (gid.x < size.x && gid.y < size.y) {
+		let c = textureLoad(src, vec2<i32>(gid.xy) * 2, i32(level.x) - 1);
+		textureStore(dst, vec2<i32>(gid.xy), vec4<f32>(c.r + 1.0 / 255.0, c.g, c.b, 1.0));
+	}
+}
+`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		const size, levels = 8, 4
+		r := newD3DTestRunner(t, 4, 4)
+		tex, layout, pipe := r.id(), r.id(), r.id()
+		base := make([]byte, size*size*4)
+		for i := range size * size {
+			copy(base[i*4:], []byte{10, byte(i%size*16 + i/size), 7, 255})
+		}
+		ops := []driver.GPUResourceOp{
+			{Kind: driver.GPUOpCreateTexture, ID: tex, Texture: &driver.GPUTextureDesc{Width: size, Height: size, Layers: 1, MipLevels: levels, Format: driver.GPUFormatRGBA8Unorm, Usage: driver.GPUTextureStorage | driver.GPUTextureSampled | driver.GPUTextureCopyDst | driver.GPUTextureCopySrc}},
+			{Kind: driver.GPUOpWriteTexture, ID: tex, TextureDst: driver.GPUTextureCopy{Texture: tex}, Data: base, DataLayout: driver.GPUDataLayout{BytesPerRow: size * 4, RowsPerImage: size}},
+			{Kind: driver.GPUOpCreateBindGroupLayout, ID: layout, BindGroupLayout: &driver.GPUBindGroupLayoutDesc{
+				Entries: []driver.GPUBindGroupLayoutEntry{
+					{Binding: 0, Visibility: driver.GPUStageCompute, Type: driver.GPUBindingTexture},
+					{Binding: 1, Visibility: driver.GPUStageCompute, Type: driver.GPUBindingStorageTexture},
+					{Binding: 2, Visibility: driver.GPUStageCompute, Type: driver.GPUBindingUniform},
+				},
+			}},
+			{Kind: driver.GPUOpCreateComputePipeline, ID: pipe, ComputePipeline: &driver.GPUComputePipelineDesc{
+				Compute: driver.GPUShaderStage{IR: prog.IR, EntryPoint: "down"},
+				Layouts: []driver.GPUID{layout},
+			}},
+		}
+		commands := []driver.GPUCommand{{Kind: driver.GPUCmdSetComputePipeline, ID: pipe}}
+		for level := uint32(1); level < levels; level++ {
+			buf, group := r.id(), r.id()
+			ops = append(ops,
+				driver.GPUResourceOp{Kind: driver.GPUOpCreateBuffer, ID: buf, Buffer: &driver.GPUBufferDesc{Usage: driver.GPUBufferUniform, Data: packU32(level, 0, 0, 0)}},
+				driver.GPUResourceOp{Kind: driver.GPUOpCreateBindGroup, ID: group, BindGroup: &driver.GPUBindGroupDesc{
+					Layout:  layout,
+					Entries: []driver.GPUBindGroupEntry{{Binding: 0, Texture: tex}, {Binding: 1, Texture: tex, MipLevel: level}, {Binding: 2, Buffer: buf, Size: 16}},
+				}},
+			)
+			commands = append(commands,
+				driver.GPUCommand{Kind: driver.GPUCmdSetBindGroup, Slot: 0, ID: group},
+				driver.GPUCommand{Kind: driver.GPUCmdDispatch, U0: size / 4, U1: size / 4, U2: 1},
+			)
+		}
+		r.submit(driver.GPUFrame{Ops: ops, Passes: []driver.GPUPass{{IsCompute: true, Commands: commands}}})
+		for level := range uint32(levels) {
+			n := uint32(size) >> level
+			px := r.readTextureRegion(tex, false, driver.GPUTextureRegion{MipLevel: level, Width: n, Height: n})
+			if len(px) != int(n*n*4) {
+				t.Fatalf("level %d readback = %d bytes, want %d", level, len(px), n*n*4)
+			}
+			for i := range n * n {
+				x, y := i%n, i/n
+				if got, want := [4]byte(px[i*4:]), [4]byte{byte(10 + level), byte(x<<level*16 + y<<level), 7, 255}; got != want {
+					t.Fatalf("level %d texel (%d,%d) = %v, want %v", level, x, y, got, want)
+				}
+			}
+		}
+	})
+
+	// Two layers written in one dispatch: a UAV of layer 0 that covered every layer would overlap the other, and Direct3D 11 would unbind it (#6023).
+	t.Run("storage_texture_layers_in_one_dispatch", func(t *testing.T) {
+		prog, err := wgsl.CompilePipeline(`
+@group(0) @binding(0) var a: texture_storage_2d<rgba8unorm, write>;
+@group(0) @binding(1) var b: texture_storage_2d<rgba8unorm, write>;
+
+@compute @workgroup_size(4, 4)
+fn fill(@builtin(global_invocation_id) gid: vec3<u32>) {
+	let at = vec2<i32>(gid.xy);
+	textureStore(a, at, vec4<f32>(f32(gid.x), f32(gid.y), 1.0, 255.0) / 255.0);
+	textureStore(b, at, vec4<f32>(f32(gid.x), f32(gid.y), 2.0, 255.0) / 255.0);
+}
+`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		const size = 4
+		r := newD3DTestRunner(t, 4, 4)
+		tex, layout, group, pipe := r.id(), r.id(), r.id(), r.id()
+		r.submit(driver.GPUFrame{
+			Ops: []driver.GPUResourceOp{
+				{Kind: driver.GPUOpCreateTexture, ID: tex, Texture: &driver.GPUTextureDesc{Dimension: driver.GPUDim2DArray, Width: size, Height: size, Layers: 2, MipLevels: 1, Format: driver.GPUFormatRGBA8Unorm, Usage: driver.GPUTextureStorage | driver.GPUTextureCopySrc}},
+				{Kind: driver.GPUOpCreateBindGroupLayout, ID: layout, BindGroupLayout: &driver.GPUBindGroupLayoutDesc{
+					Entries: []driver.GPUBindGroupLayoutEntry{
+						{Binding: 0, Visibility: driver.GPUStageCompute, Type: driver.GPUBindingStorageTexture},
+						{Binding: 1, Visibility: driver.GPUStageCompute, Type: driver.GPUBindingStorageTexture},
+					},
+				}},
+				{Kind: driver.GPUOpCreateBindGroup, ID: group, BindGroup: &driver.GPUBindGroupDesc{Layout: layout, Entries: []driver.GPUBindGroupEntry{{Binding: 0, Texture: tex}, {Binding: 1, Texture: tex, ArrayLayer: 1}}}},
+				{Kind: driver.GPUOpCreateComputePipeline, ID: pipe, ComputePipeline: &driver.GPUComputePipelineDesc{
+					Compute: driver.GPUShaderStage{IR: prog.IR, EntryPoint: "fill"},
+					Layouts: []driver.GPUID{layout},
+				}},
+			},
+			Passes: []driver.GPUPass{{IsCompute: true, Commands: []driver.GPUCommand{
+				{Kind: driver.GPUCmdSetComputePipeline, ID: pipe},
+				{Kind: driver.GPUCmdSetBindGroup, Slot: 0, ID: group},
+				{Kind: driver.GPUCmdDispatch, U0: 1, U1: 1, U2: 1},
+			}}},
+		})
+		for layer := range uint32(2) {
+			px := r.readTextureRegion(tex, false, driver.GPUTextureRegion{ArrayLayer: layer, Width: size, Height: size})
+			if len(px) != size*size*4 {
+				t.Fatalf("layer %d readback = %d bytes, want %d", layer, len(px), size*size*4)
+			}
+			for i := range size * size {
+				if got, want := [4]byte(px[i*4:]), [4]byte{byte(i % size), byte(i / size), byte(layer + 1), 255}; got != want {
+					t.Fatalf("layer %d texel (%d,%d) = %v, want %v", layer, i%size, i/size, got, want)
+				}
+			}
+		}
+	})
+
 	// 3. Unaligned ReadBuffer ranges across multiple dispatches and CPU writes.
 	t.Run("unaligned_read_buffer_ranges", func(t *testing.T) {
 		const src = `
@@ -1166,4 +1371,58 @@ fn run(@builtin(global_invocation_id) id: vec3<u32>) {
 			t.Fatalf("output = %v, want %v", got, want)
 		}
 	})
+}
+
+// TestD3D11ComputePreciseMath executes a PreciseMath kernel on Direct3D 11 (hardware or WARP), which keeps NaN and infinity and rounds a*a before subtracting.
+func TestD3D11ComputePreciseMath(t *testing.T) {
+	const src = `
+@group(0) @binding(0) var<storage, read_write> data: array<u32>;
+
+@compute @workgroup_size(1)
+fn main() {
+	let zero = data[0];
+	let nan = bitcast<f32>(0x7fc00000u + zero);
+	let inf = bitcast<f32>(0x7f800000u + zero);
+	let a = bitcast<f32>(0x3f800001u + zero);
+	let c = bitcast<f32>(0x3f800002u + zero);
+	let diff = inf - inf;
+	data[0] = select(0u, 1u, nan != nan);
+	data[1] = select(0u, 1u, diff != 0.0);
+	data[2] = bitcast<u32>(a * a - c);
+}
+`
+	prog, err := wgsl.CompilePipeline(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := newD3DTestRunner(t, 4, 4)
+	buf, bgl, bg, pipe := r.id(), r.id(), r.id(), r.id()
+	r.submit(driver.GPUFrame{
+		Ops: []driver.GPUResourceOp{
+			{Kind: driver.GPUOpCreateBuffer, ID: buf, Buffer: &driver.GPUBufferDesc{Usage: driver.GPUBufferStorage | driver.GPUBufferCopySrc, Data: make([]byte, 12)}},
+			{Kind: driver.GPUOpCreateBindGroupLayout, ID: bgl, BindGroupLayout: &driver.GPUBindGroupLayoutDesc{
+				Entries: []driver.GPUBindGroupLayoutEntry{{Binding: 0, Visibility: driver.GPUStageCompute, Type: driver.GPUBindingStorage}},
+			}},
+			{Kind: driver.GPUOpCreateBindGroup, ID: bg, BindGroup: &driver.GPUBindGroupDesc{
+				Layout:  bgl,
+				Entries: []driver.GPUBindGroupEntry{{Binding: 0, Buffer: buf}},
+			}},
+			{Kind: driver.GPUOpCreateComputePipeline, ID: pipe, ComputePipeline: &driver.GPUComputePipelineDesc{
+				Compute:     driver.GPUShaderStage{IR: prog.IR, EntryPoint: "main"},
+				Layouts:     []driver.GPUID{bgl},
+				PreciseMath: true,
+			}},
+		},
+		Passes: []driver.GPUPass{{
+			IsCompute: true,
+			Commands: []driver.GPUCommand{
+				{Kind: driver.GPUCmdSetComputePipeline, ID: pipe},
+				{Kind: driver.GPUCmdSetBindGroup, Slot: 0, ID: bg},
+				{Kind: driver.GPUCmdDispatch, U0: 1, U1: 1, U2: 1},
+			},
+		}},
+	})
+	if got, want := r.readUint32s(buf, 3), []uint32{1, 1, 0}; !slices.Equal(got, want) {
+		t.Fatalf("data = %v, want %v", got, want)
+	}
 }

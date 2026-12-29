@@ -4,10 +4,8 @@ package windows
 
 import (
 	"bytes"
-	"encoding/binary"
 	"errors"
 	"fmt"
-	"image"
 	"image/png"
 	"math"
 	"os"
@@ -23,7 +21,6 @@ import (
 	"golang.org/x/image/bmp"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
-	"github.com/nsgo-dev/nsgo/internal/platform/imagedecode"
 	"github.com/nsgo-dev/nsgo/internal/platform/picked"
 )
 
@@ -65,6 +62,7 @@ const (
 
 	wmEnterMenuLoop = 0x0211
 	wmExitMenuLoop  = 0x0212
+	vkApps          = 0x5D
 	vkF10           = 0x79
 	vkF11           = 0x7a
 )
@@ -100,7 +98,7 @@ func (w *window) readClipboard(it *driver.MountItem) {
 	case driver.ClipboardReadHasImage:
 		ev.Finished = !formatAvailable(cfHDrop) && (formatAvailable(pngFormat()) || formatAvailable(cfDIB))
 	case driver.ClipboardReadFiles, driver.ClipboardReadImage:
-		if r, _, _ := openClipboard.Call(w.hwnd); r == 0 {
+		if w.openClipboard() != nil {
 			break
 		}
 		h, _, _ := getClipboardData.Call(cfHDrop)
@@ -145,65 +143,6 @@ func pngOf(data []byte) *driver.ClipboardImage {
 		data = b.Bytes()
 	}
 	return driver.ClipboardPNG(data)
-}
-
-// setClipboardImage puts the image data encodes on the clipboard as a
-// PNG, which keeps its transparency, and a device-independent bitmap
-// over white, which every app reads.
-func (w *window) setClipboardImage(data []byte) {
-	img, err := imagedecode.Decode(data, imagedecode.Options{Layout: imagedecode.RGBA})
-	if err != nil || len(img.Frames) == 0 {
-		return
-	}
-	pix := img.Frames[0].Pix
-	rgba := &image.RGBA{Pix: pix, Stride: img.Width * 4, Rect: image.Rect(0, 0, img.Width, img.Height)}
-	var encoded bytes.Buffer
-	if png.Encode(&encoded, rgba) != nil {
-		return
-	}
-	// BITMAPINFOHEADER, then rows bottom up of blue, green, red and an
-	// unused byte.
-	dib := make([]byte, 40+len(pix))
-	binary.LittleEndian.PutUint32(dib[0:], 40)
-	binary.LittleEndian.PutUint32(dib[4:], uint32(img.Width))
-	binary.LittleEndian.PutUint32(dib[8:], uint32(img.Height))
-	binary.LittleEndian.PutUint16(dib[12:], 1)
-	binary.LittleEndian.PutUint16(dib[14:], 32)
-	binary.LittleEndian.PutUint32(dib[20:], uint32(len(pix)))
-	row := img.Width * 4
-	for y := range img.Height {
-		src := pix[y*row : (y+1)*row]
-		dst := dib[40+(img.Height-1-y)*row:]
-		for x := 0; x < row; x += 4 {
-			white := 255 - src[x+3] // premultiplied over white
-			dst[x], dst[x+1], dst[x+2], dst[x+3] = src[x+2]+white, src[x+1]+white, src[x]+white, 255
-		}
-	}
-	if r, _, _ := openClipboard.Call(w.hwnd); r == 0 {
-		return
-	}
-	defer closeClipboard.Call()
-	emptyClipboard.Call()
-	put := func(format uintptr, b []byte) {
-		h, _, _ := globalAlloc.Call(gmemMoveable, uintptr(len(b)))
-		if h == 0 {
-			return
-		}
-		p, _, _ := globalLock.Call(h)
-		if p == 0 {
-			globalFree.Call(h)
-			return
-		}
-		rtlMoveMemory.Call(p, uintptr(unsafe.Pointer(&b[0])), uintptr(len(b)))
-		globalUnlock.Call(h)
-		if r, _, _ := setClipboardData.Call(format, h); r == 0 {
-			globalFree.Call(h)
-		}
-	}
-	if f := pngFormat(); f != 0 {
-		put(f, encoded.Bytes())
-	}
-	put(cfDIB, dib)
 }
 
 // shellExecuteInfo is SHELLEXECUTEINFOW.
@@ -533,11 +472,22 @@ func (w *window) pickImages(r driver.PickRequest, id uint32) {
 	})
 }
 
+// pickMedia queues a pick of the media r offers.
+func (w *window) pickMedia(r driver.MediaRequest, id uint32) {
+	if t := w.opts.test; t != nil && t.options.PickMedia != nil {
+		t.options.PickMedia(r, func(files []driver.File, err error) {
+			w.engine.Dispatch(driver.PickResult(id, files, err))
+		})
+		return
+	}
+	w.pickFiles(r.FilesRequest(), id)
+}
+
 // pickFiles queues a pick of the files r offers.
 func (w *window) pickFiles(r driver.FilesRequest, id uint32) {
 	if t := w.opts.test; t != nil && t.options.PickFiles != nil {
-		t.options.PickFiles(r, func(files []driver.File) {
-			w.engine.Dispatch(driver.Event{Kind: driver.EventFiles, Count: id, Data: files})
+		t.options.PickFiles(r, func(files []driver.File, err error) {
+			w.engine.Dispatch(driver.PickResult(id, files, err))
 		})
 		return
 	}
@@ -562,8 +512,8 @@ func (w *window) pickFiles(r driver.FilesRequest, id uint32) {
 // pickDirectories queues a pick of folders.
 func (w *window) pickDirectories(r driver.DirectoriesRequest, id uint32) {
 	if t := w.opts.test; t != nil && t.options.PickDirectories != nil {
-		t.options.PickDirectories(r, func(dirs []driver.Directory) {
-			w.engine.Dispatch(driver.Event{Kind: driver.EventFiles, Count: id, Data: dirs})
+		t.options.PickDirectories(r, func(dirs []driver.Directory, err error) {
+			w.engine.Dispatch(driver.PickResult(id, dirs, err))
 		})
 		return
 	}
@@ -626,7 +576,7 @@ func (w *window) saveFile(r driver.SaveRequest, id uint32) {
 		if r.Preflight {
 			preflight = &saveDialogPreflight{w: w, id: id}
 		}
-		path, err := w.saveDialog(r.Name, r.Start, preflight)
+		path, err := w.saveDialog(r, preflight)
 		if !w.modalAlive() {
 			return
 		}
@@ -679,8 +629,8 @@ var (
 	setForegroundWindowFn = func(hwnd uintptr) {
 		setForegroundWindow.Call(hwnd)
 	}
-	trackPopupMenuExFn = func(menu, flags, x, y, owner, params uintptr) uintptr {
-		r, _, _ := trackPopupMenuEx.Call(menu, flags, x, y, owner, params)
+	trackPopupMenuExFn = func(menu, flags, x, y, owner uintptr, params *tpmParams) uintptr {
+		r, _, _ := trackPopupMenuEx.Call(menu, flags, x, y, owner, uintptr(unsafe.Pointer(params)))
 		return r
 	}
 	appendPopupMenuFn = func(w *window, menu uintptr, entries []driver.MenuEntry, refs *[]menuRef, bitmaps *[]uintptr) int {
@@ -1271,9 +1221,35 @@ func (w *window) folderDialog(r driver.DirectoriesRequest) ([]string, error) {
 	return paths, nil
 }
 
+// saveFilterSpecs is the type menu of r's save dialog, whose entries name extensions only, so one of types without any is left out.
+func saveFilterSpecs(r driver.SaveRequest) []comFilterSpec {
+	var specs []comFilterSpec
+	for _, f := range r.SaveFilters() {
+		pattern := "*.*"
+		if len(f.Types) > 0 {
+			var patterns []string
+			for _, t := range f.Types {
+				if ext, ok := strings.CutPrefix(t, "."); ok && ext != "" {
+					patterns = append(patterns, "*."+ext)
+				}
+			}
+			if len(patterns) == 0 {
+				continue
+			}
+			pattern = strings.Join(patterns, ";")
+		}
+		specs = append(specs, comFilterSpec{name: wide(f.Name), pattern: wide(pattern)})
+	}
+	if len(specs) == 0 {
+		specs = []comFilterSpec{{name: wide("All files"), pattern: wide("*.*")}}
+	}
+	return specs
+}
+
 // saveDialog suggests name, opens at start when it exists, and asks
 // before replacing a file. It returns an empty path when cancelled.
-func (w *window) saveDialog(name, start string, preflight *saveDialogPreflight) (string, error) {
+func (w *window) saveDialog(r driver.SaveRequest, preflight *saveDialogPreflight) (string, error) {
+	name, start := r.Name, r.Start
 	if err := initCOM(); err != nil {
 		return "", err
 	}
@@ -1289,8 +1265,14 @@ func (w *window) saveDialog(name, start string, preflight *saveDialogPreflight) 
 	if hr := dialog.call(fileDialogSetOptions, uintptr(options)); failed(hr) {
 		return "", hresultError("save dialog options", hr)
 	}
-	filter := comFilterSpec{name: wide("All files"), pattern: wide("*.*")}
-	if hr := dialog.call(fileDialogSetFileTypes, 1, uintptr(unsafe.Pointer(&filter))); failed(hr) {
+	if r.Title != "" {
+		dialog.call(fileDialogSetTitle, uintptr(unsafe.Pointer(wide(r.Title))))
+	}
+	if r.Button != "" {
+		dialog.call(fileDialogSetOkButtonLabel, uintptr(unsafe.Pointer(wide(r.Button))))
+	}
+	filters := saveFilterSpecs(r)
+	if hr := dialog.call(fileDialogSetFileTypes, uintptr(len(filters)), uintptr(unsafe.Pointer(&filters[0]))); failed(hr) {
 		return "", hresultError("save dialog types", hr)
 	}
 	if hr := dialog.call(fileDialogSetFileName, uintptr(unsafe.Pointer(wide(name)))); failed(hr) {
@@ -1349,26 +1331,34 @@ func saveDialogPath(dialog *comObject) (string, error) {
 	return shellItemPath(item)
 }
 
+// tpmParams is TPMPARAMS, the screen rectangle a menu keeps off.
+type tpmParams struct {
+	size    uint32
+	exclude rect
+}
+
 type popupRequest struct {
 	entries []driver.MenuEntry
 	at      driver.Point
-	id      uint32
-	screen  bool
-	tray    uint32
+	// clear is the frame the menu opens from, whose bottom left corner is at and which the menu keeps off; empty for a point alone.
+	clear  driver.Bounds
+	id     uint32
+	screen bool
+	tray   uint32
 	// keyboard opens it with its first item selected, as a menu bar's menu opened from the keyboard is.
 	keyboard bool
 }
 
-// popupMenu queues a context menu: TrackPopupMenuEx's loop must not run
+// popupMenu queues a context menu at at, kept off the frame clear when it has one: TrackPopupMenuEx's loop must not run
 // in the batch's. One shows at a time, so one tracking ends first.
-func (w *window) popupMenu(entries []driver.MenuEntry, at driver.Point, id uint32) {
+func (w *window) popupMenu(entries []driver.MenuEntry, at driver.Point, clear driver.Bounds, id uint32) {
 	if !w.modalAlive() {
 		return
 	}
 	if w.popupTracking {
 		endMenuFn()
 	}
-	w.popups = append(w.popups, popupRequest{entries: entries, at: at, id: id})
+	w.popups = append(w.popups, popupRequest{entries: entries, at: at, clear: clear, id: id})
 	modalPostMessageFn(w.hwnd, wmPopup, 0, 0)
 }
 
@@ -1490,7 +1480,20 @@ func (w *window) showPopup() {
 			// The menu's loop takes the thread's key messages, so a Down queued before it starts selects the first item.
 			modalPostMessageFn(w.hwnd, wmKeyDown, vkDown, 0)
 		}
-		chosen := trackPopupMenuExFn(menu, w.popupFlags(), uintptr(at.X), uintptr(at.Y), owner, 0)
+		flags := w.popupFlags()
+		var params *tpmParams
+		if p.clear.Size.Height > 0 {
+			corner, end := point{w.px(p.clear.Origin.X), w.px(p.clear.Origin.Y)}, point{w.px(p.clear.Origin.X + p.clear.Size.Width), 0}
+			clientToScreenFn(w.hwnd, &corner)
+			clientToScreenFn(w.hwnd, &end)
+			params = &tpmParams{exclude: rect{corner.X, corner.Y, end.X, at.Y}}
+			params.size = uint32(unsafe.Sizeof(*params))
+			if w.rtl {
+				at.X = end.X // its leading corner, which popupFlags opens the menu leftward from
+			}
+			flags |= tpmVertical
+		}
+		chosen := trackPopupMenuExFn(menu, flags, uintptr(at.X), uintptr(at.Y), owner, params)
 		if p.screen && owner != 0 && w.modalAlive() {
 			modalPostMessageFn(owner, wmNull, 0, 0)
 		}
@@ -1499,6 +1502,7 @@ func (w *window) showPopup() {
 			w.trayOpen = nil
 		}
 		w.popupTracking, w.popupEnding, w.popupShown = false, false, nil
+		w.popupHMenu, w.popupTree = 0, nil
 		destroyMenuFn(menu)
 		freeBitmaps(bitmaps)
 		if !w.modalAlive() {
@@ -1917,7 +1921,7 @@ func (w *window) setMenuBar(mode driver.MenuBarMode) {
 	w.showMenuBar()
 }
 
-// menuBarKey follows the keys that show a hidden menu bar: Alt pressed and released alone toggles it, and is kept from DefWindowProc, which would enter menu mode; Alt with a mnemonic and F10 show it for the menu DefWindowProc then opens. A window whose menu pops up (menuPopups) follows menuPopupKey instead. It reports whether it took the key.
+// menuBarKey follows the keys that show a hidden menu bar: Alt pressed and released alone toggles it, and is kept from DefWindowProc, which would enter menu mode; Alt with a mnemonic and F10 show it as DefWindowProc enters menu mode for them (keyMenu). A window whose menu pops up (menuPopups) follows menuPopupKey instead. It reports whether it took the key.
 func (w *window) menuBarKey(message uint32, vk uintptr, lParam uintptr) bool {
 	if w.menuPopups() {
 		return w.menuPopupKey(message, vk, lParam)
@@ -1941,12 +1945,26 @@ func (w *window) menuBarKey(message uint32, vk uintptr, lParam uintptr) bool {
 		}
 	case message == wmSysKeyDown:
 		c.altAlone = false
-		if (vk == vkF10 || keyDown(vkMenu)) && !c.revealed && !c.menuOpen {
-			c.menuOpen = true
-			w.showMenuBar()
-		}
 	}
+	c.f10 = vk == vkF10 && !keyDown(vkShift)
 	return false
+}
+
+// keyMenu passes DefWindowProc the WM_SYSCOMMAND with which it enters menu mode for a key, showing a hidden menu bar for the menu the key opens: char is the character pressed with Alt, or zero for F10 and for a release of Alt that Windows counts as alone. A bar no menu opened in hides again, as one does whose menu closed (menuLoop). It reports whether it passed it.
+func (w *window) keyMenu(wParam, char uintptr) (result uintptr, ok bool) {
+	c := &w.chrome
+	if c.menuBar != driver.MenuBarAutoHide || c.menu == nil || c.revealed || w.menuPopups() {
+		return 0, false
+	}
+	if char == 0 && !c.f10 || char != 0 && w.mnemonicEntry(char) == nil {
+		return 0, false
+	}
+	c.revealed = true
+	w.showMenuBar()
+	result, _, _ = defWindowProcW.Call(w.hwnd, wmSysCommand, wParam, char)
+	// The loop may have closed the window, whose menu Windows ends first (WM_EXITMENULOOP), or set the menu or its mode, so the bar may be hidden or meant to show by now, which this leaves.
+	w.hideMenuBar()
+	return result, true
 }
 
 // menuPopupKey opens the application menu of a window with no menu bar as a popup, on Alt pressed and released alone and on F10, which it keeps from DefWindowProc's menu mode. Shift+F10 stays the context menu's key, and Alt with another key stays DefWindowProc's, such as Alt+F4 and Alt+Space, or menuChar's mnemonic. It reports whether it took the key.
@@ -1984,8 +2002,8 @@ func (w *window) menuLoop(enter bool, popup bool) {
 	if enter {
 		return
 	}
-	if c.menuOpen || c.revealed {
-		c.menuOpen, c.revealed = false, false
+	if c.revealed {
+		c.revealed = false
 		w.showMenuBar()
 	}
 }

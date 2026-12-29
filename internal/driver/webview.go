@@ -1,16 +1,20 @@
 package driver
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 )
 
 // WebSource is what a web view shows: the page at Src, or HTML, whose relative links resolve against BaseURL, instead when it is set. With neither Src nor HTML it loads about:blank, with the usual load events (ResolveWebSource).
@@ -130,6 +134,98 @@ const (
 	WebDownloadFailed
 )
 
+// WebDownloadRequest describes a download a web view is about to start, before
+// its body is written (EventWebDownloadStart, core.WebView.OnDownloadStart).
+// TotalBytes is the expected content length in bytes, or negative when unknown.
+type WebDownloadRequest struct {
+	ID                string
+	URL               string
+	SuggestedFilename string
+	MIMEType          string
+	TotalBytes        int64
+}
+
+// WebDownloadDecision is the Payload of ItemWebCommand(WebDecideDownload):
+// Path is the absolute file path where download ID should be saved, or "" to
+// cancel the download before writing its body.
+type WebDownloadDecision struct {
+	ID   string
+	Path string
+}
+
+// SanitizeWebDownloadFilename strips directory components from suggested and
+// falls back to "download" when empty or traversal-only.
+func SanitizeWebDownloadFilename(suggested string) string {
+	s := strings.ReplaceAll(suggested, "\\", "/")
+	if i := strings.LastIndexByte(s, '/'); i >= 0 {
+		s = s[i+1:]
+	}
+	if len(s) == 2 && s[1] == ':' && ((s[0] >= 'a' && s[0] <= 'z') || (s[0] >= 'A' && s[0] <= 'Z')) {
+		return "download"
+	}
+	if strings.TrimSpace(s) == "" || s == "." || s == ".." || strings.ContainsRune(s, 0) {
+		return "download"
+	}
+	return s
+}
+
+// WebDownloadStagePath returns a sibling temporary path in dest's directory
+// used to stage an in-progress download before atomically renaming it onto
+// dest once complete.
+func WebDownloadStagePath(dest, id string) string {
+	cleanID := strings.Map(func(r rune) rune {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+			return r
+		}
+		return '_'
+	}, id)
+	if cleanID == "" {
+		cleanID = "dl"
+	}
+	return filepath.Join(filepath.Dir(dest), "."+filepath.Base(dest)+".nsgo-"+cleanID+".part")
+}
+
+// WebDownloadDecisionTimeout bounds how long a synchronous platform signal
+// (such as WebKitGTK's decide-destination) waits for the engine to answer
+// EventWebDownloadStart before cancelling the download.
+const WebDownloadDecisionTimeout = 5 * time.Second
+
+// WebDownloadDecisions holds pending synchronous download-destination waits
+// for a surface (such as Linux WebKitGTK's decide-destination signal) and
+// delivers answers arriving in MountCommitErr from the engine goroutine.
+type WebDownloadDecisions struct {
+	pending sync.Map // download ID (string) -> chan WebDownloadDecision
+}
+
+// Wait registers id, calls dispatch to emit EventWebDownloadStart, and waits
+// up to timeout (defaulting to WebDownloadDecisionTimeout when <= 0) for
+// Answer to deliver the decision. It returns the chosen path ("" to cancel)
+// and whether an answer arrived before timeout.
+func (d *WebDownloadDecisions) Wait(id string, timeout time.Duration, dispatch func()) (path string, ok bool) {
+	if timeout <= 0 {
+		timeout = WebDownloadDecisionTimeout
+	}
+	reply := make(chan WebDownloadDecision, 1)
+	d.pending.Store(id, reply)
+	defer d.pending.Delete(id)
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	dispatch()
+	select {
+	case dec := <-reply:
+		return dec.Path, true
+	case <-timer.C:
+		return "", false
+	}
+}
+
+// Answer delivers dec to a waiting download decision at most once.
+func (d *WebDownloadDecisions) Answer(dec WebDownloadDecision) {
+	if reply, ok := d.pending.LoadAndDelete(dec.ID); ok {
+		reply.(chan WebDownloadDecision) <- dec
+	}
+}
+
 // WebSchemeRequest is a request for a URL of a scheme the app serves (WebConfig.SchemeHandlers).
 type WebSchemeRequest struct {
 	URL string
@@ -186,7 +282,35 @@ type WebFailure struct {
 	Domain string
 	Code   int
 	Err    error
+	// Certificate is the DER form of the server certificate the platform refused, empty for other failures and where the platform does not give it.
+	Certificate []byte
 }
+
+// WebTrust is the Payload of ItemWebCommand(WebTrustCertificate): the certificate, in DER form, the web view accepts from Host.
+type WebTrust struct {
+	// Host is a host name or an IP address as WebTrustHost writes it.
+	Host        string
+	Certificate []byte
+}
+
+// WebTrusted is the certificate a web view accepts from each host.
+type WebTrusted map[string][]byte
+
+// Add accepts t's certificate from its host, in place of the one accepted before.
+func (w *WebTrusted) Add(t WebTrust) {
+	if *w == nil {
+		*w = WebTrusted{}
+	}
+	(*w)[t.Host] = t.Certificate
+}
+
+// Accepts reports whether certificate is the one accepted from host.
+func (w WebTrusted) Accepts(host string, certificate []byte) bool {
+	return len(certificate) > 0 && bytes.Equal(w[WebTrustHost(host)], certificate)
+}
+
+// WebTrustHost writes host in lower case and an IPv6 address without its brackets.
+func WebTrustHost(host string) string { return strings.ToLower(strings.Trim(host, "[]")) }
 
 // WebConfig is everything a web view loads and allows (ItemWeb).
 // Platforms load the source again when it or the scripts change.
@@ -222,9 +346,18 @@ type WebConfig struct {
 	BackForwardGestures bool
 	// Mobile presents the page as a phone sees it on desktop platforms: a phone's user agent unless UserAgent is set, touch support and touches from the mouse. Platforms load the source again when it changes.
 	Mobile bool
+	// Inspectable lets the engine's developer tools open the page: core sets it in all but release builds, and there when the app asks.
+	Inspectable bool
+	// RunInBackground keeps the page running while the view is out of sight on Apple platforms, whose WebKit suspends it otherwise. They read this when the native view is first made.
+	RunInBackground bool
 	// DownloadDir is where the view saves what its pages download, a
-	// directory of its own for each (<id>/<file name>); "" saves nothing.
+	// directory of its own for each (<id>/<file name>); "" saves nothing
+	// unless DownloadStart is set.
 	DownloadDir string
+	// DownloadStart asks the engine where to save (or whether to cancel)
+	// each download via EventWebDownloadStart before writing its body,
+	// answered by ItemWebCommand(WebDecideDownload).
+	DownloadStart bool
 	// Restricted has the platform refuse the top-level navigations
 	// Navigable refuses, as they start, reporting EventError.
 	Restricted bool
@@ -455,7 +588,7 @@ func (p *WebSubresources) ContentRules() string {
 		case host == "*":
 			re = ""
 		case sub:
-			re = `([^/@]*@)?[^/:@]*\.` + regexp.QuoteMeta(suffix) + "[:/]"
+			re = `([^/@]*@)?([^./:@]+\.)+` + regexp.QuoteMeta(suffix) + "[:/]"
 		default:
 			re = `([^/@]*@)?` + regexp.QuoteMeta(host) + "[:/]"
 		}
@@ -529,6 +662,18 @@ func (c *WebConfig) SourceNavigable(rawURL string) bool {
 	return c.navigable(rawURL, true)
 }
 
+// RefusedSource returns the URL a view may not load of src, the app's own load: its Src, or the BaseURL its HTML loads at, when SourceNavigable refuses it, or "" when the view may load src.
+func (c *WebConfig) RefusedSource(src WebSource) string {
+	rawURL := src.Src
+	if src.HTML != "" {
+		rawURL = src.BaseURL
+	}
+	if rawURL == "" || c.SourceNavigable(rawURL) {
+		return ""
+	}
+	return rawURL
+}
+
 func (c *WebConfig) navigable(rawURL string, source bool) bool {
 	if !c.Restricted {
 		return true
@@ -571,6 +716,16 @@ func RefusedNavigation(url string) string {
 
 // ErrWebProcessGone is WebFailure.Err of the EventError a web view reports when the engine's process rendering its page ended, crashed or was killed, as by the system reclaiming memory (core.ErrWebProcessGone).
 var ErrWebProcessGone = errors.New("nsgo: the web view's content process ended")
+
+// ErrWebEngineMissing is WebFailure.Err of the EventError a web view reports when the system lacks the engine that shows pages (core.ErrWebEngineMissing).
+var ErrWebEngineMissing = errors.New("nsgo: the system has no web view engine")
+
+// WebEngineMissing is why, what the system lacks, wrapping ErrWebEngineMissing, whose words it leaves out.
+func WebEngineMissing(why error) error { return webEngineMissing{why} }
+
+type webEngineMissing struct{ error }
+
+func (webEngineMissing) Unwrap() error { return ErrWebEngineMissing }
 
 // WebProcessGoneEvent is the EventError a web view reports when its content process ended: url is the page it showed, domain and code the platform's reason, and reason that reason in words, "" for none.
 func WebProcessGoneEvent(url, domain string, code int, reason string) Event {
@@ -633,7 +788,19 @@ func HostCovers(pattern, other string) bool {
 		if inner, ok := strings.CutPrefix(other, "*."); ok && inner == suffix {
 			return true
 		}
-		return strings.HasSuffix(other, "."+suffix)
+		// Every label before the parent domain must be non-empty: WHATWG URL
+		// parsing accepts empty labels ("a..example.com", "..example.com"),
+		// which are not valid subdomains.
+		sub, ok := strings.CutSuffix(other, "."+suffix)
+		if !ok || sub == "" {
+			return false
+		}
+		for label := range strings.SplitSeq(sub, ".") {
+			if label == "" {
+				return false
+			}
+		}
+		return true
 	}
 	return pattern == other
 }
@@ -672,17 +839,66 @@ const (
 	WebSendInput
 	// WebLoad loads the WebSource in Data, even when it equals the current source. The current WebConfig's request headers still apply.
 	WebLoad
-	// WebSnapshotPage renders the page to a PNG, as Data, a *WebSnapshot, asks, and answers Count with EventFiles (CaptureResult), or with NoWebSnapshot where the platform cannot.
+	// WebSnapshotPage renders the page to a PNG or a PDF, as Data, a *WebSnapshot, asks, and answers Count with EventFiles (CaptureResult), or with NoWebSnapshot where the platform cannot.
 	WebSnapshotPage
+	// WebDecideDownload answers an EventWebDownloadStart request with Data, a *WebDownloadDecision, naming the destination file path or "" to cancel before writing the body.
+	WebDecideDownload
+	// WebTrustCertificate accepts the server certificate that Data, a *WebTrust, names. It loads nothing.
+	WebTrustCertificate
+	// WebFindText selects a match of Data, a *WebFind, in the page and answers Count with WebFindAnswer, or with NoWebFind where the platform cannot.
+	WebFindText
 )
 
-// WebSnapshot is what a WebSnapshot command renders: the page's whole document when FullPage is set, else its viewport, either at the surface's pixel scale.
+// WebSnapshot is what a WebSnapshot command renders: a PNG of the page's whole document when FullPage is set, else of its viewport, either at the surface's pixel scale. PDF asks for a PDF of the whole document instead, one page as large as the document, whose text stays text.
 type WebSnapshot struct {
 	FullPage bool
+	PDF      bool
 }
 
 // NoWebSnapshot is how a platform that cannot render a web view's page reports it.
 const NoWebSnapshot = "this platform cannot render a web view's page"
+
+// WebFind is the text a web view looks for in its page: the next match after what the page has selected, or the one before it with Backward, going on at the page's other end. No Text ends the search.
+type WebFind struct {
+	Text string
+	// Backward looks for the match before the selection instead of the one after it.
+	Backward bool
+	// MatchCase tells upper and lower case apart.
+	MatchCase bool
+}
+
+// WebFindResult is what a web view found.
+type WebFindResult struct {
+	// Found reports whether the page has the text; its match is then selected and in sight.
+	Found bool
+	// Matches is how many matches the page has, at most WebFindLimit, or 0 where the engine does not say.
+	Matches int
+}
+
+// WebFindLimit is how many matches a web view counts.
+const WebFindLimit = 1000
+
+// NoWebFind is how a platform that cannot find text in a web view's page reports it.
+const NoWebFind = "this platform cannot find text in a web view's page"
+
+// WebFindAnswer answers a WebFindText command with what it found, or with err.
+func WebFindAnswer(count uint32, found WebFindResult, err error) Event {
+	if err != nil {
+		return Event{Kind: EventFiles, Count: count, Text: err.Error()}
+	}
+	return Event{Kind: EventFiles, Count: count, Data: found}
+}
+
+// NoWebAnswer is how a platform without web views, or whose engine lacks what it asks, answers a web command that waits for an answer, and whether it is one.
+func NoWebAnswer(it *MountItem) (Event, bool) {
+	switch it.WebCommand {
+	case WebSnapshotPage:
+		return Event{Kind: EventFiles, Count: it.Count, Text: NoWebSnapshot}, true
+	case WebFindText:
+		return Event{Kind: EventFiles, Count: it.Count, Text: NoWebFind}, true
+	}
+	return Event{}, false
+}
 
 // WebInput is input a web view's page takes as the user's hands give it:
 // its events are trusted (isTrusted), which no script it runs can make.
@@ -794,31 +1010,50 @@ func WebBridge(post string) string {
 	return "window.nsgo = window.nsgo || { postMessage: function (data) { (" + post + ")(String(data)); } };"
 }
 
-// WebEvaluateScript is the script that runs script in a page as an
-// expression and posts its answer through the bridge, marker first: its
-// result as JSON, a promise's once settled, or what it threw (decoded by
-// WebEvaluateAnswer).
-func WebEvaluateScript(script, marker string) string {
-	return webEvaluateHead + JSString(marker) + ` + JSON.stringify(answer)); };
+// WebEvaluateScripts are the scripts that together run script in a page as an expression and post its answer through the bridge, marker first: its result as JSON, a promise's once settled, or what it threw (decoded by WebEvaluateAnswer). They are WebInjectJavaScript commands to run in order.
+//
+// script is in the second as source, never as a string given to eval, which a page's Content Security Policy refuses without 'unsafe-eval' (as Trusted Types do). A script that does not parse runs none of its own code to say so, and platforms do not all report it, so the first leaves in the page what takes the answer, which the second uses up as it runs, and the third, finding it still there, answers with a syntax error. A page left between them has none, and gets no answer.
+func WebEvaluateScripts(script, marker string) [3]string {
+	take := "window[" + JSString(marker) + "]"
+	// The semicolon a statement may end in is no part of its expression. The newline below ends a line comment.
+	source := strings.TrimRight(strings.ToValidUTF8(script, "\uFFFD"), "; \t\r\n")
+	return [3]string{
+		webEvaluateHead + JSString(marker) + ` + JSON.stringify(answer)); };
   var fail = function (e) { send({ error: String(e && e.message !== undefined ? e.message : e) }); };
-  try {
-    Promise.resolve((0, eval)(` + JSString(script) + `)).then(function (v) {
-      var json;
-      try { json = JSON.stringify(v === undefined ? null : v); } catch (e) { fail(e); return; }
-      if (json === undefined) { fail("the result is no JSON value"); return; }
-      send({ json: json });
-    }, fail);
-  } catch (e) { fail(e); }
-})();`
+  ` + take + ` = function (run) {
+    delete ` + take + `;
+    if (!run) { fail(` + JSString(webEvaluateSyntax) + `); return; }
+    try {
+      Promise.resolve(run()).then(function (v) {
+        var json;
+        try { json = JSON.stringify(v === undefined ? null : v); } catch (e) { fail(e); return; }
+        if (json === undefined) { fail("the result is no JSON value"); return; }
+        send({ json: json });
+      }, fail);
+    } catch (e) { fail(e); }
+  };
+})();`,
+		webEvaluateNext + take + " && " + take + "(() => (\n" + source + "\n));",
+		webEvaluateNext + take + " && " + take + "();",
+	}
 }
 
-// webEvaluateHead starts every WebEvaluateScript, up to its marker.
-const webEvaluateHead = `(function () {
+const (
+	// webEvaluateHead starts the first of every WebEvaluateScripts, up to its marker.
+	webEvaluateHead = `(function () {
   var bridge = window.nsgo, post = bridge && bridge.postMessage;
   if (!post) return;
   var send = function (answer) { post.call(bridge, `
+	// webEvaluateNext starts the others.
+	webEvaluateNext = "/* nsgo evaluate */ "
+	// webEvaluateSyntax is the error of a script that does not parse.
+	webEvaluateSyntax = "SyntaxError: the script is not a JavaScript expression (put statements in a function: (() => { ... })())"
+)
 
-// WebEvaluateMarker returns the marker of a script WebEvaluateScript made, for a backend that has no page to run it in and answers it with WebEvaluateFailure instead.
+// WebEvaluateFollows reports whether script follows the first of WebEvaluateScripts, whose answer is also its answer, for a backend that has no page to run it in.
+func WebEvaluateFollows(script string) bool { return strings.HasPrefix(script, webEvaluateNext) }
+
+// WebEvaluateMarker returns the marker of the first script WebEvaluateScripts made, for a backend that has no page to run it in and answers it with WebEvaluateFailure instead.
 func WebEvaluateMarker(script string) (string, bool) {
 	rest, ok := strings.CutPrefix(script, webEvaluateHead)
 	if !ok || !strings.HasPrefix(rest, `"`) {
@@ -856,7 +1091,7 @@ func WebEvaluateUnsupported(marker, message string) string {
 	return marker + string(answer)
 }
 
-// WebEvaluateAnswer decodes what WebEvaluateScript posted after its
+// WebEvaluateAnswer decodes what WebEvaluateScripts posted after its
 // marker: the result as JSON, or the error the script threw.
 func WebEvaluateAnswer(answer string) (string, error) {
 	var a struct {
@@ -877,6 +1112,23 @@ func WebEvaluateAnswer(answer string) (string, error) {
 		return "", errors.New("nsgo: a web view's answer holds no result")
 	}
 	return *a.JSON, nil
+}
+
+// webDialogRunes is how much of a page's message a dialog shows, about what fills one without pushing its buttons off a screen.
+const webDialogRunes, webDialogLines = 1000, 20
+
+// WebDialogText is a page's message as a dialog of the app's shows it, cut short with an ellipsis as browsers do: a page picks its length, and must not hide the buttons.
+func WebDialogText(s string) string {
+	lines, runes := 1, 0
+	for i, r := range s {
+		if r == '\n' {
+			lines++
+		}
+		if runes++; runes > webDialogRunes || lines > webDialogLines {
+			return strings.TrimRight(s[:i], " \t\r\n") + "…"
+		}
+	}
+	return s
 }
 
 // WebMessageScript is the script WebPostMessage runs in the page.

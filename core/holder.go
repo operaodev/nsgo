@@ -108,6 +108,7 @@ func (h *Holder) show() {
 func (h *Holder) detach() {
 	r := h.root
 	if p := r.parent; p != nil {
+		h.t.leaves(r)
 		p.children = slices.DeleteFunc(p.children, func(c *node) bool { return c == r })
 		r.parent = nil
 		h.t.childrenChanged(p)
@@ -135,6 +136,7 @@ func (t *Tree) rehost(n *node) {
 				t.reorder(old)
 				t.markLayout(old)
 				hn.host = host
+				t.invalidatePageOrigins()
 				addHosted(host, c)
 				t.addFrame(host)
 				t.reorder(host)

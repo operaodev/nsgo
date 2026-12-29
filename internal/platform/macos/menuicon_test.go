@@ -106,6 +106,8 @@ func TestMenuIconDrawsInNativePopup(t *testing.T) {
 			0.3, target, sel("probe:"), objc.ID(0), false)
 		objc.ID(apple.Class("NSRunLoop")).Send(sel("mainRunLoop")).Send(sel("addTimer:forMode:"), timer, apple.CommonModes())
 		defer timer.Send(sel("invalidate"))
+		// A click an earlier test left in the queue would close the menu as it opens.
+		discardEvents()
 		menu.Send(sel("popUpMenuPositioningItem:atLocation:inView:"), objc.ID(0), apple.CGPoint{X: 200, Y: 300}, objc.ID(0))
 		if !probed {
 			t.Fatal("native popup did not run its tracking timer")

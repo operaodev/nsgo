@@ -169,7 +169,7 @@ func closerTyped(line string, ch byte, n int) bool {
 		return false
 	}
 	rest = strings.TrimRight(rest, " \t")
-	m := run(rest, 0, is(ch))
+	m := runByte(rest, 0, ch)
 	return m > 0 && m < n && m == len(rest)
 }
 
@@ -197,7 +197,7 @@ func heldLine(tail string) (int, bool) {
 	if strings.HasSuffix(digits, ".") || strings.HasSuffix(digits, ")") {
 		digits = digits[:len(digits)-1]
 	}
-	isDigits := len(digits) > 0 && len(digits) < 10 && run(digits, 0, isDigit) == len(digits)
+	isDigits := len(digits) > 0 && len(digits) < 10 && runDigits(digits, 0) == len(digits)
 	marker := trimmed == "" || trimmed == "-" || trimmed == "*" || trimmed == "+" || isDigits
 	// An item's task box alone (`- [`, `- [x`, `- [x]`): an item showing
 	// `[x` now, a box once its content arrives.
@@ -236,7 +236,7 @@ func stripContainers(line string) string {
 		rest := ""
 		if trimmed != "" && strings.IndexByte("-*+", trimmed[0]) >= 0 {
 			rest = trimmed[1:]
-		} else if d := run(trimmed, 0, isDigit); d > 0 && d < 10 && d < len(trimmed) &&
+		} else if d := runDigits(trimmed, 0); d > 0 && d < 10 && d < len(trimmed) &&
 			(trimmed[d] == '.' || trimmed[d] == ')') {
 			rest = trimmed[d+1:]
 		}
@@ -255,7 +255,7 @@ func fenceOpens(line string) (byte, int, bool) {
 		return 0, 0, false
 	}
 	ch := rest[0]
-	n := run(rest, 0, is(ch))
+	n := runByte(rest, 0, ch)
 	// A backtick fence's info string has no backticks, else it is code in
 	// a paragraph.
 	if n < 3 || ch == '`' && strings.Contains(rest[n:], "`") {
@@ -273,26 +273,34 @@ func fenceCloses(line string, ch byte, n int) bool {
 		return false
 	}
 	rest = strings.TrimRight(rest, " \t")
-	m := run(rest, 0, is(ch))
+	m := runByte(rest, 0, ch)
 	return m >= n && m == len(rest)
 }
 
 func stripIndent(line string) (string, bool) {
-	n := run(line, 0, is(' '))
+	n := runByte(line, 0, ' ')
 	return line[n:], n < 4
 }
 
-// run counts the bytes from at on that match.
-func run(s string, at int, match func(byte) bool) int {
+// runByte counts the consecutive bytes equal to b starting at at.
+func runByte(s string, at int, b byte) int {
 	n := 0
-	for at+n < len(s) && match(s[at+n]) {
+	for at+n < len(s) && s[at+n] == b {
 		n++
 	}
 	return n
 }
 
-func is(b byte) func(byte) bool { return func(c byte) bool { return c == b } }
-func isDigit(c byte) bool       { return c >= '0' && c <= '9' }
+// runDigits counts the consecutive ASCII digits starting at at.
+func runDigits(s string, at int) int {
+	n := 0
+	for at+n < len(s) && isDigit(s[at+n]) {
+		n++
+	}
+	return n
+}
+
+func isDigit(c byte) bool { return c >= '0' && c <= '9' }
 
 // repairTable completes a delimiter row being typed under a table's
 // header (`| a | b |` then `| --`) to the header's width, so the header
@@ -424,14 +432,14 @@ func inlineCode(text string, tex bool) (spans [][2]int, open, openLen int) {
 			i++
 			continue
 		}
-		n := run(text, i, is('`'))
+		n := runByte(text, i, '`')
 		closed := -1
 		for j := i + n; j < len(text); {
 			if text[j] != '`' {
 				j++
 				continue
 			}
-			m := run(text, j, is('`'))
+			m := runByte(text, j, '`')
 			if m == n {
 				closed = j + m
 				break
@@ -666,9 +674,22 @@ func closeMarkers(text string) string {
 			i++
 			continue
 		}
-		n := min(run(text, i, is(b)), scanEnd-i)
-		prev, _ := utf8.DecodeLastRuneInString(text[:i])
-		next, _ := utf8.DecodeRuneInString(text[i+n:])
+		n := min(runByte(text, i, b), scanEnd-i)
+		var prev, next rune
+		if i > 0 {
+			if pb := text[i-1]; pb < utf8.RuneSelf {
+				prev = rune(pb)
+			} else {
+				prev, _ = utf8.DecodeLastRuneInString(text[:i])
+			}
+		}
+		if i+n < len(text) {
+			if nb := text[i+n]; nb < utf8.RuneSelf {
+				next = rune(nb)
+			} else {
+				next, _ = utf8.DecodeRuneInString(text[i+n:])
+			}
+		}
 		hasPrev, hasNext := i > 0, i+n < len(text)
 		canOpen := hasNext && !unicode.IsSpace(next) && (b != '_' || !hasPrev || !isAlnum(prev)) &&
 			(b != '$' || next < '0' || next > '9') &&
@@ -676,7 +697,8 @@ func closeMarkers(text string) string {
 			// is never closed for it; CJK text keeps emphasis there.
 			(b != '*' || n != 1 || !hasPrev || !wordRune(prev) || !wordRune(next))
 		canClose := hasPrev && !unicode.IsSpace(prev) && (b != '_' || !hasNext || !isAlnum(next))
-		var opened []string
+		var openedBuf [2]string
+		opened := openedBuf[:0]
 		closed := false
 		for _, token := range markerTokens(b, n) {
 			at := -1
@@ -751,32 +773,156 @@ func closeMarkers(text string) string {
 		}
 		return out
 	}
-	out = strings.TrimRightFunc(out, unicode.IsSpace) + strings.Repeat("`", codeCloser)
-	for _, m := range slices.Backward(stack) {
-		out += m.token
+	trimmedOut := strings.TrimRightFunc(out, unicode.IsSpace)
+	if codeCloser == 0 && len(stack) == 1 {
+		return trimmedOut + stack[0].token
 	}
-	return out
+	var sb strings.Builder
+	sb.Grow(len(trimmedOut) + codeCloser + len(stack)*2)
+	sb.WriteString(trimmedOut)
+	for range codeCloser {
+		sb.WriteByte('`')
+	}
+	for _, m := range slices.Backward(stack) {
+		sb.WriteString(m.token)
+	}
+	return sb.String()
 }
 
+var (
+	tokStar1   = []string{"*"}
+	tokStar2   = []string{"**"}
+	tokStar3   = []string{"*", "**"}
+	tokUnder1  = []string{"_"}
+	tokUnder2  = []string{"__"}
+	tokUnder3  = []string{"_", "__"}
+	tokTilde2  = []string{"~~"}
+	tokDollar1 = []string{"$"}
+	tokDollar2 = []string{"$$"}
+)
+
 func markerTokens(b byte, n int) []string {
-	single, double := string(b), string([]byte{b, b})
-	switch {
-	case b == '~' && n == 2:
-		return []string{double}
-	case b == '~':
-		return nil
-	case b == '$' && n <= 2:
-		return []string{strings.Repeat("$", n)}
-	case b == '$':
-		return nil
-	case n == 1:
-		return []string{single}
-	case n == 2:
-		return []string{double}
-	case n == 3:
-		return []string{single, double}
+	switch b {
+	case '*':
+		switch n {
+		case 1:
+			return tokStar1
+		case 2:
+			return tokStar2
+		case 3:
+			return tokStar3
+		}
+	case '_':
+		switch n {
+		case 1:
+			return tokUnder1
+		case 2:
+			return tokUnder2
+		case 3:
+			return tokUnder3
+		}
+	case '~':
+		if n == 2 {
+			return tokTilde2
+		}
+	case '$':
+		switch n {
+		case 1:
+			return tokDollar1
+		case 2:
+			return tokDollar2
+		}
 	}
 	return nil
+}
+
+// isTableLineClean reports whether a single complete pipe-table row (without
+// trailing newline) leaves all streaming inline-repair state completely clean
+// so subsequent rows can be repaired independently without rescanning earlier
+// rows.
+func isTableLineClean(line string) bool {
+	if strings.IndexByte(line, '<') >= 0 || strings.IndexByte(line, '[') >= 0 || strings.IndexByte(line, ']') >= 0 {
+		return false
+	}
+	if strings.IndexByte(line, '\\') >= 0 && (strings.Contains(line, `\(`) || strings.Contains(line, `\[`)) {
+		return false
+	}
+	if strings.IndexAny(line, "*_~$`") < 0 {
+		return true
+	}
+	trimmed := strings.TrimRightFunc(line, unicode.IsSpace)
+	if runStart := len(strings.TrimRight(trimmed, "*_~")); runStart < len(trimmed) {
+		if prev, _ := utf8.DecodeLastRuneInString(trimmed[:runStart]); runStart == 0 || unicode.IsSpace(prev) {
+			return false
+		}
+	}
+	code := newCodeCursor(line, false)
+	if code.open >= 0 {
+		return false
+	}
+	type marker struct {
+		token string
+	}
+	var stackBuf [8]marker
+	stack := stackBuf[:0]
+	for i := 0; i < len(line); {
+		if sp, ok := code.spanAt(i); ok && sp[0] == i {
+			i = sp[1]
+			continue
+		}
+		b := line[i]
+		if b == '\\' {
+			i += 2
+			continue
+		}
+		if b != '*' && b != '_' && b != '~' && b != '$' {
+			i++
+			continue
+		}
+		n := runByte(line, i, b)
+		var prev, next rune
+		if i > 0 {
+			if pb := line[i-1]; pb < utf8.RuneSelf {
+				prev = rune(pb)
+			} else {
+				prev, _ = utf8.DecodeLastRuneInString(line[:i])
+			}
+		}
+		if i+n < len(line) {
+			if nb := line[i+n]; nb < utf8.RuneSelf {
+				next = rune(nb)
+			} else {
+				next, _ = utf8.DecodeRuneInString(line[i+n:])
+			}
+		}
+		hasPrev, hasNext := i > 0, i+n < len(line)
+		canOpen := hasNext && !unicode.IsSpace(next) && (b != '_' || !hasPrev || !isAlnum(prev)) &&
+			(b != '$' || next < '0' || next > '9') &&
+			(b != '*' || n != 1 || !hasPrev || !wordRune(prev) || !wordRune(next))
+		canClose := hasPrev && !unicode.IsSpace(prev) && (b != '_' || !hasNext || !isAlnum(next))
+		var openedBuf [2]string
+		opened := openedBuf[:0]
+		for _, token := range markerTokens(b, n) {
+			at := -1
+			for k, m := range slices.Backward(stack) {
+				if m.token == token {
+					at = k
+					break
+				}
+			}
+			switch {
+			case at >= 0 && canClose:
+				stack = slices.Delete(stack, at, at+1)
+			case canOpen:
+				opened = append(opened, token)
+			}
+		}
+		for _, token := range slices.Backward(opened) {
+			stack = append(stack, marker{token})
+		}
+		i += n
+	}
+	return len(stack) == 0
 }
 
 func isAlnum(r rune) bool { return unicode.IsLetter(r) || unicode.IsNumber(r) }

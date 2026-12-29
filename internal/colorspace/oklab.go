@@ -13,31 +13,56 @@ type LCh struct{ L, C, H float64 }
 // achromatic is the chroma below which a color has no hue.
 const achromatic = 1e-6
 
+// OKLabFromLinear returns linear sRGB channels r, g, b in OKLab.
+func OKLabFromLinear(r, g, b float64) Lab {
+	l := math.Cbrt(float64(0.4122214708*r) + float64(0.5363325363*g) + float64(0.0514459929*b))
+	m := math.Cbrt(float64(0.2119034982*r) + float64(0.6806995451*g) + float64(0.1073969566*b))
+	s := math.Cbrt(float64(0.0883024619*r) + float64(0.2817188376*g) + float64(0.6299787005*b))
+	return Lab{
+		L: float64(0.2104542553*l) + float64(0.7936177850*m) - float64(0.0040720468*s),
+		A: float64(1.9779984951*l) - float64(2.4285922050*m) + float64(0.4505937099*s),
+		B: float64(0.0259040371*l) + float64(0.7827717662*m) - float64(0.8086757660*s),
+	}
+}
+
 // OKLab returns c in OKLab.
 func (c RGB) OKLab() Lab {
-	r, g, b := Linearize(c[0]), Linearize(c[1]), Linearize(c[2])
-	l := math.Cbrt(0.4122214708*r + 0.5363325363*g + 0.0514459929*b)
-	m := math.Cbrt(0.2119034982*r + 0.6806995451*g + 0.1073969566*b)
-	s := math.Cbrt(0.0883024619*r + 0.2817188376*g + 0.6299787005*b)
-	return Lab{
-		L: 0.2104542553*l + 0.7936177850*m - 0.0040720468*s,
-		A: 1.9779984951*l - 2.4285922050*m + 0.4505937099*s,
-		B: 0.0259040371*l + 0.7827717662*m - 0.8086757660*s,
+	return OKLabFromLinear(Linearize(c[0]), Linearize(c[1]), Linearize(c[2]))
+}
+
+// linearRGB converts c to unclamped linear sRGB channels.
+func (c Lab) linearRGB() (r, g, b float64) {
+	l := c.L + float64(0.3963377774*c.A) + float64(0.2158037573*c.B)
+	m := c.L - float64(0.1055613458*c.A) - float64(0.0638541728*c.B)
+	s := c.L - float64(0.0894841775*c.A) - float64(1.2914855480*c.B)
+	l, m, s = l*l*l, m*m*m, s*s*s
+	return float64(4.0767416621*l) - float64(3.3077115913*m) + float64(0.2309699292*s),
+		float64(-1.2684380046*l) + float64(2.6097574011*m) - float64(0.3413193965*s),
+		float64(-0.0041960863*l) - float64(0.7034186147*m) + float64(1.7076147010*s)
+}
+
+// linearChannelInGamut reports whether Delinearize(v) lies in [-gamutEpsilon, 1+gamutEpsilon]
+// without invoking math.Pow outside the narrow upper boundary sliver (1, 1.00001].
+func linearChannelInGamut(v float64) bool {
+	if v >= 0 && v <= 1 {
+		return true
 	}
+	if v < 0 {
+		// v <= 0.0031308, so Delinearize(v) == v * 12.92.
+		return v*12.92 >= -gamutEpsilon
+	}
+	if v > 1.00001 {
+		return false
+	}
+	d := Delinearize(v)
+	return d >= -gamutEpsilon && d <= 1+gamutEpsilon
 }
 
 // RGB returns c in sRGB, unclamped: a color past the gamut has channels
 // outside 0 to 1.
 func (c Lab) RGB() RGB {
-	l := c.L + 0.3963377774*c.A + 0.2158037573*c.B
-	m := c.L - 0.1055613458*c.A - 0.0638541728*c.B
-	s := c.L - 0.0894841775*c.A - 1.2914855480*c.B
-	l, m, s = l*l*l, m*m*m, s*s*s
-	return RGB{
-		Delinearize(4.0767416621*l - 3.3077115913*m + 0.2309699292*s),
-		Delinearize(-1.2684380046*l + 2.6097574011*m - 0.3413193965*s),
-		Delinearize(-0.0041960863*l - 0.7034186147*m + 1.7076147010*s),
-	}
+	r, g, b := c.linearRGB()
+	return RGB{Delinearize(r), Delinearize(g), Delinearize(b)}
 }
 
 // LCh returns c in OKLCH; an achromatic color's hue is 0.
@@ -62,8 +87,10 @@ func (c LCh) Lab() Lab {
 func (c LCh) RGB() RGB {
 	c.L = min(max(c.L, 0), 1)
 	c.C = max(c.C, 0)
-	if rgb := c.Lab().RGB(); rgb.InGamut() {
-		return rgb.Clamped()
+	s, co := math.Sincos(c.H * math.Pi / 180)
+	r, g, b := (Lab{L: c.L, A: c.C * co, B: c.C * s}).linearRGB()
+	if linearChannelInGamut(r) && linearChannelInGamut(g) && linearChannelInGamut(b) {
+		return RGB{Delinearize(r), Delinearize(g), Delinearize(b)}.Clamped()
 	}
 	// Every in-gamut sRGB color has OKLCH chroma well below 0.5 (pure
 	// magenta is ~0.323), so capping high keeps 24 bisection steps exact
@@ -71,13 +98,15 @@ func (c LCh) RGB() RGB {
 	low, high := 0.0, min(c.C, 0.5)
 	for range 24 {
 		mid := (low + high) / 2
-		if (LCh{c.L, mid, c.H}).Lab().RGB().InGamut() {
+		mr, mg, mb := (Lab{L: c.L, A: mid * co, B: mid * s}).linearRGB()
+		if linearChannelInGamut(mr) && linearChannelInGamut(mg) && linearChannelInGamut(mb) {
 			low = mid
 		} else {
 			high = mid
 		}
 	}
-	return LCh{c.L, low, c.H}.Lab().RGB().Clamped()
+	fr, fg, fb := (Lab{L: c.L, A: low * co, B: low * s}).linearRGB()
+	return RGB{Delinearize(fr), Delinearize(fg), Delinearize(fb)}.Clamped()
 }
 
 // degrees converts radians to degrees from 0 to 360.

@@ -5,6 +5,7 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf16"
+	"unicode/utf8"
 
 	"github.com/nsgo-dev/nsgo/core"
 )
@@ -63,6 +64,9 @@ type textRange struct{ from, to int }
 // finder finds one query in texts: KMP over its characters, folded unless the search is case-sensitive.
 type finder struct {
 	query       []rune
+	queryStr    string
+	foldedASCII []byte
+	asciiQuery  bool
 	fail        []int
 	opts        FindOptions
 	first, last bool // whether the query starts and ends with word characters
@@ -73,9 +77,22 @@ func newFinder(query string, opts FindOptions) *finder {
 	if query == "" {
 		return nil
 	}
-	f := &finder{opts: opts}
-	for _, c := range query {
-		f.query = append(f.query, f.fold(c))
+	f := &finder{opts: opts, queryStr: query, asciiQuery: isASCIIString(query)}
+	if f.asciiQuery {
+		f.query = make([]rune, len(query))
+		f.foldedASCII = make([]byte, len(query))
+		for i := range len(query) {
+			b := query[i]
+			if !opts.CaseSensitive && b >= 'a' && b <= 'z' {
+				b -= 'a' - 'A'
+			}
+			f.foldedASCII[i] = b
+			f.query[i] = rune(b)
+		}
+	} else {
+		for _, c := range query {
+			f.query = append(f.query, f.fold(c))
+		}
 	}
 	f.first, f.last = isWord(f.query[0]), isWord(f.query[len(f.query)-1])
 	f.fail = make([]int, len(f.query))
@@ -91,9 +108,28 @@ func newFinder(query string, opts FindOptions) *finder {
 	return f
 }
 
+func isASCIIString(s string) bool {
+	for i := range len(s) {
+		if s[i] >= utf8.RuneSelf {
+			return false
+		}
+	}
+	return true
+}
+
+func isASCIIWordByte(b byte) bool {
+	return b == '_' || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
 // fold is c as the finder compares it: the least character of its simple case folding's orbit unless the search is case-sensitive.
 func (f *finder) fold(c rune) rune {
 	if f.opts.CaseSensitive {
+		return c
+	}
+	if c < utf8.RuneSelf {
+		if c >= 'a' && c <= 'z' {
+			return c - ('a' - 'A')
+		}
 		return c
 	}
 	least := c
@@ -104,13 +140,22 @@ func (f *finder) fold(c rune) rune {
 }
 
 func isWord(c rune) bool {
-	return c == '_' || unicode.IsLetter(c) || unicode.IsNumber(c) || unicode.IsMark(c)
+	if c < utf8.RuneSelf {
+		return isASCIIWordByte(byte(c))
+	}
+	return unicode.IsLetter(c) || unicode.IsNumber(c) || unicode.IsMark(c)
 }
 
 // find returns up to maxMatches matches of the query in text, apart and in order, in UTF-16 offsets.
 func (f *finder) find(text string) []textRange {
-	if f == nil {
+	if f == nil || text == "" {
 		return nil
+	}
+	if f.opts.CaseSensitive && strings.Index(text, f.queryStr) < 0 {
+		return nil
+	}
+	if f.asciiQuery && isASCIIString(text) {
+		return f.findASCII(text)
 	}
 	var out []textRange
 	runes := []rune(text)
@@ -145,6 +190,74 @@ func (f *finder) find(text string) []textRange {
 	return out
 }
 
+func (f *finder) findASCII(text string) []textRange {
+	m := len(f.foldedASCII)
+	if len(text) < m {
+		return nil
+	}
+	var out []textRange
+	if f.opts.CaseSensitive {
+		for pos := 0; pos+m <= len(text); {
+			idx := strings.Index(text[pos:], f.queryStr)
+			if idx < 0 {
+				return out
+			}
+			start := pos + idx
+			end := start + m
+			if !f.opts.WholeWord || ((!f.first || start == 0 || !isASCIIWordByte(text[start-1])) && (!f.last || end == len(text) || !isASCIIWordByte(text[end]))) {
+				out = append(out, textRange{start, end})
+				if len(out) == maxMatches {
+					return out
+				}
+				pos = end
+			} else {
+				pos = start + 1
+			}
+		}
+		return out
+	}
+	q := f.foldedASCII
+	firstUp := q[0]
+	firstLo := firstUp
+	if firstUp >= 'A' && firstUp <= 'Z' {
+		firstLo = firstUp + ('a' - 'A')
+	}
+	limit := len(text) - m
+	for i := 0; i <= limit; {
+		b := text[i]
+		if b != firstUp && b != firstLo {
+			i++
+			continue
+		}
+		matched := true
+		for j := 1; j < m; j++ {
+			c := text[i+j]
+			if c >= 'a' && c <= 'z' {
+				c -= 'a' - 'A'
+			}
+			if c != q[j] {
+				matched = false
+				break
+			}
+		}
+		if !matched {
+			i++
+			continue
+		}
+		end := i + m
+		if !f.opts.WholeWord || ((!f.first || i == 0 || !isASCIIWordByte(text[i-1])) && (!f.last || end == len(text) || !isASCIIWordByte(text[end]))) {
+			out = append(out, textRange{i, end})
+			if len(out) == maxMatches {
+				return out
+			}
+			i = end
+		} else {
+			i++
+		}
+	}
+	return out
+}
+
 // wholeWord reports whether no word character adjoins the match from start to end where the query's own end is one.
 func (f *finder) wholeWord(runes []rune, start, end int) bool {
 	return (!f.first || start == 0 || !isWord(runes[start-1])) && (!f.last || end == len(runes) || !isWord(runes[end]))
@@ -165,26 +278,34 @@ func spansText(spans []core.Span) string {
 
 // unitLen is s's length in UTF-16 units.
 func unitLen(s string) int {
-	n := 0
-	for _, c := range s {
-		n += runeUnits(c)
+	for i := range len(s) {
+		if s[i] >= utf8.RuneSelf {
+			n := i
+			for _, c := range s[i:] {
+				n += runeUnits(c)
+			}
+			return n
+		}
 	}
-	return n
+	return len(s)
 }
 
 // runeUnits is c's length in UTF-16 units; one for a character UTF-16 cannot hold, which core writes as U+FFFD.
 func runeUnits(c rune) int { return max(utf16.RuneLen(c), 1) }
 
-// byteAt is the byte offset of UTF-16 offset u in s, on a character's boundary.
-func byteAt(s string, u int) int {
-	at := 0
-	for i, c := range s {
-		if at >= u {
-			return i
+// advanceByteAt advances a monotonic (curUnit, curByte) cursor in s to UTF-16 offset u.
+func advanceByteAt(s string, curUnit, curByte, u int) (int, int) {
+	for curByte < len(s) && curUnit < u {
+		if b := s[curByte]; b < utf8.RuneSelf {
+			curByte++
+			curUnit++
+			continue
 		}
-		at += runeUnits(c)
+		c, sz := utf8.DecodeRuneInString(s[curByte:])
+		curByte += sz
+		curUnit += runeUnits(c)
 	}
-	return len(s)
+	return curUnit, curByte
 }
 
 // searchSpans splits spans at the ranges, UTF-16 offsets in their text, in order and apart: each piece inside one takes PartSearch, and PartSearchSelected after it in the range at selected.
@@ -201,16 +322,36 @@ func (r *renderer) searchSpans(spans []core.Span, ranges []textRange, selected i
 			at++
 			continue
 		}
-		n := unitLen(sp.Content)
+		s := sp.Content
+		n := unitLen(s)
 		end := at + n
+		if k >= len(ranges) || ranges[k].from >= end {
+			out = append(out, sp)
+			at = end
+			continue
+		}
+		ascii := n == len(s)
 		cut := 0 // how far into the span the pieces reach, in units
+		curUnit, curByte := 0, 0
+		sliceSpan := func(from, to int) core.Span {
+			p := sp
+			if ascii {
+				p.Content = s[from:to]
+				return p
+			}
+			curUnit, curByte = advanceByteAt(s, curUnit, curByte, from)
+			bFrom := curByte
+			curUnit, curByte = advanceByteAt(s, curUnit, curByte, to)
+			p.Content = s[bFrom:curByte]
+			return p
+		}
 		for ; k < len(ranges) && ranges[k].from < end; k++ {
 			from, to := max(ranges[k].from-at, 0), min(ranges[k].to, end)-at
 			if from > cut {
-				out = append(out, piece(sp, cut, from))
+				out = append(out, sliceSpan(cut, from))
 			}
 			if to > from {
-				out = append(out, r.searchPiece(piece(sp, from, to), k == selected))
+				out = append(out, r.searchPiece(sliceSpan(from, to), k == selected))
 				cut = to
 			}
 			if ranges[k].to > end {
@@ -220,34 +361,36 @@ func (r *renderer) searchSpans(spans []core.Span, ranges []textRange, selected i
 		if cut == 0 {
 			out = append(out, sp)
 		} else if cut < n {
-			out = append(out, piece(sp, cut, n))
+			out = append(out, sliceSpan(cut, n))
 		}
 		at = end
 	}
 	return out
 }
 
-// piece is sp's characters from UTF-16 offset from to to.
-func piece(sp core.Span, from, to int) core.Span {
-	s := sp.Content
-	sp.Content = s[byteAt(s, from):byteAt(s, to)]
-	return sp
-}
+var (
+	searchPartsPlain    = []Part{PartSearch}
+	searchPartsSelected = []Part{PartSearch, PartSearchSelected}
+)
 
 // searchPiece is a piece of a match: the search's parts over the span's own.
 func (r *renderer) searchPiece(sp core.Span, selected bool) core.Span {
-	parts := []Part{PartSearch}
+	parts := searchPartsPlain
 	if selected {
-		parts = append(parts, PartSearchSelected)
+		parts = searchPartsSelected
 	}
 	sp.Class = joinClasses(sp.Class, r.class(parts...))
 	own := sp.StyleFunc
-	sp.StyleFunc = func() core.Style {
-		var s core.Style
-		if own != nil {
-			s = own()
+	if own == nil {
+		if selected {
+			sp.StyleFunc = r.searchSelectedStyleFunc()
+		} else {
+			sp.StyleFunc = r.partStyleFunc(PartSearch)
 		}
-		return s.Merge(r.style(parts...))
+		return sp
+	}
+	sp.StyleFunc = func() core.Style {
+		return own().Merge(r.style(parts...))
 	}
 	return sp
 }

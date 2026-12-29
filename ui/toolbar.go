@@ -9,31 +9,41 @@ import (
 // Tab stop whose arrows move between its IconButtons, ToggleButtons and
 // Links.
 type Toolbar struct {
-	Axis     base.Axis
-	Disabled func() bool
-	Children []core.Node
-	Label    string
-	TestID   string
-	Style    core.Style
+	Axis      base.Axis
+	Disabled  func() bool
+	Children  []core.Node
+	Label     string
+	LabelFunc func() string
+	TestID    string
+	Style     core.Style
 }
 
 // Render implements core.Node.
 func (t Toolbar) Render(_ *core.Scope) core.Node {
-	return base.Toolbar{Axis: t.Axis, Disabled: t.Disabled, Label: t.Label, TestID: t.TestID, Children: t.Children,
-		Style: core.Style{AlignItems: core.AlignCenter, AlignSelf: core.AlignStart, Gap: 2, Padding: core.All(2), CornerRadius: RadiusControl + 2, Background: ColorInset}.Merge(t.Style)}
+	label, labelFunc := textPair(t.Label, t.LabelFunc)
+	return base.Toolbar{Axis: t.Axis, Disabled: t.Disabled, Label: label, LabelFunc: labelFunc, TestID: t.TestID, Children: t.Children,
+		Style: ToolbarStyle().Merge(t.Style)}
+}
+
+// ToolbarStyle is a Toolbar's look, for a toolbar another component owns,
+// such as ui/richeditor's.
+func ToolbarStyle() core.Style {
+	return core.Style{AlignItems: core.AlignCenter, AlignSelf: core.AlignStart, Gap: 2, Padding: core.All(2), CornerRadius: RadiusControl + 2, Background: ColorInset}
 }
 
 // ToolbarGroup is a run of related items in a Toolbar, read as one unit.
 type ToolbarGroup struct {
-	Disabled func() bool
-	Children []core.Node
-	Label    string
-	TestID   string
+	Disabled  func() bool
+	Children  []core.Node
+	Label     string
+	LabelFunc func() string
+	TestID    string
 }
 
 // Render implements core.Node.
 func (t ToolbarGroup) Render(*core.Scope) core.Node {
-	return base.ToolbarGroup{Disabled: t.Disabled, Label: t.Label, TestID: t.TestID, Children: t.Children,
+	label, labelFunc := textPair(t.Label, t.LabelFunc)
+	return base.ToolbarGroup{Disabled: t.Disabled, Label: label, LabelFunc: labelFunc, TestID: t.TestID, Children: t.Children,
 		Style: core.Style{AlignItems: core.AlignCenter, Gap: 2}}
 }
 

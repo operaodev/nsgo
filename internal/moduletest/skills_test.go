@@ -17,7 +17,7 @@ import (
 // skillPackages are the packages the skill names by their last element.
 var skillPackages = map[string]string{
 	"nsgo": "", "core": "core", "base": "base", "ui": "ui", "mobile": "mobile", "desktop": "desktop", "svg": "image/svg",
-	"attest": "attest", "appattest": "attest/appattest", "camera": "camera", "gamepad": "gamepad", "gameservices": "gameservices", "miniprogram": "miniprogram", "nativeext": "nativeext", "nsgotest": "nsgotest", "screencapture": "screencapture", "updater": "updater", "cloud": "cloud", "project": "project", "apple": "apple", "voice": "audio/voice",
+	"attest": "attest", "appattest": "attest/appattest", "camera": "camera", "gamepad": "gamepad", "gameservices": "gameservices", "miniprogram": "miniprogram", "nativeext": "nativeext", "nsgotest": "nsgotest", "screencapture": "screencapture", "systemproxy": "systemproxy", "updater": "updater", "cloud": "cloud", "project": "project", "apple": "apple", "voice": "audio/voice",
 }
 
 // skillAnyTarget are the skill's packages built only for some targets, which the test reads from all their files instead of those the host builds.
@@ -26,7 +26,7 @@ var skillAnyTarget = map[string]bool{"apple": true}
 var (
 	skillName     = regexp.MustCompile(`^[a-z0-9]+(-[a-z0-9]+)*$`)
 	skillLink     = regexp.MustCompile(`\]\(([^)#\s]+)(#[^)]*)?\)`)
-	skillIdent    = regexp.MustCompile(`\b(nsgo|core|base|ui|mobile|desktop|svg|attest|appattest|camera|gamepad|gameservices|miniprogram|nativeext|nsgotest|screencapture|updater|cloud|project|apple|voice)\.([A-Z]\w*)(?:\.([A-Z]\w*))?`)
+	skillIdent    = regexp.MustCompile(`\b(nsgo|core|base|ui|mobile|desktop|svg|attest|appattest|camera|gamepad|gameservices|miniprogram|nativeext|nsgotest|screencapture|systemproxy|updater|cloud|project|apple|voice)\.([A-Z]\w*)(?:\.([A-Z]\w*))?`)
 	skillMethod   = regexp.MustCompile("(?:`|\\b)(cx|app)\\.([A-Z]\\w*)\\(")
 	skillPackage  = regexp.MustCompile("`((?:base|ui|icons)/[a-z]+)`")
 	skillReceiver = map[string][2]string{"cx": {"core", "Scope"}, "app": {"nsgotest", "App"}}

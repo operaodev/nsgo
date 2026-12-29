@@ -7,7 +7,7 @@ order: 69
 
 ## Biometrics
 
-`cx.BiometricAvailability` says whether Face ID, Touch ID, a fingerprint or Windows Hello is set up; `cx.DeviceCredentialAvailable` says whether a device passcode, PIN, pattern, Mac login password or Windows Hello credential is configured. `cx.AuthenticateBiometric` asks for biometrics alone on Apple, Android and HarmonyOS (and Windows Hello on Windows); `cx.AuthenticateUser` with `AllowDeviceCredential: true` falls back to the device credential when biometrics are unavailable, not enrolled or locked out:
+`cx.BiometricAvailability` says whether Face ID, Touch ID, a fingerprint or Windows Hello is set up; `cx.DeviceCredentialAvailable` says whether a device passcode, PIN, pattern, Mac or Linux login password or Windows Hello credential is configured. `cx.AuthenticateBiometric` asks for biometrics alone on Apple, Android and HarmonyOS (and Windows Hello on Windows), and is unavailable on Linux; `cx.AuthenticateUser` with `AllowDeviceCredential: true` falls back to the device credential when biometrics are unavailable, not enrolled or locked out:
 
 ```go
 cx.DeviceCredentialAvailable(func(ok bool) {
@@ -26,6 +26,8 @@ cx.DeviceCredentialAvailable(func(ok bool) {
 ```
 
 A biometric-only request after too many failed attempts answers `core.BiometricLockedOut`; retrying with `AllowDeviceCredential: true` lets the OS unlock biometry with the device credential. Face ID needs `NSFaceIDUsageDescription` in `apple.info`; Android needs `USE_BIOMETRIC`. In headless tests, configure `nsgotest.App.BiometricAvailability`, `DeviceCredentialAvailable`, `BiometricAnswer` or `AuthenticationAnswer`, and inspect `AuthenticationRequests`.
+
+On Linux, `cx.AuthenticateUser` with `AllowDeviceCredential: true` shows the desktop's own polkit dialog, which takes the login password, or a fingerprint where the system is set up for it. It works in the `.deb` and Arch package, which install the polkit action it needs; in an AppImage, a Flatpak or `nsgo dev`, or in a session without a polkit agent, `cx.DeviceCredentialAvailable` answers false. The dialog names the app but cannot show your reason, so say why in the app before asking. KDE Plasma does not tell a cancelled dialog from a failed one, so cancelling there answers `core.BiometricFailure`. To write the dialog's message yourself, put a policy with the action `<app id>.authenticate` at `polkit-1/actions/<app id>.policy` in `linux.share`; in both, a hyphen replaces any character of the ID but letters, digits, periods and hyphens.
 
 ## Signing in
 

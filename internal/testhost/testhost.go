@@ -43,7 +43,7 @@ type Options struct {
 	CheckCommits bool
 	// Cleanup registers the app engine's synchronous teardown with the test.
 	Cleanup func(func())
-	// Errorf fails the test if the host cannot perform an operation.
+	// Errorf fails the test if the host cannot perform an operation. The host may call it from any thread; nsgotest ends the test at the next step.
 	Errorf func(string, ...any)
 	// Updater is the test's updater snapshot, not the installed app's updater.
 	Updater core.UpdaterState
@@ -87,28 +87,34 @@ type Options struct {
 	PerfMark func(mark func(string))
 	// PickImages, when set, answers the photo picks the app asks for in place of the system's picker: done takes the files picked, none when the user cancels, and may be called on any goroutine. macOS, Windows and Linux use it; the other targets show their picker.
 	PickImages func(driver.PickRequest, func([]driver.PickedFile))
-	// PickFiles, when set, answers the file picks the app asks for in place of the system's picker: done takes the files picked, none when the user cancels, and may be called on any goroutine. macOS, Windows and Linux use it; the other targets show their picker.
-	PickFiles func(driver.FilesRequest, func([]driver.File))
-	// PickDirectories, when set, answers the folder picks the app asks for in place of the system's picker: done takes the folders picked, none when the user cancels, and may be called on any goroutine. macOS, Windows and Linux use it; the other targets show their picker.
-	PickDirectories func(driver.DirectoriesRequest, func([]driver.Directory))
-	// SaveFile, when set, answers the saves the app asks for in place of the system's save dialog: done takes the destination, "" when the user cancels, and may be called on any goroutine. macOS, Windows and Linux use it; the other targets show their dialog.
-	SaveFile func(driver.SaveRequest, func(string))
+	// PickFiles, when set, answers the file picks the app asks for in place of the system's picker: done takes the files picked, none when the user cancels, or why the pick failed, and may be called on any goroutine. macOS, Windows and Linux use it; the other targets show their picker.
+	PickFiles func(driver.FilesRequest, func([]driver.File, error))
+	// PickMedia, when set, answers the media picks the app asks for in place of the system's picker: done takes the files picked, none when the user cancels, or why the pick failed, and may be called on any goroutine. macOS, Windows and Linux use it; the other targets show their picker.
+	PickMedia func(driver.MediaRequest, func([]driver.File, error))
+	// PickDirectories, when set, answers the folder picks the app asks for in place of the system's picker: done takes the folders picked, none when the user cancels, or why the pick failed, and may be called on any goroutine. macOS, Windows and Linux use it; the other targets show their picker.
+	PickDirectories func(driver.DirectoriesRequest, func([]driver.Directory, error))
+	// SaveFile, when set, answers the saves the app asks for in place of the system's save dialog: done takes the destination, "" when the user cancels, or why the dialog failed, and may be called on any goroutine. macOS, Windows and Linux use it; the other targets show their dialog.
+	SaveFile func(driver.SaveRequest, func(string, error))
 	// TakePhoto, when set, answers the camera requests the app asks for in place of the system's camera: done takes the photo, an error, or nil for a cancellation, and may be called on any goroutine. Tests use it on every target.
 	TakePhoto func(driver.PickRequest, func(*driver.PickedFile, error))
 	// ScanCode, when set, answers the codes the app asks to scan in place of the platform's camera, on every target: done takes the code read, nil when the user closes the scanner, or why it failed, and may be called on any goroutine.
 	ScanCode func(driver.ScanRequest, func(*driver.ScannedCode, error))
-	// Answer, when set, sees each permission request (driver.ItemPermission and ItemNotificationPermission) and notification to show (ItemShowNotification) of the app's surfaces before the platform does, on every target, with the number of its surface as Observe has it, and reports whether the test answers it instead: the platform then never sees it, and the test answers through dispatch, on any goroutine, as the platform would. It runs on the engine's goroutine, may not block, and may not keep it.
+	// Answer, when set, sees each permission request (driver.ItemPermission and ItemNotificationPermission), notification to show (ItemShowNotification), URL to open (ItemOpenURL), file to open, reveal or trash (ItemOpenFile, ItemRevealFile and ItemTrashFile) and start at login to set or read (ItemSetLaunchAtLogin and ItemLaunchAtLogin) of the app's surfaces before the platform does, on every target, with the number of its surface as Observe has it, and reports whether the test answers it instead: the platform then never sees it, and the test answers through dispatch, on any goroutine, as the platform would. It runs on the engine's goroutine, may not block, and may not keep it.
 	Answer func(surface uint32, it *driver.MountItem, dispatch func(driver.Event)) bool
 }
 
-// AnswerSave reports whether the test chose the destination. The surface
+// AnswerSave reports whether the test chose the destination or made the dialog fail. The surface
 // still handles preflight and writing, as for a one-shot system chooser.
 func (o *Options) AnswerSave(r driver.SaveRequest, id uint32, saves *driver.SavePreflights, dispatch func(driver.Event)) bool {
 	if o.SaveFile == nil {
 		return false
 	}
-	o.SaveFile(r, func(path string) {
-		if path == "" {
+	o.SaveFile(r, func(path string, err error) {
+		switch {
+		case err != nil:
+			dispatch(driver.Event{Kind: driver.EventFiles, Count: id, Text: err.Error()})
+			return
+		case path == "":
 			dispatch(driver.Event{Kind: driver.EventFiles, Count: id})
 			return
 		}
@@ -216,6 +222,12 @@ type OpenLinksSurface interface {
 	OpenLinks(links []string)
 }
 
+// LeaveFieldSurface is a surface whose focused field Back leaves before it goes back.
+type LeaveFieldSurface interface {
+	// LeaveField takes the keyboard from the focused field and reports whether there was one.
+	LeaveField() bool
+}
+
 // MouseButtonSurface is a surface that presses one mouse button at a point and holds it (MouseDown), or lets it come up (MouseUp), with optional modifiers.
 type MouseButtonSurface interface {
 	MouseDown(at driver.Point, button driver.MouseButton, mods driver.Modifiers) error
@@ -229,6 +241,24 @@ type PressHoldSurface interface {
 	PressWhile(at driver.Point, hold time.Duration, mods driver.Modifiers, during func()) error
 }
 
+// Finger is one of the fingers of a touch: its Touch.ID and where it is on the surface.
+type Finger struct {
+	ID   int
+	X, Y driver.Points
+}
+
+// FingerSurface is a surface that puts fingers down and holds them there from one step to the next.
+type FingerSurface interface {
+	// Finger sends one event of a touch: fingers[index] lands (GestureBegan), moves (GestureChanged) or lifts (GestureEnded), with fingers all that are down, that one included. GestureCancelled takes every finger, as the system taking a touch does. The event is stamped after the touch's last one, however long the steps between them took, and what it had the platform report has reached the engine as Finger returns.
+	Finger(phase driver.GesturePhase, index int, fingers []Finger, after time.Duration) error
+}
+
+// EditMenuSurface is a surface that chooses an item of the system's touch edit menu an input opened with Ref.OpenEditMenu.
+type EditMenuSurface interface {
+	// ChooseEditAction chooses the item of action; for EditPaste it first puts clip on the system's clipboard.
+	ChooseEditAction(action driver.EditAction, clip driver.PasteEvent) error
+}
+
 // BlurWindowSurface is a surface whose window can lose focus in a test, releasing held keys and mouse buttons as the platform does on focus loss.
 type BlurWindowSurface interface {
 	BlurWindow() error
@@ -237,6 +267,20 @@ type BlurWindowSurface interface {
 // TabBarSurface chooses one of the native tab bar's items by index.
 type TabBarSurface interface {
 	SelectTab(id driver.NodeID, index int) error
+}
+
+// PlacedViewsSurface is a surface whose platform gives some of the app's views their place itself, which the engine does not know: a screen's header views in the system's bar.
+type PlacedViewsSurface interface {
+	// PlacedViews returns the surface point of the top left of each of the views ids that the platform shows, leaving out the others.
+	PlacedViews(ids []driver.NodeID) (map[driver.NodeID]driver.Point, error)
+}
+
+// SplitSurface is a surface whose platform shows the app's split views itself, a collapsed one a column at a time, which the engine does not know: a UISplitViewController's.
+type SplitSurface interface {
+	// CoveredColumns returns the views of the columns that collapsed splits do not show.
+	CoveredColumns() []driver.NodeID
+	// BackColumn goes back a column, as the back button on a column's first page does, and reports whether a collapsed split shows one to go back from.
+	BackColumn() bool
 }
 
 // TextSelectionSurface moves the focused native field's selection in UTF-16
@@ -397,6 +441,8 @@ type EnvironmentPin struct {
 	InterfaceOrientation *driver.Orientation
 	// Locale, the Locale option's, takes precedence over Full's locale.
 	Locale *string
+	// RemovableStorage, the RemovableStorage option's, takes precedence over Full's removable storage.
+	RemovableStorage *driver.RemovableStorage
 }
 
 // Pin applies the test's overrides to env as the platform reports it.
@@ -415,10 +461,15 @@ func Pin(env driver.Environment, p EnvironmentPin) driver.Environment {
 		env.ThermalState, env.LowPowerMode = pin.ThermalState, pin.LowPowerMode
 		env.Battery = pin.Battery
 		env.HapticPatterns = pin.HapticPatterns
+		env.PrimarySelection, env.PrimaryPaste = pin.PrimarySelection, pin.PrimaryPaste
 		env.HardwareKeyboard = pin.HardwareKeyboard
 		env.LaunchedAtLogin, env.FrontmostApp, env.CanReadFrontmostApp = pin.LaunchedAtLogin, pin.FrontmostApp, pin.CanReadFrontmostApp
 		if pin.Network != nil {
 			env.Network = pin.Network
+		}
+		if pin.RemovableStorage != nil {
+			v := pin.RemovableStorage.Normalize()
+			env.RemovableStorage = &v
 		}
 		if pin.Displays != nil {
 			env.Displays, env.DisplayID = pin.Displays, pin.DisplayID
@@ -432,6 +483,9 @@ func Pin(env driver.Environment, p EnvironmentPin) driver.Environment {
 		if pin.FontScale != 0 {
 			env.FontScale = pin.FontScale
 		}
+		if pin.DoubleClickInterval != 0 {
+			env.DoubleClickInterval = pin.DoubleClickInterval
+		}
 		if pin.DeviceName != "" {
 			env.DeviceName = pin.DeviceName
 		}
@@ -443,6 +497,10 @@ func Pin(env driver.Environment, p EnvironmentPin) driver.Environment {
 	}
 	if p.Locale != nil {
 		env.Locale = *p.Locale
+	}
+	if p.RemovableStorage != nil {
+		v := p.RemovableStorage.Normalize()
+		env.RemovableStorage = &v
 	}
 	if p.VerticalBarEdge != nil {
 		edge = *p.VerticalBarEdge

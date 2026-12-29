@@ -112,7 +112,7 @@ nsgo test -target macos
 
 macOS では既定でテストウィンドウが表示されます。`nsgo test -target macos -offscreen` を使うと、ネイティブウィンドウを 1 つだけ非表示のままテストできます。主ボタンのクリック、ドラッグ、スクロール、ビューのキャプチャが可能です。キャプチャ時には AppKit がビューを再描画します。フォーカスやデスクトップ上の最終的な合成結果は、ウィンドウを表示して確認してください。
 
-`-offscreen` には `nsgotest.Main` または `nsgotest.MainFunc` が必要です。`-activate` や `-fps` とは併用できません。テキストフィールド、キー入力、パネル、システムダイアログを使うとテストは失敗します。このオプションが制御するのは NSGo のテストホストだけです。システム API を直接呼び出すと、デスクトップに影響することがあります。
+`-offscreen` には `nsgotest.Main` または `nsgotest.MainFunc` が必要です。`-activate` や `-fps` とは併用できません。テキストフィールド、アンカー付きオーバーレイ（`Anchor` を設定した `core.Overlay`）、キー入力、パネル、システムダイアログを使うとテストは失敗します。それ以降ウィンドウは描画されないため、次のステップ、クエリ、スクリーンショットでテストが終了し、原因の操作が示されます。このオプションが制御するのは NSGo のテストホストだけです。システム API を直接呼び出すと、デスクトップに影響することがあります。
 
 ターゲット：`macos`、`windows`、`linux`、`tui`、`web`、`ios`、`ios_simulator`、`tvos_simulator`、`watchos_simulator`、`android`、または `harmonyos`。
 

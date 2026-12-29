@@ -305,18 +305,28 @@ type LayoutAnimation struct {
 	OnEnd                  func()
 }
 
-// End returns the longest completion duration across all configured phases
-// (Create, Update and Delete), accounting for each phase's delay and
-// duration (or settling time for LayoutSpring).
-func (a *LayoutAnimation) End() time.Duration {
+// End returns the lower bound of the completion duration across all
+// configured phases (Create, Update and Delete), accounting for each phase's
+// delay and duration (or unit-step settling time for LayoutSpring). A spring
+// Update that travels further takes EndFor(distance) longer.
+func (a *LayoutAnimation) End() time.Duration { return a.EndFor(0) }
+
+// EndFor returns the longest completion duration across all configured phases
+// (Create, Update and Delete), with Update's LayoutSpring settled for its
+// views' longest travel distance.
+func (a *LayoutAnimation) EndFor(distance Points) time.Duration {
 	if a == nil {
 		return 0
 	}
 	var end time.Duration
-	for _, tr := range [...]*LayoutTransition{a.Create, a.Update, a.Delete} {
-		if tr != nil {
-			end = max(end, tr.End())
-		}
+	if a.Create != nil {
+		end = max(end, a.Create.End())
+	}
+	if a.Update != nil {
+		end = max(end, a.Update.EndFor(distance))
+	}
+	if a.Delete != nil {
+		end = max(end, a.Delete.End())
 	}
 	return end
 }
@@ -408,14 +418,26 @@ func (tr *LayoutTransition) At(elapsed time.Duration) (float64, bool) {
 	return x, false
 }
 
-// End is when the transition is done: Delay + Duration for timed curves, or Delay plus the unit-step settling time for LayoutSpring.
-func (tr *LayoutTransition) End() time.Duration {
+// Overshoots reports whether a timed transition goes past its end before it comes back to it.
+func (tr *LayoutTransition) Overshoots() bool {
+	return tr.Curve == LayoutBezier && max(tr.Bezier.Y1, tr.Bezier.Y2) > 1
+}
+
+// End returns the lower bound of when the transition is done: Delay + Duration for timed curves, or Delay plus the unit-step settling time for LayoutSpring. A spring that travels further takes EndFor(distance) longer.
+func (tr *LayoutTransition) End() time.Duration { return tr.EndFor(0) }
+
+// EndFor returns when the transition is done for a view that travels distance: Delay + Duration for timed curves, or Delay plus the LayoutSpring settling time for that travel. A non-positive distance uses the unit-step settling time.
+func (tr *LayoutTransition) EndFor(distance Points) time.Duration {
 	if tr == nil {
 		return 0
 	}
 	delay := max(tr.Delay, 0)
 	if tr.Curve == LayoutSpring {
-		return delay + tr.springSettleDuration()
+		eps := springUnitSettleEps
+		if d := float64(distance); d > 0 {
+			eps = min(eps, springFrameSettleEps/d)
+		}
+		return delay + tr.springSettleDuration(eps)
 	}
 	return delay + max(tr.Duration, 0)
 }
@@ -531,7 +553,7 @@ func RubberBand(x, lo, hi, dimension float64) float64 {
 func LerpBounds(a, b Bounds, p float64) Bounds {
 	l := func(x, y Points) Points { return x + Points(float64(y-x)*p) }
 	return Bounds{
-		Origin: Point{l(a.Origin.X, b.Origin.X), l(a.Origin.Y, b.Origin.Y)},
-		Size:   Size{max(l(a.Size.Width, b.Size.Width), 0), max(l(a.Size.Height, b.Size.Height), 0)},
+		Origin: Point{X: l(a.Origin.X, b.Origin.X), Y: l(a.Origin.Y, b.Origin.Y)},
+		Size:   Size{Width: max(l(a.Size.Width, b.Size.Width), 0), Height: max(l(a.Size.Height, b.Size.Height), 0)},
 	}
 }

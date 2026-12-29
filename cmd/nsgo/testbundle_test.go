@@ -1,6 +1,10 @@
 package main
 
 import (
+	"archive/zip"
+	"context"
+	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -35,8 +39,95 @@ func TestTestProjectDropsHarmonyOSReleaseProfile(t *testing.T) {
 	p := &project{ID: "dev.example.app"}
 	signing := &harmony.Signing{Profile: "app.p7b"}
 	p.Harmonyos.Signing = signing
-	if testProject(p).Harmonyos.Signing != nil || p.Harmonyos.Signing != signing {
+	p.Harmonyos.MinSDK = 23
+	p.Harmonyos.Orientation = "landscape"
+	got := testProject(p)
+	if got.Harmonyos.Signing != nil || p.Harmonyos.Signing != signing {
 		t.Fatal("the release profile must stay with the original bundle ID")
+	}
+	if got.Harmonyos.MinSDK != 23 || got.Harmonyos.Orientation != "landscape" {
+		t.Fatalf("testProject lost harmonyos packaging settings: %+v", got.Harmonyos)
+	}
+}
+
+func TestBuildHarmonyHAPAppliesMinSDKAndOrientation(t *testing.T) {
+	dir := t.TempDir()
+	writeFiles(t, dir, map[string]string{
+		"nsgo.yaml": `name: Orbit
+id: dev.example.orbit
+version: 1.4.0
+build:
+  harmonyos_bundles: padded
+harmonyos:
+  min_sdk: 23
+  orientation: landscape
+  permissions:
+    - MICROPHONE
+`,
+	})
+	p, err := load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	site := filepath.Join(dir, "web")
+	writeFiles(t, site, map[string]string{"index.html": "<!doctype html>\n"})
+	for _, target := range []*project{p, testProject(p)} {
+		hap, err := buildHarmonyHAP(context.Background(), target, t.TempDir(), site, target.VersionCode())
+		if err != nil {
+			t.Fatal(err)
+		}
+		zr, err := zip.OpenReader(hap)
+		if err != nil {
+			t.Fatal(err)
+		}
+		files := map[string][]byte{}
+		for _, f := range zr.File {
+			rc, err := f.Open()
+			if err != nil {
+				zr.Close()
+				t.Fatal(err)
+			}
+			data, err := io.ReadAll(rc)
+			rc.Close()
+			if err != nil {
+				zr.Close()
+				t.Fatal(err)
+			}
+			files[f.Name] = data
+		}
+		zr.Close()
+		var mod struct {
+			App struct {
+				MinAPIVersion int `json:"minAPIVersion"`
+			} `json:"app"`
+			Module struct {
+				Abilities []struct {
+					Name        string `json:"name"`
+					Orientation string `json:"orientation"`
+				} `json:"abilities"`
+			} `json:"module"`
+		}
+		if err := json.Unmarshal(files["module.json"], &mod); err != nil {
+			t.Fatalf("module.json: %v", err)
+		}
+		if mod.App.MinAPIVersion != 23 || len(mod.Module.Abilities) != 1 || mod.Module.Abilities[0].Orientation != "landscape" {
+			t.Fatalf("module.json = %+v", mod)
+		}
+		var pack struct {
+			Summary struct {
+				Modules []struct {
+					APIVersion struct {
+						Compatible int `json:"compatible"`
+					} `json:"apiVersion"`
+				} `json:"modules"`
+			} `json:"summary"`
+		}
+		if err := json.Unmarshal(files["pack.info"], &pack); err != nil {
+			t.Fatalf("pack.info: %v", err)
+		}
+		if len(pack.Summary.Modules) != 1 || pack.Summary.Modules[0].APIVersion.Compatible != 23 {
+			t.Fatalf("pack.info = %+v", pack)
+		}
 	}
 }
 

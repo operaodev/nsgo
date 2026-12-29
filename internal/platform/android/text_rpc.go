@@ -21,6 +21,7 @@ const (
 	textLines
 	textCarets
 	textBatch
+	textWordBreak
 )
 
 const (
@@ -72,6 +73,8 @@ func textOperation(kind byte) string {
 		return "carets"
 	case textBatch:
 		return "batch"
+	case textWordBreak:
+		return "word_break"
 	default:
 		return fmt.Sprintf("operation %d", kind)
 	}
@@ -562,7 +565,7 @@ func (rpc *textRPC) call(kind byte, timeout time.Duration, body func(*writer)) (
 
 	start := time.Now()
 	bp := rpc.bufPool.Get().(*[]byte)
-	w := writer{(*bp)[:0]}
+	w := writer{buf: (*bp)[:0]}
 	w.u64(id)
 	w.byte(kind)
 	body(&w)

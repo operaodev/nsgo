@@ -77,7 +77,7 @@ base.Slider{
 }
 ```
 
-`Axis` macht ihn vertikal, `Marks` fügt Markierungen hinzu, und `OnChangeEnd` meldet das Ende eines Ziehens.
+`Axis` macht ihn vertikal, `Marks` fügt Markierungen hinzu, und `OnChangeEnd` meldet das Ende eines Ziehens oder das Loslassen einer gehaltenen Taste.
 
 ## Rating
 
@@ -176,3 +176,24 @@ base.EmojiPicker{
 ```
 
 `ui.EmojiPicker` ist die Form mit Theme. `base.EmojiByShortcode` löst einen exakten englischen Shortcode (wie `:wave:` oder `:wave_tone3:`) in das lokalisierte `base.Emoji` auf.
+
+## Dock und größenveränderbare Panels
+
+`dock.Area` (`base/dock`, mit Theme als `ui.DockArea`) ordnet Tab-Gruppen und Splits mit optionalen Docks links, rechts und unten an, und `base.ResizablePanelGroup` passt Panels entlang einer Achse an:
+
+```go
+dock.Area{
+	Layout:         layout.Get,
+	OnLayoutChange: layout.Set,
+	HandleStyle:    core.Style{Background: core.ColorBorder},
+	HandleStyleOf: func(h dock.Handle) core.Style {
+		if h.State.Active() {
+			return core.Style{Background: core.ColorAccent}
+		}
+		return core.Style{}
+	},
+	RenderPanel: renderPanel,
+}
+```
+
+`HandleStyleOf`, `HandleThumbStyleOf`, `RenderHandle` und `OnHandleStateChange` folgen dem `base.ResizeHandleState` jedes Trenners (`HandleIdle`, `HandleHovered`, `HandlePressed`, `HandleDragging`), sodass ein gezogener Trenner auch außerhalb seines 3-Punkt-Streifens hervorgehoben bleibt, während `OnDividerDrag` die Live-Größen meldet.

@@ -5,6 +5,7 @@ package ios
 import (
 	"slices"
 	"strconv"
+	"sync"
 	"testing"
 
 	"github.com/ebitengine/purego/objc"
@@ -127,5 +128,104 @@ func TestTitledKeyCommandsUseUIKit(t *testing.T) {
 	app.Settle()
 	if got := app.Find("id:shortcut-count").Text; got != "12" {
 		t.Errorf("choosing the UIKit command left the count at %q, want 12", got)
+	}
+	t.Run("AroundInputs", checkInputPassesKeys)
+}
+
+// checkInputPassesKeys holds a focused UIKit editor to pass Tab and the function keys on to the views around it, before a titled UIKeyCommand of the same key.
+func checkInputPassesKeys(t *testing.T) {
+	if !runningOnSimulator() {
+		t.Skip("hardware keyboard injection requires a simulator")
+	}
+	var mu sync.Mutex
+	var outer, inner, ups []string
+	var lineText string
+	var titled int
+	app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+		for _, key := range []string{"f6", "f7"} {
+			cx.OnKeyWith(key, core.KeyOptions{When: core.KeyAlways, Title: func() string { return key }}, func() {
+				mu.Lock()
+				titled++
+				mu.Unlock()
+			})
+		}
+		return core.View{
+			OnKeyDown: func(e core.KeyEvent) bool {
+				mu.Lock()
+				outer = append(outer, e.Key)
+				mu.Unlock()
+				return false
+			},
+			Children: []core.Node{
+				core.View{
+					OnKeyDown: func(e core.KeyEvent) bool {
+						mu.Lock()
+						inner = append(inner, e.Key)
+						take := e.Key == "f6" || e.Key == "tab"
+						mu.Unlock()
+						return take
+					},
+					OnKeyUp: func(e core.KeyEvent) {
+						mu.Lock()
+						ups = append(ups, e.Key)
+						mu.Unlock()
+					},
+					Children: []core.Node{
+						core.Input{TestID: "line", Style: core.Style{Width: core.Pt(200), Height: core.Pt(36)},
+							OnChange: func(s string) {
+								mu.Lock()
+								lineText = s
+								mu.Unlock()
+							}},
+						core.Input{TestID: "lines", Multiline: true, Style: core.Style{Width: core.Pt(200), Height: core.Pt(64)}},
+					},
+				},
+				core.Input{TestID: "plain", Style: core.Style{Width: core.Pt(200), Height: core.Pt(36)}},
+			},
+		}
+	}, nsgotest.Size(300, 220))
+
+	app.Type("id:line", "ab")
+	app.Key("shift") // Sets the synthesized keyboard up, as in TestTitledKeyCommandsUseUIKit.
+	app.Key("f6")
+	app.Key("f7")
+	app.Key("f13")
+	app.Key("tab")
+	if !app.Find("id:line").Focused {
+		t.Fatal("consumed Tab moved focus out of single-line input")
+	}
+	app.Type("id:line", "c")
+
+	mu.Lock()
+	gotText := lineText
+	gotInner := slices.Clone(inner)
+	gotOuter := slices.Clone(outer)
+	gotUps := slices.Clone(ups)
+	gotTitled := titled
+	inner = nil
+	mu.Unlock()
+
+	if gotText != "abc" || !slices.Equal(gotInner, []string{"f6", "f7", "f13", "tab"}) || !slices.Equal(gotOuter, []string{"f7", "f13"}) {
+		t.Fatalf("text=%q inner=%v outer=%v, want abc, [f6 f7 f13 tab], [f7 f13]", gotText, gotInner, gotOuter)
+	}
+	if !slices.Equal(gotUps, []string{"f6", "f7", "f13", "tab"}) {
+		t.Fatalf("ups=%v, want [f6 f7 f13 tab]", gotUps)
+	}
+	if gotTitled != 1 {
+		t.Fatalf("titled commands fired %d times, want once, for the f7 no view consumed", gotTitled)
+	}
+
+	// Multiline passes F1-F24 but keeps Tab, and active IME composition skips all passthrough.
+	app.Focus("id:lines")
+	app.Key("f13")
+	app.Key("tab")
+	app.Compose("id:lines", "ni")
+	app.Key("f6")
+
+	mu.Lock()
+	gotMulti := slices.Clone(inner)
+	mu.Unlock()
+	if !slices.Equal(gotMulti, []string{"f13"}) {
+		t.Fatalf("multiline/composing inner=%v, want [f13]", gotMulti)
 	}
 }

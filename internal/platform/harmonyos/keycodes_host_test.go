@@ -62,3 +62,22 @@ func TestTestHostPressesPositions(t *testing.T) {
 		}
 	}
 }
+
+// TestTestHostNamesItsKeys checks that Key reports a key by the name it was given, and refuses one the platform names no code for, rather than press another key's code.
+func TestTestHostNamesItsKeys(t *testing.T) {
+	for name, code := range keyCode {
+		if got := keyName(code, name); got != name {
+			t.Errorf("%q has code %d, which is %q", name, code, got)
+		}
+	}
+	for _, name := range []string{"insert", "printscreen", "pageup", "/", "-"} {
+		if keyCode[name] == 0 {
+			t.Errorf("Key does not know %q", name)
+		}
+	}
+	s := &surface{}
+	s.m = newMounter(s)
+	if err := (&testSurface{s: s}).Key("f13"); err == nil {
+		t.Error("Key pressed f13, which InputKit does not name")
+	}
+}

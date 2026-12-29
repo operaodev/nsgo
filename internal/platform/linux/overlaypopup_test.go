@@ -553,3 +553,434 @@ func TestShieldSkipsResizeAndCaptionForPopupEvents(t *testing.T) {
 		t.Fatalf("main-surface resize edge press: resizes=%d, want 1", resizes)
 	}
 }
+
+func TestPassThroughPopupEmptiesInputRegionDuringLayout(t *testing.T) {
+	prevAnchor := gdkPopupGetRectAnchor
+	prevCreate := cairoRegionCreate
+	prevUnion := cairoRegionUnionRectangle
+	prevSetRegion := gdkSurfaceSetInputRegion
+	prevDestroy := cairoRegionDestroy
+	t.Cleanup(func() {
+		gdkPopupGetRectAnchor = prevAnchor
+		cairoRegionCreate = prevCreate
+		cairoRegionUnionRectangle = prevUnion
+		gdkSurfaceSetInputRegion = prevSetRegion
+		cairoRegionDestroy = prevDestroy
+	})
+
+	type regionCall struct {
+		surface uintptr
+		rects   []cairoRectInt
+	}
+	var nextRegion uintptr = 500
+	liveRects := map[uintptr][]cairoRectInt{}
+	var applied []regionCall
+	var destroyed int
+
+	gdkPopupGetRectAnchor = func(uintptr) int32 { return 0 }
+	cairoRegionCreate = func() uintptr {
+		nextRegion++
+		liveRects[nextRegion] = nil
+		return nextRegion
+	}
+	cairoRegionUnionRectangle = func(region uintptr, r *cairoRectInt) int32 {
+		liveRects[region] = append(liveRects[region], *r)
+		return 0
+	}
+	gdkSurfaceSetInputRegion = func(surface, region uintptr) {
+		applied = append(applied, regionCall{
+			surface: surface,
+			rects:   append([]cairoRectInt(nil), liveRects[region]...),
+		})
+	}
+	cairoRegionDestroy = func(region uintptr) {
+		delete(liveRects, region)
+		destroyed++
+	}
+
+	eng := engine.Start(noopPlatform{}, func(*core.Scope) core.Node { return core.View{} }, engine.Options{})
+	t.Cleanup(eng.Close)
+
+	root := &view{id: 1}
+	popupView := &view{
+		id:    2,
+		frame: driver.Bounds{Origin: driver.Point{X: 40, Y: 80}, Size: driver.Size{Width: 160, Height: 48}},
+		props: &driver.ViewProps{BeyondWindow: true, PointerEvents: driver.PointerEventsNone},
+	}
+	w := &window{
+		engine: eng,
+		root:   root.id,
+		views:  []*view{nil, root, popupView},
+	}
+	const (
+		popupHandle  uintptr = 999993
+		popupSurface uintptr = 61
+	)
+	p := &overlayPopup{
+		w:           w,
+		v:           popupView,
+		handle:      popupHandle,
+		side:        driver.OverlaySideTop,
+		appliedSide: driver.OverlaySideTop,
+		size:        popupView.frame.Size,
+		placedOnce:  true,
+	}
+	overlayPopups[popupHandle] = p
+	t.Cleanup(func() { delete(overlayPopups, popupHandle) })
+
+	// Even before Wayland configures the popup (rect_anchor == 0) and before any
+	// posted task runs, a pass-through popup empties its surface input region in
+	// the layout callback itself.
+	popupLayoutCallback(popupSurface, 184, 72, popupHandle)
+	if len(applied) != 1 || applied[0].surface != popupSurface || len(applied[0].rects) != 0 {
+		t.Fatalf("pass-through layout input region calls = %+v, want 1 empty region on surface %d", applied, popupSurface)
+	}
+	if destroyed != 1 || len(liveRects) != 0 {
+		t.Fatalf("cairo region lifecycle: destroyed=%d live=%d, want 1 and 0", destroyed, len(liveRects))
+	}
+
+	// An interactive popup does not empty its input region synchronously during layout.
+	applied, destroyed = nil, 0
+	popupView.ownProps().PointerEvents = driver.PointerEventsAuto
+	popupLayoutCallback(popupSurface, 184, 72, popupHandle)
+	if len(applied) != 0 {
+		t.Fatalf("interactive layout unexpectedly set synchronous input region: %+v", applied)
+	}
+}
+
+func TestFlippedPopupSuppressesSnapshotUntilFlipPlacementLands(t *testing.T) {
+	prevAnchor := gdkPopupGetRectAnchor
+	prevPosX := gdkPopupGetPositionX
+	prevPosY := gdkPopupGetPositionY
+	prevSurfW := gdkSurfaceGetWidth
+	prevSurfH := gdkSurfaceGetHeight
+	prevNative := gtkWidgetGetNative
+	prevSurf := gtkNativeGetSurface
+	prevSurfXform := gtkNativeGetSurfaceTransform
+	prevCompute := gtkWidgetComputePoint
+	prevSetPos := gtkPopoverSetPosition
+	prevSetPoint := gtkPopoverSetPointingTo
+	prevSetOff := gtkPopoverSetOffset
+	prevPresent := gtkPopoverPresent
+	prevHalign := gtkWidgetSetHalign
+	prevValign := gtkWidgetSetValign
+	prevDraw := gtkWidgetQueueDraw
+	prevResize := gtkWidgetQueueResize
+	prevCreate := cairoRegionCreate
+	prevUnion := cairoRegionUnionRectangle
+	prevSetRegion := gdkSurfaceSetInputRegion
+	prevDestroy := cairoRegionDestroy
+	prevSave := gtkSnapshotSave
+	prevTranslate := gtkSnapshotTranslate
+	prevAppend := gtkSnapshotAppendNode
+	prevRestore := gtkSnapshotRestore
+	t.Cleanup(func() {
+		gdkPopupGetRectAnchor = prevAnchor
+		gdkPopupGetPositionX = prevPosX
+		gdkPopupGetPositionY = prevPosY
+		gdkSurfaceGetWidth = prevSurfW
+		gdkSurfaceGetHeight = prevSurfH
+		gtkWidgetGetNative = prevNative
+		gtkNativeGetSurface = prevSurf
+		gtkNativeGetSurfaceTransform = prevSurfXform
+		gtkWidgetComputePoint = prevCompute
+		gtkPopoverSetPosition = prevSetPos
+		gtkPopoverSetPointingTo = prevSetPoint
+		gtkPopoverSetOffset = prevSetOff
+		gtkPopoverPresent = prevPresent
+		gtkWidgetSetHalign = prevHalign
+		gtkWidgetSetValign = prevValign
+		gtkWidgetQueueDraw = prevDraw
+		gtkWidgetQueueResize = prevResize
+		cairoRegionCreate = prevCreate
+		cairoRegionUnionRectangle = prevUnion
+		gdkSurfaceSetInputRegion = prevSetRegion
+		cairoRegionDestroy = prevDestroy
+		gtkSnapshotSave = prevSave
+		gtkSnapshotTranslate = prevTranslate
+		gtkSnapshotAppendNode = prevAppend
+		gtkSnapshotRestore = prevRestore
+	})
+
+	const (
+		surfaceW     uintptr = 21
+		winNative    uintptr = 31
+		winSurface   uintptr = 41
+		popoverW     uintptr = 52
+		painterW     uintptr = 53
+		popupSurface uintptr = 62
+		renderNode   uintptr = 777
+		snapshotH    uintptr = 888
+		popupHandle  uintptr = 999994
+	)
+
+	var (
+		rectAnchor   int32
+		posX, posY   int32
+		presentedPos []int32
+		lastPos      int32
+		appended     []uintptr
+		draws        int
+	)
+	gdkPopupGetRectAnchor = func(uintptr) int32 { return rectAnchor }
+	gdkPopupGetPositionX = func(uintptr) int32 { return posX }
+	gdkPopupGetPositionY = func(uintptr) int32 { return posY }
+	gdkSurfaceGetWidth = func(uintptr) int32 { return 298 }
+	gdkSurfaceGetHeight = func(uintptr) int32 { return 390 }
+	gtkWidgetGetNative = func(w uintptr) uintptr {
+		if w == popoverW {
+			return popoverW
+		}
+		return winNative
+	}
+	gtkNativeGetSurface = func(n uintptr) uintptr {
+		if n == popoverW {
+			return popupSurface
+		}
+		return winSurface
+	}
+	gtkNativeGetSurfaceTransform = func(_ uintptr, x, y *float64) { *x, *y = 0, 0 }
+	gtkWidgetComputePoint = func(_, _ uintptr, pt, out *graphenePoint) int32 { *out = *pt; return 1 }
+	gtkPopoverSetPosition = func(_ uintptr, pos int32) { lastPos = pos }
+	gtkPopoverSetPointingTo = func(uintptr, *gdkRectangle) {}
+	gtkPopoverSetOffset = func(uintptr, int32, int32) {}
+	gtkPopoverPresent = func(uintptr) { presentedPos = append(presentedPos, lastPos) }
+	gtkWidgetSetHalign = func(uintptr, int32) {}
+	gtkWidgetSetValign = func(uintptr, int32) {}
+	gtkWidgetQueueDraw = func(uintptr) { draws++ }
+	gtkWidgetQueueResize = func(uintptr) {}
+	cairoRegionCreate = func() uintptr { return 1 }
+	cairoRegionUnionRectangle = func(uintptr, *cairoRectInt) int32 { return 0 }
+	gdkSurfaceSetInputRegion = func(uintptr, uintptr) {}
+	cairoRegionDestroy = func(uintptr) {}
+	gtkSnapshotSave = func(uintptr) {}
+	gtkSnapshotTranslate = func(uintptr, *graphenePoint) {}
+	gtkSnapshotAppendNode = func(_ uintptr, node uintptr) { appended = append(appended, node) }
+	gtkSnapshotRestore = func(uintptr) {}
+
+	var events []driver.Event
+	eng := engine.Start(noopPlatform{}, func(*core.Scope) core.Node { return core.View{} }, engine.Options{
+		Event: func(_ uint32, ev driver.Event) { events = append(events, ev) },
+	})
+	t.Cleanup(eng.Close)
+
+	shadowStyle := driver.ViewStyle{
+		Effects: &driver.Effects{
+			Shadows: []driver.BoxShadow{{Offset: driver.Point{Y: 6}, Blur: 18, Color: 0x00000040}},
+		},
+	}
+	box := driver.Bounds{Origin: driver.Point{X: 200, Y: 500}, Size: driver.Size{Width: 220, Height: 4}}
+	root := &view{id: 1}
+	popupView := &view{
+		id:          2,
+		style:       new(shadowStyle),
+		frame:       driver.Bounds{Origin: driver.Point{X: 200, Y: 504}, Size: driver.Size{Width: 220, Height: 300}},
+		allocOrigin: driver.Point{X: 200, Y: 504},
+		props: &driver.ViewProps{
+			BeyondWindow:  true,
+			OverlayAnchor: box,
+			OverlaySide:   driver.OverlaySideBottom,
+		},
+	}
+	w := &window{
+		surface:  surfaceW,
+		popupGap: 4, // already calibrated so placed does not queue a calibration re-place
+		engine:   eng,
+		root:     root.id,
+		views:    []*view{nil, root, popupView},
+	}
+	p := &overlayPopup{
+		w:          w,
+		v:          popupView,
+		handle:     popupHandle,
+		popover:    popoverW,
+		painter:    painterW,
+		node:       renderNode,
+		nodeOrigin: popupView.allocOrigin,
+	}
+	overlayPopups[popupHandle] = p
+	setWidget(painterW, widgetRef{w: w, popup: p})
+	t.Cleanup(func() {
+		forgetWidget(painterW)
+		delete(overlayPopups, popupHandle)
+	})
+
+	p.place()
+	if len(presentedPos) != 1 || presentedPos[0] != 3 {
+		t.Fatalf("initial present positions = %v, want [3 (Bottom)]", presentedPos)
+	}
+
+	// Before any flip is detected, painterSnapshotCallback draws the captured node.
+	painterSnapshotCallback(painterW, snapshotH)
+	if len(appended) != 1 || appended[0] != renderNode {
+		t.Fatalf("snapshot before flip appended %v, want [%d]", appended, renderNode)
+	}
+
+	// 1. Compositor flips the popup from Bottom to Top (GDK_GRAVITY_NORTH_WEST = 1,
+	// frame placed above box.Origin.Y = 500 at y = 200 -> surface y = 200 - 45 = 155).
+	appended, draws = nil, 0
+	rectAnchor = 1
+	posX, posY = 200-39, 200-45
+	p.placed(popupSurface)
+
+	if !p.unplaced || p.appliedSide != driver.OverlaySideTop || !p.flipAdjusted {
+		t.Fatalf("after flip layout: unplaced=%v appliedSide=%d flipAdjusted=%v, want true, Top(%d), true",
+			p.unplaced, p.appliedSide, p.flipAdjusted, driver.OverlaySideTop)
+	}
+	if draws == 0 {
+		t.Fatal("flip transition did not queue painter draw to hide unplaced frame")
+	}
+	if p.toldSet || len(events) != 0 {
+		t.Fatalf("flip transition reported intermediate placement early: toldSet=%v events=%+v", p.toldSet, events)
+	}
+
+	// While the flip re-application is still pending, snapshot must draw nothing.
+	painterSnapshotCallback(painterW, snapshotH)
+	if len(appended) != 0 {
+		t.Fatalf("snapshot during pending flip drew %v, want nothing", appended)
+	}
+
+	// 2. Run the posted flip re-application; until the flipped layout lands, snapshot still draws nothing.
+	if len(w.tasks) != 1 {
+		t.Fatalf("queued tasks = %d, want 1 flip reapply task", len(w.tasks))
+	}
+	task := w.tasks[0]
+	w.tasks = nil
+	task()
+	if len(presentedPos) != 2 || presentedPos[1] != 2 {
+		t.Fatalf("present positions after flip reapply = %v, want [3 2 (Top)]", presentedPos)
+	}
+	painterSnapshotCallback(painterW, snapshotH)
+	if len(appended) != 0 {
+		t.Fatalf("snapshot before flipped layout landed drew %v, want nothing", appended)
+	}
+
+	// 3. Flipped layout lands on Top: unplaced clears and snapshot draws the node again.
+	draws = 0
+	p.placed(popupSurface)
+	if p.unplaced || !p.toldSet {
+		t.Fatalf("after flipped layout landed: unplaced=%v toldSet=%v, want false, true", p.unplaced, p.toldSet)
+	}
+	if draws == 0 {
+		t.Fatal("landing flipped layout did not queue painter draw to reveal popup")
+	}
+	painterSnapshotCallback(painterW, snapshotH)
+	if len(appended) != 1 || appended[0] != renderNode {
+		t.Fatalf("snapshot after flipped layout landed appended %v, want [%d]", appended, renderNode)
+	}
+}
+
+func TestPendingOverlayNodesAreReleased(t *testing.T) {
+	prev := gskRenderNodeUnref
+	var unreffed []uintptr
+	gskRenderNodeUnref = func(node uintptr) { unreffed = append(unreffed, node) }
+	t.Cleanup(func() { gskRenderNodeUnref = prev })
+
+	v1, v2, v3 := &view{}, &view{}, &view{}
+	w := &window{pendingOverlays: map[*view]pendingOverlay{
+		v1: {node: 0x10, origin: driver.Point{X: 1, Y: 2}},
+		v2: {node: 0x20},
+		v3: {node: 0x30},
+	}}
+	w.dropPendingOverlay(v1)
+	w.dropPendingOverlay(v1)
+	if len(unreffed) != 1 || unreffed[0] != 0x10 {
+		t.Fatalf("dropPendingOverlay unreffed %v, want [0x10]", unreffed)
+	}
+	if node, origin, ok := w.takePendingOverlay(v2); !ok || node != 0x20 || origin != (driver.Point{}) {
+		t.Fatalf("takePendingOverlay = (%#x, %v, %v), want (0x20, zero, true)", node, origin, ok)
+	}
+	if _, ok := w.pendingOverlays[v2]; ok {
+		t.Fatal("takePendingOverlay left the node in pendingOverlays")
+	}
+	if len(unreffed) != 1 {
+		t.Fatalf("takePendingOverlay unreffed %v, want ownership transferred", unreffed)
+	}
+	w.dropPendingOverlays()
+	if len(w.pendingOverlays) != 0 || len(unreffed) != 2 || unreffed[1] != 0x30 {
+		t.Fatalf("dropPendingOverlays left %d entries and unreffed %v, want [0x10 0x30]", len(w.pendingOverlays), unreffed)
+	}
+}
+
+func TestPopupSlidePadCompensatesShadowMarginClamp(t *testing.T) {
+	size := driver.Size{Width: 292, Height: 240}
+	mx, my := float32(39), float32(45)
+	surfW, surfH := float32(292+2*39), float32(240+2*45)
+
+	cases := []struct {
+		name     string
+		side     uint8
+		want     driver.Point
+		surfX    float32
+		surfY    float32
+		surfW    float32
+		surfH    float32
+		wantPadX float32
+		wantPadY float32
+	}{
+		{
+			name:     "top unslid keeps symmetric margin",
+			side:     driver.OverlaySideTop,
+			want:     driver.Point{X: 100, Y: 400},
+			surfX:    100 - mx,
+			surfY:    400 - my,
+			surfW:    surfW,
+			surfH:    surfH,
+			wantPadX: mx,
+			wantPadY: my,
+		},
+		{
+			name:     "top clamped at left screen edge shifts frame back to want.X",
+			side:     driver.OverlaySideTop,
+			want:     driver.Point{X: 10, Y: 400},
+			surfX:    0,
+			surfY:    400 - my,
+			surfW:    surfW,
+			surfH:    surfH,
+			wantPadX: 10,
+			wantPadY: my,
+		},
+		{
+			name:     "top clamped past left edge floors padX at 0 without clipping frame",
+			side:     driver.OverlaySideTop,
+			want:     driver.Point{X: -5, Y: 400},
+			surfX:    0,
+			surfY:    400 - my,
+			surfW:    surfW,
+			surfH:    surfH,
+			wantPadX: 0,
+			wantPadY: my,
+		},
+		{
+			name:     "top clamped at right screen edge shifts frame right inside shadow room",
+			side:     driver.OverlaySideTop,
+			want:     driver.Point{X: 1600, Y: 400},
+			surfX:    1600 - mx - 15,
+			surfY:    400 - my,
+			surfW:    surfW,
+			surfH:    surfH,
+			wantPadX: mx + 15,
+			wantPadY: my,
+		},
+		{
+			name:     "right side clamped at top edge compensates Y",
+			side:     driver.OverlaySideRight,
+			want:     driver.Point{X: 120, Y: 12},
+			surfX:    120 - mx,
+			surfY:    0,
+			surfW:    surfW,
+			surfH:    surfH,
+			wantPadX: mx,
+			wantPadY: 12,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			padX, padY := popupSlidePad(tc.side, tc.want, tc.surfX, tc.surfY, tc.surfW, tc.surfH, size, mx, my)
+			if padX != tc.wantPadX || padY != tc.wantPadY {
+				t.Fatalf("popupSlidePad = (%v, %v), want (%v, %v)", padX, padY, tc.wantPadX, tc.wantPadY)
+			}
+		})
+	}
+}

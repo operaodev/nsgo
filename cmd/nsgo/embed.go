@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"context"
 	"fmt"
+	"html"
 	"io"
 	"os"
 	"path/filepath"
@@ -108,6 +109,11 @@ __attribute__((objc_runtime_visible))
 @property (nonatomic, copy, nullable) NSDictionary<NSString *, NSString *> *darkTokens;
 /// Hears each failure the app does not catch.
 @property (nonatomic, copy, nullable) void (^onError)(NSString *message);
+/// Hears once that the app has stopped by itself and this view will not
+/// draw again, with why when that is known: replace the view. A failure the
+/// app outlives calls only onError, and stopping or releasing the view
+/// calls neither.
+@property (nonatomic, copy, nullable) void (^onStopped)(NSString *_Nullable reason);
 /// Sees the URLs the app opens before the system: YES takes one.
 @property (nonatomic, copy, nullable) BOOL (^onOpenURL)(NSURL *url);
 #if !TARGET_OS_TV
@@ -215,6 +221,63 @@ func appleEmbedSlices(sys *appleOS) []appleEmbedSlice {
 	return iosSlices
 }
 
+// name is what -slices calls sl.
+func (sl appleEmbedSlice) name() string {
+	switch {
+	case sl.catalyst:
+		return "catalyst"
+	case strings.HasSuffix(sl.target, "-simulator"):
+		return "simulator"
+	}
+	return "device"
+}
+
+// selectEmbedSlices keeps the slices of all that names lists, each a slice's name or name/architecture (simulator/arm64), in all's order; no names keep every slice.
+func selectEmbedSlices(all []appleEmbedSlice, names []string) ([]appleEmbedSlice, error) {
+	if len(names) == 0 {
+		return all, nil
+	}
+	var accepted []string
+	for _, sl := range all {
+		accepted = append(accepted, sl.name())
+		for _, arch := range sl.archs {
+			accepted = append(accepted, sl.name()+"/"+arch)
+		}
+	}
+	for _, name := range names {
+		if !slices.Contains(accepted, name) {
+			return nil, fmt.Errorf("-slices %q: use %s", name, strings.Join(accepted, ", "))
+		}
+	}
+	var out []appleEmbedSlice
+	for _, sl := range all {
+		var archs []string
+		for _, arch := range sl.archs {
+			if slices.Contains(names, sl.name()) || slices.Contains(names, sl.name()+"/"+arch) {
+				archs = append(archs, arch)
+			}
+		}
+		if len(archs) > 0 {
+			sl.archs = archs
+			out = append(out, sl)
+		}
+	}
+	return out, nil
+}
+
+// appleCgoEnv is the cgo environment of an Apple mobile build: flags, the SDK and target every C file and link needs, then the user's own CGO_CFLAGS and CGO_LDFLAGS, such as a C library's -L and -l.
+func appleCgoEnv(clang, flags string) []string {
+	env := []string{"CGO_ENABLED=1", "CC=" + clang + " " + flags}
+	for _, name := range []string{"CGO_CFLAGS", "CGO_LDFLAGS"} {
+		value := flags
+		if own := os.Getenv(name); own != "" {
+			value += " " + own
+		}
+		env = append(env, name+"="+value)
+	}
+	return env
+}
+
 // clangArch is clang's name of Go's architecture.
 func clangArch(goarch string) string {
 	if goarch == "amd64" {
@@ -253,7 +316,11 @@ func buildAppleFramework(ctx context.Context, p *project, sys *appleOS, dir stri
 	}
 	header := strings.NewReplacer("{{name}}", p.Name, "{{platform}}", headerPlatform).Replace(embedHeader)
 	args := []string{"-create-xcframework"}
-	for _, sl := range appleEmbedSlices(sys) {
+	selected, err := selectEmbedSlices(appleEmbedSlices(sys), p.buildSlices)
+	if err != nil {
+		return err
+	}
+	for _, sl := range selected {
 		sliceMinimum := frameworkMinimum(minimum, sl.catalyst)
 		sdk, err := output(ctx, "xcrun", "--sdk", sl.sdk, "--show-sdk-path")
 		if err != nil {
@@ -274,8 +341,7 @@ func buildAppleFramework(ctx context.Context, p *project, sys *appleOS, dir stri
 					" -isystem " + filepath.Join(support, "usr/include")
 			}
 			lib := filepath.Join(slice, arch, "lib"+module+".a")
-			env := []string{"GOOS=" + sl.goos, "GOARCH=" + arch, "CGO_ENABLED=1",
-				"CC=" + clang + " " + flags, "CGO_CFLAGS=" + flags, "CGO_LDFLAGS=" + flags}
+			env := append([]string{"GOOS=" + sl.goos, "GOARCH=" + arch}, appleCgoEnv(clang, flags)...)
 			tags, ldflags := []string{"nsgoembed"}, []string(nil)
 			if sl.catalyst {
 				// AppKit's threads drop the signal stack Go's preemption
@@ -469,8 +535,8 @@ func writeIOSFrameworkHeaders(root, module, header string) error {
 }
 
 // aarManifest is the library's manifest, which a host's build merges into its own: the runtime starts the app from the native library directory, so native libraries must be extracted, the provider of the files the app hands other apps is named after the host's package, the receiver of scheduled notifications' alarms hears the boot to set them again, and the device's libraries the app uses (androidLibraries) are declared without being required. An app that shows overlays over other apps (androidOverlay), background motion, dataSync, media playback or background refresh declares those services with their permissions, which no other library does, and an app with widgets their receivers (apk.AARWidgets).
-func aarManifest(overlay bool, libraries []string, backgroundMotion, dataSync, mediaPlayback, backgroundRefresh, backgroundProcessing bool, widgetReceivers string) string {
-	perms, services := "", ""
+func aarManifest(overlay bool, libraries []string, backgroundMotion, dataSync, mediaPlayback, backgroundRefresh, backgroundProcessing, push bool, fcm apk.FCM, widgetReceivers string) string {
+	perms, services, queries := "", "", ""
 	hasFGS := false
 	hasPostNotifications := false
 	if overlay {
@@ -528,7 +594,44 @@ func aarManifest(overlay bool, libraries []string, backgroundMotion, dataSync, m
         <service android:name="` + apk.MediaPlaybackService + `" android:exported="false" android:foregroundServiceType="mediaPlayback" />`
 	}
 	// The manifest asks for RECEIVE_BOOT_COMPLETED already, which persists the job.
-	if backgroundRefresh || backgroundProcessing {
+	if push {
+		queries += `
+        <intent>
+            <action android:name="` + apk.PushRegisterAction + `" />
+        </intent>`
+		var actions strings.Builder
+		for _, action := range apk.PushActions {
+			fmt.Fprintf(&actions, "\n                <action android:name=%q />", action)
+		}
+		services += `
+        <receiver android:name="` + apk.PushReceiver + `" android:exported="true">
+            <intent-filter>` + actions.String() + `
+            </intent-filter>
+        </receiver>
+        <service android:name="` + apk.PushRaiseService + `" android:exported="true">
+            <intent-filter>
+                <action android:name="` + apk.PushRaiseAction + `" />
+            </intent-filter>
+        </service>`
+	}
+	if push && fcm.VAPID != "" {
+		perms += `
+    <uses-permission android:name="` + apk.GmsReceivePermission + `" />`
+		queries += `
+        <package android:name="` + apk.GmsPackage + `" />`
+		var actions strings.Builder
+		for _, action := range apk.GmsActions {
+			fmt.Fprintf(&actions, "\n                <action android:name=%q />", action)
+		}
+		services += `
+        <receiver android:name="` + apk.GmsPushReceiver + `" android:exported="true" android:permission="` + apk.GmsSendPermission + `">
+            <intent-filter>` + actions.String() + `
+            </intent-filter>
+        </receiver>
+        <meta-data android:name="` + apk.FCMVAPIDMeta + `" android:value="` + html.EscapeString(fcm.VAPID) + `" />
+        <meta-data android:name="` + apk.FCMEndpointMeta + `" android:value="` + html.EscapeString(fcm.Endpoint) + `" />`
+	}
+	if backgroundRefresh || backgroundProcessing || push {
 		var meta strings.Builder
 		if backgroundRefresh {
 			meta.WriteString(`
@@ -537,6 +640,10 @@ func aarManifest(overlay bool, libraries []string, backgroundMotion, dataSync, m
 		if backgroundProcessing {
 			meta.WriteString(`
             <meta-data android:name="dev.oneo.nsgo.background.processing" android:value="true" />`)
+		}
+		if push {
+			meta.WriteString(`
+            <meta-data android:name="dev.oneo.nsgo.background.push" android:value="true" />`)
 		}
 		services += `
         <service android:name="` + apk.BackgroundRefreshService + `" android:exported="false" android:permission="android.permission.BIND_JOB_SERVICE">` + meta.String() + `
@@ -563,7 +670,7 @@ func aarManifest(overlay bool, libraries []string, backgroundMotion, dataSync, m
         </intent>
         <intent>
             <action android:name="android.speech.RecognitionService" />
-        </intent>
+        </intent>` + queries + `
     </queries>
     <application android:extractNativeLibs="true">
         <provider
@@ -608,7 +715,7 @@ func buildAndroidAAR(ctx context.Context, p *project, dir, goarch string) error 
 		return err
 	}
 	stage(ctx, "packaging the AAR")
-	f, err := os.Create(filepath.Join(dir, p.Name+".aar"))
+	f, err := os.Create(filepath.Join(dir, p.outputStem()+".aar"))
 	if err != nil {
 		return err
 	}
@@ -642,7 +749,7 @@ func writeAndroidAAR(f io.Writer, p *project, runtimeJar []byte, libraries []str
 		name string
 		data []byte
 	}{
-		{"AndroidManifest.xml", []byte(aarManifest(p.androidOverlay(), libraries, p.Android.BackgroundMotion, p.Android.DataSync, p.Android.MediaPlayback, p.Background.Refresh, p.Background.Processing, widgets.Receivers))},
+		{"AndroidManifest.xml", []byte(aarManifest(p.androidOverlay(), libraries, p.Android.BackgroundMotion, p.Android.DataSync, p.Android.MediaPlayback, p.Background.Refresh, p.Background.Processing, p.Android.Push != "", apk.FCM{VAPID: p.Android.FCM.VAPID, Endpoint: p.Android.FCM.Endpoint}, widgets.Receivers))},
 		{"classes.jar", classes},
 		{"R.txt", widgets.Symbols},
 		{"jni/" + abi + "/libnsgo.so", app},

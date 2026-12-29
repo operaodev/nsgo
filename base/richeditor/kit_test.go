@@ -2,13 +2,14 @@ package richeditor
 
 import (
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 )
 
 func kitSession(t *testing.T, c SessionConfig, extra ...Extension) *Session {
 	t.Helper()
-	c.Extensions = append(StarterKit(StarterOptions{}), TableKit(TableOptions{}), Mention(MentionOptions{Suggestion: SuggestionOptions{Class: "suggest", CaptureKeys: []string{"ArrowDown", "Enter"}}}))
+	c.Extensions = append(StarterKit(StarterOptions{}), TableKit(TableOptions{}), Mention(MentionOptions{Suggestion: SuggestionOptions{Class: "suggest"}}))
 	c.Extensions = append(c.Extensions, extra...)
 	s, err := NewSession(c)
 	if err != nil {
@@ -57,6 +58,58 @@ func TestDuplicateExtensionsAndPriority(t *testing.T) {
 	s.HandleKey("Enter")
 	if len(order) != 1 {
 		t.Fatal("an app's binding after the kit runs before it")
+	}
+}
+
+func TestIsActiveComparesASelectedNodesAttributes(t *testing.T) {
+	s := kitSession(t, SessionConfig{Markdown: "# one\n\n- [x] done\n"})
+	pick := func(typ string) {
+		t.Helper()
+		at := -1
+		s.State().Doc.Descendants(func(n *Node, pos int, _ *Node, _ int) bool {
+			if at < 0 && n.Type.Name == typ {
+				at = pos
+			}
+			return true
+		})
+		if at < 0 {
+			t.Fatalf("no %s in %s", typ, s.State().Doc)
+		}
+		s.Dispatch(s.State().Tr().SetSelection(NodeSelectionAt(s.State().Doc, at)))
+	}
+
+	pick("heading")
+	for level := 1; level <= 6; level++ {
+		if got := s.IsActive("heading", Attrs{"level": level}); got != (level == 1) {
+			t.Errorf("a selected level 1 heading: level %d is active %v", level, got)
+		}
+	}
+	if !s.IsActive("heading", nil) || s.IsActive("paragraph", nil) {
+		t.Error("a selected heading is not active as one")
+	}
+
+	// The node itself, then one around the selected node.
+	for _, typ := range []string{"taskItem", "paragraph"} {
+		pick(typ)
+		if !s.IsActive("taskItem", Attrs{"checked": true}) || s.IsActive("taskItem", Attrs{"checked": false}) {
+			t.Errorf("with the %s selected, the checked task is not active as it is", typ)
+		}
+	}
+}
+
+func TestToggleHeadingOnASelectedHeading(t *testing.T) {
+	for _, c := range []struct {
+		level int
+		want  string
+	}{{2, "## one"}, {1, "one"}} {
+		s := kitSession(t, SessionConfig{Markdown: "# one\n"})
+		s.Dispatch(s.State().Tr().SetSelection(NodeSelectionAt(s.State().Doc, 0)))
+		if !s.RunNamed("toggleHeading", Attrs{"level": c.level}) {
+			t.Fatalf("level %d does not run", c.level)
+		}
+		if got := strings.TrimSpace(s.Markdown()); got != c.want {
+			t.Errorf("level %d on a selected level 1 heading gives %q, want %q", c.level, got, c.want)
+		}
 	}
 }
 
@@ -185,7 +238,7 @@ func TestClipboardTextSerializer(t *testing.T) {
 	stock := kitSession(t, config)
 	selectLines(stock)
 	text, html := stock.Copy()
-	if text != "a\n\n\n\nb" || html != "<p>a</p><p></p><p>b</p>" {
+	if text != "a\n\n\n\nb" || plainHTML(t, html) != "<p>a</p><p></p><p>b</p>" {
 		t.Fatalf("default copy = %q, %q", text, html)
 	}
 	config.Plugins = []*Plugin{
@@ -207,7 +260,7 @@ func TestClipboardTextSerializer(t *testing.T) {
 func TestAutolink(t *testing.T) {
 	s := kitSession(t, SessionConfig{})
 	typeAll(s, "see https://x.dev/a. ")
-	if got := s.Markdown(); got != "see [https://x.dev/a](https://x.dev/a). \n" && got != "see [https://x.dev/a.](https://x.dev/a.) \n" {
+	if got := s.Markdown(); got != "see [https://x.dev/a](https://x.dev/a).&#32;\n" {
 		t.Fatalf("autolink %q", got)
 	}
 	if ls := FindLinks("(a.io) me@b.dev www.c.org, not.a.link"); len(ls) != 3 || ls[0].Href != "https://a.io" || ls[1].Href != "mailto:me@b.dev" {
@@ -227,9 +280,6 @@ func TestMentionSuggestion(t *testing.T) {
 	st := SuggestionStateOf(s.State(), "mention")
 	if st == nil || !st.Active || st.Query != "al" || st.From != 4 || st.To != 7 {
 		t.Fatalf("state %+v", st)
-	}
-	if !s.HandleKey("ArrowDown") || SuggestionStateOf(s.State(), "mention").KeyCount != 1 {
-		t.Fatal("a captured key")
 	}
 	if !s.RunNamed("insertMention", Attrs{"id": "1", "label": "Alice"}) {
 		t.Fatal("insert")
@@ -525,7 +575,7 @@ func TestLinkHrefValidationAndSafeReaders(t *testing.T) {
 		}
 		s.Dispatch(s.State().Tr().SetSelection(TextSelectionAt(s.State().Doc, 1, 3)))
 		text, htmlOut := s.Copy()
-		if text != "hi" || htmlOut != `<p><a href="https://x.dev">hi</a></p>` {
+		if text != "hi" || plainHTML(t, htmlOut) != `<p><a href="https://x.dev">hi</a></p>` {
 			t.Fatalf("Copy = %q, %q", text, htmlOut)
 		}
 		clicked := false
@@ -607,5 +657,39 @@ func TestPasteCodeFences(t *testing.T) {
 	s.Paste("~~~go\nx\n~~~", "")
 	if got := s.State().Doc.FirstChild().TextContent(); got != "~~~go\nx\n~~~old" {
 		t.Errorf("paste into code: %q", got)
+	}
+}
+
+// TestSuggestionGivesKeysBack presses Enter with rows in the app's list and
+// with none: the list takes the first, and the second starts a new line.
+func TestSuggestionGivesKeysBack(t *testing.T) {
+	var heard []string
+	rows := 1
+	s, err := NewSession(SessionConfig{Extensions: append(StarterKit(StarterOptions{}), Mention(MentionOptions{Suggestion: SuggestionOptions{
+		OnKey: func(key string) bool {
+			heard = append(heard, key)
+			return rows > 0 && (key == "Enter" || key == "ArrowDown")
+		}}}))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.HandleKey("Enter")
+	if len(heard) != 0 {
+		t.Fatalf("an idle suggestion heard %q", heard)
+	}
+	typeAll(s, "@al")
+	blocks := s.State().Doc.ChildCount()
+	if !s.HandleKey("ArrowDown") || !s.HandleKey("Enter") || s.State().Doc.ChildCount() != blocks {
+		t.Fatalf("a list with rows did not keep Enter: %s", s.State().Doc)
+	}
+	rows = 0
+	if !s.HandleKey("Enter") || s.State().Doc.ChildCount() != blocks+1 {
+		t.Fatalf("Enter on an empty list started no line: %s", s.State().Doc)
+	}
+	if SuggestionStateOf(s.State(), "mention").Active {
+		t.Fatal("the suggestion followed the caret to a new line")
+	}
+	if want := []string{"ArrowDown", "Enter", "Enter"}; !slices.Equal(heard, want) {
+		t.Fatalf("heard %q, want %q", heard, want)
 	}
 }

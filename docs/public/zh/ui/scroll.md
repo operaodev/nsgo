@@ -33,7 +33,8 @@ core.Scroll{
 - `Horizontal` 横向滚动。
 - `MinZoomScale` 和 `MaxZoomScale` 允许双指缩放。
 - `HideIndicator` 隐藏滚动条；`Bar` 绘制自己的滚动条。
-- `Behavior.ScrollbarInset` 让滚动条避开浮在内容上方的栏，内容仍从栏下滚过。
+- `FlexContent` 让子元素先像在普通容器里一样伸缩，放不下再滚动，所以里面的列表会占用剩下的空间，自己滚动。
+- `Behavior.ScrollbarInset` 让滚动条避开浮在内容上方的栏，内容仍从栏下滚过。在 iOS 上，滚动条已自动避开安全区、导航栏和键盘，这个边距在此之外再加；其他平台从视图边缘算起。
 
 ## 下拉刷新
 
@@ -58,7 +59,7 @@ row.Reveal(core.RevealOptions{Vertical: core.ScrollAlignCenter, Animated: true})
 
 `OnScroll` 报告偏移；`OffsetValues` 每帧跟随它，用于随滚动收起的标题栏。
 
-`AnchorContent` 在上方添加内容时保持阅读位置，比如加载更早的聊天消息时。
+`AnchorContent` 在上方添加内容时保持阅读位置，比如加载更早的聊天消息时。设置 `AnchorContentPastStart` 后，停在起点的滚动视图不会随之滚动，上方新增的内容会直接显示。
 
 ## 边缘
 

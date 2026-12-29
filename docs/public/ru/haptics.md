@@ -31,4 +31,4 @@ mobile.PlayHapticPattern(cx, mobile.HapticPattern{
 })
 ```
 
-`cx.Env().CanPlayHapticPattern()` сообщает, работает ли это: на iOS, Android и в браузерах Android. Пустой узор останавливает воспроизведение. Тесты читают `app.HapticPatterns`.
+`cx.Env().CanPlayHapticPattern()` сообщает, работает ли это: на iOS, Android и в браузерах Android. Пустой узор останавливает воспроизведение. Тесты читают `app.Haptics` и `app.HapticPatterns`.

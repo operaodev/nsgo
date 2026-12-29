@@ -112,7 +112,7 @@ nsgo test -target macos
 
 No macOS, a janela de teste aparece por padrão. Use `nsgo test -target macos -offscreen` para testar uma única janela nativa oculta. É possível clicar com o botão principal, arrastar, rolar e capturar a visualização. O AppKit redesenha a visualização para cada captura. Use uma janela visível para verificar o foco e a composição final na área de trabalho.
 
-`-offscreen` exige `nsgotest.Main` ou `nsgotest.MainFunc` e não pode ser combinado com `-activate` nem `-fps`. Campos de texto, pressionamentos de teclas, painéis e caixas de diálogo do sistema fazem o teste falhar. A opção controla apenas o host de testes do NSGo. Chamadas diretas ao sistema ainda podem afetar a área de trabalho.
+`-offscreen` exige `nsgotest.Main` ou `nsgotest.MainFunc` e não pode ser combinado com `-activate` nem `-fps`. Campos de texto, overlays ancorados (`core.Overlay` com `Anchor`), pressionamentos de teclas, painéis e caixas de diálogo do sistema fazem o teste falhar. A partir daí a janela deixa de ser desenhada; por isso, a próxima etapa, consulta ou captura de tela encerra o teste e indica a operação. A opção controla apenas o host de testes do NSGo. Chamadas diretas ao sistema ainda podem afetar a área de trabalho.
 
 Alvos: `macos`, `windows`, `linux`, `tui`, `web`, `ios`, `ios_simulator`, `tvos_simulator`, `watchos_simulator`, `android` ou `harmonyos`.
 

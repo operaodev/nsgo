@@ -8,6 +8,8 @@ import (
 	"runtime"
 	"runtime/debug"
 	"testing"
+
+	"github.com/ebitengine/purego/objc"
 )
 
 // mainCalls carries what tests run on the main thread, where init keeps
@@ -64,4 +66,9 @@ func onMain(fn func()) {
 		// Fatal/FailNow/SkipNow exited the main call; finish the test on its own goroutine too, before it can execute another statement.
 		runtime.Goexit()
 	}
+}
+
+// discardEvents drops the events waiting in NSApp's queue. Tests that post events without running NSApp or reading them back call it when done, or AppKit's next loop of its own, such as a menu's, takes them as its input. It must run on the main thread.
+func discardEvents() {
+	nsApp().Send(sel("discardEventsMatchingMask:beforeEvent:"), ^uint64(0), objc.ID(0))
 }

@@ -3,6 +3,7 @@
 package harmonyos
 
 import (
+	"syscall/js"
 	"testing"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
@@ -75,5 +76,61 @@ func TestPopupMenuClosesAtOnce(t *testing.T) {
 	m.item(&driver.MountBatch{}, &driver.MountItem{Kind: driver.ItemPopupMenu, Count: 5})
 	if len(got) != 1 || got[0].Kind != driver.EventMenuClosed || got[0].Count != 5 {
 		t.Fatalf("popup menu dispatched %v, want one EventMenuClosed for 5", got)
+	}
+}
+
+// TestSetClipboardReportsWriteResult exercises ItemSetClipboard across the bridge: written and refused pasteboard.setData completions, fire-and-forget writes (Count == 0), and missing clipset bridge fallback.
+func TestSetClipboardReportsWriteResult(t *testing.T) {
+	var got []driver.Event
+	bridge := js.Global().Get("Object").New()
+	s := &surface{bridge: bridge, dispatchFn: func(ev driver.Event) { got = append(got, ev) }}
+	m := &mounter{s: s, views: map[driver.NodeID]*view{}}
+
+	// Missing clipset bridge answers Count != 0 with failure instead of hanging.
+	m.item(&driver.MountBatch{}, &driver.MountItem{Kind: driver.ItemSetClipboard, Count: 9, Value: "offline"})
+	if len(got) != 1 || got[0].Kind != driver.EventClipboard || got[0].Count != 9 || got[0].Data.(driver.ClipboardResult).Err == nil {
+		t.Fatalf("missing bridge dispatched %+v, want failed EventClipboard for 9", got)
+	}
+
+	var calls []struct {
+		text string
+		id   int
+	}
+	clipset := js.FuncOf(func(_ js.Value, args []js.Value) any {
+		text, id := args[0].String(), args[1].Int()
+		calls = append(calls, struct {
+			text string
+			id   int
+		}{text: text, id: id})
+		if id > 0 {
+			if text == "refuse" {
+				s.event([]js.Value{js.ValueOf("clip"), js.ValueOf(id), js.ValueOf(2), js.ValueOf(0), js.ValueOf("pasteboard refused")})
+			} else {
+				s.event([]js.Value{js.ValueOf("clip"), js.ValueOf(id), js.ValueOf(2), js.ValueOf(1), js.ValueOf("")})
+			}
+		}
+		return nil
+	})
+	defer clipset.Release()
+	bridge.Set("clipset", clipset)
+
+	got = nil
+	m.item(&driver.MountBatch{}, &driver.MountItem{Kind: driver.ItemSetClipboard, Value: "silent"})
+	if len(calls) != 1 || calls[0].text != "silent" || calls[0].id != 0 || len(got) != 0 {
+		t.Fatalf("silent write: calls=%+v got=%+v", calls, got)
+	}
+
+	m.item(&driver.MountBatch{}, &driver.MountItem{Kind: driver.ItemSetClipboard, Count: 11, Value: "written"})
+	if len(got) != 1 || got[0].Kind != driver.EventClipboard || got[0].Count != 11 || got[0].Data.(driver.ClipboardResult).Err != nil {
+		t.Fatalf("written dispatched %+v, want nil Err", got)
+	}
+
+	got = nil
+	m.item(&driver.MountBatch{}, &driver.MountItem{Kind: driver.ItemSetClipboard, Count: 12, Value: "refuse"})
+	if len(got) != 1 || got[0].Kind != driver.EventClipboard || got[0].Count != 12 {
+		t.Fatalf("refused dispatched %+v, want EventClipboard for 12", got)
+	}
+	if err := got[0].Data.(driver.ClipboardResult).Err; err == nil || err.Error() != "pasteboard refused" {
+		t.Fatalf("refused err = %v, want pasteboard refused", err)
 	}
 }

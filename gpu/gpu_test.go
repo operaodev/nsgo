@@ -1919,7 +1919,7 @@ func TestComputeCapabilityQueryAndUnsupportedRejection(t *testing.T) {
 	computeMod := gpu.MustCompileWGSL(computeParticlesWGSL)
 
 	// 1. Standalone SoftwareRenderer simulating WebGL 2 / GLES 3.0 (Compute: false).
-	sr := gpu.NewSoftwareRendererWithFeatures(16, 16, gpu.FormatUndefined, gpu.Features{Depth32Float: true})
+	sr := gpu.NewSoftwareRendererFromConfig(16, 16, gpu.SoftwareRendererConfig{Features: &gpu.Features{Depth32Float: true}})
 	dev := sr.Device()
 
 	if dev.Capabilities().Features.Compute {
@@ -2297,8 +2297,8 @@ func TestMSAA4xResolveAntiAliasing(t *testing.T) {
 		}
 	}
 
-	// Also verify swapchain 4x MSAA automatic resolve via NewSoftwareRendererWithConfig.
-	srSwap4 := gpu.NewSoftwareRendererWithConfig(32, 32, gpu.FormatRGBA8Unorm, gpu.FormatUndefined, 4)
+	// Also verify swapchain 4x MSAA automatic resolve via SoftwareRendererConfig.SampleCount.
+	srSwap4 := gpu.NewSoftwareRendererFromConfig(32, 32, gpu.SoftwareRendererConfig{ColorFormat: gpu.FormatRGBA8Unorm, SampleCount: 4})
 	dSwap := srSwap4.Device()
 	vbSwap, _ := dSwap.CreateBuffer(nil, gpu.BufferDesc{Usage: gpu.UsageVertex, Data: diagVerts})
 	pSwap, _ := dSwap.CreatePipeline(nil, gpu.PipelineDesc{
@@ -2631,7 +2631,7 @@ struct FragOut {
 	@location(0) t0: vec4<f32>,
 	@location(1) t1: vec4<f32>,
 	@location(2) t2: vec4<f32>,
-	@location(3) t3: f32,
+	@location(3) t3: vec4<f32>,
 }
 
 @vertex
@@ -2645,15 +2645,206 @@ fn fs_main() -> FragOut {
 	out.t0 = vec4<f32>(1.0, 0.0, 0.0, 1.0);
 	out.t1 = vec4<f32>(0.0, 1.0, 0.5, 1.0);
 	out.t2 = vec4<f32>(3.0, 1.5, 0.25, 1.0);
-	out.t3 = 6.25;
+	out.t3 = vec4<f32>(6.25, 0.0, 0.0, 1.0);
 	return out;
 }
 `
 
 func TestMRTFourColorTargets(t *testing.T) {
-	mod := gpu.MustCompileWGSL(mrt4WGSL)
 	sr := gpu.NewSoftwareRenderer(8, 8, gpu.FormatUndefined)
-	dev := sr.Device()
+	defer sr.Close()
+	testMRTFourColorTargets(t, sr.Device(), func() error { return sr.LastError() })
+}
+
+func TestMRTPerTargetState(t *testing.T) {
+	sr := gpu.NewSoftwareRenderer(4, 4, gpu.FormatUndefined)
+	defer sr.Close()
+	testMRTPerTargetState(t, sr.Device(), func() error { return sr.LastError() })
+}
+
+const mrtStateWGSL = `
+struct Out {
+	@location(0) a: vec4<f32>,
+	@location(1) b: vec4<f32>,
+	@location(2) c: vec4<f32>,
+}
+
+@vertex
+fn vs_main(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+	let x = f32(i & 1u) * 4.0 - 1.0;
+	let y = f32(i >> 1u) * 4.0 - 1.0;
+	return vec4<f32>(x, y, 0.5, 1.0);
+}
+
+@fragment
+fn fs_main() -> Out {
+	let v = vec4<f32>(0.2, 0.2, 0.2, 1.0);
+	return Out(v, v, v);
+}
+
+@fragment
+fn fs_single() -> @location(0) vec4<f32> {
+	return vec4<f32>(0.2, 0.2, 0.2, 1.0);
+}
+`
+
+// testMRTPerTargetState checks that each color target keeps its own load op, clear color, blend state and write mask, and that a single-target pipeline drawn next does not inherit them.
+func testMRTPerTargetState(t *testing.T, dev *gpu.Device, finish func() error) {
+	t.Helper()
+	mod := gpu.MustCompileWGSL(mrtStateWGSL)
+	var tex [3]*gpu.Texture
+	for i := range tex {
+		var err error
+		if tex[i], err = dev.CreateTexture(nil, gpu.TextureDesc{
+			Width: 4, Height: 4, Format: gpu.FormatRGBA8Unorm,
+			Usage: gpu.TextureRenderAttachment | gpu.TextureCopySrc,
+		}); err != nil {
+			t.Fatalf("CreateTexture %d: %v", i, err)
+		}
+	}
+	add := gpu.BlendComponent{SrcFactor: gpu.BlendOne, DstFactor: gpu.BlendOne, Operation: gpu.BlendAdd}
+	pipeline := func(entry string, targets ...gpu.ColorTargetState) *gpu.Pipeline {
+		t.Helper()
+		p, err := dev.CreatePipeline(nil, gpu.PipelineDesc{
+			Vertex:   gpu.ShaderStage{Module: mod, EntryPoint: "vs_main"},
+			Fragment: gpu.ShaderStage{Module: mod, EntryPoint: entry},
+			Targets:  targets,
+		})
+		if err != nil {
+			t.Fatalf("CreatePipeline %s: %v", entry, err)
+		}
+		return p
+	}
+	multi := pipeline("fs_main",
+		gpu.ColorTargetState{Format: gpu.FormatRGBA8Unorm},
+		gpu.ColorTargetState{Format: gpu.FormatRGBA8Unorm, Blend: &gpu.BlendState{Color: add, Alpha: add}},
+		gpu.ColorTargetState{Format: gpu.FormatRGBA8Unorm, WriteMask: gpu.ColorWriteNone},
+	)
+	single := pipeline("fs_single", gpu.ColorTargetState{Format: gpu.FormatRGBA8Unorm})
+
+	enc := dev.BeginEncoder()
+	draw := func(pipe *gpu.Pipeline, atts ...gpu.ColorAttachment) {
+		p := enc.BeginRenderPass(gpu.RenderPassDesc{ColorAttachments: atts})
+		if pipe != nil {
+			p.SetPipeline(pipe)
+			p.Draw(3, 0)
+		}
+		p.End()
+	}
+	clearTo := func(tex *gpu.Texture, c core.Color) gpu.ColorAttachment {
+		return gpu.ColorAttachment{Texture: tex, LoadOp: gpu.LoadClear, StoreOp: gpu.StoreStore, ClearColor: c}
+	}
+	draw(nil, clearTo(tex[1], rgbaColor(100, 0, 0, 0)))
+	draw(multi,
+		clearTo(tex[0], rgbaColor(200, 200, 200, 255)),
+		gpu.ColorAttachment{Texture: tex[1], LoadOp: gpu.LoadLoad, StoreOp: gpu.StoreStore},
+		clearTo(tex[2], rgbaColor(10, 20, 30, 255)),
+	)
+	dev.Submit(enc.Finish())
+
+	check := func(i int, want [4]byte) {
+		t.Helper()
+		var got []byte
+		dev.ReadTexture(tex[i], gpu.TextureRegion{Width: 4, Height: 4}, func(data []byte, err error) {
+			if err != nil {
+				t.Errorf("ReadTexture %d: %v", i, err)
+			}
+			got = data
+		})
+		if err := finish(); err != nil {
+			t.Fatalf("renderer: %v", err)
+		}
+		if len(got) < 4 || [4]byte(got[:4]) != want {
+			t.Errorf("target %d = %v, want %v", i, got[:min(len(got), 4)], want)
+		}
+	}
+	check(0, [4]byte{51, 51, 51, 255})  // Replaced.
+	check(1, [4]byte{151, 51, 51, 255}) // Loaded, then added to.
+	check(2, [4]byte{10, 20, 30, 255})  // Its own clear color, nothing written.
+
+	enc = dev.BeginEncoder()
+	draw(single, clearTo(tex[2], rgbaColor(200, 200, 200, 255)))
+	dev.Submit(enc.Finish())
+	check(2, [4]byte{51, 51, 51, 255})
+}
+
+const floatLoadWGSL = `
+@group(0) @binding(0) var data: texture_2d<f32>;
+
+@vertex
+fn vs_main(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+	let x = f32(i & 1u) * 4.0 - 1.0;
+	let y = f32(i >> 1u) * 4.0 - 1.0;
+	return vec4<f32>(x, y, 0.5, 1.0);
+}
+
+@fragment
+fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+	return textureLoad(data, vec2<i32>(i32(pos.x), i32(pos.y)), 0);
+}
+`
+
+func TestFloatDataTextureLoad(t *testing.T) {
+	sr := gpu.NewSoftwareRenderer(8, 8, gpu.FormatUndefined)
+	testFloatDataTextureLoad(t, sr.Device(), func() error { return sr.LastError() })
+}
+
+// testFloatDataTextureLoad copies an RGBA32F data texture to an RGBA32F target with textureLoad and expects every bit back, so values keep the range and precision RGBA16F would lose.
+func testFloatDataTextureLoad(t *testing.T, dev *gpu.Device, finish func() error) {
+	t.Helper()
+	if !dev.SupportsFormatUsage(gpu.FormatRGBA32F, gpu.FormatUsageSampled|gpu.FormatUsageRenderable) {
+		t.Fatal("RGBA32F cannot be sampled and drawn to")
+	}
+	want := packFloat32s(1.0000001, -70000.25, 3.1415927, 0, 1e-20, 16777215, -0.1, 1, 2, 3, 4, 5, -6, -7, -8, -9)
+	src, err := dev.CreateTexture(nil, gpu.TextureDesc{Width: 2, Height: 2, Format: gpu.FormatRGBA32F, Usage: gpu.TextureSampled | gpu.TextureCopyDst})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dev.WriteTexture(src, gpu.TextureCopy{}, want, gpu.DataLayout{BytesPerRow: 32})
+	dst, err := dev.CreateTexture(nil, gpu.TextureDesc{Width: 2, Height: 2, Format: gpu.FormatRGBA32F, Usage: gpu.TextureRenderAttachment | gpu.TextureCopySrc})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bgl, err := dev.CreateBindGroupLayout(nil, []gpu.BindGroupLayoutEntry{{Binding: 0, Visibility: gpu.StageFragment, Type: gpu.BindingTexture}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bg, err := dev.CreateBindGroup(nil, bgl, []gpu.BindGroupEntry{{Binding: 0, Texture: src}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mod := gpu.MustCompileWGSL(floatLoadWGSL)
+	pipe, err := dev.CreatePipeline(nil, gpu.PipelineDesc{
+		Vertex:   gpu.ShaderStage{Module: mod, EntryPoint: "vs_main"},
+		Fragment: gpu.ShaderStage{Module: mod, EntryPoint: "fs_main"},
+		Layouts:  []*gpu.BindGroupLayout{bgl},
+		Targets:  []gpu.ColorTargetState{{Format: gpu.FormatRGBA32F}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	enc := dev.BeginEncoder()
+	p := enc.BeginRenderPass(gpu.RenderPassDesc{ColorAttachments: []gpu.ColorAttachment{{Texture: dst, LoadOp: gpu.LoadClear, StoreOp: gpu.StoreStore}}})
+	p.SetPipeline(pipe)
+	p.SetBindGroup(0, bg)
+	p.Draw(3, 0)
+	p.End()
+	dev.Submit(enc.Finish())
+	var got []byte
+	var readErr error
+	dev.ReadTexture(dst, gpu.TextureRegion{Width: 2, Height: 2}, func(data []byte, err error) { got, readErr = data, err })
+	if err := finish(); err != nil {
+		t.Fatal(err)
+	}
+	if readErr != nil || !bytes.Equal(got, want) {
+		t.Fatalf("read back %x (%v), want %x", got, readErr, want)
+	}
+}
+
+// testMRTFourColorTargets draws to four color targets of different formats in one pass and reads each back. finish waits for the submitted work and returns the renderer's error.
+func testMRTFourColorTargets(t *testing.T, dev *gpu.Device, finish func() error) {
+	t.Helper()
+	mod := gpu.MustCompileWGSL(mrt4WGSL)
 
 	if dev.Limits().MaxColorAttachments < 4 {
 		t.Fatalf("MaxColorAttachments = %d, want >= 4", dev.Limits().MaxColorAttachments)
@@ -2663,9 +2854,9 @@ func TestMRTFourColorTargets(t *testing.T) {
 	if _, err := dev.CreatePipeline(nil, gpu.PipelineDesc{
 		Vertex:   gpu.ShaderStage{Module: mod, EntryPoint: "vs_main"},
 		Fragment: gpu.ShaderStage{Module: mod, EntryPoint: "fs_main"},
-		Targets:  make([]gpu.ColorTargetState, 5),
+		Targets:  make([]gpu.ColorTargetState, dev.Limits().MaxColorAttachments+1),
 	}); !errors.Is(err, gpu.ErrInvalidDescriptor) {
-		t.Fatalf("CreatePipeline 5 targets got %v, want ErrInvalidDescriptor", err)
+		t.Fatalf("CreatePipeline above MaxColorAttachments got %v, want ErrInvalidDescriptor", err)
 	}
 
 	mkTex := func(label string, format gpu.TextureFormat) *gpu.Texture {
@@ -2724,22 +2915,36 @@ func TestMRTFourColorTargets(t *testing.T) {
 	p.Draw(6, 0)
 	p.End()
 	dev.Submit(enc.Finish())
-	if sr.LastError() != nil {
-		t.Fatalf("SoftwareRenderer MRT error: %v", sr.LastError())
+	read := func(tex *gpu.Texture) []byte {
+		t.Helper()
+		var out []byte
+		dev.ReadTexture(tex, gpu.TextureRegion{Width: 8, Height: 8}, func(data []byte, err error) {
+			if err != nil {
+				t.Errorf("ReadTexture: %v", err)
+			}
+			out = data
+		})
+		if err := finish(); err != nil {
+			t.Fatalf("MRT error: %v", err)
+		}
+		if len(out) == 0 {
+			t.Fatal("ReadTexture returned no data")
+		}
+		return out
 	}
 
 	// Target 0: red (255, 0, 0, 255).
-	b0 := readTexSync(t, dev, t0, 8, 8)
+	b0 := read(t0)
 	if b0[0] != 255 || b0[1] != 0 || b0[2] != 0 || b0[3] != 255 {
 		t.Errorf("MRT target 0 = %v, want [255 0 0 255]", b0[:4])
 	}
 	// Target 1: green updated to 255, while red=10 and blue=30 preserved by per-target WriteMask!
-	b1 := readTexSync(t, dev, t1, 8, 8)
+	b1 := read(t1)
 	if b1[0] != 10 || b1[1] != 255 || b1[2] != 30 || b1[3] != 255 {
 		t.Errorf("MRT target 1 = %v, want [10 255 30 255]", b1[:4])
 	}
 	// Target 2 (RGBA16F): 8 bytes/px; R=3.0 (0x4200), G=1.5 (0x3E00), B=0.25 (0x3400), A=1.0 (0x3C00).
-	b2 := readTexSync(t, dev, t2, 8, 8)
+	b2 := read(t2)
 	if len(b2) != 8*8*8 {
 		t.Fatalf("MRT target 2 byte len = %d, want %d", len(b2), 8*8*8)
 	}
@@ -2750,10 +2955,8 @@ func TestMRTFourColorTargets(t *testing.T) {
 	if r16 != 0x4200 || g16 != 0x3E00 || b16 != 0x3400 || a16 != 0x3C00 {
 		t.Errorf("MRT target 2 RGBA16F bits = (%#x, %#x, %#x, %#x), want (0x4200, 0x3e00, 0x3400, 0x3c00)", r16, g16, b16, a16)
 	}
-	// Target 3 (R32F): 4 bytes/px; R=6.25.
-	b3 := readTexSync(t, dev, t3, 8, 8)
-	r32 := math.Float32frombits(binary.LittleEndian.Uint32(b3[0:4]))
-	if math.Abs(float64(r32-6.25)) > 1e-5 {
+	// Target 3: R=6.25.
+	if r32 := math.Float32frombits(binary.LittleEndian.Uint32(read(t3))); r32 != 6.25 {
 		t.Errorf("MRT target 3 R32F = %v, want 6.25", r32)
 	}
 }
@@ -3075,7 +3278,7 @@ func TestHDRFloatTargetsToneMapAndSRGBRoundtrip(t *testing.T) {
 
 // TestNativeLikeDeviceRejectsUngatedFeatures checks that a device reporting the capabilities of the native backends (no extended formats, no stencil testing) rejects those features with ErrUnsupported instead of handing them to a backend that cannot honour them.
 func TestNativeLikeDeviceRejectsUngatedFeatures(t *testing.T) {
-	sr := gpu.NewSoftwareRendererWithFeatures(8, 8, gpu.FormatDepth24PlusStencil8, gpu.Features{MSAA4x: true, Depth32Float: true})
+	sr := gpu.NewSoftwareRendererFromConfig(8, 8, gpu.SoftwareRendererConfig{DepthFormat: gpu.FormatDepth24PlusStencil8, Features: &gpu.Features{MSAA4x: true, Depth32Float: true}})
 	dev := sr.Device()
 	if dev.Features().ExtendedFormats || dev.Features().StencilTest {
 		t.Fatalf("features = %+v, want ExtendedFormats and StencilTest false", dev.Features())
@@ -3860,7 +4063,7 @@ func TestWriteTextureRegionRepacksPaddedRows(t *testing.T) {
 }
 
 func TestGenerateMipmapsUnsupportedWithoutFeature(t *testing.T) {
-	sr := gpu.NewSoftwareRendererWithFeatures(8, 8, gpu.FormatUndefined, gpu.Features{Depth32Float: true})
+	sr := gpu.NewSoftwareRendererFromConfig(8, 8, gpu.SoftwareRendererConfig{Features: &gpu.Features{Depth32Float: true}})
 	dev := sr.Device()
 	tex, err := dev.CreateTexture(nil, gpu.TextureDesc{Width: 4, Height: 4, MipLevels: 3, Format: gpu.FormatRGBA8Unorm, Usage: gpu.TextureSampled | gpu.TextureCopyDst})
 	if err != nil {
@@ -4095,7 +4298,7 @@ func TestTexture3DLUTTrilinearSampling(t *testing.T) {
 
 func TestTexture3DValidationAndCapability(t *testing.T) {
 	// Unsupported when Features.Texture3D is false.
-	no3D := gpu.NewSoftwareRendererWithFeatures(8, 8, gpu.FormatUndefined, gpu.Features{Depth32Float: true})
+	no3D := gpu.NewSoftwareRendererFromConfig(8, 8, gpu.SoftwareRendererConfig{Features: &gpu.Features{Depth32Float: true}})
 	if no3D.Device().SupportsTexture3D() {
 		t.Fatal("expected SupportsTexture3D == false when feature disabled")
 	}
@@ -4116,7 +4319,6 @@ func TestTexture3DValidationAndCapability(t *testing.T) {
 		{"exceeds_limit", gpu.TextureDesc{Dimension: gpu.Dim3D, Width: 4, Height: 4, Depth: dev.Limits().MaxTextureDimension3D + 1, Format: gpu.FormatRGBA8Unorm, Usage: gpu.TextureSampled}},
 		{"depth_format", gpu.TextureDesc{Dimension: gpu.Dim3D, Width: 4, Height: 4, Depth: 4, Format: gpu.FormatDepth24Plus, Usage: gpu.TextureSampled}},
 		{"compressed_format", gpu.TextureDesc{Dimension: gpu.Dim3D, Width: 4, Height: 4, Depth: 4, Format: gpu.FormatBC1RGBAUnorm, Usage: gpu.TextureSampled}},
-		{"storage_usage", gpu.TextureDesc{Dimension: gpu.Dim3D, Width: 4, Height: 4, Depth: 4, Format: gpu.FormatRGBA8Unorm, Usage: gpu.TextureStorageBinding}},
 		{"depth_on_2d", gpu.TextureDesc{Dimension: gpu.Dim2D, Width: 4, Height: 4, Depth: 4, Format: gpu.FormatRGBA8Unorm, Usage: gpu.TextureSampled}},
 		{"excess_mips", gpu.TextureDesc{Dimension: gpu.Dim3D, Width: 2, Height: 2, Depth: 4, MipLevels: 4, Format: gpu.FormatRGBA8Unorm, Usage: gpu.TextureSampled}},
 	}

@@ -26,7 +26,7 @@ nsgo dev -target android            # on a connected device or emulator, over ad
 nsgo dev -target miniprogram_wechat # in WeChat DevTools (also _qq, _alipay, _douyin)
 ```
 
-`-h` lists every flag. `-host 127.0.0.1` keeps the dev server off the network. When `-port` is taken, the dev server serves on the next free port; `-strict-port`, or `dev.strict_port: true` in `nsgo.yaml`, makes `nsgo dev` exit instead, naming the port and what holds it, for a page that embeds the app from an origin another site registered. Arguments after `--` go to a desktop or terminal app, after the engine's flags, each time it starts: `nsgo dev -- notes.md --port 42`.
+`-h` lists every flag. `-host 127.0.0.1` keeps the dev server off the network. When `-port` is taken, the dev server serves on the next free port; `-strict-port`, or `dev.strict_port: true` in `nsgo.yaml`, makes `nsgo dev` exit instead, naming the port and what holds it, for a page that embeds the app from an origin another site registered. Pass repeatable `-ignore <path>` flags (or list paths under `dev.ignore` in `nsgo.yaml`, including relative siblings such as `../shared` or not-yet-created directories) to skip paths when watching for hot reload. Arguments after `--` go to a desktop or terminal app, after the engine's flags, each time it starts: `nsgo dev -- notes.md --port 42`.
 
 For faster loops: an iOS simulator rebuild replaces only the executable, and `-target android -android-host` runs Go on your machine while the UI runs on the phone.
 
@@ -105,7 +105,7 @@ Pick fixtures, a language, light or dark, a size and a direction. Saving keeps y
 
 A failed build or a panic while rendering shows over the app, with buttons to copy it and build again. Command+R (Control+R elsewhere) rebuilds at any time.
 
-`nsgo check` vets the app, checks catalogs and warns on unknown static Tailwind classes; `-target all` vets every platform from a Mac, and `-format json` prints every error and warning as one JSON document on stdout (`version`, `ok`, `root`, `errors`, `warnings`, `diagnostics`) while keeping progress lines on stderr.
+`nsgo check` vets the app, checks catalogs and warns on unknown static Tailwind classes; several paths before its flags (each a directory or a `dir/...` tree) are checked together when they share a module, and in turn otherwise. `-target all` vets every platform from a Mac, and `-format json` prints every error and warning as one JSON document on stdout (`version`, `ok`, `root`, `errors`, `warnings`, `diagnostics`) while keeping progress lines on stderr.
 
 ### Logs
 
@@ -127,7 +127,20 @@ Keep secrets out of logs: they are public.
 
 ### Linux web views
 
-On Ubuntu 24.04 and later, AppArmor can stop WebKitGTK's sandbox, and web views show a placeholder. Use your distribution's bubblewrap profile, such as `bwrap-userns-restrict`, or have an administrator load one ([an example](https://github.com/nsgo-dev/nsgo/blob/main/.github/workflows/test.yml)). For local development with trusted pages only, `WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1` turns the sandbox off.
+On Ubuntu 24.04 and later, AppArmor refuses WebKitGTK's sandbox the user namespaces it needs. The `.deb` that `nsgo build` writes for an app with web views installs an AppArmor profile that allows them to the app and to the programs it starts. AppImages and development builds show a placeholder until an administrator allows them for the program, in `/etc/apparmor.d/hello`, loaded with `sudo apparmor_parser -r /etc/apparmor.d/hello`:
+
+```
+abi <abi/4.0>,
+include <tunables/global>
+
+profile hello "/home/me/hello/build/**" flags=(unconfined) {
+  userns,
+}
+```
+
+For local development with trusted pages only, `WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1` turns the sandbox off.
+
+A container under Docker's default seccomp profile, or a system with user namespaces turned off, stops the sandbox the same way.
 
 ## DevTools
 
@@ -141,8 +154,10 @@ DevTools open in the browser, for any target, phones included:
 - **State**: your signals and their values, editable.
 - **Profiler**: each update's time, and the lines that caused it.
 - **Causal**: which writes ran which computations.
-- **Recorder**: turns what you do into an `nsgotest` test.
+- **Recorder**: turns what you do into an `nsgotest` test. What you type into a `Masked` input is left as a placeholder to fill in.
 - **Highlight updates** and **Layout**: as `-highlight` and `-layout` below.
+
+DevTools' elements, `-trace` and automation show a `Masked` input's text as eight bullets, whatever its length. **State** shows your signals as they are, a password's too.
 
 DevTools need the token in the address `nsgo dev` prints, so others on your network cannot reach them.
 
@@ -268,7 +283,7 @@ func TestRecorded(t *testing.T) {
 }
 ```
 
-When recording, choose a selector that checks the result. A `find` for `id:name` returns the field's text live, but the exported lookup checks only that the field exists. Here `wait` for `text:"Hello, Ada"` checks the whole greeting. To check that a dialog closed, use `wait` for its selector with `gone: true`. For results outside the view tree, add a Go assertion to the exported test.
+When recording, choose a selector that checks the result. A `find` for `id:name` returns the field's text live, but the exported lookup checks only that the field exists. Here `wait` for `text:"Hello, Ada"` checks the whole greeting. To check that a dialog closed, use `wait` for its selector with `gone: true`. For results outside the view tree, add a Go assertion to the exported test. Text typed into a `Masked` input is exported as `<masked text>`, for you to replace.
 
 ### App-defined MCP tools
 

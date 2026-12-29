@@ -143,21 +143,43 @@ func DownsampleRGBA2x(src *image.RGBA) *image.RGBA {
 	dw := max(sw/2, 1)
 	dh := max(sh/2, 1)
 	dst := image.NewRGBA(image.Rect(0, 0, dw, dh))
+	srcStride := src.Stride
+	dstStride := dst.Stride
+	baseOff := src.PixOffset(b.Min.X, b.Min.Y)
+	if sw == 1 {
+		for dy := range dh {
+			sy0 := dy * 2
+			sy1 := min(sy0+1, sh-1)
+			r0 := src.Pix[baseOff+sy0*srcStride : baseOff+sy0*srcStride+4 : baseOff+sy0*srcStride+4]
+			r1 := src.Pix[baseOff+sy1*srcStride : baseOff+sy1*srcStride+4 : baseOff+sy1*srcStride+4]
+			d := dst.Pix[dy*dstStride : dy*dstStride+4 : dy*dstStride+4]
+			d[0] = byte((uint32(r0[0]) + uint32(r1[0]) + 1) >> 1)
+			d[1] = byte((uint32(r0[1]) + uint32(r1[1]) + 1) >> 1)
+			d[2] = byte((uint32(r0[2]) + uint32(r1[2]) + 1) >> 1)
+			d[3] = byte((uint32(r0[3]) + uint32(r1[3]) + 1) >> 1)
+		}
+		return dst
+	}
+	rowBytes := dw * 8
+	dRowBytes := dw * 4
 	for dy := range dh {
-		sy0 := min(dy*2, sh-1)
+		sy0 := dy * 2
 		sy1 := min(sy0+1, sh-1)
-		for dx := range dw {
-			sx0 := min(dx*2, sw-1)
-			sx1 := min(sx0+1, sw-1)
-			i00 := src.PixOffset(b.Min.X+sx0, b.Min.Y+sy0)
-			i10 := src.PixOffset(b.Min.X+sx1, b.Min.Y+sy0)
-			i01 := src.PixOffset(b.Min.X+sx0, b.Min.Y+sy1)
-			i11 := src.PixOffset(b.Min.X+sx1, b.Min.Y+sy1)
-			di := dst.PixOffset(dx, dy)
-			for ch := range 4 {
-				sum := int(src.Pix[i00+ch]) + int(src.Pix[i10+ch]) + int(src.Pix[i01+ch]) + int(src.Pix[i11+ch])
-				dst.Pix[di+ch] = byte((sum + 2) / 4)
-			}
+		o0 := baseOff + sy0*srcStride
+		o1 := baseOff + sy1*srcStride
+		r0 := src.Pix[o0 : o0+rowBytes : o0+rowBytes]
+		r1 := src.Pix[o1 : o1+rowBytes : o1+rowBytes]
+		drow := dst.Pix[dy*dstStride : dy*dstStride+dRowBytes : dy*dstStride+dRowBytes]
+		si := 0
+		for di := 0; di < dRowBytes; di += 4 {
+			s0 := r0[si : si+8 : si+8]
+			s1 := r1[si : si+8 : si+8]
+			d := drow[di : di+4 : di+4]
+			d[0] = byte((uint32(s0[0]) + uint32(s0[4]) + uint32(s1[0]) + uint32(s1[4]) + 2) >> 2)
+			d[1] = byte((uint32(s0[1]) + uint32(s0[5]) + uint32(s1[1]) + uint32(s1[5]) + 2) >> 2)
+			d[2] = byte((uint32(s0[2]) + uint32(s0[6]) + uint32(s1[2]) + uint32(s1[6]) + 2) >> 2)
+			d[3] = byte((uint32(s0[3]) + uint32(s0[7]) + uint32(s1[3]) + uint32(s1[7]) + 2) >> 2)
+			si += 8
 		}
 	}
 	return dst
@@ -213,16 +235,29 @@ const (
 	FormatASTC4x4Unorm        TextureFormat = TextureFormat(driver.GPUFormatASTC4x4Unorm)
 	FormatASTC4x4UnormSRGB    TextureFormat = TextureFormat(driver.GPUFormatASTC4x4UnormSRGB)
 
-	// Extended formats: accepted only where Features.ExtendedFormats is set (Device.SupportsFormat).
+	// BC6H compressed HDR formats: RGB half floats in 16-byte 4x4 blocks, unsigned or signed, gated like the other BC formats by Features.TextureCompressionBC. Alpha samples as 1.
+	FormatBC6HRGBUfloat TextureFormat = TextureFormat(driver.GPUFormatBC6HRGBUfloat)
+	FormatBC6HRGBFloat  TextureFormat = TextureFormat(driver.GPUFormatBC6HRGBFloat)
+
+	// One- and two-channel compressed formats in 4x4 blocks, 8 bytes for one channel and 16 for two: BC4 and BC5 under Features.TextureCompressionBC, EAC R11 and RG11 under Features.TextureCompressionETC2. The channels they lack sample as 0, and alpha as 1.
+	FormatBC4RUnorm    TextureFormat = TextureFormat(driver.GPUFormatBC4RUnorm)
+	FormatBC5RGUnorm   TextureFormat = TextureFormat(driver.GPUFormatBC5RGUnorm)
+	FormatEACR11Unorm  TextureFormat = TextureFormat(driver.GPUFormatEACR11Unorm)
+	FormatEACRG11Unorm TextureFormat = TextureFormat(driver.GPUFormatEACRG11Unorm)
+
+	// Extended formats: a device may lack one or support it in some usages only (Device.SupportsFormat, Device.SupportsFormatUsage), unless Features.ExtendedFormats is set.
 	FormatBGRA8UnormSRGB TextureFormat = TextureFormat(driver.GPUFormatBGRA8UnormSRGB)
 	FormatRG11B10Float   TextureFormat = TextureFormat(driver.GPUFormatRG11B10Float)
 	FormatR32Float       TextureFormat = TextureFormat(driver.GPUFormatR32Float)
 	FormatRGBA32Float    TextureFormat = TextureFormat(driver.GPUFormatRGBA32Float)
 	FormatStencil8       TextureFormat = TextureFormat(driver.GPUFormatStencil8)
 
-	// Import-only formats: textures from Device.ImportTexture, such as the planes of a P010 frame, have them; Device.CreateTexture does not take them.
-	FormatR16Unorm  TextureFormat = TextureFormat(driver.GPUFormatR16Unorm)
-	FormatRG16Unorm TextureFormat = TextureFormat(driver.GPUFormatRG16Unorm)
+	// 16-bit formats, for data such as heightmaps, lookup tables and flow maps: normalized to [0, 1] in steps of 1/65535, or half floats. The channels they lack sample as 0, and alpha as 1. A device may lack one or support it in some usages only, whatever Features.ExtendedFormats says (Device.SupportsFormat, Device.SupportsFormatUsage): WebGPU and OpenGL ES have the normalized ones on some devices, and WebGPU reads those with textureLoad only. Imported textures, such as the planes of a P010 frame, have FormatR16Unorm and FormatRG16Unorm on every device that imports them.
+	FormatR16Unorm    TextureFormat = TextureFormat(driver.GPUFormatR16Unorm)
+	FormatRG16Unorm   TextureFormat = TextureFormat(driver.GPUFormatRG16Unorm)
+	FormatRGBA16Unorm TextureFormat = TextureFormat(driver.GPUFormatRGBA16Unorm)
+	FormatR16Float    TextureFormat = TextureFormat(driver.GPUFormatR16Float)
+	FormatRG16Float   TextureFormat = TextureFormat(driver.GPUFormatRG16Float)
 
 	// FormatRGB10A2Unorm is a 10-bit-per-channel RGB + 2-bit alpha normalized format used for HDR10 (PQ/HLG) swapchains and render targets.
 	FormatRGB10A2Unorm TextureFormat = TextureFormat(driver.GPUFormatRGB10A2Unorm)
@@ -457,12 +492,43 @@ const (
 	StageAll      ShaderStageFlags = ShaderStageFlags(driver.GPUStageAll)
 )
 
+// TextureViewDimension is the texture dimension a BindingTexture or BindingStorageTexture entry declares: the shader's texture_2d (with its depth, multisampled and storage forms), texture_2d_array, texture_cube, or texture_3d and texture_storage_3d.
+type TextureViewDimension uint8
+
+const (
+	// ViewDimAny declares no dimension, so the entry takes a texture of any Dimension.
+	ViewDimAny TextureViewDimension = iota
+	ViewDim2D
+	ViewDim2DArray
+	ViewDimCube
+	ViewDim3D
+)
+
+func (v TextureViewDimension) String() string {
+	switch v {
+	case ViewDimAny:
+		return "any"
+	case ViewDim2D:
+		return "2D"
+	case ViewDim2DArray:
+		return "2D array"
+	case ViewDimCube:
+		return "cube"
+	case ViewDim3D:
+		return "3D"
+	default:
+		return fmt.Sprintf("TextureViewDimension(%d)", uint8(v))
+	}
+}
+
 // BindGroupLayoutEntry describes one binding slot in a BindGroupLayout.
 type BindGroupLayoutEntry struct {
 	Binding          uint32
 	Visibility       ShaderStageFlags
 	Type             BindingType
 	HasDynamicOffset bool
+	// ViewDimension, for a texture or storage texture binding, makes CreateBindGroup refuse a texture of another Dimension and CreatePipeline or CreateComputePipeline refuse a shader that declares another texture type there.
+	ViewDimension TextureViewDimension
 }
 
 // BindGroupLayoutDesc configures Device.CreateBindGroupLayoutDesc.
@@ -479,8 +545,11 @@ type BindGroupEntry struct {
 	Offset  uint64
 	Size    uint64 // 0 binds to the end of Buffer
 	Texture *Texture
-	Sampler *Sampler
-	TLAS    *TLAS
+	// MipLevel and ArrayLayer pick the one subresource a storage-texture binding reads and writes: a mip level and, of a Dim2DArray or DimCube texture, a layer or cube face, bound as a texture_storage_2d. A Dim3D texture's level binds every depth slice. Other bindings leave both zero. A dispatch may read the texture's other levels through a BindingTexture entry; on Direct3D 11 that entry then sees only the levels before the lowest one bound for storage.
+	MipLevel   uint32
+	ArrayLayer uint32
+	Sampler    *Sampler
+	TLAS       *TLAS
 }
 
 // BindGroupDesc configures Device.CreateBindGroupDesc.
@@ -530,7 +599,7 @@ type VertexAttribute struct {
 type VertexBufferLayout struct {
 	Stride     uint64
 	StepMode   VertexStepMode
-	StepRate   uint32 // 0 defaults to 1 when StepMode is StepInstance / VertexStepInstance
+	StepRate   uint32 // instances that share one element; 0 defaults to 1 when StepMode is StepInstance / VertexStepInstance, and more than 1 needs Features.InstanceStepRate
 	Attributes []VertexAttribute
 }
 
@@ -748,7 +817,12 @@ type PipelineDesc struct {
 	DepthStencil  *DepthStencilState
 	Targets       []ColorTargetState
 	SampleCount   int
-	// PreciseMath disables unsafe fast-math compiler optimizations (such as assuming no NaN/infinity and contracting a*b - c*d into FMA) where the backend supports it: Metal (MTLMathModeSafe / fastMathEnabled = NO) and Direct3D 11 (D3DCOMPILE_IEEE_STRICTNESS). The software renderer always follows IEEE-754 arithmetic.
+	// PreciseMath keeps float arithmetic as the shader writes it, where the backend can. It stops the compiler from contracting a*b - c*d into FMA, and from assuming that there are no NaNs or infinities:
+	//
+	//   - Metal, Direct3D 11 and the software renderer do both.
+	//   - Vulkan, which runs compute only, does both on a device that can preserve them (shaderSignedZeroInfNanPreserveFloat32); on others it only stops contraction, so inf - inf may be 0.
+	//   - OpenGL 4.3 and later only stops contraction, as GLSL does not require NaNs to be kept.
+	//   - Earlier OpenGL, OpenGL ES, WebGL 2 and WebGPU ignore it.
 	PreciseMath bool
 	Retained    bool // opt in to automatic recreation after device loss
 }
@@ -758,7 +832,12 @@ type ComputePipelineDesc struct {
 	Label   string
 	Compute ShaderStage
 	Layouts []*BindGroupLayout
-	// PreciseMath disables unsafe fast-math compiler optimizations (such as assuming no NaN/infinity and contracting a*b - c*d into FMA) where the backend supports it: Metal (MTLMathModeSafe / fastMathEnabled = NO). The software renderer always follows IEEE-754 arithmetic.
+	// PreciseMath keeps float arithmetic as the shader writes it, where the backend can. It stops the compiler from contracting a*b - c*d into FMA, and from assuming that there are no NaNs or infinities:
+	//
+	//   - Metal, Direct3D 11 and the software renderer do both.
+	//   - Vulkan, which runs compute only, does both on a device that can preserve them (shaderSignedZeroInfNanPreserveFloat32); on others it only stops contraction, so inf - inf may be 0.
+	//   - OpenGL 4.3 and later only stops contraction, as GLSL does not require NaNs to be kept.
+	//   - Earlier OpenGL, OpenGL ES, WebGL 2 and WebGPU ignore it.
 	PreciseMath bool
 	Retained    bool // opt in to automatic recreation after device loss
 }
@@ -781,6 +860,7 @@ const (
 
 // ColorAttachment configures a color target of a RenderPass.
 // Texture == nil targets the view's current swapchain drawable.
+// MipLevel and ArrayLayer pick what of Texture the pass draws to: one level of one layer, cube face or Dim3D depth slice. ResolveTarget receives the resolve in level 0 of its first layer.
 type ColorAttachment struct {
 	Texture       *Texture
 	ResolveTarget *Texture
@@ -842,7 +922,7 @@ type TextureCopy struct {
 	ArrayLayer uint32
 	OriginX    uint32
 	OriginY    uint32
-	OriginZ    uint32 // depth slice offset for Dim3D textures
+	OriginZ    uint32 // depth slice offset for Dim3D textures, whose ArrayLayer is 0
 }
 
 // TextureWrite identifies a texture subresource (mip level, array layer or cubemap face, and optional sub-rectangle or 3D sub-box) for Device.WriteTextureRegion.
@@ -861,8 +941,8 @@ type TextureWrite struct {
 // DataLayout describes linear pixel data layout in a Go byte slice or Buffer.
 type DataLayout struct {
 	Offset       uint64
-	BytesPerRow  uint32
-	RowsPerImage uint32
+	BytesPerRow  uint32 // from one row of texels, or of blocks in a compressed format, to the next; 0 for rows without a gap
+	RowsPerImage uint32 // rows of texels, or of blocks in a compressed format, from one layer or slice to the next; 0 for images without a gap
 }
 
 // TextureRegion selects a rectangular region for Device.ReadTexture.
@@ -950,8 +1030,26 @@ func limitsFromDriver(l driver.GPULimits) Limits {
 	}
 }
 
+// FormatUsage is a set of the ways a device uses textures of a format (Device.SupportsFormatUsage).
+type FormatUsage uint8
+
+const (
+	// FormatUsageSampled lets shaders read the texture with textureLoad. Reading it through a sampler, even a nearest one, needs FormatUsageFilterable, because WebGPU refuses it otherwise.
+	FormatUsageSampled = FormatUsage(driver.GPUFormatSampled)
+	// FormatUsageFilterable lets shaders read the texture through a sampler.
+	FormatUsageFilterable = FormatUsage(driver.GPUFormatFilterable)
+	// FormatUsageRenderable lets a pass draw to the texture.
+	FormatUsageRenderable = FormatUsage(driver.GPUFormatRenderable)
+	// FormatUsageBlendable lets a pipeline blend into the texture.
+	FormatUsageBlendable = FormatUsage(driver.GPUFormatBlendable)
+	// FormatUsageMultisampled lets a pass draw to a 4x texture and resolve it.
+	FormatUsageMultisampled = FormatUsage(driver.GPUFormatMultisampled)
+)
+
 // Features reports optional capabilities supported by the active GPU device.
 type Features struct {
+	// ComputeOnly reports that the device runs compute passes and copies but no render passes, so it makes no render pipelines either (Device.SupportsRenderPasses). Only a device NewComputeRenderer made can be.
+	ComputeOnly            bool
 	StorageBuffers         bool
 	StorageTextures        bool
 	Compute                bool
@@ -962,22 +1060,86 @@ type Features struct {
 	TextureCompressionBC   bool
 	TextureCompressionETC2 bool
 	TextureCompressionASTC bool
-	// ExtendedFormats reports support for FormatBGRA8UnormSRGB, FormatRG11B10Float, FormatR32Float, FormatRGBA32Float and FormatStencil8 textures and render targets.
+	// ExtendedFormats reports support for FormatBGRA8UnormSRGB, FormatRG11B10Float, FormatR32Float, FormatRGBA32Float and FormatStencil8 in every usage. Where it is false, a device may still support some of them: ask Device.SupportsFormatUsage, as always for the 16-bit formats such as FormatR16Unorm.
 	ExtendedFormats bool
 	// StencilTest reports support for pipeline stencil testing (DepthStencilState.StencilFront/StencilBack and the stencil read/write masks).
 	StencilTest bool
+	// StorageSubresources reports support for BindGroupEntry.MipLevel and ArrayLayer. Where it is false, a storage-texture binding reaches only level 0 of layer 0, and CreateBindGroup returns ErrUnsupported for another; Android lacks it beside StorageTextures in a runtime built before them, and on an OpenGL driver that writes the wrong mip level: ANGLE from before June 2024, such as Android 14's.
+	StorageSubresources bool
 	// MipmapGeneration reports support for Device.GenerateMipmaps. Where it is false, build the chain on the CPU (GenerateMipChainRGBA) and upload each level with WriteTextureMip.
 	MipmapGeneration bool
-	// ImportD3D11Shared, ImportDMABuf and ImportIOSurface report support for Device.ImportTexture of ExternalD3D11Shared, ExternalDMABuf and ExternalIOSurface textures (Device.SupportsExternalTexture).
+	// InstanceStepRate reports support for a VertexBufferLayout.StepRate above 1. It is false on WebGPU, which has no step rate, and in Android apps whose runtime predates it; CreatePipeline returns ErrUnsupported for such a rate there, so repeat the elements in the buffer instead.
+	InstanceStepRate bool
+	// ImportD3D11Shared, ImportDMABuf, ImportIOSurface and ImportCUDA report support for Device.ImportTexture of ExternalD3D11Shared, ExternalDMABuf, ExternalIOSurface and ExternalCUDA textures (Device.SupportsExternalTexture).
 	ImportD3D11Shared bool
 	ImportDMABuf      bool
 	ImportIOSurface   bool
+	ImportCUDA        bool
 	// Texture3D reports support for Dim3D (volume) textures up to Limits.MaxTextureDimension3D per axis (Device.SupportsTexture3D).
 	Texture3D bool
 	// RayQuery reports support for acceleration structures (BLAS/TLAS) and ray queries (Device.SupportsRayQuery).
 	RayQuery bool
 	// RayQueryHardware reports that dedicated hardware traces ray queries, rather than shader cores; implies RayQuery (Device.SupportsHardwareRayQuery).
 	RayQueryHardware bool
+	// PresentMailbox and PresentImmediate report that the view's surface presents with PresentMailbox and PresentImmediate (Device.SetPresentMode); every surface presents with PresentVSync.
+	PresentMailbox   bool
+	PresentImmediate bool
+	// IndirectFirstInstance reports that DrawIndirect and DrawIndexedIndirect start at the first instance in their arguments. Where it is false, those arguments need a firstInstance of 0: a WebGPU without the indirect-first-instance feature draws nothing with another, and on Android, OpenGL ES without GL_EXT_base_instance and OpenGL before 4.2 what it draws is undefined. No error reports it, because only the GPU knows the arguments.
+	IndirectFirstInstance bool
+}
+
+// PresentMode is how a gpu.View's frames reach the display, which Device.SetPresentMode chooses: a VSync setting trades tearing for latency, and a benchmark wants frames the display does not cap.
+type PresentMode uint8
+
+const (
+	// PresentVSync, the default, shows each frame at a display refresh, so OnFrame runs at the display's rate. Every device supports it.
+	PresentVSync PresentMode = PresentMode(driver.GPUPresentVSync)
+	// PresentMailbox shows the newest frame at the next refresh, replacing one still waiting, without tearing; OnFrame runs as fast as the GPU finishes frames (Features.PresentMailbox).
+	PresentMailbox PresentMode = PresentMode(driver.GPUPresentMailbox)
+	// PresentImmediate shows a frame as soon as it is ready, which may tear; OnFrame runs as fast as the GPU finishes frames (Features.PresentImmediate).
+	PresentImmediate PresentMode = PresentMode(driver.GPUPresentImmediate)
+)
+
+// String returns the mode's name, such as "vsync".
+func (m PresentMode) String() string {
+	switch m {
+	case PresentVSync:
+		return "vsync"
+	case PresentMailbox:
+		return "mailbox"
+	case PresentImmediate:
+		return "immediate"
+	default:
+		return fmt.Sprintf("PresentMode(%d)", uint8(m))
+	}
+}
+
+// supportsPresent reports whether a surface with features f presents with m.
+func (f Features) supportsPresent(m PresentMode) bool {
+	switch m {
+	case PresentVSync:
+		return true
+	case PresentMailbox:
+		return f.PresentMailbox
+	case PresentImmediate:
+		return f.PresentImmediate
+	default:
+		return false
+	}
+}
+
+// resolvePresent returns the mode a surface with features f presents with when m is asked for: m where f supports it, else the other unsynchronized mode, so a game's "VSync off" still uncaps its frames, else PresentVSync.
+func (f Features) resolvePresent(m PresentMode) PresentMode {
+	switch {
+	case f.supportsPresent(m):
+		return m
+	case m == PresentMailbox && f.PresentImmediate:
+		return PresentImmediate
+	case m == PresentImmediate && f.PresentMailbox:
+		return PresentMailbox
+	default:
+		return PresentVSync
+	}
 }
 
 // AdapterInfo identifies the active GPU adapter where the platform exposes it.
@@ -988,6 +1150,8 @@ type AdapterInfo struct {
 	Vendor       string
 	Architecture string
 	Description  string
+	// Software reports that the CPU draws, as in NSGo's own software GPU and in drivers such as Mesa's llvmpipe and lavapipe, WARP and SwiftShader. A browser may not say that it does.
+	Software bool
 }
 
 // GraphicsAPI names the graphics API a Device runs on, as AdapterInfo.API reports it. Its values are stable strings, fit for render manifests and bug reports.
@@ -1018,6 +1182,7 @@ func adapterFromDriver(a driver.GPUAdapterInfo) AdapterInfo {
 		Vendor:       a.Vendor,
 		Architecture: a.Architecture,
 		Description:  a.Description,
+		Software:     a.Software,
 	}
 }
 
@@ -1032,8 +1197,10 @@ type DeviceCapabilities struct {
 
 func featuresFromDriver(f driver.GPUFeatures) Features {
 	return Features{
+		ComputeOnly:            f.ComputeOnly,
 		StorageBuffers:         f.StorageBuffers,
 		StorageTextures:        f.StorageTextures,
+		StorageSubresources:    f.StorageSubresources,
 		Compute:                f.Compute,
 		MSAA4x:                 f.MSAA4x,
 		Depth32Float:           f.Depth32Float,
@@ -1045,12 +1212,17 @@ func featuresFromDriver(f driver.GPUFeatures) Features {
 		ExtendedFormats:        f.ExtendedFormats,
 		StencilTest:            f.StencilTest,
 		MipmapGeneration:       f.MipmapGeneration,
+		InstanceStepRate:       f.InstanceStepRate,
 		ImportD3D11Shared:      f.ImportD3D11Shared,
 		ImportDMABuf:           f.ImportDMABuf,
 		ImportIOSurface:        f.ImportIOSurface,
+		ImportCUDA:             f.ImportCUDA,
 		Texture3D:              f.Texture3D,
 		RayQuery:               f.RayQuery,
 		RayQueryHardware:       f.RayQuery && f.RayQueryHardware,
+		PresentMailbox:         f.PresentMailbox,
+		PresentImmediate:       f.PresentImmediate,
+		IndirectFirstInstance:  f.IndirectFirstInstance,
 	}
 }
 

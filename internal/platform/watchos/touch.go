@@ -84,7 +84,7 @@ func (s *surface) touchDown(at driver.Point, t float64) {
 	}
 	if v := hit(root, at, pressable); v != nil {
 		g.pressed = v
-		g.pressAt = driver.Event{Count: 1, Page: at, Point: s.local(v, at), Index: -1}
+		g.pressAt = driver.Event{Count: 1, Page: at, Point: s.local(v, at), Index: -1, Pointer: driver.PointerTouch}
 		g.pressAt.Index = v.indexAt(g.pressAt.Point)
 		v.pressEvent(driver.EventPressDown, g.pressAt)
 		s.waitLongPress(v)
@@ -104,13 +104,22 @@ func (s *surface) touchMove(at driver.Point, t float64) {
 		g.long++
 	}
 	if p := g.pan; p != nil && !p.deleted {
+		if s.blockView != nil && s.blockView != p {
+			if g.panning {
+				d := driver.Point{X: at.X - g.start.X, Y: at.Y - g.start.Y}
+				p.report(driver.Event{Kind: driver.EventPan, Phase: driver.GestureCancelled, Point: d, Position: s.local(p, at), PagePosition: at, ScreenPosition: at, Pointer: driver.PointerTouch})
+			}
+			g.pan, g.panning = nil, false
+		}
+	}
+	if p := g.pan; p != nil && !p.deleted {
 		if !g.panning {
 			switch p.viewProps().PanActivation.Decide(d) {
 			case 1:
 				g.panning = true
 				s.cancelPress()
 				s.lockScrolls(p)
-				p.report(driver.Event{Kind: driver.EventPan, Phase: driver.GestureBegan, Point: d, Position: s.local(p, at), PagePosition: at, ScreenPosition: at})
+				p.report(driver.Event{Kind: driver.EventPan, Phase: driver.GestureBegan, Point: d, Position: s.local(p, at), PagePosition: at, ScreenPosition: at, Pointer: driver.PointerTouch})
 			case -1:
 				g.pan = nil
 			}
@@ -121,7 +130,7 @@ func (s *surface) touchMove(at driver.Point, t float64) {
 				// Smoothed, so one uneven sample does not throw a flick.
 				g.velocity = driver.Point{X: inst.X*0.7 + g.velocity.X*0.3, Y: inst.Y*0.7 + g.velocity.Y*0.3}
 			}
-			p.report(driver.Event{Kind: driver.EventPan, Phase: driver.GestureChanged, Point: d, Position: s.local(p, at), PagePosition: at, ScreenPosition: at, Velocity: g.velocity})
+			p.report(driver.Event{Kind: driver.EventPan, Phase: driver.GestureChanged, Point: d, Position: s.local(p, at), PagePosition: at, ScreenPosition: at, Velocity: g.velocity, Pointer: driver.PointerTouch})
 		}
 	}
 	g.last, g.lastTime = at, t
@@ -144,7 +153,7 @@ func (s *surface) touchUp(at driver.Point, t float64, cancelled bool) {
 			velocity = driver.Point{}
 		}
 		d := driver.Point{X: at.X - g.start.X, Y: at.Y - g.start.Y}
-		p.report(driver.Event{Kind: driver.EventPan, Phase: phase, Point: d, Position: s.local(p, at), PagePosition: at, ScreenPosition: at, Velocity: velocity})
+		p.report(driver.Event{Kind: driver.EventPan, Phase: phase, Point: d, Position: s.local(p, at), PagePosition: at, ScreenPosition: at, Velocity: velocity, Pointer: driver.PointerTouch})
 	}
 	s.unlockScrolls()
 	s.dispatchTouch(s.fingers.up(at, t, cancelled, s.touchHit, s.touchParent, s.touchLocal))
@@ -269,7 +278,7 @@ func (s *surface) pressOutside(root *view, at driver.Point) {
 		if n.events.Has(driver.EventPressOutside) {
 			if b, ok := s.surfaceBounds(n); ok && !b.Contains(at) {
 				if v := viewOf(n); v != nil {
-					v.report(driver.Event{Kind: driver.EventPressOutside, Page: at})
+					v.report(driver.Event{Kind: driver.EventPressOutside, Point: at})
 				}
 			}
 		}
@@ -305,11 +314,20 @@ func (s *surface) unlockScrolls() {
 	s.touch.locked = nil
 }
 
-// blockNative locks the scroll views around v while v holds the touch responder, or unlocks them when v is nil.
+// blockNative locks the scroll views around v and cancels any other view's pan
+// while v holds the touch responder, or unlocks them when v is nil.
 func (s *surface) blockNative(v *view) {
 	prev := s.blocked
 	s.blocked = nil
+	s.blockView = v
 	if v != nil && !v.deleted {
+		if p := s.touch.pan; p != nil && p != v {
+			if s.touch.panning && !p.deleted {
+				d := driver.Point{X: s.touch.last.X - s.touch.start.X, Y: s.touch.last.Y - s.touch.start.Y}
+				p.report(driver.Event{Kind: driver.EventPan, Phase: driver.GestureCancelled, Point: d, Position: s.local(p, s.touch.last), PagePosition: s.touch.last, ScreenPosition: s.touch.last})
+			}
+			s.touch.pan, s.touch.panning = nil, false
+		}
 		for pn := v.parent; pn != nil; pn = pn.parent {
 			p := viewOf(pn)
 			if p != nil && p.kind == driver.KindScroll && !slices.Contains(s.blocked, p) {

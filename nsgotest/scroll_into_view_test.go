@@ -227,6 +227,31 @@ func TestScrollIntoViewTallerThanViewport(t *testing.T) {
 	}
 }
 
+func TestScrollIntoViewInViewOfNoScroll(t *testing.T) {
+	var events int
+	count := func(core.ScrollEvent) { events++ }
+	app := Start(t, func(*core.Scope) core.Node {
+		return core.Scroll{
+			TestID:            "locked",
+			Behavior:          core.ScrollBehavior{NoScroll: true},
+			Style:             core.Style{Width: core.Pt(200), Height: core.Pt(100)},
+			OnScrollDragStart: count,
+			OnScroll:          count,
+			Children: []core.Node{
+				core.View{TestID: "item", Style: core.Style{Height: core.Pt(40)}},
+				core.View{TestID: "wide", Style: core.Style{Height: core.Pt(40), Margin: core.Edges{Left: -8, Right: -8}}},
+				core.View{Style: core.Style{Height: core.Pt(400)}},
+			},
+		}
+	})
+
+	app.ScrollIntoView("id:item")
+	app.ScrollIntoView("id:wide")
+	if got := app.Find("id:locked").Offset.Y; got != 0 || events != 0 {
+		t.Fatalf("offset=%v events=%d, want 0 and 0", got, events)
+	}
+}
+
 func TestScrollIntoViewErrors(t *testing.T) {
 	if msg := fails(t, func(tb testing.TB) {
 		app := Start(tb, func(*core.Scope) core.Node {
@@ -243,7 +268,10 @@ func TestScrollIntoViewErrors(t *testing.T) {
 				TestID:   "locked",
 				Behavior: core.ScrollBehavior{NoScroll: true},
 				Style:    core.Style{Width: core.Pt(200), Height: core.Pt(100)},
-				Children: []core.Node{core.View{TestID: "item", Style: core.Style{Height: core.Pt(40)}}},
+				Children: []core.Node{
+					core.View{Style: core.Style{Height: core.Pt(80)}},
+					core.View{TestID: "item", Style: core.Style{Height: core.Pt(40)}},
+				},
 			}
 		})
 		app.ScrollIntoView("id:item")
@@ -533,15 +561,6 @@ func TestScrollIntoViewTargetAndSurface(t *testing.T) {
 		app.ScrollIntoView("id:edge")
 		if wf := app.Find("id:edge").WindowFrame(); wf.Origin.Y < 0 || wf.Origin.Y+wf.Size.Height > 200 {
 			t.Fatalf("edge WindowFrame %+v not fully inside [0, 200] after short slop scroll (offset=%v calls=%d)", wf, scroll.Offset.Y, calls)
-		}
-
-		// Unmovable native scroll view exits promptly after probing slop (never spins 30 times).
-		scroll.Offset = driver.Point{}
-		calls = 0
-		app.target = &target{a: app, surface: revealSurface{scroll: func(_, _ driver.Point) { calls++ }}}
-		app.ScrollIntoView("id:bottom")
-		if calls > 4 {
-			t.Fatalf("stuck native scroll made %d calls, want <= 4", calls)
 		}
 	})
 

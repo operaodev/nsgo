@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"fmt"
 	"slices"
 	"strconv"
 	"testing"
@@ -149,6 +150,97 @@ func TestSidebarSectionStates(t *testing.T) {
 	app.FastForward(time.Second)
 	if app.Exists("web") {
 		t.Fatal("a section did not follow the app")
+	}
+}
+
+// TestSidebarDuplicateSectionTitles reaches every item of sections sharing
+// a title with Up, Down, Home and End, whether they are given or returned.
+func TestSidebarDuplicateSectionTitles(t *testing.T) {
+	sections := []SidebarSection{
+		{Title: "deploy", Items: []SidebarItem{{ID: "a1", Text: "a1", TestID: "a1"}, {ID: "a2", Text: "a2", TestID: "a2"}}},
+		{Title: "deploy", Items: []SidebarItem{{ID: "b1", Text: "b1", TestID: "b1"}, {ID: "b2", Text: "b2", TestID: "b2"}}},
+		{Title: "deploy", Items: []SidebarItem{{ID: "c1", Text: "c1", TestID: "c1"}, {ID: "c2", Text: "c2", TestID: "c2"}}},
+	}
+	for _, dynamic := range []bool{false, true} {
+		name := "Sections"
+		if dynamic {
+			name = "SectionsFunc"
+		}
+		t.Run(name, func(t *testing.T) {
+			var selected *core.Signal[string]
+			app, _ := start(t, envs()[0].Environment, func(cx *core.Scope) core.Node {
+				selected = core.NewSignal(cx, "a1")
+				sidebar := Sidebar{Selected: selected.Get, OnSelect: selected.Set}
+				if dynamic {
+					sidebar.SectionsFunc = func() []SidebarSection { return sections }
+				} else {
+					sidebar.Sections = sections
+				}
+				return core.View{Style: core.Style{Height: core.Pt(400)}, Children: []core.Node{sidebar}}
+			})
+			app.Press("a1")
+			for _, want := range []string{"a2", "b1", "b2", "c1", "c2", "c2"} {
+				app.Key("down")
+				if got := selected.GetUntracked(); got != want {
+					t.Fatalf("down selected %q, want %q", got, want)
+				}
+			}
+			for _, want := range []string{"c1", "b2", "b1", "a2", "a1", "a1"} {
+				app.Key("up")
+				if got := selected.GetUntracked(); got != want {
+					t.Fatalf("up selected %q, want %q", got, want)
+				}
+			}
+			app.Key("end")
+			if got := selected.GetUntracked(); got != "c2" {
+				t.Fatalf("end selected %q, want c2", got)
+			}
+			app.Key("home")
+			if got := selected.GetUntracked(); got != "a1" {
+				t.Fatalf("home selected %q, want a1", got)
+			}
+		})
+	}
+}
+
+// TestSidebarSectionKeyStable keeps a unique title's key and open state
+// while equal-titled and other sections are added, removed or reordered.
+func TestSidebarSectionKeyStable(t *testing.T) {
+	type spec struct{ title, id string }
+	var sections *core.Signal[[]spec]
+	app, _ := start(t, desktopEnv, func(cx *core.Scope) core.Node {
+		sections = core.NewSignalFunc(cx, []spec{{"deploy", "d1"}, {"Settings", "s1"}, {"deploy", "d2"}}, slices.Equal)
+		return core.View{Style: core.Style{Height: core.Pt(400)}, Children: []core.Node{
+			Sidebar{SectionsFunc: func() []SidebarSection {
+				var list []SidebarSection
+				for _, sp := range sections.Get() {
+					list = append(list, SidebarSection{Title: sp.title, Collapsible: sp.title == "Settings",
+						Items: []SidebarItem{{ID: sp.id, Text: sp.id, TestID: sp.id}}})
+				}
+				return list
+			}},
+		}}
+	})
+	title := app.Find("role:button Settings").ID
+	app.Press("role:button Settings")
+	app.Settle()
+	app.FastForward(time.Second)
+	if app.Exists("s1") {
+		t.Fatal("the unique-titled section did not fold")
+	}
+	for _, order := range [][]spec{
+		{{"deploy", "d1"}, {"deploy", "d2"}, {"Settings", "s1"}, {"deploy", "d3"}},
+		{{"Settings", "s1"}, {"deploy", "d1"}},
+		{{"deploy", "d2"}, {"Settings", "s1"}, {"deploy", "d1"}, {"deploy", "d4"}},
+	} {
+		app.Post(func() { sections.Set(order) })
+		app.Settle()
+		if got := app.Find("role:button Settings").ID; got != title {
+			t.Fatalf("sections %v rebuilt the unique title: %v -> %v", order, title, got)
+		}
+		if app.Exists("s1") {
+			t.Fatalf("sections %v opened the folded section", order)
+		}
 	}
 }
 
@@ -320,6 +412,42 @@ func TestSidebarItemTextFuncUpdatesInPlace(t *testing.T) {
 	}
 	if labelAfter.ID != labelBefore.ID {
 		t.Fatalf("sidebar item text remounted: id=%v->%v", labelBefore.ID, labelAfter.ID)
+	}
+}
+
+// TestSidebarItemLabel has a screen reader read what the app says of a row in place of its text, on one line and on two, with fixed sections and with changing ones, and the text without it.
+func TestSidebarItemLabel(t *testing.T) {
+	for _, dynamic := range []bool{false, true} {
+		var unread *core.Signal[int]
+		app, _ := start(t, desktopEnv, func(cx *core.Scope) core.Node {
+			unread = core.NewSignal(cx, 3)
+			count := core.Text{ContentFunc: func() string { return strconv.Itoa(unread.Get()) }}
+			sections := []SidebarSection{{Items: []SidebarItem{
+				{ID: "inbox", TestID: "inbox", Text: "Inbox", Trailing: count, LabelFunc: func() string { return fmt.Sprintf("Inbox, %d unread", unread.Get()) }},
+				{ID: "dns", TestID: "dns", Text: "DNS", Label: "DNS, no permission"},
+				{ID: "logs", TestID: "logs", Text: "Logs", Subtitle: "today"},
+			}}}
+			side := Sidebar{Sections: sections}
+			if dynamic {
+				side = Sidebar{SectionsFunc: func() []SidebarSection { return sections }}
+			}
+			return core.View{Style: core.Style{Width: core.Pt(220), Height: core.Pt(400)}, Children: []core.Node{side}}
+		})
+		expect := func(id, want string) {
+			t.Helper()
+			if got := app.Find(id).Props.Label; got != want {
+				t.Errorf("dynamic %v: %s reads %q, want %q", dynamic, id, got, want)
+			}
+		}
+		expect("inbox", "Inbox, 3 unread")
+		expect("dns", "DNS, no permission")
+		expect("logs", "Logs")
+		if app.Find("text:DNS") == nil {
+			t.Error("the label took the text's place")
+		}
+		app.Post(func() { unread.Set(4) })
+		app.Settle()
+		expect("inbox", "Inbox, 4 unread")
 	}
 }
 
@@ -568,5 +696,115 @@ func TestSidebarDynamicTintsAndDuplicateIDs(t *testing.T) {
 		if got := app.Find("dup-" + strconv.Itoa(i)).ID; got != want {
 			t.Fatalf("duplicate item %d remounted on update: %v -> %v", i, want, got)
 		}
+	}
+}
+
+// TestSidebarRowStyle restyles the rows, the chosen one's fill, weight and color, and gives them a look under the pointer.
+func TestSidebarRowStyle(t *testing.T) {
+	const chosen, hover, title = core.Color(0xffece9fb), core.Color(0xfff0f0f0), core.Color(0xff4b35d9)
+	app, p := start(t, desktopEnv, func(cx *core.Scope) core.Node {
+		selected := core.NewSignal(cx, "inbox")
+		items := []SidebarItem{{ID: "inbox", Text: "Inbox", TestID: "inbox"}, {ID: "web", Text: "Website", TestID: "web"},
+			{ID: "docs", Text: "Docs", Subtitle: "12 pages", TestID: "docs"}}
+		style := core.Style{MinHeight: core.Pt(36), Hover: &core.Style{Background: hover}, AriaSelected: &core.Style{Background: chosen, Color: title, FontWeight: Medium}}
+		return core.View{Style: core.Style{Height: core.Pt(400)}, Children: []core.Node{
+			Sidebar{Selected: selected.Get, OnSelect: selected.Set, RowStyle: style, Sections: []SidebarSection{{Items: items}}},
+			Sidebar{Selected: selected.Get, Sections: []SidebarSection{{Items: []SidebarItem{{ID: "plain", Text: "Plain", TestID: "plain"}}}}},
+		}}
+	})
+	check := func(id, text string, fill, color core.Color, weight core.FontWeight) {
+		t.Helper()
+		if got := app.Find(id).Style.Background; got != fill {
+			t.Errorf("%s's fill = %x, want %x", id, got, fill)
+		}
+		if got := app.Find("text:" + text).TextStyle; got.Color != color || got.Font.Weight != weight {
+			t.Errorf("%s's text = %x at %v, want %x at %v", id, got.Color, got.Font.Weight, color, weight)
+		}
+	}
+	if got := app.Find("web").Frame.Size.Height; got != 36 {
+		t.Errorf("row height = %v, want RowStyle's 36", got)
+	}
+	check("inbox", "Inbox", chosen, title, Medium)
+	check("web", "Website", 0, p.Text, Regular)
+	app.Hover("web")
+	check("web", "Website", hover, p.Text, Regular)
+	app.Hover("inbox")
+	check("inbox", "Inbox", chosen, title, Medium)
+	app.Hover("plain")
+	check("plain", "Plain", 0, p.Text, Regular)
+	app.Press("docs")
+	check("docs", "Docs", chosen, title, Medium)
+	check("inbox", "Inbox", 0, p.Text, Regular)
+}
+
+// TestSidebarRingsWhereTheKeysGo rings an item for the keyboard focus while no selected one shows: the first with none selected, the next showing one while the selected one's section is folded, moving as the sections change.
+func TestSidebarRingsWhereTheKeysGo(t *testing.T) {
+	var selected *core.Signal[string]
+	var open, extra *core.Signal[bool]
+	app, _ := start(t, desktopEnv, func(cx *core.Scope) core.Node {
+		selected, open, extra = core.NewSignal(cx, ""), core.NewSignal(cx, true), core.NewSignal(cx, false)
+		return core.View{Style: core.Style{Height: core.Pt(400)}, Children: []core.Node{
+			Sidebar{Selected: selected.Get, OnSelect: selected.Set, SectionsFunc: func() []SidebarSection {
+				all := sidebarSections(open.Get, open.Set)
+				if extra.Get() {
+					all = slices.Insert(all, 0, SidebarSection{Title: "New", Items: []SidebarItem{{ID: "top", Text: "Top", TestID: "top"}}})
+				}
+				return all
+			}},
+			Button{Text: "After"},
+		}}
+	})
+	check := func(when, want string) {
+		t.Helper()
+		for _, id := range []string{"top", "inbox", "web", "docs", "old"} {
+			if !app.Exists(id) {
+				continue
+			}
+			if ringed := app.Find(id).Style.Outline.Width != 0; ringed != (id == want) {
+				t.Errorf("%s: %s ringed = %v, want the ring on %q", when, id, ringed, want)
+			}
+		}
+	}
+	set := func(change func()) {
+		app.Post(change)
+		app.Settle()
+	}
+	check("before the focus", "")
+	app.Key("tab")
+	check("with none selected", "inbox")
+	set(func() { extra.Set(true) })
+	check("with a section added before", "top")
+	set(func() { extra.Set(false) })
+	app.Key("down")
+	check("after down", "inbox")
+	set(func() { selected.Set("web") })
+	check("with Website selected", "web")
+	set(func() { open.Set(false) })
+	check("with its section folded", "old")
+	app.Key("down")
+	if got := selected.GetUntracked(); got != "old" {
+		t.Errorf("down from a folded section selected %q, want the ringed old", got)
+	}
+	app.Key("tab")
+	check("after the focus left", "")
+}
+
+// TestSidebarKeysPassASectionNeverOpened moves on from the selected item of a section that has not rendered its items, rather than from the top.
+func TestSidebarKeysPassASectionNeverOpened(t *testing.T) {
+	var selected *core.Signal[string]
+	app, _ := start(t, desktopEnv, func(cx *core.Scope) core.Node {
+		selected = core.NewSignal(cx, "web")
+		sections := sidebarSections(nil, nil)
+		sections[1].DefaultClosed = true
+		return core.View{Style: core.Style{Height: core.Pt(400)}, Children: []core.Node{
+			Sidebar{Selected: selected.Get, OnSelect: selected.Set, Sections: sections}}}
+	})
+	app.Key("tab")
+	if app.Find("old").Style.Outline.Width == 0 {
+		t.Error("the focus rings no item after the folded section")
+	}
+	app.Key("down")
+	if got := selected.GetUntracked(); got != "old" {
+		t.Errorf("down selected %q, want old", got)
 	}
 }

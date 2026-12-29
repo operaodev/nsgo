@@ -33,6 +33,28 @@ d.SetFillGradient(core.CanvasLinear(0, 0, float32(size.Width), 0,
 - `FillFromView` и `StrokeFromView` берут цвета из темы.
 - `Em` задаёт размер холста в em шрифта, чтобы он масштабировался с текстом.
 
+### Мягкие тени и градиенты
+
+На широкой бледной тени или градиенте могут быть видны ступени, ведь у цветов экрана 256 уровней на канал. `SetDither(true)` скрывает их постоянным узором меньше одного уровня:
+
+```go
+d.Save().SetDither(true).SetShadow(core.RGBA(0x1e1b4b, 0.1), 0, 20, 60).
+	SetFillColor(core.RGB(0xffffff)).FillRect(40, 40, 240, 140).Restore()
+```
+
+По умолчанию выключено. Что именно сглаживается, зависит от платформы; остальное рисуется как без этой настройки:
+
+| Платформа | Тени | Градиенты | Заливки шейдером |
+| --- | --- | --- | --- |
+| Linux | Да | Да | Да |
+| Платформы Apple | Да | Уже делает система | Да |
+| Windows | Нет | Нет | Да |
+| Веб | Нет | Зависит от браузера | Да |
+| Android, HarmonyOS, мини-программы | Нет | Нет | Нет |
+
+- Сплошные цвета остаются точными. Полупрозрачный цвет, который градиент или шейдер держит постоянным, может чередоваться между двумя ближайшими уровнями.
+- На платформах Apple тень сглаживается только при операции наложения по умолчанию, source-over.
+
 ## Текст и изображения
 
 - `FillTextBox` переносит текст по ширине; `MeasureText` измеряет его шрифтами приложения.
@@ -57,16 +79,17 @@ d.DrawSVGIn(badge, 12, 12, 180, 60)
 
 ```go
 d.Node(core.CanvasNode{
-	ID:        "volume",
-	Bounds:    core.Bounds{Origin: core.Point{X: x, Y: y}, Size: core.Size{Width: w, Height: h}},
-	Role:      core.RoleAdjustable,
-	Label:     "Volume",
-	Hint:      "Swipe up or down to adjust",
-	Value:     level,
-	Min:       0,
-	Max:       100,
-	Step:      10,
-	ValueText: fmt.Sprintf("%.0f%%", level),
+	ID:          "volume",
+	Bounds:      core.Bounds{Origin: core.Point{X: x, Y: y}, Size: core.Size{Width: w, Height: h}},
+	Role:        core.RoleAdjustable,
+	Label:       "Volume",
+	Hint:        "Swipe up or down to adjust",
+	Value:       level,
+	Min:         0,
+	Max:         100,
+	Step:        10,
+	ValueText:   fmt.Sprintf("%.0f%%", level),
+	Orientation: core.AccessibilityVertical,
 })
 ```
 
@@ -140,6 +163,7 @@ core.Shader{
 ```
 
 - `RenderScale` рисует кадры с долей пикселей представления по каждой стороне, от больше 0 до 1, растянутые по рамке: мягкий фон, например градиент или облака, выглядит так же при половине пикселей за четверть работы GPU.
+- `FrameRate` ограничивает, сколько раз в секунду продвигается `nsh.time` WGSL-программы, чтобы медленный фон перерисовывался реже: анимация сохраняет скорость, а изменение размера, uniform-переменных или изображений по-прежнему отрисовывается сразу. Время продвигается по кадрам дисплея, поэтому при значении 24 на экране 60 Гц получается 20 отрисовок в секунду.
 - Холст тоже умеет затенять: `d.DrawShader` затеняет прямоугольник, а `d.SetShader` — изображения, нарисованные после него, например глифы из атласа поля расстояний:
 
 ```go
@@ -166,4 +190,14 @@ d.ClearShader()
 
 ## Экспорт рисунка
 
-`cx.RenderDrawing(d, size, scale, done)` превращает рисунок в `image.Image` без окна, готовый к сохранению в PNG. `cx.Env().CanRenderDrawings()` сообщает, поддерживает ли это платформа.
+`cx.RenderDrawing(d, size, scale, done)` превращает рисунок в `image.Image` без окна, готовый к сохранению в PNG. `cx.Env().CanRenderDrawings()` сообщает, поддерживает ли это платформа. Записывайте рисунок через `cx.NewDrawing()`: он измеряет текст шрифтами платформы, как холст, поэтому центрированный и перенесённый текст оказывается там же, где на экране.
+
+```go
+d := cx.NewDrawing()
+d.SetTextAlign(core.TextAlignCenter).FillText("Score 1200", 300, 50, core.Font{Size: 32})
+cx.RenderDrawing(d, core.Size{Width: 600, Height: 100}, 2, func(img image.Image, err error) {
+	if err == nil {
+		saveCard(img)
+	}
+})
+```

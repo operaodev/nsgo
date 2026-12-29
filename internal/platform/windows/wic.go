@@ -16,6 +16,7 @@ import (
 	"unsafe"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
+	"github.com/nsgo-dev/nsgo/internal/exif"
 	"github.com/nsgo-dev/nsgo/internal/platform/imagedecode"
 	"github.com/nsgo-dev/nsgo/internal/platform/imageload"
 )
@@ -76,11 +77,15 @@ func (n *nativePixels) free() {
 
 func (p *picture) own(n *nativePixels) {
 	p.native = n
-	runtime.AddCleanup(p, func(n *nativePixels) { n.free() }, n)
+	p.cleanup = runtime.AddCleanup(p, func(n *nativePixels) { n.free() }, n)
 }
 
 func (p *picture) free() {
-	if p != nil {
+	switch {
+	case p == nil:
+	case p.shared != nil:
+		p.shared.release()
+	default:
 		p.native.free()
 	}
 }
@@ -248,16 +253,20 @@ func wicStill(data []byte) bool {
 	return false
 }
 
-// wicAdditionalBitmap recognizes BMP, classic TIFF and ICO by signature.
-func wicAdditionalBitmap(data []byte) bool {
-	return len(data) >= 14 && bytes.HasPrefix(data, []byte("BM")) ||
-		len(data) >= 8 && (bytes.HasPrefix(data, []byte("II\x2a\x00")) || bytes.HasPrefix(data, []byte("MM\x00\x2a"))) ||
-		len(data) >= 6 && bytes.HasPrefix(data, []byte("\x00\x00\x01\x00")) && binary.LittleEndian.Uint16(data[4:]) != 0
+// decodeWIC decodes data upright: WIC gives pixels as they are stored,
+// whatever their EXIF orientation.
+func decodeWIC(ctx context.Context, data []byte, request imageDecodeRequest) (*picture, error) {
+	turn := exif.Orientation(bytes.NewReader(data))
+	pic, err := decodeWICAsStored(ctx, data, request.asStored(turn))
+	if err != nil {
+		return nil, err
+	}
+	return pic.upright(turn)
 }
 
-// decodeWIC completes the pipeline on one COM thread. Only owned pixels
+// decodeWICAsStored completes the pipeline on one COM thread. Only owned pixels
 // cross back to callers, so decoder interfaces never cross apartments.
-func decodeWIC(ctx context.Context, data []byte, request imageDecodeRequest) (*picture, error) {
+func decodeWICAsStored(ctx context.Context, data []byte, request imageDecodeRequest) (*picture, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -378,8 +387,10 @@ func wicFrameSize(frame *comObject) (uint32, uint32, error) {
 	return width, height, nil
 }
 
+// wicImageSize reads the size of BMP and of the formats imagedecode does not
+// know with WIC, whose installed codecs decide what it reads.
 func wicImageSize(data []byte) (driver.Size, error) {
-	if wicDisabled() || !wicAdditionalBitmap(data) {
+	if format := imagedecode.Sniff(data); wicDisabled() || format != imagedecode.Unknown && format != imagedecode.BMP {
 		return imagedecode.Size(data)
 	}
 	factory, closeFactory, err := openWICFactory()

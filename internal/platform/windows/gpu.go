@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -14,6 +15,7 @@ import (
 	"unsafe"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
+	"github.com/nsgo-dev/nsgo/internal/platform/cuda"
 	"github.com/nsgo-dev/nsgo/internal/platform/imagedecode"
 	"github.com/nsgo-dev/nsgo/internal/shaderir"
 )
@@ -25,15 +27,17 @@ import (
 // Additional ID3D11Device and ID3D11DeviceContext vtable indexes beyond those already declared in shader.go and video.go (verified against d3d11.h).
 const (
 	// ID3D11Device
-	d3dCreateTexture3D         = 6
-	d3dCreateDepthStencilView  = 10
-	d3dCreateInputLayout       = 11
-	d3dCreateBlendState        = 20
-	d3dCreateDepthStencilState = 21
-	d3dCreateRasterizerState   = 22
-	d3dCreateSamplerState      = 23
-	d3dCreateQuery             = 24
-	d3dGetDeviceRemovedReason  = 39
+	d3dCreateTexture3D               = 6
+	d3dCreateDepthStencilView        = 10
+	d3dCreateInputLayout             = 11
+	d3dCreateBlendState              = 20
+	d3dCreateDepthStencilState       = 21
+	d3dCreateRasterizerState         = 22
+	d3dCreateSamplerState            = 23
+	d3dCreateQuery                   = 24
+	d3dCheckFormatSupport            = 29
+	d3dCheckMultisampleQualityLevels = 30
+	d3dGetDeviceRemovedReason        = 39
 
 	// ID3D11DeviceContext
 	ctxVSSetConstantBuffers         = 7
@@ -50,6 +54,7 @@ const (
 	ctxBegin                        = 27
 	ctxEnd                          = 28
 	ctxGetData                      = 29
+	ctxOMSetRenderTargetsAndUAVs    = 34 // OMSetRenderTargetsAndUnorderedAccessViews
 	ctxOMSetBlendState              = 35
 	ctxOMSetDepthStencilState       = 36
 	ctxDrawIndexedInstancedIndirect = 39
@@ -197,6 +202,12 @@ type d3d11SwapTargets struct {
 
 func (s *d3d11SwapTargets) SurfaceFormat() driver.GPUTextureFormat  { return s.format }
 func (s *d3d11SwapTargets) SurfaceColorSpace() driver.GPUColorSpace { return s.colorSpace }
+func (s *d3d11SwapTargets) SurfaceSamples() int {
+	if s.msaaRTV != nil {
+		return 4
+	}
+	return 1
+}
 
 func (s *d3d11SwapTargets) Release() {
 	if s == nil {
@@ -277,13 +288,27 @@ func (b *d3d11BufferHandle) Release() {
 type d3d11TextureHandle struct {
 	tex, srv, rtv, dsv, uav *comObject
 	sliceRTVs               map[uint64]*comObject
+	// subUAVs holds the UAVs storage bindings of one mip level and array layer made, keyed by mip level << 32 | array layer.
+	subUAVs map[uint64]*comObject
+	// subSRVs holds the SRVs of the first mip levels alone that sampled bindings use beside a storage binding of a later one, keyed by their number of levels.
+	subSRVs map[uint32]*comObject
 	// shared is the shared texture an imported plane views, and mutex its IDXGIKeyedMutex (gpu_external.go).
 	shared *d3d11SharedTexture
 	mutex  *comObject
+	// cudaReg is a CUDA import's registration; Release returns the texture to cudaPool under cudaKey instead of releasing it (gpu_external.go).
+	cudaReg  *cuda.Registration
+	cudaKey  cuda.Key
+	cudaPool *cuda.Pool[*d3d11TextureHandle]
 }
 
 func (t *d3d11TextureHandle) Release() {
 	if t == nil {
+		return
+	}
+	if t.cudaReg != nil && t.cudaPool != nil {
+		pool := t.cudaPool
+		t.cudaPool = nil
+		pool.Put(t.cudaKey, t, t.cudaReg)
 		return
 	}
 	for k, r := range t.sliceRTVs {
@@ -291,6 +316,16 @@ func (t *d3d11TextureHandle) Release() {
 		delete(t.sliceRTVs, k)
 	}
 	t.sliceRTVs = nil
+	for k, v := range t.subUAVs {
+		v.release()
+		delete(t.subUAVs, k)
+	}
+	t.subUAVs = nil
+	for k, v := range t.subSRVs {
+		v.release()
+		delete(t.subSRVs, k)
+	}
+	t.subSRVs = nil
 	releaseAll(&t.mutex, &t.uav, &t.dsv, &t.rtv, &t.srv, &t.tex)
 	if t.shared != nil {
 		t.shared.release()
@@ -299,7 +334,9 @@ func (t *d3d11TextureHandle) Release() {
 }
 
 func (t *d3d11TextureHandle) rtvFor(d3d *comObject, desc driver.GPUTextureDesc, mip, layer uint32) *comObject {
-	if mip == 0 && layer == 0 && t.rtv != nil {
+	// A volume's own view spans every slice, which a clear would reach.
+	volume := desc.Dimension == driver.GPUDim3D
+	if mip == 0 && layer == 0 && t.rtv != nil && !volume {
 		return t.rtv
 	}
 	key := uint64(mip)<<32 | uint64(layer)
@@ -316,6 +353,9 @@ func (t *d3d11TextureHandle) rtvFor(d3d *comObject, desc driver.GPUTextureDesc, 
 		layers = 6
 	}
 	rd := d3dRTVDescriptorForSlice(rtvFmt, samples, layers, mip, layer)
+	if volume {
+		rd = d3d11RTVDesc{format: rtvFmt, viewDimension: d3d11RTVDimTexture3D, u0: mip, u1: layer, u2: 1}
+	}
 	var r *comObject
 	if failed(d3d.call(d3dCreateRenderTargetView, t.tex.ptr(), uintptr(unsafe.Pointer(&rd)), uintptr(unsafe.Pointer(&r)))) {
 		return nil
@@ -361,6 +401,9 @@ type d3d11NativeOps struct {
 	own *gfx
 	// shared holds each shared texture opened during the current Submit, by NT handle, cleared by EndImportBatch (gpu_external.go).
 	shared map[uintptr]*d3d11SharedTexture
+	// cuda copies CUDA planes into textures, nil unless SupportsCUDAImport found a CUDA device driving the device; cudaPool keeps the registered textures closed imports leave.
+	cuda     *cuda.Driver
+	cudaPool *cuda.Pool[*d3d11TextureHandle]
 }
 
 // devices returns the devices n draws with: its own, or the main thread's.
@@ -433,6 +476,9 @@ func readD3D11AdapterDesc(d3d *comObject, desc *dxgiAdapterDesc) error {
 	return nil
 }
 
+// isWARP reports whether desc is the Microsoft Basic Render Driver's, which draws on the CPU.
+func (desc *dxgiAdapterDesc) isWARP() bool { return desc.vendorID == 0x1414 && desc.deviceID == 0x008c }
+
 func d3d11AdapterInfo(d3d *comObject) driver.GPUAdapterInfo {
 	var desc dxgiAdapterDesc
 	if d3d == nil || readD3D11AdapterDesc(d3d, &desc) != nil {
@@ -441,6 +487,7 @@ func d3d11AdapterInfo(d3d *comObject) driver.GPUAdapterInfo {
 	return driver.GPUAdapterInfo{
 		Vendor:      dxgiVendorName(desc.vendorID),
 		Description: syscall.UTF16ToString(desc.description[:]),
+		Software:    desc.isWARP(),
 	}
 }
 
@@ -519,6 +566,15 @@ func (n *d3d11NativeOps) CreateSwapTargets(pw, ph uint32, cfg driver.GPUViewConf
 			samples = 1
 		}
 	}
+	// depthFailed gives up, or falls back to one sample where the adapter has room for 4x color but not for its depth.
+	depthFailed := func(op string, hr uintptr) (d3dReleaser, uint32, error) {
+		st.Release()
+		if samples > 1 {
+			cfg.SampleCount = 1
+			return n.CreateSwapTargets(pw, ph, cfg)
+		}
+		return nil, uint32(hr), hresultError(op, hr)
+	}
 	if cfg.DepthFormat != driver.GPUFormatUndefined {
 		depthTexFmt, _, _, depthDSVFmt := d3dTextureFormats(cfg.DepthFormat, false)
 		depthDesc := d3d11Texture2DDesc{
@@ -532,16 +588,14 @@ func (n *d3d11NativeOps) CreateSwapTargets(pw, ph uint32, cfg driver.GPUViewConf
 			bindFlags:   d3d11BindDepthStencil,
 		}
 		if hr := g.d3d.call(d3dCreateTexture2D, uintptr(unsafe.Pointer(&depthDesc)), 0, uintptr(unsafe.Pointer(&st.depthTex))); failed(hr) {
-			st.Release()
-			return nil, uint32(hr), hresultError("d3d11: CreateTexture2D depth", hr)
+			return depthFailed("d3d11: CreateTexture2D depth", hr)
 		}
 		dsvDesc := d3d11DSVDesc{format: depthDSVFmt, viewDimension: d3d11DSVDimTexture2D}
 		if samples > 1 {
 			dsvDesc.viewDimension = d3d11DSVDimTexture2DMS
 		}
 		if hr := g.d3d.call(d3dCreateDepthStencilView, st.depthTex.ptr(), uintptr(unsafe.Pointer(&dsvDesc)), uintptr(unsafe.Pointer(&st.depthDSV))); failed(hr) {
-			st.Release()
-			return nil, uint32(hr), hresultError("d3d11: CreateDepthStencilView swapchain", hr)
+			return depthFailed("d3d11: CreateDepthStencilView swapchain", hr)
 		}
 	}
 	if st.hdrSwap == nil && n.own == nil {
@@ -672,6 +726,12 @@ func (n *d3d11NativeOps) CreateTexture(desc driver.GPUTextureDesc, td d3d11Textu
 			if hr := g.d3d.call(d3dCreateRenderTargetView, h.tex.ptr(), uintptr(unsafe.Pointer(&rtv3)), uintptr(unsafe.Pointer(&h.rtv))); failed(hr) {
 				h.Release()
 				return nil, uint32(hr), hresultError("d3d11: CreateRenderTargetView 3D", hr)
+			}
+		}
+		if uav3 := d3dTexture3DUAVDescriptor(desc); uav3.format != dxgiFmtUnknown && td3.bindFlags&d3d11BindUnorderedAccess != 0 {
+			if hr := g.d3d.call(d3dCreateUnorderedAccessView, h.tex.ptr(), uintptr(unsafe.Pointer(&uav3)), uintptr(unsafe.Pointer(&h.uav))); failed(hr) {
+				h.Release()
+				return nil, uint32(hr), hresultError("d3d11: CreateUnorderedAccessView 3D", hr)
 			}
 		}
 		return h, 0, nil
@@ -1058,18 +1118,24 @@ func (n *d3d11NativeOps) ExecuteCopy(cp driver.GPUCopyOp, lookup *d3dPassLookup)
 				sh.tex.ptr(), uintptr(cp.SrcTex.MipLevel), uintptr(unsafe.Pointer(&box)))
 			return 0, nil
 		}
-		box := d3d11Box{
-			left:   cp.SrcTex.OriginX,
-			top:    cp.SrcTex.OriginY,
-			front:  0,
-			right:  cp.SrcTex.OriginX + cp.Width,
-			bottom: cp.SrcTex.OriginY + cp.Height,
-			back:   1,
-		}
 		for l := range layers {
-			srcSub := d3dCalcSubresource(cp.SrcTex.MipLevel, cp.SrcTex.ArrayLayer+l, st.texDesc.mipLevels)
-			dstSub := d3dCalcSubresource(cp.DstTex.MipLevel, cp.DstTex.ArrayLayer+l, dt.texDesc.mipLevels)
-			ctx.call(ctxCopySubresourceRegion, dh.tex.ptr(), uintptr(dstSub), uintptr(cp.DstTex.OriginX), uintptr(cp.DstTex.OriginY), 0,
+			srcSub, srcZ := d3dCopyImage(st.desc.Dimension, cp.SrcTex, l, st.texDesc.mipLevels)
+			dstSub, dstZ := d3dCopyImage(dt.desc.Dimension, cp.DstTex, l, dt.texDesc.mipLevels)
+			if st.desc.Format.IsDepthStencil() || st.desc.SampleCount > 1 {
+				// Direct3D 11 copies depth and multisampled textures whole, and nothing when given a box.
+				ctx.call(ctxCopySubresourceRegion, dh.tex.ptr(), uintptr(dstSub), uintptr(cp.DstTex.OriginX), uintptr(cp.DstTex.OriginY), uintptr(dstZ),
+					sh.tex.ptr(), uintptr(srcSub), 0)
+				continue
+			}
+			box := d3d11Box{
+				left:   cp.SrcTex.OriginX,
+				top:    cp.SrcTex.OriginY,
+				front:  srcZ,
+				right:  cp.SrcTex.OriginX + cp.Width,
+				bottom: cp.SrcTex.OriginY + cp.Height,
+				back:   srcZ + 1,
+			}
+			ctx.call(ctxCopySubresourceRegion, dh.tex.ptr(), uintptr(dstSub), uintptr(cp.DstTex.OriginX), uintptr(cp.DstTex.OriginY), uintptr(dstZ),
 				sh.tex.ptr(), uintptr(srcSub), uintptr(unsafe.Pointer(&box)))
 		}
 
@@ -1149,27 +1215,34 @@ func (n *d3d11NativeOps) ExecuteCopy(cp driver.GPUCopyOp, lookup *d3dPassLookup)
 			}
 			dboxPtr = uintptr(unsafe.Pointer(&dbox))
 		}
-		// Uniform-only buffers cannot use CopySubresourceRegion; upload directly from cbShadow.
-		if sh.buf == nil {
-			if cp.SrcLayout.Offset+uint64(copyBytes) > uint64(len(sb.cbShadow)) {
-				return 0, nil
-			}
+		upload := func(bytes []byte) {
 			if is3D {
 				ctx.call(ctxUpdateSubresource, dh.tex.ptr(), uintptr(cp.DstTex.MipLevel), dboxPtr,
-					uintptr(unsafe.Pointer(&sb.cbShadow[cp.SrcLayout.Offset])), uintptr(rowPitch), uintptr(sliceBytes))
-				return 0, nil
+					uintptr(unsafe.Pointer(&bytes[0])), uintptr(rowPitch), uintptr(sliceBytes))
+				return
 			}
 			for l := range layers {
 				dstSub := d3dCalcSubresource(cp.DstTex.MipLevel, cp.DstTex.ArrayLayer+l, dt.texDesc.mipLevels)
-				off := cp.SrcLayout.Offset + uint64(l*sliceBytes)
 				ctx.call(ctxUpdateSubresource, dh.tex.ptr(), uintptr(dstSub), dboxPtr,
-					uintptr(unsafe.Pointer(&sb.cbShadow[off])), uintptr(rowPitch), 0)
+					uintptr(unsafe.Pointer(&bytes[l*sliceBytes])), uintptr(rowPitch), 0)
 			}
+		}
+		// Uniform-only buffers cannot use CopySubresourceRegion; upload directly from cbShadow.
+		if sh.buf == nil {
+			if cp.SrcLayout.Offset >= uint64(len(sb.cbShadow)) {
+				return 0, nil
+			}
+			bytes := sb.cbShadow[cp.SrcLayout.Offset:]
+			if len(bytes) < int(copyBytes) {
+				bytes = append(make([]byte, 0, copyBytes), bytes...)[:copyBytes]
+			}
+			upload(bytes)
 			return 0, nil
 		}
-		if cp.SrcLayout.Offset+uint64(copyBytes) > uint64(sb.mainDesc.byteWidth) {
+		if cp.SrcLayout.Offset >= uint64(sb.mainDesc.byteWidth) {
 			return 0, nil
 		}
+		// The staging buffer holds whole images, though the source may end with the last row's last texel.
 		stageDesc := d3d11BufferDesc{
 			byteWidth:      copyBytes,
 			usage:          d3d11UsageStaging,
@@ -1182,7 +1255,7 @@ func (n *d3d11NativeOps) ExecuteCopy(cp driver.GPUCopyOp, lookup *d3dPassLookup)
 		defer stage.release()
 		sbox := d3d11Box{
 			left:   uint32(cp.SrcLayout.Offset),
-			right:  uint32(cp.SrcLayout.Offset) + copyBytes,
+			right:  min(uint32(cp.SrcLayout.Offset)+copyBytes, sb.mainDesc.byteWidth),
 			top:    0,
 			bottom: 1,
 			front:  0,
@@ -1193,21 +1266,18 @@ func (n *d3d11NativeOps) ExecuteCopy(cp driver.GPUCopyOp, lookup *d3dPassLookup)
 		if hr := ctx.call(ctxMap, stage.ptr(), 0, uintptr(d3d11MapRead), 0, uintptr(unsafe.Pointer(&mapped))); failed(hr) {
 			return uint32(hr), hresultError("d3d11: Map staging buffer", hr)
 		}
-		bytes := unsafe.Slice(mapped.pData, copyBytes)
-		if is3D {
-			ctx.call(ctxUpdateSubresource, dh.tex.ptr(), uintptr(cp.DstTex.MipLevel), dboxPtr,
-				uintptr(unsafe.Pointer(&bytes[0])), uintptr(rowPitch), uintptr(sliceBytes))
-		} else {
-			for l := range layers {
-				dstSub := d3dCalcSubresource(cp.DstTex.MipLevel, cp.DstTex.ArrayLayer+l, dt.texDesc.mipLevels)
-				off := l * sliceBytes
-				ctx.call(ctxUpdateSubresource, dh.tex.ptr(), uintptr(dstSub), dboxPtr,
-					uintptr(unsafe.Pointer(&bytes[off])), uintptr(rowPitch), 0)
-			}
-		}
+		upload(unsafe.Slice(mapped.pData, copyBytes))
 		ctx.call(ctxUnmap, stage.ptr(), 0)
 	}
 	return 0, nil
+}
+
+// d3dCopyImage is the subresource and slice of image l of a copy from c on, in a texture of mips levels.
+func d3dCopyImage(dim driver.GPUTextureDimension, c driver.GPUTextureCopy, l, mips uint32) (sub, z uint32) {
+	if dim == driver.GPUDim3D {
+		return c.MipLevel, c.OriginZ + l
+	}
+	return d3dCalcSubresource(c.MipLevel, c.ArrayLayer+l, mips), 0
 }
 
 type d3d11BoundVB struct {
@@ -1352,12 +1422,78 @@ func (n *d3d11NativeOps) ExecutePass(pass driver.GPUPass, swapHandle d3dReleaser
 		maxPSSRV        uint32
 		maxVB           uint32
 		boundIB         bool
+		uavStart        int // the bound UAVs' first slot, and how many they span
+		uavCount        int
+		writtenDualCBs  []*d3dTrackedBuffer
+
+		// drawBase is the constant buffer of shaderir.DrawBaseGroup, made for the pass's first draw that reads it. drawBaseReg is where activePipe reads it, -1 when it does not, and drawBaseWords is what it holds, unknown unless drawBaseKnown.
+		drawBase      *comObject
+		drawBaseReg   = -1
+		drawBaseBound bool
+		drawBaseWords [4]uint32
+		drawBaseKnown bool
+		drawBaseHR    uint32
+		drawBaseErr   error
 	)
 	defer func() {
-		if ctx1 != nil {
-			ctx1.release()
-		}
+		releaseAll(&drawBase, &ctx1)
 	}()
+
+	// bindDrawBase readies drawBase for activePipe, and reports whether it did.
+	bindDrawBase := func() bool {
+		if drawBase == nil {
+			desc := d3d11BufferDesc{byteWidth: 16, usage: d3d11UsageDefault, bindFlags: d3d11BindConstantBuffer}
+			if hr := g.d3d.call(d3dCreateBuffer, uintptr(unsafe.Pointer(&desc)), 0, uintptr(unsafe.Pointer(&drawBase))); failed(hr) {
+				drawBaseHR, drawBaseErr = uint32(hr), hresultError("d3d11: CreateBuffer __NSGoDrawBase", hr)
+				return false
+			}
+		}
+		if !drawBaseBound {
+			ptr := drawBase.ptr()
+			ctx.call(ctxVSSetConstantBuffers, uintptr(drawBaseReg), 1, uintptr(unsafe.Pointer(&ptr)))
+			drawBaseBound = true
+		}
+		return true
+	}
+	// setDrawBase hands the vertex shader a direct draw's base vertex and first instance, if it reads them, and reports whether the draw can go ahead.
+	setDrawBase := func(vertex, instance uint32) bool {
+		if drawBaseReg < 0 {
+			return true
+		}
+		if !bindDrawBase() {
+			return false
+		}
+		if words := [4]uint32{2: vertex, 3: instance}; !drawBaseKnown || words != drawBaseWords {
+			drawBaseWords, drawBaseKnown = words, true
+			ctx.call(ctxUpdateSubresource, drawBase.ptr(), 0, 0, uintptr(unsafe.Pointer(&drawBaseWords[0])), 0, 0)
+		}
+		return true
+	}
+	// copyDrawBase is setDrawBase for an indirect draw, whose arguments' last 16 bytes start at offset in args and are laid out as drawBase is.
+	copyDrawBase := func(args *comObject, offset uint32) bool {
+		if drawBaseReg < 0 {
+			return true
+		}
+		if !bindDrawBase() {
+			return false
+		}
+		drawBaseKnown = false
+		box := d3d11Box{left: offset, right: offset + 16, bottom: 1, back: 1}
+		ctx.call(ctxCopySubresourceRegion, drawBase.ptr(), 0, 0, 0, 0, args.ptr(), 0, uintptr(unsafe.Pointer(&box)))
+		return true
+	}
+
+	// setUAVs binds uavs, whose first is slot uavStart's, to the output merger beside the pass's render targets, for every graphics stage.
+	setUAVs := func(uavs []uintptr) {
+		ctx.call(ctxOMSetRenderTargetsAndUAVs, d3d11KeepRenderTargets, 0, 0, uintptr(uavStart), uintptr(len(uavs)), uintptr(unsafe.Pointer(&uavs[0])), 0)
+		uavCount = len(uavs)
+	}
+	unbindUAVs := func() {
+		if uavCount > 0 {
+			setUAVs(make([]uintptr, uavCount))
+			uavCount = 0
+		}
+	}
 
 	syncDrawState := func() bool {
 		if activePipe == nil || activePH == nil {
@@ -1393,6 +1529,8 @@ func (n *d3d11NativeOps) ExecutePass(pass driver.GPUPass, swapHandle d3dReleaser
 		}
 		if bgDirty {
 			bgDirty = false
+			// Direct3D 11 leaves an SRV unbound while a UAV of the same subresource is bound, so the previous draw's UAVs go first.
+			unbindUAVs()
 			for _, rb := range activePipe.vsRegs {
 				e, offset, ok := d3dResolveBindingWithOffset(rb, boundGroups, boundDynOffsets)
 				if !ok {
@@ -1407,8 +1545,12 @@ func (n *d3d11NativeOps) ExecutePass(pass driver.GPUPass, swapHandle d3dReleaser
 					}
 				case shaderir.BindingTexture:
 					if tt := lookup.textures[e.Texture]; tt != nil {
-						if th, _ := tt.handle.(*d3d11TextureHandle); th != nil && th.srv != nil {
-							ptr := th.srv.ptr()
+						if th, _ := tt.handle.(*d3d11TextureHandle); th != nil {
+							srv := th.sampledSRV(g.d3d, tt.srvDesc, d3dStorageMipFloor(activePipe.uavRegs, boundGroups, e.Texture))
+							if srv == nil {
+								continue
+							}
+							ptr := srv.ptr()
 							ctx.call(ctxVSSetShaderResources, uintptr(rb.Register), 1, uintptr(unsafe.Pointer(&ptr)))
 							maxVSSRV = max(maxVSSRV, rb.Register+1)
 						}
@@ -1446,8 +1588,12 @@ func (n *d3d11NativeOps) ExecutePass(pass driver.GPUPass, swapHandle d3dReleaser
 					}
 				case shaderir.BindingTexture:
 					if tt := lookup.textures[e.Texture]; tt != nil {
-						if th, _ := tt.handle.(*d3d11TextureHandle); th != nil && th.srv != nil {
-							ptr := th.srv.ptr()
+						if th, _ := tt.handle.(*d3d11TextureHandle); th != nil {
+							srv := th.sampledSRV(g.d3d, tt.srvDesc, d3dStorageMipFloor(activePipe.uavRegs, boundGroups, e.Texture))
+							if srv == nil {
+								continue
+							}
+							ptr := srv.ptr()
 							ctx.call(ctxPSSetShaderResources, uintptr(rb.Register), 1, uintptr(unsafe.Pointer(&ptr)))
 							maxPSSRV = max(maxPSSRV, rb.Register+1)
 						}
@@ -1470,6 +1616,35 @@ func (n *d3d11NativeOps) ExecutePass(pass driver.GPUPass, swapHandle d3dReleaser
 						}
 					}
 				}
+			}
+			// One call binds every UAV, as each replaces those bound before.
+			var uavs [d3d11_1UAVSlots]uintptr
+			first, end := len(uavs), 0
+			for _, rb := range activePipe.uavRegs {
+				e, offset, ok := d3dResolveBindingWithOffset(rb, boundGroups, boundDynOffsets)
+				if !ok || int(rb.Register) >= len(uavs) {
+					continue
+				}
+				var uav *comObject
+				if rb.Kind == shaderir.BindingStorageTexture {
+					if tt := lookup.textures[e.Texture]; tt != nil {
+						th, _ := tt.handle.(*d3d11TextureHandle)
+						uav = th.storageUAV(g.d3d, tt.uavDesc, e.MipLevel, e.ArrayLayer)
+					}
+				} else if tb := lookup.buffers[e.Buffer]; tb != nil {
+					bh, _ := tb.handle.(*d3d11BufferHandle)
+					if uav = bh.uavForRange(g.d3d, tb.mainDesc.byteWidth, offset, e.Size); uav != nil && bh.cb != nil && len(tb.cbShadow) > 0 && !slices.Contains(writtenDualCBs, tb) {
+						writtenDualCBs = append(writtenDualCBs, tb)
+					}
+				}
+				if uav != nil {
+					uavs[rb.Register] = uav.ptr()
+					first, end = min(first, int(rb.Register)), max(end, int(rb.Register)+1)
+				}
+			}
+			if first < end {
+				uavStart = first
+				setUAVs(uavs[first:end])
 			}
 		}
 		return true
@@ -1499,6 +1674,7 @@ func (n *d3d11NativeOps) ExecutePass(pass driver.GPUPass, swapHandle d3dReleaser
 				continue
 			}
 			activePipe, activePH = tp, ph
+			drawBaseReg, drawBaseBound = d3dDrawBaseRegister(tp.vsRegs), false
 			var ilPtr, psPtr uintptr
 			if ph.inputLayout != nil {
 				ilPtr = ph.inputLayout.ptr()
@@ -1549,41 +1725,42 @@ func (n *d3d11NativeOps) ExecutePass(pass driver.GPUPass, swapHandle d3dReleaser
 			}
 
 		case driver.GPUCmdDraw:
-			if syncDrawState() {
+			if syncDrawState() && setDrawBase(cmd.U1, 0) {
 				ctx.call(ctxDraw, uintptr(cmd.U0), uintptr(cmd.U1))
 			}
 
 		case driver.GPUCmdDrawIndexed:
-			if syncDrawState() {
+			if syncDrawState() && setDrawBase(uint32(cmd.I0), 0) {
 				ctx.call(ctxDrawIndexed, uintptr(cmd.U0), uintptr(cmd.U1), uintptr(uint32(cmd.I0)))
 			}
 
 		case driver.GPUCmdDrawInstanced:
-			if syncDrawState() {
+			if syncDrawState() && setDrawBase(cmd.U2, cmd.U3) {
 				ctx.call(ctxDrawInstanced, uintptr(cmd.U0), uintptr(cmd.U1), uintptr(cmd.U2), uintptr(cmd.U3))
 			}
 
 		case driver.GPUCmdDrawIndexedInstanced:
-			if syncDrawState() {
+			if syncDrawState() && setDrawBase(uint32(cmd.I0), cmd.U3) {
 				ctx.call(ctxDrawIndexedInstanced, uintptr(cmd.U0), uintptr(cmd.U1), uintptr(cmd.U2), uintptr(uint32(cmd.I0)), uintptr(cmd.U3))
 			}
 
 		case driver.GPUCmdDrawIndirect:
 			if tb := lookup.buffers[cmd.ID]; tb != nil {
-				if bh, _ := tb.handle.(*d3d11BufferHandle); bh != nil && bh.buf != nil && syncDrawState() {
+				if bh, _ := tb.handle.(*d3d11BufferHandle); bh != nil && bh.buf != nil && syncDrawState() && copyDrawBase(bh.buf, uint32(cmd.Offset)) {
 					ctx.call(ctxDrawInstancedIndirect, bh.buf.ptr(), uintptr(uint32(cmd.Offset)))
 				}
 			}
 
 		case driver.GPUCmdDrawIndexedIndirect:
 			if tb := lookup.buffers[cmd.ID]; tb != nil {
-				if bh, _ := tb.handle.(*d3d11BufferHandle); bh != nil && bh.buf != nil && syncDrawState() {
+				if bh, _ := tb.handle.(*d3d11BufferHandle); bh != nil && bh.buf != nil && syncDrawState() && copyDrawBase(bh.buf, uint32(cmd.Offset)+4) {
 					ctx.call(ctxDrawIndexedInstancedIndirect, bh.buf.ptr(), uintptr(uint32(cmd.Offset)))
 				}
 			}
 		}
 	}
 
+	unbindUAVs()
 	// Unbind render targets, SRVs, and pipeline states so Direct2D, shaderView, glassView, and subsequent passes never see stale D3D11 state or RTV/SRV hazards.
 	ctx.call(ctxOMSetRenderTargets, 0, 0, 0)
 	ctx.call(ctxRSSetState, 0)
@@ -1616,8 +1793,11 @@ func (n *d3d11NativeOps) ExecutePass(pass driver.GPUPass, swapHandle d3dReleaser
 	if drewSwap && swap != nil && swap.hdrSwap != nil {
 		swap.presentHDR(ctx)
 	}
+	if hr, err := d3dSyncDualCBs(g.d3d, ctx, writtenDualCBs); err != nil {
+		return drewSwap, hr, err
+	}
 
-	return drewSwap, 0, nil
+	return drewSwap, drawBaseHR, drawBaseErr
 }
 
 func (n *d3d11NativeOps) ReadTexture(swapHandle d3dReleaser, swapW, swapH uint32, tex *d3dTrackedTexture, region driver.GPUTextureRegion, surface bool) ([]byte, uint32, error) {
@@ -1732,7 +1912,7 @@ func (n *d3d11NativeOps) ReadTexture(swapHandle d3dReleaser, swapW, swapH uint32
 	}
 	srcBytes := unsafe.Slice(mapped.pData, int(mapped.rowPitch)*int(h))
 	out := make([]byte, int(w*h*bpp))
-	if srcFmt == driver.GPUFormatBGRA8Unorm {
+	if srcFmt.IsBGRA() {
 		d3dSwizzleBGRAtoRGBA(out, srcBytes, w, h, mapped.rowPitch)
 	} else {
 		d3dCopyPitchedRows(out, srcBytes, w, h, bpp, mapped.rowPitch)
@@ -1752,6 +1932,19 @@ func (n *d3d11NativeOps) createQuery(kind uint32) (*comObject, error) {
 		return nil, hresultError("d3d11: CreateQuery", hr)
 	}
 	return q, nil
+}
+
+func (n *d3d11NativeOps) FormatSupport(dxgi uint32) (flags uint32, msaa4x bool) {
+	g, err := n.devices()
+	if err != nil {
+		return 0, false
+	}
+	if failed(g.d3d.call(d3dCheckFormatSupport, uintptr(dxgi), uintptr(unsafe.Pointer(&flags)))) {
+		return 0, false
+	}
+	var levels uint32
+	hr := g.d3d.call(d3dCheckMultisampleQualityLevels, uintptr(dxgi), 4, uintptr(unsafe.Pointer(&levels)))
+	return flags, !failed(hr) && levels > 0
 }
 
 func (n *d3d11NativeOps) SupportsTimestampQueries() bool {
@@ -1909,6 +2102,9 @@ type gpuView struct {
 	glBitmapW       uint32
 	glBitmapH       uint32
 	glBitmapSeq     uint64
+
+	// presentMode is the mode the view's latest presenting frame asked for, which window.gpuPresent gathers.
+	presentMode driver.GPUPresentMode
 }
 
 func (w *window) newGPUView(v *view) *gpuView {
@@ -1949,6 +2145,7 @@ func (gv *gpuView) release() {
 		if gv.w.gpuViews != nil {
 			delete(gv.w.gpuViews, gv.v.id)
 		}
+		gv.w.updateGPUPresent()
 	}
 }
 
@@ -1978,7 +2175,9 @@ func (gv *gpuView) mountOrResize(pw, ph uint32) bool {
 			}
 			if r, err := newWGLRunner(gv.wglCfg, int(pw), int(ph), emit, onPresent); err == nil {
 				gv.wgl = r
-				emit(r.Ready())
+				ready := *r.Ready()
+				ready.Features = wglPresentFeatures(ready.Features, !w.baseComposed && allowsTearing())
+				emit(&ready)
 				return true
 			}
 		}
@@ -1988,6 +2187,24 @@ func (gv *gpuView) mountOrResize(pw, ph uint32) bool {
 		return false
 	}
 	return gv.ctrl.MountOrResize(pw, ph)
+}
+
+// wglPresentFeatures returns f with the present modes of a WGL view, which renders on its own thread and completes each unsynchronized frame's fence once the GPU has finished it (wglRunner.run), so the GPU paces an unsynchronized OnFrame loop. Mailbox needs nothing more of the window's swap chain; immediate needs one that presents with DXGI_PRESENT_ALLOW_TEARING, which tearing reports. Direct3D 11 views keep VSync alone, as their fences complete when the immediate context takes a frame, before the GPU runs it.
+func wglPresentFeatures(f driver.GPUFeatures, tearing bool) driver.GPUFeatures {
+	f.PresentMailbox = true
+	f.PresentImmediate = tearing
+	return f
+}
+
+// updateGPUPresent sets w.gpuPresent to the least synchronized mode its GPU views' latest presenting frames asked for.
+func (w *window) updateGPUPresent() {
+	mode := driver.GPUPresentVSync
+	for _, v := range w.gpuViews {
+		if v != nil && !v.deleted && v.gpuView != nil {
+			mode = max(mode, v.gpuView.presentMode)
+		}
+	}
+	w.gpuPresent = mode
 }
 
 func (gv *gpuView) ensureGLBitmap(dc *comObject, scale float32) *comObject {
@@ -2224,6 +2441,10 @@ func (w *window) processGPUFrames() {
 				}
 			}
 			continue
+		}
+		if frame.Present && v.gpuView.presentMode != frame.PresentMode {
+			v.gpuView.presentMode = frame.PresentMode
+			w.updateGPUPresent()
 		}
 		if v.gpuView.wgl != nil {
 			v.gpuView.wgl.Submit(frame)

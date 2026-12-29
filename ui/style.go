@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"strings"
 	"time"
 
 	"github.com/nsgo-dev/nsgo/core"
@@ -30,6 +31,14 @@ func finePointer(cx *core.Scope) bool {
 	return core.Untracked(cx, cx.Env().Pointer) == core.PointerFine
 }
 
+// keyShortcuts is a control's Shortcut as its base form's KeyShortcuts, for assistive technology, or "" for a sequence, whose strokes KeyShortcuts would read as alternatives.
+func keyShortcuts(shortcut string) string {
+	if strings.Contains(core.NormalizeShortcut(shortcut, false), " ") {
+		return ""
+	}
+	return shortcut
+}
+
 // showShortcuts reports whether shortcut hints should show, tracked on
 // Env.HardwareKeyboard so attaching or detaching a physical keyboard
 // updates them in place.
@@ -57,6 +66,15 @@ func ReduceMotion(cx *core.Scope) bool { return core.Untracked(cx, cx.Env().Redu
 // quick is the transition of a control's fill and edge between states.
 var quick = core.Transition{Duration: 120 * time.Millisecond, Easing: core.EaseOut,
 	Properties: core.TransitionBackground | core.TransitionBorder}
+
+// stateMotion is quick, or none under reduced motion. Read it in a
+// StyleFunc so a runtime change of ReduceMotion follows in place.
+func stateMotion(cx *core.Scope) core.Transition {
+	if cx.Env().ReduceMotion() {
+		return core.Transition{}
+	}
+	return quick
+}
 
 // The motion of popups, as macOS's: a menu or a dropdown (Menu,
 // ContextMenu, Select, Combobox, DatePicker) shows at once and fades out,
@@ -98,9 +116,54 @@ func line(content string, s core.Style, lines int) core.Node {
 	return core.Text{Content: content, MaxLines: lines, Style: s}
 }
 
+var (
+	dimmedStyle         = core.Style{Opacity: core.Alpha(0.45), Cursor: core.CursorDefault}
+	surfaceHoverStyle   = core.Style{Background: core.ColorSurfaceHover}
+	surfacePressedStyle = core.Style{Background: core.ColorSurfacePressed}
+	listSelectedStyle   = core.Style{Background: Alpha(core.ColorText, 0.1)}
+
+	raisedShadowLightStyle = core.Style{Shadows: lightFinishes.raised.Shadows}
+	raisedShadowDarkStyle  = core.Style{Shadows: darkFinishes.raised.Shadows}
+
+	tooltipLabelStyle = core.Style{
+		FontSize:   TypeCaption.FontSize,
+		LineHeight: TypeCaption.LineHeight,
+		Color:      core.ColorBackground,
+	}
+	tooltipLabelShortcutStyle = core.Style{
+		FontSize:   TypeCaption.FontSize,
+		LineHeight: TypeCaption.LineHeight,
+		FlexShrink: core.Shrink(1),
+		MinWidth:   core.Pt(0),
+		Color:      core.ColorBackground,
+	}
+	tooltipShortcutStyle = core.Style{
+		FontSize:   TypeCaption.FontSize,
+		LineHeight: TypeCaption.LineHeight,
+		FlexShrink: core.NoShrink,
+		Color:      core.ColorBackground.Faded(0.6),
+	}
+)
+
+func raisedShadowStyle(cx *core.Scope) core.Style {
+	if cx.Dark() {
+		return raisedShadowDarkStyle
+	}
+	return raisedShadowLightStyle
+}
+
+// mergeStyle returns base merged with override, skipping Merge when override is zero.
+func mergeStyle(base, override core.Style) core.Style {
+	if override.IsZero() {
+		return base
+	}
+	return base.Merge(override)
+}
+
 // Dimmed is a disabled control: faded, with nothing under the pointer.
+// Treat the returned style as read-only.
 func Dimmed() *core.Style {
-	return &core.Style{Opacity: core.Alpha(0.45), Cursor: core.CursorDefault}
+	return &dimmedStyle
 }
 
 // scrim is the backdrop behind a dialog or a sheet.
@@ -137,14 +200,18 @@ func sheetPanel(cx *core.Scope, side core.Placement) core.Style {
 // sheetContent is a bottom sheet's padded content, clear of the safe
 // area, under the grabber the sheet draws when grabber is set.
 func sheetContent(children []core.Node, grabber bool, style core.Style, styleFunc func() core.Style) []core.Node {
+	return []core.Node{core.View{Style: sheetContentStyle(grabber).Merge(style), StyleFunc: styleFunc, Children: children}}
+}
+
+// sheetContentStyle is the style of a bottom sheet's content before the app's.
+func sheetContentStyle(grabber bool) core.Style {
 	pad := core.All(16)
 	if grabber {
 		// The grabber stands 8 points from the top; the content keeps
 		// the 8 points and gap it had below it.
 		pad.Top = 8 + 12
 	}
-	contentStyle := core.Style{Padding: pad, PaddingEnv: core.EnvEdges{Bottom: core.EnvSafeArea}, Gap: 12, FlexShrink: core.Shrink(1)}.Merge(style)
-	return []core.Node{core.View{Style: contentStyle, StyleFunc: styleFunc, Children: children}}
+	return core.Style{Padding: pad, PaddingEnv: core.EnvEdges{Left: core.EnvSafeArea, Right: core.EnvSafeArea, Bottom: core.EnvSafeArea}, Gap: 12, FlexShrink: core.Shrink(1)}
 }
 
 // tooltipBubble is a tooltip's look: content in the page's color on a
@@ -154,22 +221,19 @@ func tooltipBubble(cx *core.Scope, content string, contentFunc func() string) co
 }
 
 func tooltipBubbleShortcut(cx *core.Scope, content string, contentFunc func() string, shortcut string) core.Node {
-	label := core.Text{Content: content, ContentFunc: contentFunc, Style: TypeCaption.Merge(core.Style{Color: core.ColorBackground})}
 	if shortcut == "" {
 		return core.View{Style: core.Style{CornerRadius: RadiusSmall, Padding: core.Symmetric(4, 8), MaxWidth: core.Pt(280), Background: core.ColorText},
-			StyleFunc: func() core.Style {
-				return core.Style{Shadows: FinOf(cx).Raised().Shadows}
-			},
-			Children: []core.Node{label}}
+			StyleFunc: func() core.Style { return raisedShadowStyle(cx) },
+			Children:  []core.Node{core.Text{Content: content, ContentFunc: contentFunc, Style: tooltipLabelStyle}}}
 	}
-	label.Style = TypeCaption.Merge(core.Style{FlexShrink: core.Shrink(1), MinWidth: core.Pt(0), Color: core.ColorBackground})
+	label := core.Text{Content: content, ContentFunc: contentFunc, Style: tooltipLabelShortcutStyle}
 	key := core.Show{
 		When: func() bool { return showShortcuts(cx) },
 		Then: func(cx *core.Scope) core.Node {
 			return core.Text{
 				ContentFunc: func() string { return cx.KeyLabel(shortcut) },
 				MaxLines:    1,
-				Style:       TypeCaption.Merge(core.Style{FlexShrink: core.NoShrink, Color: core.ColorBackground.Faded(0.6)}),
+				Style:       tooltipShortcutStyle,
 			}
 		},
 	}
@@ -179,10 +243,8 @@ func tooltipBubbleShortcut(cx *core.Scope, content string, contentFunc func() st
 			CornerRadius: RadiusSmall, Padding: core.Symmetric(4, 8), MaxWidth: core.Pt(280),
 			Background: core.ColorText,
 		},
-		StyleFunc: func() core.Style {
-			return core.Style{Shadows: FinOf(cx).Raised().Shadows}
-		},
-		Children: []core.Node{label, key},
+		StyleFunc: func() core.Style { return raisedShadowStyle(cx) },
+		Children:  []core.Node{label, key},
 	}
 }
 

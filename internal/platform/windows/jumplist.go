@@ -3,7 +3,11 @@
 package windows
 
 import (
+	"fmt"
 	"os"
+	"runtime"
+	"slices"
+	"sync"
 	"syscall"
 	"unsafe"
 
@@ -11,7 +15,8 @@ import (
 	"github.com/nsgo-dev/nsgo/internal/logging"
 )
 
-// The app's Jump List (core.Scope.SetDockMenu) and recent documents (core.Scope.AddRecentFile).
+// The app's Jump List (core.Scope.SetDockMenu, nsgo.yaml shortcuts and
+// core.SetShortcuts) and recent documents (core.Scope.AddRecentFile).
 
 var (
 	setCurrentProcessExplicitAppUserModelID = shell32.NewProc("SetCurrentProcessExplicitAppUserModelID")
@@ -25,6 +30,7 @@ var (
 	iidObjectCollection          = parseGUID("5632b1a4-e38a-400a-928a-d4cd63230295")
 	iidObjectArray               = parseGUID("92ca9dcd-5622-4bba-a805-5e9f541bd8c9")
 	pkeyTitle                    = propertyKey{fmtid: parseGUID("f29f85e0-4ff9-1068-ab91-08002b27b3d9"), pid: 2}
+	pkeyIsDestListSeparator      = propertyKey{fmtid: parseGUID("9f4c2855-9f79-4b39-a8d0-e1d42de1d5f3"), pid: 6}
 )
 
 const (
@@ -39,6 +45,7 @@ const (
 	applicationDestinationsSetAppID    = 3
 	applicationDestinationsRemoveAll   = 5
 	objectCollectionAddObject          = 5
+	shellLinkSetDescription            = 7
 	shellLinkSetArguments              = 11
 	shellLinkSetIconLocation           = 17
 	shellLinkSetPath                   = 20
@@ -47,11 +54,31 @@ const (
 	shardPathW          = 3 // SHARD_PATHW
 )
 
-// dockTaskArgument starts the argument a Jump List task starts the app's exe with, a launch flag the backend takes out of os.Args (Options.DockTask); the rest is the label of the app icon menu's item it chooses. A label rather than the item's ID, which the next run of the app numbers anew.
-const dockTaskArgument = "--nsgo-dock-menu="
-
 // jumpTasks are the app icon menu's entries the Jump List was written from last.
 var jumpTasks []driver.MenuEntry
+
+type jumpListRequest struct {
+	fn   func() error
+	done chan error
+}
+
+type jumpListService struct {
+	appID    string
+	testMode bool
+	requests chan jumpListRequest
+	closed   chan struct{}
+
+	mu          sync.Mutex
+	dockEntries []driver.MenuEntry
+	static      []driver.AppShortcut
+	dynamic     []driver.AppShortcut
+	ended       bool
+}
+
+var (
+	activeJumpListMu sync.Mutex
+	activeJumpList   *jumpListService
+)
 
 // setProcessAppUserModelID gives the process the app's AppUserModelID, which the installer stamps on the Start menu shortcut and toasts use, so the taskbar button, the shortcut and the Jump List are the one app's, though it was started from its exe. An app without an ID keeps the one Windows makes from its exe's path.
 func setProcessAppUserModelID(id string) {
@@ -63,60 +90,214 @@ func setProcessAppUserModelID(id string) {
 	}
 }
 
-// jumpTask reports whether e is a Jump List task: an enabled top-level action with a label, as tasks have no submenus, separators or check marks.
-func jumpTask(e driver.MenuEntry) bool {
-	return e.ID != 0 && e.Label != "" && !e.Disabled && !e.Separator && len(e.Items) == 0
+// startJumpListShortcuts starts a dedicated STA COM worker for Jump List updates
+// and connects core.SetShortcuts when ICustomDestinationList is available.
+func startJumpListShortcuts(appID string, static []driver.AppShortcut, testMode bool) func() {
+	svc := &jumpListService{
+		appID:    appID,
+		testMode: testMode,
+		requests: make(chan jumpListRequest, 8),
+		closed:   make(chan struct{}),
+		static:   slices.Clone(static),
+	}
+	ready := make(chan bool, 1)
+	stopped := make(chan struct{})
+	go func() {
+		runtime.LockOSThread()
+		defer close(stopped)
+		hr := callOleInitialize()
+		if !failed(hr) {
+			defer callOleUninitialize()
+		}
+		probe := newCOMObjectQuiet(&clsidDestinationList, &iidCustomDestinationList)
+		if probe == nil {
+			ready <- false
+			return
+		}
+		probe.release()
+		ready <- true
+		// After ready, so the list's file does not hold up the first frame; requests wait for it, so what the app sets comes last.
+		if !testMode {
+			seedStaticJumpList(appID, svc.static)
+		}
+		for {
+			select {
+			case req := <-svc.requests:
+				req.done <- req.fn()
+			case <-svc.closed:
+				return
+			}
+		}
+	}()
+
+	if !<-ready {
+		return func() {}
+	}
+
+	activeJumpListMu.Lock()
+	activeJumpList = svc
+	activeJumpListMu.Unlock()
+
+	host := &driver.AppShortcutsHost{
+		Set: svc.setDynamic,
+	}
+	driver.ConnectAppShortcuts(host)
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			if driver.CurrentAppShortcutsHost() == host {
+				driver.ConnectAppShortcuts(nil)
+			}
+			activeJumpListMu.Lock()
+			if activeJumpList == svc {
+				activeJumpList = nil
+			}
+			activeJumpListMu.Unlock()
+
+			svc.mu.Lock()
+			svc.ended = true
+			svc.mu.Unlock()
+			close(svc.closed)
+			<-stopped
+		})
+	}
 }
 
-// setDockMenu writes the app's Jump List: the top-level actions of entries as tasks, each starting the app's exe with dockTaskArgument and its label, and the Recent category of the documents AddRecentFile noted. Without a task it deletes the list, which leaves the one Windows makes itself.
+func (s *jumpListService) do(fn func() error) error {
+	s.mu.Lock()
+	if s.ended {
+		s.mu.Unlock()
+		return driver.ErrShortcutsUnavailable
+	}
+	s.mu.Unlock()
+
+	done := make(chan error, 1)
+	select {
+	case s.requests <- jumpListRequest{fn: fn, done: done}:
+	case <-s.closed:
+		return driver.ErrShortcutsUnavailable
+	}
+	select {
+	case err := <-done:
+		return err
+	case <-s.closed:
+		return driver.ErrShortcutsUnavailable
+	}
+}
+
+func (s *jumpListService) syncLocked() error {
+	tasks := planJumpListTasks(s.dockEntries, s.static, s.dynamic)
+	if s.testMode {
+		return nil
+	}
+	return commitJumpList(s.appID, tasks)
+}
+
+func (s *jumpListService) setDynamic(shortcuts []driver.AppShortcut) error {
+	cloned := slices.Clone(shortcuts)
+	return s.do(func() error {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.dynamic = cloned
+		return s.syncLocked()
+	})
+}
+
+func (s *jumpListService) setDockEntries(entries []driver.MenuEntry) {
+	cloned := slices.Clone(entries)
+	_ = s.do(func() error {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.dockEntries = cloned
+		return s.syncLocked()
+	})
+}
+
+// setDockMenu writes the app's Jump List: the top-level actions of entries as
+// tasks alongside any static or dynamic app shortcuts, and the Recent category
+// of the documents AddRecentFile noted.
 func (w *window) setDockMenu(entries []driver.MenuEntry) {
 	jumpTasks = entries
 	if w.opts.test != nil {
 		return
 	}
-	var tasks []driver.MenuEntry
-	for _, e := range entries {
-		if jumpTask(e) {
-			tasks = append(tasks, e)
-		}
-	}
-	list := newCOMObject(&clsidDestinationList, &iidCustomDestinationList)
-	if list == nil {
+	activeJumpListMu.Lock()
+	svc := activeJumpList
+	activeJumpListMu.Unlock()
+	if svc != nil {
+		svc.setDockEntries(entries)
 		return
 	}
+	_ = commitJumpList(w.opts.ID, planJumpListTasks(entries, nil, nil))
+}
+
+// seedStaticJumpList writes nsgo.yaml's static shortcuts, if any, as the app
+// starts and during installer registration (--nsgo-register-toast), so the
+// Start menu shortcut has its Jump List tasks before the first launch.
+func seedStaticJumpList(appID string, static []driver.AppShortcut) {
+	if len(static) == 0 {
+		return
+	}
+	_ = commitJumpList(appID, planJumpListTasks(nil, static, nil))
+}
+
+// deleteJumpList removes any custom Jump List stored for appID (such as during
+// --nsgo-unregister-toast on uninstall).
+func deleteJumpList(appID string) {
+	_ = commitJumpList(appID, nil)
+}
+
+// commitJumpList writes tasks to ICustomDestinationList (with KDC_RECENT), or
+// deletes the app's list, which an earlier run may have left, when tasks is empty.
+func commitJumpList(appID string, tasks []jumpListTask) error {
+	list := newCOMObject(&clsidDestinationList, &iidCustomDestinationList)
+	if list == nil {
+		return driver.ErrShortcutsUnavailable
+	}
 	defer list.release()
-	var appID *uint16
-	if w.opts.ID != "" {
-		appID = wide(w.opts.ID)
-		if hr := list.call(destinationListSetAppID, uintptr(unsafe.Pointer(appID))); failed(hr) {
+
+	var appIDWide *uint16
+	if appID != "" {
+		appIDWide = wide(appID)
+		if hr := list.call(destinationListSetAppID, uintptr(unsafe.Pointer(appIDWide))); failed(hr) {
 			logging.Errorf("nsgo: Jump List: SetAppID: %#x", uint32(hr))
-			return
+			return fmt.Errorf("Jump List SetAppID: %#x", uint32(hr))
 		}
 	}
 	if len(tasks) == 0 {
-		list.call(destinationListDeleteList, uintptr(unsafe.Pointer(appID)))
-		return
+		if hr := list.call(destinationListDeleteList, uintptr(unsafe.Pointer(appIDWide))); failed(hr) && uint32(hr) != 0x80070002 { // ERROR_FILE_NOT_FOUND: no list to delete
+			logging.Errorf("nsgo: Jump List: DeleteList: %#x", uint32(hr))
+			return fmt.Errorf("Jump List DeleteList: %#x", uint32(hr))
+		}
+		return nil
 	}
 	exe, err := os.Executable()
 	if err != nil {
 		logging.Errorf("nsgo: Jump List: %v", err)
-		return
+		return err
 	}
 	var slots uint32
 	var removed *comObject
 	if hr := list.call(destinationListBeginList, uintptr(unsafe.Pointer(&slots)), uintptr(unsafe.Pointer(&iidObjectArray)), uintptr(unsafe.Pointer(&removed))); failed(hr) {
 		logging.Errorf("nsgo: Jump List: BeginList: %#x", uint32(hr))
-		return
+		return fmt.Errorf("Jump List BeginList: %#x", uint32(hr))
 	}
 	removed.release()
 	collection := newCOMObject(&clsidObjectCollection, &iidObjectCollection)
 	if collection == nil {
 		list.call(destinationListAbortList)
-		return
+		return fmt.Errorf("Jump List ObjectCollection unavailable")
 	}
 	defer collection.release()
-	for _, e := range tasks {
-		if link := taskLink(exe, e.Label); link != nil {
+	for _, t := range tasks {
+		var link *comObject
+		if t.Separator {
+			link = separatorLink()
+		} else {
+			link = jumpTaskLink(exe, t)
+		}
+		if link != nil {
 			collection.call(objectCollectionAddObject, link.ptr())
 			link.release()
 		}
@@ -130,11 +311,14 @@ func (w *window) setDockMenu(entries []driver.MenuEntry) {
 	if failed(hr) {
 		logging.Errorf("nsgo: Jump List: %s: %#x", step, uint32(hr))
 		list.call(destinationListAbortList)
+		return fmt.Errorf("Jump List %s: %#x", step, uint32(hr))
 	}
+	return nil
 }
 
-// taskLink returns a shell link that starts exe to choose the task labeled label, titled label and with the exe's icon, nil if it cannot be made.
-func taskLink(exe, label string) *comObject {
+// jumpTaskLink returns a shell link that starts exe with task.Argument, titled
+// task.Title with optional tooltip task.Description and the exe's icon.
+func jumpTaskLink(exe string, task jumpListTask) *comObject {
 	link := newCOMObject(&clsidShellLink, &iidShellLink)
 	if link == nil {
 		return nil
@@ -145,15 +329,37 @@ func taskLink(exe, label string) *comObject {
 		return nil
 	}
 	defer store.release()
-	path, args, title := wide(exe), wide(syscall.EscapeArg(dockTaskArgument+label)), wide(label)
+	path, args, title := wide(exe), wide(syscall.EscapeArg(task.Argument)), wide(task.Title)
 	// A task shows its link's System.Title.
 	titleVariant := propVariant{vt: 31, value: unsafe.Pointer(title)} // VT_LPWSTR
 	ok := !failed(link.call(shellLinkSetPath, uintptr(unsafe.Pointer(path)))) &&
 		!failed(link.call(shellLinkSetArguments, uintptr(unsafe.Pointer(args)))) &&
 		!failed(link.call(shellLinkSetIconLocation, uintptr(unsafe.Pointer(path)), 0)) &&
+		(task.Description == "" || !failed(link.call(shellLinkSetDescription, uintptr(unsafe.Pointer(wide(task.Description)))))) &&
 		!failed(store.call(propertyStoreSetValue, uintptr(unsafe.Pointer(&pkeyTitle)), uintptr(unsafe.Pointer(&titleVariant)))) &&
 		!failed(store.call(propertyStoreCommit))
 	if !ok {
+		link.release()
+		return nil
+	}
+	return link
+}
+
+// separatorLink returns an IShellLinkW marked with System.AppUserModel.IsDestListSeparator.
+func separatorLink() *comObject {
+	link := newCOMObject(&clsidShellLink, &iidShellLink)
+	if link == nil {
+		return nil
+	}
+	store := link.query(&iidPropertyStore)
+	if store == nil {
+		link.release()
+		return nil
+	}
+	defer store.release()
+	sepVariant := propVariantInt64{vt: 11, value: 0xffff} // VT_BOOL, VARIANT_TRUE
+	if failed(store.call(propertyStoreSetValue, uintptr(unsafe.Pointer(&pkeyIsDestListSeparator)), uintptr(unsafe.Pointer(&sepVariant)))) ||
+		failed(store.call(propertyStoreCommit)) {
 		link.release()
 		return nil
 	}
@@ -181,6 +387,16 @@ func (w *window) recentFile(path string, clearRecent bool) {
 		}
 	}
 	dests.call(applicationDestinationsRemoveAll)
+}
+
+func newCOMObjectQuiet(clsid, iid *guid) *comObject {
+	var object *comObject
+	hr, _, _ := coCreateInstance.Call(uintptr(unsafe.Pointer(clsid)), 0, clsctxInprocServer,
+		uintptr(unsafe.Pointer(iid)), uintptr(unsafe.Pointer(&object)))
+	if failed(hr) {
+		return nil
+	}
+	return object
 }
 
 func newCOMObject(clsid, iid *guid) *comObject {

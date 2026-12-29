@@ -203,9 +203,20 @@ func TestRenderHandleFollowsTheHandlesState(t *testing.T) {
 
 func TestResizeHandleReportsItsState(t *testing.T) {
 	var states []base.ResizeHandleState
+	idleColor, dragColor := core.RGB(0x555555), core.RGB(0x0088ff)
 	app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
 		return core.View{Style: core.Style{Width: core.Pt(200), Height: core.Pt(100)}, Children: []core.Node{
 			base.ResizeHandle{TestID: "edge", Edge: base.HandleTrailing,
+				Style: core.Style{Background: idleColor},
+				StyleOf: func(s base.ResizeHandleState) core.Style {
+					if s == base.HandleDragging {
+						return core.Style{Background: dragColor}
+					}
+					return core.Style{}
+				},
+				RenderHandle: func(_ *core.Scope, s base.ResizeHandleState) core.Node {
+					return core.View{TestID: "edge-" + s.String(), Style: core.Style{Width: core.Pt(1), Height: core.Pt(4)}}
+				},
 				OnStateChange: func(s base.ResizeHandleState) { states = append(states, s) }},
 		}}
 	})
@@ -213,6 +224,90 @@ func TestResizeHandleReportsItsState(t *testing.T) {
 	app.HoverOut()
 	if !slices.Equal(states, []base.ResizeHandleState{base.HandleHovered, base.HandleIdle}) {
 		t.Errorf("states %v, want hovered then idle", states)
+	}
+	states = nil
+	f := app.Touch("id:edge", core.Point{X: 1, Y: 50})
+	f.Move(core.Point{X: -60, Y: 50})
+	if got := app.Find("id:edge").Children[0].Style.Background; got != dragColor || !app.Exists("id:edge-dragging") {
+		t.Fatalf("mid-drag outside 3pt band: line=%#x exists(edge-dragging)=%v, want %#x and true",
+			got, app.Exists("id:edge-dragging"), dragColor)
+	}
+	f.Lift()
+	if !slices.Equal(states, []base.ResizeHandleState{base.HandlePressed, base.HandleDragging, base.HandleIdle}) {
+		t.Errorf("drag states %v, want pressed, dragging, idle", states)
+	}
+}
+
+func TestResizablePanelGroupHandleStyleOfAndGroupDataDragging(t *testing.T) {
+	idleLine, hoverLine, pressLine, dragLine := core.RGB(0x333333), core.RGB(0x777777), core.RGB(0x2255bb), core.RGB(0x0088ff)
+	idleThumb, dragThumb := core.RGB(0x444444), core.RGB(0x00cc88)
+	var changes []base.ResizeHandleContext
+	app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+		return base.ResizablePanelGroup{
+			TestID:      "group",
+			Style:       core.Style{Width: core.Pt(600), Height: core.Pt(100)},
+			HandleStyle: core.Style{Background: idleLine},
+			HandleStyleOf: func(h base.ResizeHandleContext) core.Style {
+				switch h.State {
+				case base.HandleHovered:
+					return core.Style{Background: hoverLine}
+				case base.HandlePressed:
+					return core.Style{Background: pressLine}
+				case base.HandleDragging:
+					return core.Style{Background: dragLine}
+				default:
+					return core.Style{}
+				}
+			},
+			HandleThumbClass: "w-1 h-6 group-data-dragging:w-2",
+			HandleThumbStyleOf: func(h base.ResizeHandleContext) core.Style {
+				if h.State == base.HandleDragging {
+					return core.Style{Background: dragThumb}
+				}
+				return core.Style{Background: idleThumb}
+			},
+			OnHandleStateChange: func(h base.ResizeHandleContext) {
+				changes = append(changes, h)
+			},
+			Panels: []base.ResizablePanel{
+				{TestID: "a", Size: func() core.Points { return 200 }},
+				{TestID: "b", Size: func() core.Points { return 200 }},
+				{TestID: "c"},
+			},
+		}
+	}, nsgotest.Size(700, 200))
+
+	line := func(i int) *nsgotest.View { return app.Find(fmt.Sprintf("id:group-handle-%d", i)).Children[0] }
+	thumb := func(i int) *nsgotest.View {
+		return app.Find(fmt.Sprintf("id:group-handle-%d", i)).Children[1].Children[0]
+	}
+
+	app.Hover("id:group-handle-0")
+	if line(0).Style.Background != hoverLine || line(1).Style.Background != idleLine {
+		t.Fatalf("hover colors = %#x / %#x, want %#x / %#x", line(0).Style.Background, line(1).Style.Background, hoverLine, idleLine)
+	}
+	f := app.Touch("id:group-handle-0", core.Point{X: 1, Y: 50})
+	if line(0).Style.Background != pressLine || line(1).Style.Background != idleLine {
+		t.Fatalf("press colors = %#x / %#x, want %#x / %#x", line(0).Style.Background, line(1).Style.Background, pressLine, idleLine)
+	}
+	f.Move(core.Point{X: 90, Y: 50})
+	if line(0).Style.Background != dragLine || thumb(0).Style.Background != dragThumb || thumb(0).Frame.Size.Width != 8 {
+		t.Fatalf("drag outside 3pt band: line=%#x thumb=%#x thumbW=%v, want %#x / %#x / 8",
+			line(0).Style.Background, thumb(0).Style.Background, thumb(0).Frame.Size.Width, dragLine, dragThumb)
+	}
+	if line(1).Style.Background != idleLine || thumb(1).Style.Background != idleThumb {
+		t.Fatalf("sibling handle changed during drag: line=%#x thumb=%#x", line(1).Style.Background, thumb(1).Style.Background)
+	}
+	f.Lift()
+	app.HoverOut()
+	want := []base.ResizeHandleContext{
+		{Index: 0, Axis: base.Horizontal, State: base.HandleHovered},
+		{Index: 0, Axis: base.Horizontal, State: base.HandlePressed},
+		{Index: 0, Axis: base.Horizontal, State: base.HandleDragging},
+		{Index: 0, Axis: base.Horizontal, State: base.HandleIdle},
+	}
+	if !slices.Equal(changes, want) {
+		t.Fatalf("OnHandleStateChange = %+v, want %+v", changes, want)
 	}
 }
 
@@ -392,6 +487,66 @@ func TestResizableDoubleClickRestoresTheTwoPanelsBesideTheHandle(t *testing.T) {
 	app.Settle()
 	if len(reports) != 1 {
 		t.Errorf("a second double click reported %v", reports[1:])
+	}
+}
+
+func TestResizableDoubleClickAsksForTheDefaultOfASizeTheAppKeeps(t *testing.T) {
+	var reports [][]core.Points
+	resets := 0
+	var room *core.Signal[core.Points]
+	app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+		kept := core.NewSignal(cx, core.Points(200))
+		room = core.NewSignal(cx, core.Points(600))
+		return base.ResizablePanelGroup{TestID: "group", Style: core.Style{Height: core.Pt(100)},
+			StyleFunc: func() core.Style { return core.Style{Width: core.Pt(room.Get())} },
+			OnResize:  func(sizes []core.Points) { reports = append(reports, sizes) },
+			Panels: []base.ResizablePanel{
+				{TestID: "a"},
+				{TestID: "b", Size: kept.Get, OnResize: kept.Set, OnReset: func() { resets++; kept.Set(200) }},
+			}}
+	}, nsgotest.Size(900, 400))
+	width := func(id string) core.Points { return app.Find("id:" + id).Frame.Size.Width }
+	app.Pan("id:group-handle-0", core.Point{X: -50})
+	if a, b := width("a"), width("b"); a != 350 || b != 250 {
+		t.Fatalf("after the drag: %v %v, want 350 250", a, b)
+	}
+	reports = nil
+	app.DoublePress("id:group-handle-0")
+	app.Settle()
+	if a, b := width("a"), width("b"); a != 400 || b != 200 || resets != 1 {
+		t.Errorf("after a double click: %v %v and %d resets, want 400 200 and 1", a, b, resets)
+	}
+	if len(reports) != 1 || !slices.Equal(reports[0], []core.Points{400, 200}) {
+		t.Errorf("reports %v, want the restored sizes once", reports)
+	}
+
+	// A reset that changes nothing is not reported, not with the next change of the group either.
+	app.DoublePress("id:group-handle-0")
+	app.Settle()
+	app.Post(func() { room.Set(700) })
+	app.Settle()
+	if resets != 2 || len(reports) != 1 {
+		t.Errorf("a reset at the default: %d resets and the reports %v, want 2 and no new one", resets, reports[1:])
+	}
+}
+
+func TestResizableResetKeepsADefaultThatSharesTheRoom(t *testing.T) {
+	var kept *core.Signal[core.Points]
+	app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+		kept = core.NewSignal(cx, core.Points(0))
+		return base.ResizablePanelGroup{TestID: "group", Style: core.Style{Width: core.Pt(600), Height: core.Pt(100)}, Panels: []base.ResizablePanel{
+			{TestID: "a"},
+			{TestID: "b", Size: kept.Get, OnResize: kept.Set, OnReset: func() { kept.Set(0) }},
+		}}
+	}, nsgotest.Size(900, 400))
+	app.Pan("id:group-handle-0", core.Point{X: -50})
+	if got := kept.GetUntracked(); got != 350 {
+		t.Fatalf("the drag stored %v, want 350", got)
+	}
+	app.DoublePress("id:group-handle-0")
+	app.Settle()
+	if b := app.Find("id:b").Frame.Size.Width; b != 300 || kept.GetUntracked() != 0 {
+		t.Errorf("after a double click: width %v and %v stored, want 300 and the default 0", b, kept.GetUntracked())
 	}
 }
 

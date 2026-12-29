@@ -16,6 +16,8 @@ func androidKeyCode(scan, key uint32) string {
 		return driver.USBKeyCode(uint16(key - 8 + 30)) // KEYCODE_1 ... 9
 	case key >= 131 && key <= 142:
 		return driver.USBKeyCode(uint16(key - 131 + 58)) // KEYCODE_F1 ... F12
+	case key >= 326 && key <= 337:
+		return driver.USBKeyCode(uint16(key - 326 + 0x68)) // KEYCODE_F13 ... F24
 	}
 	return virtualKeyPositions[key]
 }

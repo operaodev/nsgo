@@ -47,6 +47,7 @@ func TestPortalFileResult(t *testing.T) {
 		{"several", 0, []string{"file:///a", "file:///b"}, []string{"/a", "/b"}, ""},
 		{"cancelled", 1, nil, nil, ""},
 		{"failed", 2, nil, nil, driver.NoFileChooser},
+		{"on another host", 0, []string{"file://server/a"}, nil, "the chosen file has no path"},
 		{"not local", 0, []string{"sftp://host/a"}, nil, "the chosen file has no path"},
 	} {
 		paths, why := portalFileResult(c.code, c.uris)
@@ -65,5 +66,43 @@ func TestPortalChooserOptions(t *testing.T) {
 	}
 	if got := portalChooserOptions("tok", "", dir+"/missing"); got != "{'handle_token': <'tok'>, 'modal': <true>}" {
 		t.Errorf("missing folder: got %s", got)
+	}
+}
+
+func TestPortalSaveOptions(t *testing.T) {
+	got := portalSaveOptions(driver.SaveRequest{
+		Name:      "example.crychic_theme.yaml",
+		Types:     []string{".crychic_theme.yaml"},
+		TypesName: "Crychic Theme",
+	})
+	want := []string{
+		"'current_name': <'example.crychic_theme.yaml'>",
+		"'filters': <[('Crychic Theme', [(uint32 0, '*.crychic_theme.yaml')]), ('All files', [(uint32 0, '*')])] >",
+		"'current_filter': <('Crychic Theme', [(uint32 0, '*.crychic_theme.yaml')])>",
+	}
+	want[1] = "'filters': <[('Crychic Theme', [(uint32 0, '*.crychic_theme.yaml')]), ('All files', [(uint32 0, '*')])]" + ">"
+	if !slices.Equal(got, want) {
+		t.Fatalf("explicit types:\n got: %q\nwant: %q", got, want)
+	}
+	fallback := portalSaveOptions(driver.SaveRequest{Name: "report.zip"})
+	wantFallback := []string{
+		"'current_name': <'report.zip'>",
+		"'filters': <[('Files', [(uint32 0, '*.zip')]), ('All files', [(uint32 0, '*')])]" + ">",
+		"'current_filter': <('Files', [(uint32 0, '*.zip')])>",
+	}
+	if !slices.Equal(fallback, wantFallback) {
+		t.Fatalf("fallback ext:\n got: %q\nwant: %q", fallback, wantFallback)
+	}
+	if plain := portalSaveOptions(driver.SaveRequest{Name: "README"}); !slices.Equal(plain, []string{"'current_name': <'README'>"}) {
+		t.Fatalf("no ext: got %q", plain)
+	}
+	several := portalSaveOptions(driver.SaveRequest{Name: "a.png", Filters: []driver.SaveFilter{{Name: "PNG", Types: []string{".png"}}, {Name: "Any"}}})
+	wantSeveral := []string{
+		"'current_name': <'a.png'>",
+		"'filters': <[('PNG', [(uint32 0, '*.png')]), ('Any', [(uint32 0, '*')])]" + ">",
+		"'current_filter': <('PNG', [(uint32 0, '*.png')])>",
+	}
+	if !slices.Equal(several, wantSeveral) {
+		t.Fatalf("several filters:\n got: %q\nwant: %q", several, wantSeveral)
 	}
 }

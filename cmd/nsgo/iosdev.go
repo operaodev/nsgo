@@ -26,11 +26,11 @@ func iosSimulatorInputs(p *project) string {
 	if data, err := os.ReadFile(filepath.Join(p.Dir, manifestFileName)); err == nil {
 		fmt.Fprintf(&b, "nsgo.yaml %x\n", sha256.Sum256(data))
 	}
-	paths := []string{p.resourceRoot()}
-	for _, name := range []string{"AppIcon.icon", "AppIcon-dev.icon", "Icon.png", "Icon-dev.png"} {
+	paths := slices.Clone(p.resourceRoots())
+	for _, name := range []string{"AppIcon.icon", "AppIcon-dev.icon", "Icon.png", "Icon-dev.png", "Icon.svg", "Icon-dev.svg"} {
 		paths = append(paths, filepath.Join(p.Dir, assetsDir, name))
 	}
-	for _, path := range []string{p.Icon.Apple, p.Icon.PNG} {
+	for _, path := range []string{p.Icon.Apple, p.Icon.PNG, p.Icon.SVG} {
 		if path != "" && filepath.Ext(path) != ".icns" {
 			paths = append(paths, path)
 		}

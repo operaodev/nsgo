@@ -30,7 +30,7 @@ final class AudioPlayer implements PlayerEngine.Listener {
     private final AudioAttributes attributes;
     private final int session;
     private final long interval;
-    /** loopStart is where a loop starts over once a pass ends, at loopEnd or the end of the track (driver.AudioLoopEnd), in milliseconds. */
+    /** loopStart is where a loop starts over once a pass ends, at loopEnd or the end of the track (driver.AudioLoopEnd), in microseconds, as every position here. */
     private final long loopStart, loopEnd;
     private String source;
     private String sourceError = "", sourceMessage = "";
@@ -379,14 +379,15 @@ final class AudioPlayer implements PlayerEngine.Listener {
         media.removeCallbacks(loopEndCheck);
         if (!playing || !loop || !prepared || seeking || pendingSeek || loopTo() >= duration) return;
         long left = loopTo() - player.position();
-        media.postDelayed(loopEndCheck, Math.max(1, (long) (left / Math.max(rate, 0.5f))));
+        // Up to the next millisecond, the looper's finest, so the check finds the loop end reached.
+        media.postDelayed(loopEndCheck, Math.max(1, (long) Math.ceil(left / 1000.0 / Math.max(rate, 0.5f))));
     }
 
     /** loopEndCheck starts a loop over at its loop end before the track's end, with the short gap of a seek, as at the track's end. */
     private void loopEndCheck() {
         if (!playing || !loop || !prepared || seeking || pendingSeek || loopTo() >= duration) return;
         try {
-            if (player.position() < loopTo() - 1) {
+            if (player.position() < loopTo()) {
                 scheduleLoopEnd();
                 return;
             }
@@ -496,7 +497,7 @@ final class AudioPlayer implements PlayerEngine.Listener {
     }
 
     private void report(int phase, boolean buffering, int extra) {
-        audio.report(owner, id, phase, duration * 1000, position * 1000, 0,
+        audio.report(owner, id, phase, duration, position, 0,
                 appliedSeeks, laps, buffering, "", "", 0, extra);
     }
 }

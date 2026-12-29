@@ -31,4 +31,4 @@ mobile.PlayHapticPattern(cx, mobile.HapticPattern{
 })
 ```
 
-`cx.Env().CanPlayHapticPattern()`으로 지원 여부를 압니다(iOS, Android, Android 브라우저). 빈 패턴은 재생을 멈춥니다. 테스트는 `app.HapticPatterns`를 읽습니다.
+`cx.Env().CanPlayHapticPattern()`으로 지원 여부를 압니다(iOS, Android, Android 브라우저). 빈 패턴은 재생을 멈춥니다. 테스트는 `app.Haptics`와 `app.HapticPatterns`를 읽습니다.

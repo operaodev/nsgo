@@ -25,6 +25,7 @@ import (
 	"github.com/nsgo-dev/nsgo/internal/driver"
 	"github.com/nsgo-dev/nsgo/internal/logging"
 	"github.com/nsgo-dev/nsgo/internal/platform/imageload"
+	"github.com/nsgo-dev/nsgo/internal/platform/mp3tag"
 	"github.com/nsgo-dev/nsgo/internal/platform/objcblock"
 )
 
@@ -562,13 +563,13 @@ func audioExtension(data []byte, uri string) string {
 	return ext
 }
 
-// audioTempFile writes data to a temporary file named for its format, which AudioToolbox goes by for formats without a header, and returns its path.
+// audioTempFile writes data to a temporary file named for its format, which AudioToolbox goes by for formats without a header, and returns its path. An MP3 from ffmpeg is written as mp3tag has it, so that its encoder's delay is trimmed.
 func audioTempFile(data []byte, uri string) (string, error) {
 	f, err := os.CreateTemp("", "nsgo-audio-*"+audioExtension(data, uri))
 	if err != nil {
 		return "", err
 	}
-	_, err = f.Write(data)
+	_, err = f.Write(mp3tag.Bytes(data))
 	if cerr := f.Close(); err == nil {
 		err = cerr
 	}
@@ -626,6 +627,42 @@ func decodeSound(path string, max time.Duration, maxDecodedBytes int64) (*decode
 	duration := time.Duration(float64(decoded) / rate * float64(time.Second))
 	return &decodedSound{buffer: buffer, format: format.Send(sel("retain")), duration: duration},
 		driver.AudioEvent{Phase: driver.AudioLoaded, Duration: duration, Bytes: int64(decoded) * bytesPerFrame}, "", ""
+}
+
+// fadeInBuffers is what a playback of buffer, a sound in format, with a FadeIn of fade at rate that starts at frame start plays first, retained: a copy of the frames it plays first faded in (driver.SoundFadeHead) and, when the copy ends inside the sound, the rest of it, or of a loop's first pass or of the region from loopFrom to loopTo the copy ended in (driver.SoundFadeTail). A playback that loops goes on with its region after them; one that does not needs nothing more. It is none without a FadeIn or when there is no memory for them, which plays the sound as it is.
+func fadeInBuffers(buffer, format objc.ID, fade time.Duration, rate float32, start int, loop bool, loopFrom, loopTo int) []objc.ID {
+	n := driver.SoundFadeFrames(fade, objc.Send[float64](format, sel("sampleRate")), rate)
+	channels := int(objc.Send[uint32](format, sel("channelCount")))
+	total := int(objc.Send[uint32](buffer, sel("frameLength")))
+	// The processing format AVAudioFile decodes into is deinterleaved float, a pointer for each channel.
+	data := objc.Send[**float32](buffer, sel("floatChannelData"))
+	if n <= 0 || channels == 0 || total == 0 || data == nil || objc.Send[bool](format, sel("isInterleaved")) {
+		return nil
+	}
+	src := unsafe.Slice(data, channels)
+	heads, rest := make([][]float32, channels), 0
+	for c := range channels {
+		heads[c], rest = driver.SoundFadeHead(unsafe.Slice(src[c], total), 1, start, n, loop, loopFrom, loopTo)
+	}
+	head := objc.ID(Class("AVAudioPCMBuffer")).Send(sel("alloc")).Send(sel("initWithPCMFormat:frameCapacity:"), format, uint32(n))
+	if head == 0 {
+		return nil
+	}
+	head.Send(sel("setFrameLength:"), uint32(len(heads[0])))
+	dst := unsafe.Slice(objc.Send[**float32](head, sel("floatChannelData")), channels)
+	for c := range channels {
+		copy(unsafe.Slice(dst[c], len(heads[c])), heads[c])
+	}
+	from, to := driver.SoundFadeTail(rest, total, loop, loopFrom, loopTo)
+	if from == to {
+		return []objc.ID{head}
+	}
+	tail := pcmFrames(buffer, from, to)
+	if tail == 0 {
+		head.Send(sel("release"))
+		return nil
+	}
+	return []objc.ID{head, tail}
 }
 
 // audioFileURL is the file NSURL of path, 0 for a path no NSURL can name: one that is not UTF-8, as Apple's file systems name files, or holds a NUL, for which NSString gives nothing and NSURL would raise.
@@ -916,6 +953,16 @@ func (a *Audio) play(id uint32, r *driver.AudioRequest) {
 		a.playbackEnded(id, r.Playback)
 		return
 	}
+	total, sampleRate := int(objc.Send[uint32](s.buffer, sel("frameLength"))), int(objc.Send[float64](s.format, sel("sampleRate")))
+	from, to := 0, total
+	if r.Loop {
+		from, to = driver.AudioLoopFrames(r.LoopStart, r.LoopEnd, total, sampleRate)
+	}
+	start, ok := driver.AudioStartFrame(r.Position, r.Loop, from, to, total, sampleRate)
+	if !ok {
+		a.playbackEnded(id, r.Playback)
+		return
+	}
 	a.holdForSounds()
 	limit := max(1, cmp.Or(r.MaxPlaybacks, driver.MaxSoundVoices))
 	v := a.voiceFor(s, limit, r.Restricted)
@@ -932,8 +979,7 @@ func (a *Audio) play(id uint32, r *driver.AudioRequest) {
 		v.format = s.format.Send(sel("retain"))
 	}
 	buffer, format := s.buffer, s.format
-	rate, volume, pan, loop, startAt := r.Rate, r.Volume, r.Pan, r.Loop, r.StartAt
-	loopStart, loopEnd := r.LoopStart, r.LoopEnd
+	rate, volume, pan, loop, startAt, fadeIn := r.Rate, r.Volume, r.Pan, r.Loop, r.StartAt, r.FadeIn
 	if a.mono {
 		pan = 0
 	}
@@ -963,22 +1009,39 @@ func (a *Audio) play(id uint32, r *driver.AudioRequest) {
 				}
 			})
 		})
-		// A looping buffer completes only as the node stops, after finishVoice has let its playback go. A loop over a region plays its intro once first, which the node plays on into the loop without a gap.
+		// A looping buffer completes only as the node stops, after finishVoice has let its playback go. A loop over a region, or one that starts at an offset, plays its intro once first, which the node plays on into the loop without a gap.
 		const loops, playedBack = 1, 2 // AVAudioPlayerNodeBufferLoops, AVAudioPlayerNodeCompletionDataPlayedBack
-		schedule := sel("scheduleBuffer:atTime:options:completionCallbackType:completionHandler:")
-		options, played := uint(0), buffer
-		if loop {
-			options = loops
-			var intro objc.ID
-			intro, played = loopBuffers(buffer, loopStart, loopEnd)
-			if intro != 0 {
-				v.player.Send(schedule, intro, objc.ID(0), uint(0), playedBack, objc.ID(0))
-				intro.Send(sel("release"))
-			}
+		intro, played := playBuffers(buffer, start, from, to, loop)
+		if played == buffer {
+			played.Send(sel("retain"))
 		}
-		v.player.Send(schedule, played, objc.ID(0), options, playedBack, completed)
-		if played != buffer {
-			played.Send(sel("release"))
+		var buffers []objc.ID
+		if intro != 0 {
+			buffers = append(buffers, intro)
+		}
+		buffers = append(buffers, played)
+		// A FadeIn schedules faded copies of the frames the playback plays first, and the rest of the sound or of a loop's first pass, in place of the intro, or of all a playback that does not loop plays.
+		if faded := fadeInBuffers(buffer, format, fadeIn, rate, start, loop, from, to); len(faded) > 0 {
+			replaced := buffers
+			if loop {
+				faded, replaced = append(faded, played), buffers[:len(buffers)-1]
+			}
+			for _, b := range replaced {
+				b.Send(sel("release"))
+			}
+			buffers = faded
+		}
+		// The player keeps what it schedules.
+		for i, b := range buffers {
+			options, handler := uint(0), objc.Block(0)
+			if i == len(buffers)-1 {
+				handler = completed
+				if loop {
+					options = loops
+				}
+			}
+			v.player.Send(sel("scheduleBuffer:atTime:options:completionCallbackType:completionHandler:"), b, objc.ID(0), options, playedBack, handler)
+			b.Send(sel("release"))
 		}
 		completed.Release()
 		// A drained player still plays, and plays the buffer at once.
@@ -990,24 +1053,37 @@ func (a *Audio) play(id uint32, r *driver.AudioRequest) {
 	})
 }
 
-// loopBuffers are what a voice schedules to loop buffer from start to end, as driver.AudioLoopFrames keeps them inside it: intro, the frames before the loop, played once, 0 when the loop starts at the start, and the loop, buffer itself when it is the whole buffer. Those it makes are copies for the caller to release once scheduled, as the player node keeps what it schedules; one it cannot make loops the whole buffer.
-func loopBuffers(buffer objc.ID, start, end time.Duration) (intro, loop objc.ID) {
+// playBuffers are what a voice schedules to play buffer from frame start, driver.AudioStartFrame's, and, when it loops, to repeat it from frame from to frame to, driver.AudioLoopFrames's: intro, played once first, 0 for none, and played, the rest of a playback that does not loop or the loop, buffer itself when that is the whole buffer. A looping playback's intro runs from start to the loop's start, or to its end when start is inside it. Those it makes are copies for the caller to release once scheduled, as the player node keeps what it schedules; one it cannot make plays or loops the whole buffer.
+func playBuffers(buffer objc.ID, start, from, to int, loop bool) (intro, played objc.ID) {
 	total := int(objc.Send[uint32](buffer, sel("frameLength")))
-	rate := objc.Send[float64](buffer.Send(sel("format")), sel("sampleRate"))
-	from, to := driver.AudioLoopFrames(start, end, total, int(rate))
-	if from == 0 && to == total {
-		return 0, buffer
+	if !loop {
+		if start == 0 {
+			return 0, buffer
+		}
+		if played = pcmFrames(buffer, start, total); played == 0 {
+			return 0, buffer
+		}
+		return 0, played
 	}
-	if loop = pcmFrames(buffer, from, to); loop == 0 {
-		return 0, buffer
-	}
-	if from > 0 {
-		if intro = pcmFrames(buffer, 0, from); intro == 0 {
-			loop.Send(sel("release"))
+	played = buffer
+	if from > 0 || to < total {
+		if played = pcmFrames(buffer, from, to); played == 0 {
 			return 0, buffer
 		}
 	}
-	return intro, loop
+	if start != from {
+		end := from
+		if start > from {
+			end = to
+		}
+		if intro = pcmFrames(buffer, start, end); intro == 0 {
+			if played != buffer {
+				played.Send(sel("release"))
+			}
+			return 0, buffer
+		}
+	}
+	return intro, played
 }
 
 // pcmFrames is a new float buffer, retained, holding frames from to to of buffer, or 0 when it cannot make one.
@@ -1220,6 +1296,9 @@ type audioPlayer struct {
 	stops        []func()
 	// file is the temporary file holding bytes the player plays, removed with it.
 	file string
+	// resource streams an MP3 whose header changes on the way, nil for any other source, and stopFind stops the reading of that header.
+	resource *videoResource
+	stopFind context.CancelFunc
 	// position is where its next load starts it: where AudioOpen or a seek asked it to be before it could seek, then where it last reported it was, so a load after a failure plays on from where the core has it.
 	position time.Duration
 	// opening says the player is being made, its source read on a goroutine; generation counts the makings, so one that finishes after a close finds the player went.
@@ -1328,7 +1407,7 @@ func (p *audioPlayer) open() {
 	}
 	p.remote = len(p.src.Data) == 0 && remote(p.src.URI)
 	if p.remote {
-		p.make(p.src.URI, "")
+		p.openRemote()
 		return
 	}
 	p.opening = true
@@ -1356,7 +1435,7 @@ func (p *audioPlayer) open() {
 	}()
 }
 
-// resolvePlayerSource is the file a player of src plays: an "asset:" path under the app's resources, a file path or file: URL, or a temporary file holding bytes, a data: URL's among them, temp saying so; or an error's code and message.
+// resolvePlayerSource is the file a player of src plays: an "asset:" path under the app's resources, a file path or file: URL, or a temporary file holding bytes, a data: URL's among them, or an MP3 as mp3tag has it, temp saying so; or an error's code and message.
 func resolvePlayerSource(src driver.ImageSource) (path string, temp bool, code, message string) {
 	uri := src.URI
 	if len(src.Data) > 0 || strings.HasPrefix(uri, "data:") {
@@ -1382,7 +1461,9 @@ func resolvePlayerSource(src driver.ImageSource) (path string, temp bool, code, 
 		if err != nil {
 			return "", false, driver.AudioNotSupported, "cannot read " + uri + ": " + err.Error()
 		}
-		path = u.Path
+		if path, err = driver.FileURLPath(u, false); err != nil {
+			return "", false, driver.AudioNotSupported, "cannot read " + uri + ": " + err.Error()
+		}
 	case strings.Contains(uri, "://"):
 		return "", false, driver.AudioNotSupported, uri + ": a scheme the platform does not play"
 	default:
@@ -1398,10 +1479,49 @@ func resolvePlayerSource(src driver.ImageSource) (path string, temp bool, code, 
 	if err != nil {
 		return "", false, driver.AudioNotSupported, "cannot read " + uri + ": " + err.Error()
 	}
+	if tagged := mp3tag.Copy(path); tagged != "" {
+		return tagged, true, "", ""
+	}
 	return path, false, "", ""
 }
 
-// make opens the first item of the queue and watches its load, time and end.
+// openRemote opens an http(s) URL, reading the start of what may be an MP3 first, on a goroutine.
+func (p *audioPlayer) openRemote() {
+	source := streamedMP3(p.src.URI)
+	if source == nil {
+		p.make(p.src.URI, "")
+		return
+	}
+	p.opening = true
+	p.generation++
+	generation, resource := p.generation, newAudioResource(source)
+	ctx, stop := context.WithCancel(context.Background())
+	p.stopFind = stop
+	go func() {
+		patch := resource.findPatch(ctx)
+		OnMain(func() {
+			stop()
+			if p.generation != generation || !p.opening || p.audio.closed || p.audio.players[p.id] != p {
+				resource.close()
+				return
+			}
+			p.opening = false
+			if patch == (mp3tag.Patch{}) {
+				resource.close()
+				p.make(p.src.URI, "")
+				return
+			}
+			resource.patch, p.resource = patch, resource
+			if asset := resource.asset(); asset != 0 {
+				p.queue(asset)
+			} else {
+				p.make(p.src.URI, "")
+			}
+		})
+	}()
+}
+
+// make opens the player's source, the URL rawURL or the file at path.
 func (p *audioPlayer) make(rawURL, path string) {
 	var u objc.ID
 	options := objc.ID(0)
@@ -1419,7 +1539,11 @@ func (p *audioPlayer) make(rawURL, path string) {
 		p.fail(driver.AudioNotSupported, "cannot name "+describeSource(p.src)+" as a URL")
 		return
 	}
-	asset := objc.ID(Class("AVURLAsset")).Send(sel("URLAssetWithURL:options:"), u, options)
+	p.queue(objc.ID(Class("AVURLAsset")).Send(sel("URLAssetWithURL:options:"), u, options))
+}
+
+// queue makes asset the first item of the queue and watches its load, time and end.
+func (p *audioPlayer) queue(asset objc.ID) {
 	p.item = objc.ID(Class("AVPlayerItem")).Send(sel("playerItemWithAsset:"), asset).Send(sel("retain"))
 	p.openQueue(p.item)
 	p.poll(p.generation, 0)
@@ -1514,7 +1638,12 @@ func (p *audioPlayer) duration() time.Duration {
 	if p.item == 0 {
 		return 0
 	}
-	return objc.Send[cmTime](p.item, sel("duration")).duration()
+	d := objc.Send[cmTime](p.item, sel("duration")).duration()
+	if p.resource != nil {
+		// Without a file to scan, AVFoundation counts the encoder's delay and padding in it.
+		d = min(d, p.resource.patch.Length)
+	}
+	return d
 }
 
 func (p *audioPlayer) now() time.Duration {
@@ -1762,6 +1891,14 @@ func (p *audioPlayer) close() {
 	if p.item != 0 {
 		p.item.Send(sel("release"))
 		p.item = 0
+	}
+	if p.stopFind != nil {
+		p.stopFind()
+		p.stopFind = nil
+	}
+	if p.resource != nil {
+		p.resource.close()
+		p.resource = nil
 	}
 	if p.file != "" {
 		os.Remove(p.file)

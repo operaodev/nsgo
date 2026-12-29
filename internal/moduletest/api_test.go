@@ -254,7 +254,7 @@ var twinned = []string{"base.List.ListStyle", "base.Slider.StartLabel", "base.Tr
 // (see docs/architecture/reactive-props.md).
 var textPropNonReactive = strings.Fields(`
 core.AccessibilityDocument.Text core.AutomationResource.Description core.AutomationResourceContent.Text core.AutomationTool.Description core.Composition.Text core.DataSyncNotification.Title core.HeaderSymbol.Label core.MenuItem.Label core.Notification.Title core.NotificationAction.Title core.NotificationAction.ReplyPlaceholder core.NotificationResponse.Text
-core.PickDirectoriesOptions.Title core.PickFilesOptions.Title core.SearchItem.Title core.ShareOptions.Text core.Shortcut.Title core.SuggestTrigger.Text core.TabBarItem.Title
+core.PickDirectoriesOptions.Title core.PickFilesOptions.Title core.PickMediaOptions.Title core.SaveOptions.Title core.SearchItem.Title core.ShareOptions.Text core.Shortcut.Title core.SuggestTrigger.Text core.TabBarItem.Title
 core.SelectionBlock.Label core.SelectionBlock.Title core.SelectionInline.Label core.SelectionInline.Text core.SelectionInline.Title
 core.TextSelection.Text core.TrayOptions.Title core.WindowOptions.Title
 
@@ -268,55 +268,10 @@ base.TimeFieldSegmentEntry.Label base.InlineToken.Label base.TokenRun.Text base.
 ui.LinkHint.Title ui.SidebarSection.Title ui.ToastContent.Title ui.ToastContent.Description
 `)
 
-// textFuncExceptions records existing component, part-config, and static
-// slice-item text props still awaiting Func twins (#1861). Remove a field when
-// adding its twin.
-var textFuncExceptions = strings.Fields(`
-base.Accordion.Label base.AccordionPanel.Label base.AccordionTrigger.Label base.AccordionTrigger.Hint
-base.Avatar.Label base.AvatarGroup.Label
-base.Carousel.Label base.CarouselItem.Label base.CarouselNext.Label base.CarouselPagination.Label
-base.CarouselPaginationItem.Label base.CarouselPrevious.Label base.ColorArea.Label
-base.ColorEyeDropper.Label base.ColorField.Label base.ColorField.Placeholder
-base.ColorSlider.Label base.ColorSwatch.Label base.Combobox.Label base.Combobox.Placeholder
-base.Command.Label base.DatePicker.Label base.DatePreset.Label
-base.Link.Label base.Link.Hint base.List.Label
-base.Pagination.Label base.ResizeHandle.Label
-base.Scrollbar.Label base.ScrollbarLook.Label base.Switch.Hint
-base.Table.Label base.TimeField.Label
-base.ToggleGroup.Label base.Toolbar.Label base.ToolbarGroup.Label base.Tree.Label
-
-ui.AccordionItem.Text ui.Avatar.Label ui.AvatarGroup.Label ui.AvatarGroupMember.Label ui.Carousel.Label
-ui.Collapsible.Text ui.ColorWell.Label ui.Combobox.Label ui.Combobox.Placeholder ui.Command.Label
-ui.DatePicker.Label ui.DatePicker.Placeholder ui.DockTabLabel.Text ui.FormField.Title
-ui.HoldToConfirm.Hint ui.HoldToConfirm.Text
-ui.Image.Label ui.ImageCompare.Label ui.Link.Label ui.Link.Text ui.List.Label ui.MenuLabel.Text
-ui.Pagination.Label ui.PlainShell.Title
-ui.Rating.Label ui.ResizeHandle.Label
-ui.Scrollbar.Label ui.Settings.Title
-ui.SettingsCategory.Description ui.SettingsDialog.Label ui.SettingsItem.Title
-ui.SettingsItem.Description ui.SidebarButton.Text
-ui.Skeleton.Label ui.Stepper.Label ui.StepperStep.Label
-ui.StepperStep.Description ui.TagInput.Label
-ui.TagInput.Placeholder ui.TimeField.Label
-ui.ToggleGroup.Label ui.Toolbar.Label ui.ToolbarGroup.Label
-ui.Tree.Label
-
-base.AvatarGroup.OverflowLabel base.CalendarConfig.NextLabel base.CalendarConfig.PreviousLabel
-base.Combobox.ClearButtonLabel
-base.DatePicker.ClearButtonLabel base.DatePicker.TimeFieldLabel
-base.NumberInput.IncrementLabel base.NumberInput.DecrementLabel
-base.Pagination.NextLabel base.Pagination.PreviousLabel base.ResizablePanelGroup.HandleLabel
-base.Select.ClearButtonLabel base.SplitView.HandleLabel
-ui.Carousel.PreviousLabel ui.Carousel.NextLabel ui.Combobox.Empty
-ui.DatePicker.TimeLabel ui.DockArea.HandleLabel ui.DockTabLabel.CloseLabel
-ui.HoldToConfirm.ConfirmedText ui.ImageCompare.BeforeLabel ui.ImageCompare.AfterLabel
-ui.NumberInput.IncrementLabel ui.NumberInput.LeadingText ui.NumberInput.DecrementLabel
-ui.Pagination.PreviousLabel ui.Pagination.NextLabel ui.ResizablePanelGroup.HandleLabel
-ui.ScrollView.TopBarLabel ui.ScrollView.BottomBarLabel ui.SplitView.HandleLabel
-ui.Settings.SearchPlaceholder ui.Settings.EmptyText ui.Settings.SearchLabel ui.Settings.CloseLabel ui.Settings.ResultsTitle
-ui.SidebarShell.ResizeLabel ui.SidebarShell.RightResizeLabel ui.SidebarShell.ToggleLabel ui.SidebarShell.RightToggleLabel
-ui.Stepper.CompleteLabel ui.Toasts.CloseLabel ui.Tree.ToggleLabel
-`)
+// textFuncExceptions records any burn-down text props still awaiting Func
+// twins (#1861, #5749). Keep empty: new public text props require a Func twin
+// or a justified permanent entry in textPropNonReactive.
+var textFuncExceptions []string
 
 // isTextProp also covers a part’s words, such as SearchPlaceholder and IncrementLabel, so adding a prefix cannot bypass the reactive-text guard.
 func isTextProp(name string) bool {

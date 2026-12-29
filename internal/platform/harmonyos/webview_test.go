@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"reflect"
+	"strings"
 	"syscall/js"
 	"testing"
 	"time"
@@ -625,6 +626,69 @@ func TestHarmonyOSWebViewNamedDataStoreFailsClosed(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for EventError")
+	}
+}
+
+// TestHarmonyOSWebViewHoldsLoadsToHosts sends the mounter sources and base URLs outside the view's hosts, which core refuses before it: the host gets about:blank for a source and no command for a load, and what the hosts allow goes on.
+func TestHarmonyOSWebViewHoldsLoadsToHosts(t *testing.T) {
+	bridge := js.Global().Get("Object").New()
+	noop := js.FuncOf(func(js.Value, []js.Value) any { return nil })
+	t.Cleanup(noop.Release)
+	bridge.Set("submit", noop)
+	bridge.Set("tick", noop)
+	s := &surface{bridge: bridge}
+	s.m = newMounter(s)
+	refused := make(chan driver.Event, 8)
+	s.engine = engine.Start(s, func(*core.Scope) core.Node { return core.View{} }, engine.Options{
+		Environment: driver.Environment{HasWebView: true},
+		Event: func(_ uint32, ev driver.Event) {
+			if ev.Kind == driver.EventError {
+				refused <- ev
+			}
+		},
+	})
+	t.Cleanup(s.engine.Close)
+	s.m.item(&driver.MountBatch{}, &driver.MountItem{Kind: driver.ItemCreate, ID: 7, View: driver.KindWeb})
+
+	ok, evil := "https://ok.example/", "https://evil.example/"
+	for _, c := range []struct {
+		src  driver.WebSource
+		want string
+	}{
+		{driver.WebSource{Src: ok}, ""},
+		{driver.WebSource{HTML: "<p>x</p>", BaseURL: ok}, ""},
+		{driver.WebSource{HTML: "<p>x</p>"}, ""},
+		{driver.WebSource{Src: evil}, evil},
+		{driver.WebSource{HTML: "<p>x</p>", BaseURL: evil}, evil},
+	} {
+		for _, it := range []driver.MountItem{
+			{Kind: driver.ItemWeb, ID: 7, Payload: &driver.WebConfig{Restricted: true, Hosts: "ok.example", Source: c.src}},
+			{Kind: driver.ItemWebCommand, ID: 7, WebCommand: driver.WebLoad, Payload: &c.src},
+		} {
+			before := len(s.m.o.bytes())
+			s.m.item(&driver.MountBatch{}, &it)
+			sent := string(s.m.o.bytes()[before:])
+			if c.want == "" {
+				if !strings.Contains(sent, "ok.example") && !strings.Contains(sent, "<p>") && !strings.Contains(sent, "u003cp") {
+					t.Errorf("%v of %+v sent %s", it.Kind, c.src, sent)
+				}
+				continue
+			}
+			if strings.Contains(sent, evil) || it.Kind == driver.ItemWebCommand && sent != "" || it.Kind == driver.ItemWeb && !strings.Contains(sent, "about:blank") {
+				t.Errorf("%v of %+v sent %s", it.Kind, c.src, sent)
+			}
+			select {
+			case ev := <-refused:
+				if ev.ID != 7 || ev.Text != driver.RefusedNavigation(c.want) || ev.Navigation == nil || ev.Navigation.URL != c.want || ev.Data != nil {
+					t.Errorf("%v of %+v reported %+v", it.Kind, c.src, ev)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatalf("%v of %+v reported nothing", it.Kind, c.src)
+			}
+		}
+	}
+	if len(refused) != 0 {
+		t.Errorf("an allowed load was refused: %+v", <-refused)
 	}
 }
 

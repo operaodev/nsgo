@@ -18,13 +18,15 @@ import (
 type fingers struct {
 	geometry driver.TouchTracker
 	down     []driver.Touch
-	blocked  bool  // the responder stops the browser's scrolling
-	handled  []int // touch identifiers started in a touch-handling view
+	blocked  driver.NodeID // the responder stopping browser scrolling and enclosing pans
+	handled  []int         // touch identifiers started in a touch-handling view
 }
 
 func (s *surface) listenTouches(ls *listeners) {
-	for _, name := range []string{"pointerdown", "pointermove", "pointerup", "pointercancel"} {
-		ls.add(s.host, name, true, s.finger)
+	ls.add(s.host, "pointerdown", true, s.finger)
+	// A finger that went down on the host is followed wherever it goes.
+	for _, name := range []string{"pointermove", "pointerup", "pointercancel"} {
+		ls.add(js.Global(), name, true, s.finger)
 	}
 	passive := map[string]any{"passive": true}
 	start := js.FuncOf(func(_ js.Value, args []js.Value) any {
@@ -88,7 +90,7 @@ func (s *surface) touchEnd(e js.Value) {
 }
 
 func (s *surface) shouldPreventTouchMove(e js.Value) bool {
-	if s.touch.blocked || len(s.touch.handled) > 0 {
+	if s.touch.blocked != 0 || len(s.touch.handled) > 0 {
 		return true
 	}
 	if touches := e.Get("touches"); touches.Truthy() && touches.Length() > 0 {
@@ -126,7 +128,7 @@ func (s *surface) touchBlocksScroll(target js.Value) bool {
 			}
 			continue
 		}
-		if v.events.Has(driver.EventTouch) {
+		if v.takesTouches() {
 			return v.touchAction() == "none"
 		}
 	}
@@ -142,7 +144,7 @@ func (s *surface) finger(e js.Value) {
 	switch e.Get("type").String() {
 	case "pointerdown":
 		// A pen touches with its tip (button 0) or its eraser end (5).
-		if b := e.Get("button").Int(); i >= 0 || (b != 0 && b != domEraserButton) || !s.listensTouches() {
+		if b := e.Get("button").Int(); i >= 0 || (b != 0 && b != domEraserButton) || !s.listensTouches() || onThumb(e.Get("target")) {
 			return
 		}
 		phase = driver.GestureBegan

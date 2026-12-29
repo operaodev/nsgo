@@ -41,8 +41,12 @@ type testOptions struct {
 	ldflags     []string      // app linker flags -ldflags adds to nsgo.yaml's build.ldflags
 	// env are the tests' KEY=VALUE variables, on every target: a
 	// phone's tests see no others of this machine's.
-	env  []string
-	args []string
+	env []string
+	// server is the command line of a server that runs beside a browser's tests.
+	server string
+	args   []string
+	// goFlags are the go test flags written before the packages, such as -race, which run ahead of args.
+	goFlags []string
 	// patterns are the Go package patterns the run tests, relative to p.Dir;
 	// nil tests every package under p.Dir.
 	patterns   []string
@@ -119,6 +123,12 @@ type testBuild struct {
 	failed, attached bool
 }
 
+// failedExample is an Example whose failure is not shown yet, and where its package's output stood when it failed.
+type failedExample struct {
+	test *testResult
+	from int
+}
+
 // testRun gathers what go test -json reports.
 type testRun struct {
 	// raw, when set, receives each line of go test's -json stream before it is read.
@@ -128,6 +138,8 @@ type testRun struct {
 	// packages hold what a package printed outside its tests, such as
 	// build errors, and whether it failed.
 	packages map[string]*testResult
+	// examples hold, by package, the Example that failed last, until the next event says whether the process went on. One that panics reports its failure first, and go test gives the panic to the package.
+	examples map[string]*failedExample
 	// builds hold the compiler's output by import path.
 	builds map[string]*testBuild
 	// unbuilt are the packages whose tests did not build.
@@ -184,8 +196,24 @@ func testFlagSet(o *testOptions) *flag.FlagSet {
 		o.env = append(o.env, kv)
 		return nil
 	})
+	fs.StringVar(&o.server, "server", "", "run `command` beside the tests, as a server listening on $NSGO_TEST_SERVER_ADDR that may check for the page's origin, $NSGO_TEST_PAGE_ORIGIN, which the tests get too (with -target web)")
 	fs.BoolVar(&o.verbose, "v", false, "print each test's log output under its line")
 	fs.BoolVar(&o.jsonOutput, "json", false, "write go test's -json event stream to stdout, for tools such as benchstat")
+	// The go test flags people reach for most also go before the packages, handed on as if written after them (#5915).
+	forward := func(name string) func(string) error {
+		return func(v string) error {
+			o.goFlags = append(o.goFlags, "-"+name+"="+v)
+			return nil
+		}
+	}
+	fs.BoolFunc("race", "build and run the tests with the race detector, as go test's -race (headless)", forward("race"))
+	fs.Func("count", "run each test and benchmark `n` times, as go test's -count; 1 also skips the test cache", forward("count"))
+	fs.BoolFunc("cover", "report the tests' coverage, as go test's -cover (headless)", forward("cover"))
+	fs.Usage = func() {
+		cmd := nsgoCommand()
+		fmt.Fprintf(fs.Output(), "usage: %s test [flags] [packages... | dir | entry] [-- go test flags]\n\nOther go test flags go after the packages, or after -- when no package is named: %s test ./pkg -- -coverprofile=cover.out -shuffle=on\nA -target run accepts only -short, -count, -cpu, -parallel, -failfast and -fullpath there.\n\n", cmd, cmd)
+		fs.PrintDefaults()
+	}
 	return fs
 }
 
@@ -208,6 +236,9 @@ func runTests(ctx context.Context, p *project, opts testOptions) error {
 		if opts.fps {
 			return errors.New("test: -offscreen and -fps cannot be combined")
 		}
+	}
+	if opts.server != "" && target != "web" {
+		return errors.New("test: -server goes with -target web")
 	}
 	opts.target = target
 	if p != nil {
@@ -238,6 +269,11 @@ func runTests(ctx context.Context, p *project, opts testOptions) error {
 	if opts.target != "" {
 		if len(patterns) > 1 {
 			return errors.New("test: a target run tests one directory, not several package patterns")
+		}
+		for _, pattern := range opts.patterns {
+			if isTreePattern(pattern) {
+				return fmt.Errorf("test: -target takes one package or directory, not the package pattern %q", pattern)
+			}
 		}
 		if len(opts.patterns) == 1 {
 			targetDir := treeOf(opts.patterns[0])
@@ -281,6 +317,9 @@ func runTests(ctx context.Context, p *project, opts testOptions) error {
 	}
 	if opts.target != "" {
 		return runTargetTests(ctx, p, opts)
+	}
+	if err := p.checkResources(); err != nil {
+		return err
 	}
 	// The parent owns go test's work directory, which stays the same from run to run so the test cache holds (testWorkDir).
 	var goEnv map[string]string
@@ -367,7 +406,7 @@ func runTests(ctx context.Context, p *project, opts testOptions) error {
 		cmd := exec.Command("go", a...)
 		cmd.Dir = p.Dir
 		cmd.Env = append(append(os.Environ(), opts.env...), execEnv...)
-		cmd.Env = append(cmd.Env, "NSGO_TEST_RESOURCES="+filepath.Join(p.Dir, resourcesDir))
+		cmd.Env = append(cmd.Env, "NSGO_TEST_RESOURCES="+strings.Join(p.resourceRoots(), "\n"))
 		if opts.trace {
 			cmd.Env = append(cmd.Env, "NSGO_TEST_TRACE=1")
 		}
@@ -653,13 +692,31 @@ func appendCoverProfile(to, from string) error {
 	return err
 }
 
-// splitTestArgs takes the project directory or the go package patterns before forwarded Go flags, and what follows them. flag.Parse already consumes -- when no pattern precedes it.
+// splitTestArgs takes the project directory or the go package patterns before forwarded Go flags, and what follows them without its first --, which go test would take, with every flag after it, as the test binary's arguments. The -- may follow other go test flags; one that is a flag's value, comes after -args or comes second stays, as go test reads those itself.
 func splitTestArgs(rest []string) (patterns []string, args []string) {
 	for len(rest) > 0 && !strings.HasPrefix(rest[0], "-") {
 		patterns, rest = append(patterns, rest[0]), rest[1:]
 	}
-	if len(rest) > 0 && rest[0] == "--" {
-		rest = rest[1:]
+	if len(patterns) == 0 {
+		// What follows the command's own flags with no pattern between them comes after a -- that flag.Parse consumed, so another one is the second.
+		return nil, rest
+	}
+	for i := 0; i < len(rest); i++ {
+		a := rest[i]
+		if a == "-args" || a == "--args" {
+			break
+		}
+		if a == "--" {
+			return patterns, slices.Concat(rest[:i], rest[i+1:])
+		}
+		flag, ok := strings.CutPrefix(a, "-")
+		if !ok {
+			continue
+		}
+		flag, _, hasValue := strings.Cut(strings.TrimPrefix(flag, "-"), "=")
+		if name, testPrefix := strings.CutPrefix(flag, "test."); !hasValue && goTestTakesValue(name, testPrefix) {
+			i++
+		}
 	}
 	return patterns, rest
 }
@@ -772,6 +829,11 @@ func testsPattern(tests []string) string {
 	return "^(" + strings.Join(quoted, "|") + ")$"
 }
 
+// isTreePattern reports whether pattern is a Go package pattern naming a tree, such as "./..." or "./sub/...".
+func isTreePattern(pattern string) bool {
+	return pattern == "..." || strings.HasSuffix(filepath.ToSlash(pattern), "/...")
+}
+
 // treeOf is the directory a go pattern ending in /... names, or dir.
 func treeOf(dir string) string {
 	if dir == "..." {
@@ -878,10 +940,17 @@ func (r *testRun) read(in io.Reader) error {
 		}
 		r.event(ev)
 		if r.stopped {
+			for pkg := range r.examples {
+				r.showExample(pkg, false)
+			}
 			_, _ = io.Copy(io.Discard, in)
 			r.builds = nil
 			return nil
 		}
+	}
+	// A stream cut short leaves an Example without its package's end.
+	for pkg := range r.examples {
+		r.showExample(pkg, true)
 	}
 	for path, build := range r.builds {
 		if !build.failed || build.attached {
@@ -945,12 +1014,20 @@ func (r *testRun) event(ev testEvent) {
 				}
 				r.unbuilt[ev.Package] = true
 			}
+			r.showExample(ev.Package, true)
 			r.interrupted(ev.Package)
 			r.stopOnFailure()
 		case "pass", "skip":
 			pkg.Status = ev.Action
 		}
 		return
+	}
+	// The process went on after a failed Example, so what it printed is all there is.
+	if r.examples[ev.Package] != nil {
+		r.showExample(ev.Package, false)
+		if r.stopOnFailure() {
+			return
+		}
 	}
 	key := ev.Package + "\x00" + ev.Test
 	t := r.running[key]
@@ -980,11 +1057,56 @@ func (r *testRun) event(ev testEvent) {
 		}
 		delete(r.running, key)
 		r.results = append(r.results, t)
+		if t.Status == "fail" && strings.HasPrefix(t.Name, "Example") {
+			if r.examples == nil {
+				r.examples = map[string]*failedExample{}
+			}
+			held := &failedExample{test: t}
+			if pkg := r.packages[ev.Package]; pkg != nil {
+				held.from = len(pkg.Output)
+			}
+			r.examples[ev.Package] = held
+			return
+		}
 		r.print(t)
 		if t.Status == "fail" && r.stopOnFailure() && strings.Contains(t.Name, "/") {
 			t.whole = true
 		}
 	}
+}
+
+// showExample prints the failed Example held for pkg, if any. When its process ended after it, it takes the panic that ended it.
+func (r *testRun) showExample(pkg string, ended bool) {
+	held := r.examples[pkg]
+	if held == nil {
+		return
+	}
+	delete(r.examples, pkg)
+	if p := r.packages[pkg]; ended && p != nil {
+		if crash := crashOutput(p.Output[held.from:]); crash != "" {
+			p.Output = p.Output[:held.from]
+			held.test.Output += crash
+		}
+	}
+	r.print(held.test)
+}
+
+// crashOutput is what a test process printed as it crashed, given what its package printed after a test: none when the tests went on to their closing PASS or FAIL.
+func crashOutput(output string) string {
+	var b strings.Builder
+	for line := range strings.Lines(output) {
+		switch text := strings.TrimRight(line, "\r\n"); {
+		case text == "PASS" || text == "FAIL":
+			return ""
+		case strings.HasPrefix(text, "FAIL\t"):
+		default:
+			b.WriteString(line)
+		}
+	}
+	if strings.TrimSpace(b.String()) == "" {
+		return ""
+	}
+	return b.String()
 }
 
 // stopOnFailure ends the run at its first failing test when -failfast asked for it, reporting whether it stopped the run.
@@ -1020,10 +1142,14 @@ func (r *testRun) interrupted(pkg string) {
 		r.print(t)
 	}
 	// finish skips package output when a failed test already explains the failure.
-	// An interrupted test can leave diagnostic lines attached to the package.
-	if len(keys) > 0 && r.anyFailed(pkg) {
+	// An interrupted test can leave diagnostic lines attached to the package, and a panic outside the tests, as in TestMain after them, is a failure of its own.
+	if r.anyFailed(pkg) {
+		output := r.packages[pkg].Output
+		if len(keys) == 0 {
+			output = panicOutput(output)
+		}
 		var diagnostics strings.Builder
-		for line := range strings.SplitSeq(r.packages[pkg].Output, "\n") {
+		for line := range strings.SplitSeq(output, "\n") {
 			if line == "" || goTestLine(line) || strings.HasPrefix(line, "FAIL\t") {
 				continue
 			}
@@ -1036,10 +1162,20 @@ func (r *testRun) interrupted(pkg string) {
 	}
 }
 
-// stripJSONFlag removes the -json flag nsgo test takes for itself, so the rest of the flags go to go test.
+// panicOutput is output from the line on where a Go process says it panicked or hit a fatal error, "" when it did neither.
+func panicOutput(output string) string {
+	for output != "" && !strings.HasPrefix(output, "panic: ") && !strings.HasPrefix(output, "fatal error: ") {
+		_, output, _ = strings.Cut(output, "\n")
+	}
+	return output
+}
+
+// stripJSONFlag removes the -json flag nsgo test takes for itself, so the rest of the flags go to go test. One after -args or -- is the test binary's.
 func stripJSONFlag(args []string) ([]string, bool) {
 	for i, a := range args {
 		switch a {
+		case "-args", "--args", "--":
+			return args, false
 		case "-json", "--json", "-json=true", "--json=true":
 			return slices.Delete(slices.Clone(args), i, i+1), true
 		case "-json=false", "--json=false":
@@ -1306,7 +1442,7 @@ type junitFailure struct {
 }
 
 // writeJUnit writes results as a JUnit XML report at path, a suite per
-// package; a package that did not build is a failed case of its own.
+// package; a package that did not build, or panicked outside its tests, is a failed case of its own.
 func writeJUnit(path string, results []*testResult, packages map[string]*testResult) error {
 	bySuite := map[string]*junitSuite{}
 	var order []string
@@ -1351,8 +1487,12 @@ func writeJUnit(path string, results []*testResult, packages map[string]*testRes
 		for _, t := range results {
 			failed = failed || t.Package == name && t.Status == "fail"
 		}
-		if pkg.Status == "fail" && !failed {
-			add(&testResult{Package: name, Name: "build", Status: "fail", Output: pkg.Output})
+		output := pkg.Output
+		if failed {
+			output = panicOutput(output)
+		}
+		if pkg.Status == "fail" && (!failed || output != "") {
+			add(&testResult{Package: name, Name: "build", Status: "fail", Output: output})
 		}
 	}
 	slices.Sort(order)

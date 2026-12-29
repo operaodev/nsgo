@@ -212,12 +212,17 @@ func install(cx *core.Scope, done func(app *core.Scope, err error)) {
 	})
 }
 
-// InstallOnQuit has the update Download readied install as the app next quits, on Linux, Windows and macOS: once the app's OnQuitRequest handlers agreed to a quit the user or the system asked for, or to RequestQuit or RequestRestart, the app installs it before it quits, and the next launch runs the new version: Windows' setup installs it as the app exits, and starts it again only for a restart, and macOS stages the bundle and swaps it in once the app exits; a failure is logged and the app quits anyway. A forced quit, as at logout, and Quit, which asks no handler, leave it for the next time. Android, whose installer the user confirms with the app in front, installs only through Install. Downloading another update or finding the app up to date cancels it.
+// InstallOnQuit has the update Download readied install as the app next quits, on Linux, Windows and macOS: once the app's OnQuitRequest handlers agreed to a quit the user or the system asked for, or to RequestQuit or RequestRestart, the app installs it before it quits, and the next launch runs the new version: Windows' setup installs it as the app exits, and starts it again only for a restart, and macOS stages the bundle and swaps it in once the app exits; a failure is logged and the app quits anyway. A forced quit, as at logout, and Quit, which asks no handler, leave it for the next time. Android, whose installer the user confirms with the app in front, installs only through Install. Downloading another update or finding the app up to date cancels it. A background check with AutomaticDownloads installs on quit only while AutomaticDownloads stays on; turning it off leaves the package staged.
 func InstallOnQuit(cx *core.Scope) {
+	installOnQuit(cx, false)
+}
+
+// installOnQuit registers the install on quit. automatic follows AutomaticDownloads at quit time, so turning automatic downloads off cancels a background download's install on quit while an app's own InstallOnQuit stays.
+func installOnQuit(cx *core.Scope, automatic bool) {
 	if sys := cx.Env().OS(); sys != core.OSLinux && sys != core.OSWindows && sys != core.OSMacOS || !installs(cx) {
 		return
 	}
-	core.InstallStagedUpdateOnQuit(cx, func(app *core.Scope, _ core.UpdateCheck, path string, err error) {
+	done := func(app *core.Scope, _ core.UpdateCheck, path string, err error) {
 		if err != nil {
 			logging.Errorf("updater: %v", err)
 			return
@@ -226,7 +231,14 @@ func InstallOnQuit(cx *core.Scope) {
 		if app.Env().OS() == core.OSLinux {
 			installed(path)
 		}
-	})
+	}
+	if automatic {
+		core.InstallStagedUpdateOnQuitWhen(cx, func(app *core.Scope) bool {
+			return core.Untracked(app, func() bool { return Status(app).AutomaticDownloads })
+		}, done)
+		return
+	}
+	core.InstallStagedUpdateOnQuit(cx, done)
 }
 
 // installed removes a package its installer put into place, or macOS staged the bundle it holds beside the app's, and the temporary directory holding it.
@@ -288,12 +300,18 @@ func present(cx *core.Scope, background bool, u Update) {
 		}
 	case background && u.Size > 0 && Status(cx).AutomaticDownloads:
 		// Downloaded without asking: Linux, Windows and macOS install it as the app quits, and Android, whose installer the user confirms, offers it once it is here.
-		Download(cx, u, func(err error) {
+		download(cx, u, func(app *core.Scope, err error) {
+			if chosen := core.TakeChosenUpdate(app); chosen != nil {
+				chosen(app)
+				return
+			}
 			switch {
+			case errors.Is(err, ErrGone):
+				findAgain(cx, true, u)
 			case err != nil:
 				offer(cx, u)
 			case cx.Env().OS() == core.OSLinux || cx.Env().OS() == core.OSWindows || cx.Env().OS() == core.OSMacOS:
-				InstallOnQuit(cx)
+				installOnQuit(cx, true)
 			default:
 				offer(cx, u)
 			}
@@ -360,13 +378,17 @@ func loadNotes(cx *core.Scope, releases []Release, done func([]string)) {
 	finish()
 }
 
-// update downloads u, unless it is ready, and installs it, after the user chose Update, which is their approval; package managers still ask for their own elevation or install permission. A failure offers the release's page, where the user can get the package themselves. Update chosen again while one runs is ignored.
+// update downloads u, unless it is ready, and installs it, after the user chose Update, which is their approval; package managers still ask for their own elevation or install permission. A failure offers the release's page, where the user can get the package themselves. Update chosen while a copy with automatic downloads fetches one without asking installs it once that ended (present); chosen again while the chosen one downloads or installs, it is ignored.
 func update(cx *core.Scope, u Update) {
 	if cx.UpdateActive() {
-		logging.Warnf("updater: an update is already downloading or installing")
+		core.ChooseUpdate(cx, func(app *core.Scope) { update(app, u) })
 		return
 	}
 	download(cx, u, func(app *core.Scope, err error) {
+		if errors.Is(err, ErrGone) {
+			findAgain(app, false, u)
+			return
+		}
 		if err != nil {
 			showInstallError(app, u)
 			return
@@ -376,6 +398,19 @@ func update(cx *core.Scope, u Update) {
 				showInstallError(app, u)
 			}
 		})
+	})
+}
+
+// findAgain checks again once gone's package was gone from every source (ErrGone) and presents what it found, so the user approves a newer release before it installs. Finding gone again, as in a feed not yet updated, fails as the download did.
+func findAgain(cx *core.Scope, background bool, gone Update) {
+	Find(cx, background, func(u Update) {
+		if u.Found() && sameUpdate(u.check, gone.check) {
+			if !background {
+				showInstallError(cx, gone)
+			}
+			return
+		}
+		present(cx, background, u)
 	})
 }
 
@@ -478,7 +513,7 @@ func discardCommittedStaged(cx *core.Scope) {
 		if entries, err := os.ReadDir(dir); err == nil {
 			for _, e := range entries {
 				name := e.Name()
-				if strings.HasSuffix(name, ".part") || strings.HasSuffix(name, ".meta") {
+				if strings.HasSuffix(name, ".part") || strings.HasSuffix(name, ".meta") || strings.HasSuffix(name, ".part.lock") {
 					continue
 				}
 				if err := os.RemoveAll(filepath.Join(dir, name)); err != nil {

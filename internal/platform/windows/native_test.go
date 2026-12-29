@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -36,7 +37,6 @@ var (
 
 	findWindowW         = user32.NewProc("FindWindowW")
 	sendMessageTimeoutW = user32.NewProc("SendMessageTimeoutW")
-	findWindowExW       = user32.NewProc("FindWindowExW")
 	printWindow         = user32.NewProc("PrintWindow")
 )
 
@@ -86,41 +86,22 @@ func TestWindowRunsAnAppAndTakesNativeInput(t *testing.T) {
 		t.Skip("opens a window")
 	}
 	title := "nsgo-native-" + strings.NewReplacer("/", "-", " ", "-").Replace(t.Name())
-	done := make(chan struct{})
-	go func() {
-		runtime.LockOSThread()
-		defer close(done)
-		Run(nativeApp(title), Options{Title: title + "|0||0", Width: 360, Height: 240})
-	}()
-
-	hwnd := waitForWindow(t, title+"|0||0", done)
-	if hwnd == 0 {
-		return
-	}
-	t.Cleanup(func() {
-		postMessageW.Call(hwnd, wmClose, 0, 0)
-		select {
-		case <-done:
-		case <-time.After(5 * time.Second):
-			t.Error("the window did not close")
-		}
-	})
-	waitForText(t, hwnd, title+"|0||0", done)
+	hwnd := startApp(t, title+"|0||0", nativeApp(title), 360, 240)
 
 	// The button at (10, 10) to (110, 90) in the client area.
 	click(t, hwnd, 60, 50)
-	waitForText(t, hwnd, title+"|1||0", done)
+	waitForTitle(t, hwnd, title+"|1||0", 5*time.Second)
 
 	// The auto-focused field takes what is typed and reports its changes.
 	if findChild(hwnd, "EDIT") != 0 {
 		t.Fatal("the input is a child window")
 	}
 	typeText(hwnd, "hi")
-	waitForText(t, hwnd, title+"|1|hi|0", done)
+	waitForTitle(t, hwnd, title+"|1|hi|0", 5*time.Second)
 
 	// Return submits the focused field.
 	postMessageW.Call(hwnd, wmKeyDown, vkReturn, 1)
-	waitForText(t, hwnd, title+"|1|hi|1", done)
+	waitForTitle(t, hwnd, title+"|1|hi|1", 5*time.Second)
 
 	// What Direct2D drew is in the window, not only in the engine's model.
 	if r, g, b, ok := windowPixel(hwnd, 60, 50); ok {
@@ -162,7 +143,7 @@ func fieldApp(title string) func(*core.Scope) core.Node {
 			cx.SetTitle(fmt.Sprintf("%s|%s|%d|%d|%d|%v", title, text.Get(), focused.Get(), blurred.Get(),
 				submitted.Get(), open.Get()))
 		})
-		cx.OnKey("f2", func() { open.Update(func(o bool) bool { return !o }) })
+		cx.OnKeyWith("f2", core.KeyOptions{OverModals: true}, func() { open.Update(func(o bool) bool { return !o }) })
 		return core.View{
 			Style: core.Style{Width: driver.Pt(320), Height: driver.Pt(200), Padding: driver.All(10),
 				Background: driver.RGB(0xffffff)},
@@ -214,7 +195,7 @@ func TestDrawnFieldEditsSelectsAndIsCovered(t *testing.T) {
 		ox, oy := in.origin(layout)
 		cx, cy, h := caretAt(layout, uint32(len("hello wo")))
 		c := in.config.Content.Origin
-		gx, gy := in.world.apply(float64(ox+cx)+float64(c.X), float64(oy+cy+h/2)+float64(c.Y))
+		gx, gy := in.toSurface().apply(float64(ox+cx)+float64(c.X), float64(oy+cy+h/2)+float64(c.Y))
 		x, y = int32(gx*w.scale), int32(gy*w.scale)
 	})
 	lParam := uintptr(uint32(y)<<16 | uint32(x)&0xffff)
@@ -890,11 +871,13 @@ var getWindowDC = getDC
 
 // screenPixels reads the window's client area from the screen, where the
 // system composed it with its DirectComposition content: B, G, R, A
-// pixels, top to bottom. The window must be on top.
+// pixels, top to bottom. It uncovers the window first where another
+// process's window is over it.
 func screenPixels(hwnd uintptr) (pix []byte, width, height int32, ok bool) {
 	var client rect
 	getClientRect.Call(hwnd, uintptr(unsafe.Pointer(&client)))
 	width, height = client.Right, client.Bottom
+	uncover(hwnd, width, height)
 	origin := point{}
 	clientToScreen.Call(hwnd, uintptr(unsafe.Pointer(&origin)))
 	screen, _, _ := getWindowDC.Call(0)
@@ -922,12 +905,36 @@ func screenPixels(hwnd uintptr) (pix []byte, width, height int32, ok bool) {
 	return pix, width, height, true
 }
 
+// uncover puts hwnd over a window of another process that covers part of its client area. Windows refuses SetForegroundWindow while another program holds the foreground, such as the console a CI runner shows, and the order of the windows is the only thing a process may always change. A test's own windows stay in the order the test gave them.
+func uncover(hwnd uintptr, width, height int32) {
+	for _, at := range [...]point{{width / 2, height / 2}, {1, 1}, {width - 2, 1}, {1, height - 2}, {width - 2, height - 2}} {
+		clientToScreen.Call(hwnd, uintptr(unsafe.Pointer(&at)))
+		var process uint32
+		// The page of a web view belongs to another process, inside the window.
+		over, _, _ := getAncestor.Call(windowAtScreenPoint(at), 2) // GA_ROOT
+		windowThread.Call(over, uintptr(unsafe.Pointer(&process)))
+		if process == 0 || process == uint32(os.Getpid()) {
+			continue
+		}
+		style, _, _ := getWindowLongPtrW.Call(hwnd, gwlExStyle)
+		setWindowPos.Call(hwnd, hwndTopmost, 0, 0, 0, 0, swpNoMove|swpNoSize|swpNoActivate)
+		if style&wsExTopmost == 0 {
+			setWindowPos.Call(hwnd, hwndNoTopmost, 0, 0, 0, 0, swpNoMove|swpNoSize|swpNoActivate)
+		}
+		// The compositor shows the new order with its next frames.
+		time.Sleep(100 * time.Millisecond)
+		return
+	}
+}
+
 // waitForPixel waits until the screen shows want (#rrggbb) at client
 // pixel x, y, within tolerance, and returns what it showed last.
 func waitForPixel(t *testing.T, hwnd uintptr, x, y int32, want uint32, timeout time.Duration) (uint32, bool) {
 	t.Helper()
 	var got uint32
 	deadline := time.Now().Add(timeout)
+	// Windows refuses the foreground to a process that lacks it, which leaves the console the tests run in over the window.
+	setWindowPos.Call(hwnd, hwndTopmost, 0, 0, 0, 0, swpNoMove|swpNoSize|swpNoActivate)
 	for {
 		setForegroundWindow.Call(hwnd)
 		if pix, w, h, ok := screenPixels(hwnd); ok && x < w && y < h {
@@ -949,6 +956,59 @@ func waitForPixel(t *testing.T, hwnd uintptr, x, y int32, want uint32, timeout t
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
+}
+
+// TestScreenPixelsUncoverTheWindow puts another program's window over a test's window, as a CI runner's terminal can lie there, and reads the window all the same.
+func TestScreenPixelsUncoverTheWindow(t *testing.T) {
+	if testing.Short() {
+		t.Skip("opens a window")
+	}
+	hwnd := startApp(t, "nsgo-covered", func(cx *core.Scope) core.Node {
+		return core.View{Style: core.Style{Width: driver.Pt(320), Height: driver.Pt(200), Background: driver.RGB(0x2244aa)}}
+	}, 320, 200)
+	const noConsole = 0x08000000 // CREATE_NO_WINDOW
+	other := exec.Command("powershell.exe", "-NoProfile", "-NonInteractive", "-Command", "Add-Type -AssemblyName System.Windows.Forms; $f = New-Object Windows.Forms.Form; $f.Text = 'nsgo-cover'; $f.BackColor = 'Black'; [void]$f.ShowDialog()")
+	other.SysProcAttr = &syscall.SysProcAttr{CreationFlags: noConsole}
+	if err := other.Start(); err != nil {
+		t.Skip(err)
+	}
+	t.Cleanup(func() {
+		other.Process.Kill()
+		other.Wait()
+	})
+	var cover uintptr
+	find := syscall.NewCallback(func(hwnd, _ uintptr) uintptr {
+		if shown, _, _ := isWindowVisible.Call(hwnd); shown != 0 && windowText(hwnd) == "nsgo-cover" {
+			cover = hwnd
+			return 0
+		}
+		return 1
+	})
+	for deadline := time.Now().Add(20 * time.Second); cover == 0 && time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
+		user32.NewProc("EnumWindows").Call(find, 0)
+	}
+	if cover == 0 {
+		t.Skip("the other program opened no window")
+	}
+	var frame rect
+	getWindowRect.Call(hwnd, uintptr(unsafe.Pointer(&frame)))
+	setWindowPos.Call(cover, hwndTopmost, uintptr(frame.Left-20), uintptr(frame.Top-20), uintptr(frame.Right-frame.Left+40), uintptr(frame.Bottom-frame.Top+40), swpNoActivate)
+	setWindowPos.Call(cover, hwndNoTopmost, 0, 0, 0, 0, swpNoMove|swpNoSize|swpNoActivate)
+	middle := point{(frame.Left + frame.Right) / 2, (frame.Top + frame.Bottom) / 2}
+	if over := windowAtScreenPoint(middle); over == hwnd {
+		t.Skip("the other program did not cover the window")
+	}
+	// waitForPixel asks for the foreground, which Windows sometimes grants, so this reads without it.
+	var got uint32
+	for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
+		if pix, w, h, ok := screenPixels(hwnd); ok && w > 100 && h > 100 {
+			at := (100*int(w) + 100) * 4
+			if got = uint32(pix[at+2])<<16 | uint32(pix[at+1])<<8 | uint32(pix[at]); got == 0x2244aa {
+				return
+			}
+		}
+	}
+	t.Errorf("the covered window shows %06x, want 2244aa", got)
 }
 
 // TestClientAreaIsTheAppsSize opens a window whose root ends with a bar:
@@ -1057,7 +1117,6 @@ func TestWheelScrollsThroughAnOverlay(t *testing.T) {
 			Children: []core.Node{page, overlay}}
 	}
 	hwnd := startApp(t, title, app, 300, 200)
-	time.Sleep(300 * time.Millisecond)
 	at := point{px(30), px(30)}
 	clientToScreen.Call(hwnd, uintptr(unsafe.Pointer(&at)))
 	postMessageW.Call(hwnd, wmMouseWheel, uintptr(uint32(uint16(0xff88))<<16), uintptr(uint32(at.Y)<<16|uint32(at.X)&0xffff))
@@ -1073,8 +1132,21 @@ func TestWheelScrollsThroughAnOverlay(t *testing.T) {
 	}
 }
 
-// startApp runs app in a window titled title and returns it, closed when
-// the test ends.
+// rootWindow returns the app's root window hwnd belongs to. A hidden tray surface initially inherits the app's title, so FindWindow can find it first; tests and their cleanup must use the root.
+func rootWindow(t *testing.T, hwnd uintptr) uintptr {
+	t.Helper()
+	onMain(t, hwnd, func(w *window) {
+		for w.hostWindow != nil {
+			w = w.hostWindow
+		}
+		hwnd = w.hwnd
+	})
+	return hwnd
+}
+
+// startApp runs app in a window titled title and returns it once its first
+// batch is mounted, with its AutoFocus field focused, closed when the test
+// ends.
 func startApp(t *testing.T, title string, app engine.App, width, height driver.Points) uintptr {
 	t.Helper()
 	return startAppWith(t, app, Options{Title: title, Width: width, Height: height})
@@ -1083,8 +1155,19 @@ func startApp(t *testing.T, title string, app engine.App, width, height driver.P
 // startAppWith is startApp with the window's options.
 func startAppWith(t *testing.T, app engine.App, opts Options) uintptr {
 	t.Helper()
+	hwnd := openApp(t, app, opts)
+	waitForMount(t, hwnd)
+	return hwnd
+}
+
+// openApp is startAppWith without the wait for the first batch, for tests of what comes before it.
+func openApp(t *testing.T, app engine.App, opts Options) uintptr {
+	t.Helper()
 	done := make(chan struct{})
 	started := make(chan struct{}, 1)
+	// The app waits until its window is found by the title, which it can change at once.
+	found := make(chan struct{})
+	defer close(found)
 	go func() {
 		runtime.LockOSThread()
 		defer close(done)
@@ -1093,6 +1176,7 @@ func startAppWith(t *testing.T, app engine.App, opts Options) uintptr {
 			case started <- struct{}{}:
 			default:
 			}
+			<-found
 			return app(cx)
 		}, opts)
 	}()
@@ -1104,14 +1188,7 @@ func startAppWith(t *testing.T, app engine.App, opts Options) uintptr {
 	case <-time.After(5 * time.Second):
 		t.Fatal("the test app's engine did not start")
 	}
-	hwnd := waitForWindow(t, opts.Title, done)
-	// A hidden tray surface initially inherits the app's title. FindWindow can find it first; tests and cleanup must use the app's root HWND.
-	onMain(t, hwnd, func(w *window) {
-		for w.hostWindow != nil {
-			w = w.hostWindow
-		}
-		hwnd = w.hwnd
-	})
+	hwnd := rootWindow(t, waitForWindow(t, opts.Title, done))
 	t.Cleanup(func() {
 		if opts.test != nil {
 			// A test host's window ignores quit requests (finishQuit), so WM_CLOSE cannot end it: destroy it as the test host does (closeTestApp).
@@ -1132,6 +1209,21 @@ func startAppWith(t *testing.T, app engine.App, opts Options) uintptr {
 		}
 	})
 	return hwnd
+}
+
+// waitForMount waits until the window has applied its first batch, which mounts the views and gives an AutoFocus field the focus. The window shows only then, so no user's input can come sooner, but what a test posts can, and is lost as nothing has the focus (#6709).
+func waitForMount(t *testing.T, hwnd uintptr) {
+	t.Helper()
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		var mounted bool
+		onMain(t, hwnd, func(w *window) { mounted = w.batch > 0 && !w.applying })
+		if mounted {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the window's first batch was not mounted")
+		}
+	}
 }
 
 // waitForTitle waits for the window's title to start with want.
@@ -1724,28 +1816,14 @@ func TestHoverFollowsThePointer(t *testing.T) {
 		t.Skip("opens a window")
 	}
 	title := "nsgo-native-hover"
-	done := make(chan struct{})
-	go func() {
-		runtime.LockOSThread()
-		defer close(done)
-		Run(hoverApp(title), Options{Title: title + "|0|0", Width: 360, Height: 240})
-	}()
-	hwnd := waitForWindow(t, title+"|0|0", done)
-	if hwnd == 0 {
-		return
-	}
-	t.Cleanup(func() {
-		postMessageW.Call(hwnd, wmClose, 0, 0)
-		<-done
-	})
-	waitForText(t, hwnd, title+"|0|0", done)
+	hwnd := startApp(t, title+"|0|0", hoverApp(title), 360, 240)
 	move := func(x, y int32) { postMessageW.Call(hwnd, wmMouseMove, 0, uintptr(uint32(y)<<16|uint32(x)&0xffff)) }
 	move(60, 50)
 	move(200, 150)
-	waitForText(t, hwnd, title+"|1|1", done)
+	waitForTitle(t, hwnd, title+"|1|1", 5*time.Second)
 	move(60, 50)
 	postMessageW.Call(hwnd, wmMouseLeave, 0, 0)
-	waitForText(t, hwnd, title+"|2|2", done)
+	waitForTitle(t, hwnd, title+"|2|2", 5*time.Second)
 }
 
 // TestHoverFollowsThePointerOverDragAreas moves the mouse onto a view that drags the window, where Windows sends only non-client moves: the view hears the pointer enter and move, and leave once it leaves, while a popup menu's loop keeps the moves from it (#4978). The window first moves off the real cursor and forgets any hover it gave, and the moves are then sent on the window's thread in one go, so the real cursor's own messages cannot come before or between them.
@@ -1761,24 +1839,12 @@ func TestHoverFollowsThePointerOverDragAreas(t *testing.T) {
 			core.View{Desktop: core.DesktopViewProps{WindowDrag: core.WindowDragOn},
 				Style:        core.Style{Width: driver.Pt(100), Height: driver.Pt(80), Background: driver.RGB(0x123456)},
 				OnMouseEnter: func(core.MouseEvent) { in.Add(1) },
-				OnMouseMove:  func(core.MouseEvent) { moves.Add(1) },
+				// The engine merges moves that wait together into one, which holds the earlier ones as samples.
+				OnMouseMove:  func(e core.MouseEvent) { moves.Add(1 + int32(len(e.Coalesced()))) },
 				OnMouseLeave: func(core.MouseEvent) { out.Add(1) }},
 		}}
 	}
-	done := make(chan struct{})
-	go func() {
-		runtime.LockOSThread()
-		defer close(done)
-		Run(app, Options{Title: title, Width: 360, Height: 240})
-	}()
-	hwnd := waitForWindow(t, title, done)
-	if hwnd == 0 {
-		return
-	}
-	t.Cleanup(func() {
-		postMessageW.Call(hwnd, wmClose, 0, 0)
-		<-done
-	})
+	hwnd := startApp(t, title, app, 360, 240)
 	onMain(t, hwnd, func(w *window) {
 		var cursor point
 		var frame rect
@@ -1855,7 +1921,6 @@ func TestStickyListRowsStayPinned(t *testing.T) {
 	hwnd := startApp(t, title, app, 360, 240)
 	at := point{px(20), px(20)}
 	clientToScreen.Call(hwnd, uintptr(unsafe.Pointer(&at)))
-	time.Sleep(300 * time.Millisecond)
 	postMessageW.Call(hwnd, wmMouseWheel, uintptr(uint32(uint16(0xff88))<<16), uintptr(uint32(at.Y)<<16|uint32(at.X)&0xffff))
 	deadline := time.Now().Add(5 * time.Second)
 	for {

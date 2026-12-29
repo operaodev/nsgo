@@ -73,6 +73,9 @@ func addMacLibraries(ctx context.Context, p *project, app, arch string) error {
 	if err := p.addNativeLibraries(ctx, "macos_"+goArchName(arch), frameworks); err != nil {
 		return err
 	}
+	if p.Release {
+		return nil
+	}
 	libs, err := filepath.Glob(filepath.Join(frameworks, "*.dylib"))
 	if err != nil {
 		return err
@@ -245,7 +248,11 @@ func addIOSEmbeddedLibraries(ctx context.Context, p *project, dir, tmp, minimum 
 // addAppleEmbeddedLibraries supplies an iOS or tvOS host with a companion XCFramework whenever its app links the terminal, for static and dynamic embedding alike.
 func addAppleEmbeddedLibraries(ctx context.Context, p *project, sys *appleOS, dir, tmp, minimum string) error {
 	args := []string{"-create-xcframework"}
-	for _, sl := range appleEmbedSlices(sys) {
+	selected, err := selectEmbedSlices(appleEmbedSlices(sys), p.buildSlices)
+	if err != nil {
+		return err
+	}
+	for _, sl := range selected {
 		var libraries []string
 		for _, arch := range sl.archs {
 			env := []string{"GOOS=" + sl.goos, "GOARCH=" + arch, "CGO_ENABLED=1"}

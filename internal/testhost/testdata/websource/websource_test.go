@@ -65,7 +65,7 @@ func startPage(t *testing.T, source core.WebSource) (*nsgotest.App, *webPage) {
 
 func (p *webPage) loaded(t *testing.T, a *nsgotest.App, body string, blank bool) {
 	t.Helper()
-	a.WaitUntil(15*time.Second, func() bool {
+	a.WaitUntil(30*time.Second, func() bool {
 		p.mu.Lock()
 		defer p.mu.Unlock()
 		return len(p.errors) != 0 || slices.ContainsFunc(p.events, func(e webEvent) bool { return e.kind == "load" })

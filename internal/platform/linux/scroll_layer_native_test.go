@@ -314,8 +314,8 @@ func BenchmarkScrollDirectChildrenNative(b *testing.B) {
 }
 
 // TestScrollContentLayerInteractionAndMutationsNative verifies pointer hits,
-// hover, gtkWidgetPick, and dynamic child add/remove/reorder/resize inside a
-// core.Scroll backed by scrollContent (#4335).
+// hover, GTK native-only picking, and dynamic child add/remove/reorder/resize
+// inside a core.Scroll backed by scrollContent (#4335).
 func TestScrollContentLayerInteractionAndMutationsNative(t *testing.T) {
 	if testing.Short() {
 		t.Skip("opens a window")
@@ -393,15 +393,18 @@ func TestScrollContentLayerInteractionAndMutationsNative(t *testing.T) {
 		return px[2] == 0xcc && px[1] == 0x33 && px[0] == 0x33
 	})
 
-	// Pointer press, hover, and gtkWidgetPick at (20, 12) must hit row-20 (not row-0 or scrollContent).
+	// Pointer press, hover, and surface hit-testing at (20, 12) must hit row-20
+	// while GTK's widget picking skips plain non-native scroll rows.
 	w.onLoop(t, func() {
 		row20 := findViewByTestID(w, "row-20")
 		if row20 == nil {
 			t.Fatal("row-20 missing")
 		}
-		picked := gtkWidgetPick(w.surface, 20, 12, gtkPickDefault)
-		if picked != row20.widget {
-			t.Fatalf("gtkWidgetPick(20, 12) = %#x, want row-20 widget %#x (scrollContent=%#x)", picked, row20.widget, sv.scrollContent)
+		if hit := viewAt(w.view(w.root), driver.Point{X: 20, Y: 12}, func(*view) bool { return true }); hit != row20 {
+			t.Fatalf("viewAt(20, 12) = %v, want row-20", hit)
+		}
+		if picked := gtkWidgetPick(w.surface, 20, 12, gtkPickDefault); picked != w.surface {
+			t.Fatalf("gtkWidgetPick(20, 12) = %#x, want surface %#x (scrollContent=%#x)", picked, w.surface, sv.scrollContent)
 		}
 		w.movePointer(driver.Point{X: 20, Y: 12}, 0)
 		w.press(driver.Point{X: 20, Y: 12})
@@ -413,7 +416,8 @@ func TestScrollContentLayerInteractionAndMutationsNative(t *testing.T) {
 	mutated = slices.Delete(mutated, 2, 3) // remove id=1
 	mutated[1], mutated[2] = mutated[2], mutated[1]
 	setRows(mutated)
-	waitForTitle(t, w, title+"|20|20|40")
+	// The rows above are 24pt taller, so row 19 moves under the still pointer: its hover also says the mutation has arrived, which the title before it, |20|20|40, cannot.
+	waitForTitle(t, w, title+"|20|19|40")
 	w.onLoop(t, func() {
 		w.scrollTo(sv, driver.Point{Y: 0})
 	})
@@ -474,17 +478,18 @@ func TestScrollContentLayerClipScrollbarAndAxesNative(t *testing.T) {
 		w := startTestWindow(t, app, Options{Title: title, Width: 240, Height: 200})
 		waitForTitle(t, w, title)
 		sv := waitScrollMounted(t, w, "scroll", 2, false)
-		// Hover over scroll view so indicator renders against right edge, and scroll 60pt.
+		// Show the scroll indicator against the right edge and scroll 60pt.
 		w.onLoop(t, func() {
-			w.hoverBars(driver.Point{X: 80, Y: 80})
+			w.hoverBars(driver.Point{X: 20 + 160 - 6, Y: 80})
 			w.scrollTo(sv, driver.Point{Y: 60})
+			w.showBar(sv)
 		})
 		waitPixels(t, w, "rounded corners white, scrolled red/blue inside, scrollbar thumb at right edge", func(p pixels) bool {
 			corner := p.at(22, 22) // outside 24pt corner radius
 			below := p.at(80, 150) // outside scroll viewport
 			topIn := p.at(80, 30)  // red (row 0 y=0..100 shifted by -60 -> y=0..40)
 			botIn := p.at(80, 100) // blue (row 1 y=100..400 shifted by -60 -> y=40..340)
-			// Scrollbar thumb lies near right edge of scroll (x = 20 + 160 - 4 = 176), darker than pure blue.
+			// Scrollbar thumb lies near right edge of scroll, darker than pure blue.
 			thumb := p.at(176, 55)
 			white := func(px []byte) bool { return px[0] == 0xff && px[1] == 0xff && px[2] == 0xff }
 			return white(corner) && white(below) &&
@@ -867,8 +872,11 @@ func TestScrollContentLayerStickyAndFallbacksNative(t *testing.T) {
 			if first != back.widget || second != front.widget {
 				t.Fatalf("GTK child order = [%#x, %#x], want [blend-back %#x, front-card %#x]", first, second, back.widget, front.widget)
 			}
-			if picked := gtkWidgetPick(w.surface, 40, 40, gtkPickDefault); picked != front.widget {
-				t.Fatalf("gtkWidgetPick(40, 40) = %#x, want front-card %#x", picked, front.widget)
+			if hit := viewAt(w.view(w.root), driver.Point{X: 40, Y: 40}, func(*view) bool { return true }); hit != front {
+				t.Fatalf("viewAt(40, 40) = %v, want front-card", hit)
+			}
+			if picked := gtkWidgetPick(w.surface, 40, 40, gtkPickDefault); picked != w.surface {
+				t.Fatalf("gtkWidgetPick(40, 40) = %#x, want surface %#x", picked, w.surface)
 			}
 		})
 		// front-card (#ff0000) sits after blend-back in child order so it must paint opaque red on top

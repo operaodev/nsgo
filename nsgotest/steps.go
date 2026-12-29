@@ -27,13 +27,12 @@ func pointerPressable(v *View) bool {
 	return pressable(v) || v.Events.Has(driver.EventPressUp) || v.Events.Has(driver.EventLongPress) || v.Events.Has(driver.EventTouch)
 }
 
-// focusable reports whether v is a keyboard focus stop. It follows the stops moveFocus uses on desktops and the web: editable fields, pressable views and views explicitly marked Focusable, except for read-only, disabled or NoFocus views.
+// focusable reports whether v is a keyboard focus stop. It follows the stops moveFocus uses on desktops and the web: fields, read-only ones included, pressable views and views explicitly marked Focusable, except for disabled or NoFocus views and those in a disabled view.
 func focusable(v *View) bool {
 	if v.disabled(nil) || v.Props.NoFocus {
 		return false
 	}
-	return v.Kind == KindInput && !v.Input.Readonly ||
-		v.Kind != KindInput && v.Props.FocusStop(v.Events)
+	return v.Kind == KindInput || v.Props.FocusStop(v.Events)
 }
 
 // systemSwitch returns the system switch (core.SystemSwitch) selector matches headless, where it shows with no size as the platform sizes it, or nil.
@@ -92,36 +91,40 @@ func (a *App) pressTarget(selector string) (v *View, at driver.Point, index int)
 	// does.
 	_, at = match.center()
 	if a.target != nil {
-		at = a.target.reveal(match)
+		if v == match {
+			at = a.target.revealNamed(match, selector)
+		} else {
+			at = a.target.reveal(match)
+		}
 	}
 	if v == match && v.Kind == KindText && len(v.Spans) > 0 {
-		index = a.charsAt(selector, v)
+		index, _ = a.charsAt(selector, v)
 	}
 	return v, at, index
 }
 
 // charsAt returns the byte offset in text view v of the characters the
-// last part of selector names, or 0.
-func (a *App) charsAt(selector string, v *View) int {
+// last part of selector names, or 0 and false when it names none.
+func (a *App) charsAt(selector string, v *View) (int, bool) {
 	sel, err := parseSelector(selector)
 	if err != nil {
-		return 0
+		return 0, false
 	}
 	p := sel.parts[len(sel.parts)-1]
 	switch {
 	case p.kind != "text" && p.kind != "":
 	case !p.text.matches(v.Text) && v.spanAt(p.text) >= 0:
-		return v.spanAt(p.text)
+		return v.spanAt(p.text), true
 	case p.text.re != nil:
 		if loc := p.text.re.FindStringIndex(v.Text); loc != nil {
-			return loc[0]
+			return loc[0], true
 		}
 	default:
 		if i := strings.Index(v.Text, strings.TrimSpace(p.text.want)); i >= 0 {
-			return i
+			return i, true
 		}
 	}
-	return 0
+	return 0, false
 }
 
 // Press presses the field, pressable or touch-listening view selector names or is inside, as
@@ -169,6 +172,24 @@ func (a *App) PressAt(selector string, at driver.Point) {
 	a.PressAtWith(selector, at, driver.Modifiers{})
 }
 
+// pointIn is the surface point of at in v's coordinates. A target first scrolls it into view, as for a step on v's middle, and fails the step at a point off a phone's screen, where the platform's input would land on nothing.
+func (a *App) pointIn(v *View, at driver.Point) driver.Point {
+	a.t.Helper()
+	if a.target == nil {
+		return v.pagePoint(at)
+	}
+	page := a.target.revealPoint(v, func() driver.Point { return v.pagePoint(at) })
+	if _, windows := a.target.root().surface.(testhost.WindowSurfaces); windows {
+		return page // a desktop's popups reach beyond their window
+	}
+	if screen := a.views[a.rootID]; screen != nil {
+		if out := outsideBy(page, screen.Frame); out != (driver.Point{}) {
+			a.failWithDumpf("nsgotest: %s: the point is %s the %.0f by %.0f points of the screen", a.stepName, distanceText(out), screen.Frame.Size.Width, screen.Frame.Size.Height)
+		}
+	}
+	return page
+}
+
 // PressAtWith presses as PressAt does, with the modifier keys held for this press only.
 func (a *App) PressAtWith(selector string, at driver.Point, mods driver.Modifiers) {
 	a.t.Helper()
@@ -178,12 +199,16 @@ func (a *App) PressAtWith(selector string, at driver.Point, mods driver.Modifier
 		a.step("pressAtWith(%s, %v, %v, %s)", selector, at.X, at.Y, modifierNames(mods))
 	}
 	m := a.pick(selector, "view", func(m *View) (*View, bool) { return m, true })
-	page := m.pagePoint(at)
-	v := a.pressableAt(page)
+	page := a.pointIn(m, at)
+	v := a.pressableAtFrom(a.hitRoot(m), page)
 	if v == nil {
 		a.failWithDumpf("nsgotest: nothing pressable at %v in %q", at, selector)
 	}
-	a.pressAt(v, page, 0, mods)
+	index := 0
+	if v.Kind == KindText && len(v.Spans) > 0 {
+		index = v.textIndexAt(page)
+	}
+	a.pressAt(v, page, index, mods)
 	a.done()
 }
 
@@ -276,7 +301,7 @@ func (a *App) pressAt(v *View, at driver.Point, index int, mods driver.Modifiers
 // pressEvent is a press on v at the surface point at, one click with no
 // modifiers.
 func (a *App) pressEvent(v *View, at driver.Point) driver.Event {
-	return driver.Event{ID: v.ID, Point: v.localPoint(at), Page: at, Count: 1}
+	return driver.Event{ID: v.ID, Point: v.localPoint(at), Page: at, Count: 1, Pointer: a.defaultPanPointer()}
 }
 
 // clickInterval is how soon a press follows the last one to count up,
@@ -320,14 +345,16 @@ func (a *App) pressOutside(v *View, at driver.Point) {
 }
 
 // touchAt reports finger id (0 without one) at the surface point at, as
-// platforms report it while a view listens to touches; elapsed is the
-// time since it went down.
+// platforms report it while a view listens to touches: the environment's
+// primary pointer, so the mouse on a desktop; elapsed is the time since it
+// went down.
 func (a *App) touchAt(phase driver.GesturePhase, at driver.Point, elapsed time.Duration, id ...int) {
 	if !a.listensToTouches() {
 		return
 	}
 	a.dispatch(driver.Event{Kind: driver.EventTouch, Phase: phase, Time: elapsed,
-		Touches: []driver.Touch{{ID: append(id, 0)[0], PagePosition: at, Changed: true}}})
+		Touches: []driver.Touch{{ID: append(id, 0)[0], PagePosition: at, Changed: true,
+			PointerState: pointerState(a.defaultPanPointer(), phase != driver.GestureEnded && phase != driver.GestureCancelled)}}})
 }
 
 func (a *App) listensToTouches() bool {
@@ -340,7 +367,7 @@ func (a *App) listensToTouches() bool {
 
 // walk calls fn for v and its visible descendants.
 func walk(v *View, fn func(*View)) {
-	if v == nil || v.Style.Hidden {
+	if v == nil || v.hidden() {
 		return
 	}
 	fn(v)
@@ -349,19 +376,41 @@ func walk(v *View, fn func(*View)) {
 	}
 }
 
+// hitRoot is the root tree to hit-test a point in m: headless, a view in a
+// detached root the platform places itself (a screen's header view or a
+// keyboard accessory bar) lives at 0, 0 in its own root rather than under
+// a.rootID, so hit-testing starts there instead of mixing separate roots at
+// the surface's corner.
+func (a *App) hitRoot(m *View) *View {
+	if a.target == nil && m != nil {
+		r := m
+		for r.Parent != nil {
+			r = r.Parent
+		}
+		if r != a.views[a.rootID] {
+			return r
+		}
+	}
+	return a.views[a.rootID]
+}
+
 // pressableAt finds the press target at p. Headless, views without press
 // handlers can still hit-test, so search only within the hit's ancestor
 // chain. A touch-only descendant does not take the press from a button.
 func (a *App) pressableAt(p driver.Point) *View {
+	return a.pressableAtFrom(a.views[a.rootID], p)
+}
+
+func (a *App) pressableAtFrom(root *View, p driver.Point) *View {
 	if a.target != nil {
 		// Native input goes through the platform's own hit testing.
-		if v := a.viewAt(p, primaryPressTarget); v != nil {
+		if v := a.viewAtFrom(root, p, primaryPressTarget); v != nil {
 			return v
 		}
-		return a.viewAt(p, pointerPressable)
+		return a.viewAtFrom(root, p, pointerPressable)
 	}
 	var touch *View
-	for v := a.viewAt(p, func(*View) bool { return true }); v != nil; v = v.Parent {
+	for v := a.viewAtFrom(root, p, func(*View) bool { return true }); v != nil; v = v.Parent {
 		if v.Props.PointerEvents == driver.PointerEventsBoxNone {
 			continue
 		}
@@ -378,10 +427,17 @@ func (a *App) pressableAt(p driver.Point) *View {
 // viewAt returns the topmost visible view at the surface point p that ok
 // accepts, as a pointer there finds it.
 func (a *App) viewAt(p driver.Point, ok func(*View) bool) *View {
+	return a.viewAtFrom(a.views[a.rootID], p, ok)
+}
+
+func (a *App) viewAtFrom(root *View, p driver.Point, ok func(*View) bool) *View {
+	if root == nil {
+		return nil
+	}
 	var visit func(*View, driver.Point) *View
 	visit = func(v *View, at driver.Point) *View {
 		s := v.Animated.Apply(v.Style)
-		if s.Hidden || v.Node != nil {
+		if s.Hidden || v.covered || (v.Kind != KindModal && s.Opacity <= 0) || v.Node != nil {
 			return nil
 		}
 		local, mapped := driver.IntoView(v.placed(), v.pointerMatrix(), at)
@@ -395,6 +451,14 @@ func (a *App) viewAt(p driver.Point, ok func(*View) bool) *View {
 		}
 		self, children := driver.ReachView(v.Frame.Size, &props, driver.Bounds{}, !s.Clip && v.Kind != KindScroll, clip, local)
 		if children {
+			// The system header lies over the screen's content.
+			for _, id := range v.headerViews() {
+				if r := a.views[id]; r != nil && r.barPlace != nil && r.barPlace.shown {
+					if hit := visit(r, p); hit != nil {
+						return hit
+					}
+				}
+			}
 			inner := v.intoContent(local)
 			for _, v0 := range slices.Backward(v.Children) {
 				if hit := visit(v0, inner); hit != nil {
@@ -407,10 +471,7 @@ func (a *App) viewAt(p driver.Point, ok func(*View) bool) *View {
 		}
 		return nil
 	}
-	if r := a.views[a.rootID]; r != nil {
-		return visit(r, p)
-	}
-	return nil
+	return visit(root, p)
 }
 
 // PressDown starts a press on the view selector matches, or the pressable
@@ -430,26 +491,51 @@ func (a *App) half(selector string, kind driver.EventKind) {
 		match = m
 		index = 0
 		t := m.upTo(func(v *View) bool {
-			if !v.Events.Has(kind) {
-				return false
-			}
-			if kind == driver.EventContextMenu && v == m && v.Kind == KindText && len(v.Spans) > 0 {
-				i := a.charsAt(selector, v)
-				if !driver.ContextMenuAt(v.Spans, i) {
-					return false
+			if v.Events.Has(kind) {
+				if kind == driver.EventContextMenu && v == m && v.Kind == KindText && len(v.Spans) > 0 {
+					i, _ := a.charsAt(selector, v)
+					if !driver.ContextMenuAt(v.Spans, i) {
+						return false
+					}
+					index = i
 				}
-				index = i
+				return true
 			}
-			return true
+			if kind == driver.EventContextMenu && !m.disabled(v) {
+				if v == m && v.Kind == KindText && len(v.Spans) > 0 {
+					i, _ := a.charsAt(selector, v)
+					if len(spanContextMenuAt(v, i)) > 0 {
+						index = i
+						return true
+					}
+				}
+				if len(v.contextMenu) > 0 {
+					return true
+				}
+			}
+			return false
 		})
-		return t, t != nil && (kind == driver.EventContextMenu || !m.disabled(t))
+		return t, t != nil && (kind == driver.EventContextMenu && t.Events.Has(kind) || !m.disabled(t))
 	})
 	_, at := v.center()
 	a.inputBy(driver.ModalityPointer)
+	if kind == driver.EventContextMenu && !v.Events.Has(kind) {
+		entries := v.contextMenu
+		if v == match && v.Kind == KindText {
+			if sp := spanContextMenuAt(v, index); len(sp) > 0 {
+				entries = sp
+			}
+		}
+		a.pressOutside(v, at)
+		a.openNativeContextMenu(entries, at)
+		a.done()
+		return
+	}
 	ev := a.pressEvent(v, at)
 	ev.Kind = kind
 	if kind == driver.EventContextMenu {
 		ev.Count = 0
+		ev.Modifiers = a.mergeHeldModifiers(ev.Modifiers)
 		if v == match && v.Kind == KindText {
 			ev.Index = index
 		}
@@ -475,8 +561,16 @@ func (a *App) LongPress(selector string) {
 	var match *View
 	v := a.pick(selector, "pressable view", func(m *View) (*View, bool) {
 		t := m.upTo(func(v *View) bool {
-			return v.Events.Has(driver.EventLongPress) || pressable(v) || v.Events.Has(driver.EventTouch) ||
-				v.Props.SelectionArea || v.Kind == KindText && v.Props.Selectable == driver.SelectableOn ||
+			if v.Events.Has(driver.EventLongPress) || pressable(v) || v.Events.Has(driver.EventTouch) || len(v.contextMenu) > 0 {
+				return true
+			}
+			if v == m && v.Kind == KindText && len(v.Spans) > 0 {
+				i, _ := a.charsAt(selector, v)
+				if len(spanContextMenuAt(v, i)) > 0 {
+					return true
+				}
+			}
+			return v.Props.SelectionArea || v.Kind == KindText && v.Props.Selectable == driver.SelectableOn ||
 				v.Kind == KindInput && a.target != nil
 		})
 		match = m
@@ -485,10 +579,23 @@ func (a *App) LongPress(selector string) {
 	_, at := v.center()
 	index := 0
 	if v == match && v.Kind == KindText && len(v.Spans) > 0 {
-		index = a.charsAt(selector, v)
+		index, _ = a.charsAt(selector, v)
+	}
+	entries := spanContextMenuAt(v, index)
+	if len(entries) == 0 {
+		for p := v; p != nil; p = p.Parent {
+			if len(p.contextMenu) > 0 {
+				entries = p.contextMenu
+				break
+			}
+		}
 	}
 	if a.target != nil {
-		at = a.target.reveal(v)
+		if v == match {
+			at = a.target.revealNamed(v, selector)
+		} else {
+			at = a.target.reveal(v)
+		}
 	}
 	hold := v.Props.DelayLongPress
 	if hold <= 0 {
@@ -498,8 +605,14 @@ func (a *App) LongPress(selector string) {
 		// A finger rests as a person's does: past what a scroll view holds
 		// its content's touches back, with the test's clock going for what
 		// times the hold on the engine, as a context menu does.
+		if len(entries) > 0 {
+			hold = max(hold, 900*time.Millisecond)
+		}
 		hold = max(hold, defaultLongPress) + 200*time.Millisecond
-		a.target.pressWhile(at, hold, func() { a.target.advance(hold, true) })
+		a.target.longPress(at, hold)
+		if len(entries) > 0 {
+			a.openNativeContextMenu(entries, at)
+		}
 		a.done()
 		return
 	}
@@ -507,7 +620,23 @@ func (a *App) LongPress(selector string) {
 	a.touchAt(driver.GestureBegan, at, 0)
 	a.pressOutside(v, at)
 	ev := a.pressEvent(v, at)
-	ev.Kind, ev.Index = driver.EventPressDown, index
+	ev.Index = index
+	if len(entries) > 0 {
+		if pressable(v) {
+			ev.Kind = driver.EventPressDown
+			a.send(v, ev)
+		}
+		a.elapse(max(hold, defaultLongPress))
+		if pressable(v) {
+			ev.Kind = driver.EventPressUp
+			a.send(v, ev)
+		}
+		a.openNativeContextMenu(entries, at)
+		a.touchAt(driver.GestureEnded, at, max(hold, defaultLongPress))
+		a.done()
+		return
+	}
+	ev.Kind = driver.EventPressDown
 	a.send(v, ev)
 	a.elapse(hold)
 	ev.Kind = driver.EventLongPress
@@ -525,29 +654,50 @@ func (a *App) LongPressAt(selector string, at driver.Point) {
 	a.t.Helper()
 	a.step("longPressAt(%s, %v, %v)", selector, at.X, at.Y)
 	m := a.pick(selector, "view", func(m *View) (*View, bool) { return m, true })
-	page := m.pagePoint(at)
-	v := a.viewAt(page, func(v *View) bool {
-		return v.Events.Has(driver.EventLongPress) || pressable(v) || v.Events.Has(driver.EventTouch) ||
-			v.Props.SelectionArea || v.Kind == KindText && v.Props.Selectable == driver.SelectableOn ||
+	page := a.pointIn(m, at)
+	hears := func(v *View) bool {
+		if v.Events.Has(driver.EventLongPress) || pressable(v) || v.Events.Has(driver.EventTouch) || len(v.contextMenu) > 0 {
+			return true
+		}
+		if v.Kind == KindText && len(v.Spans) > 0 && len(spanContextMenuAt(v, v.textIndexAt(page))) > 0 {
+			return true
+		}
+		return v.Props.SelectionArea || v.Kind == KindText && v.Props.Selectable == driver.SelectableOn ||
 			v.Kind == KindInput && a.target != nil
-	})
+	}
+	v := a.viewAtFrom(a.hitRoot(m), page, hears)
 	if v == nil {
-		v = m.upTo(func(v *View) bool {
-			return v.Events.Has(driver.EventLongPress) || pressable(v) || v.Events.Has(driver.EventTouch) ||
-				v.Props.SelectionArea || v.Kind == KindText && v.Props.Selectable == driver.SelectableOn ||
-				v.Kind == KindInput && a.target != nil
-		})
+		v = m.upTo(hears)
 	}
 	if v == nil || m.disabled(v) {
 		a.failWithDumpf("nsgotest: nothing pressable at %v in %q", at, selector)
+	}
+	index := 0
+	if v.Kind == KindText && len(v.Spans) > 0 {
+		index = v.textIndexAt(page)
+	}
+	entries := spanContextMenuAt(v, index)
+	if len(entries) == 0 {
+		for p := v; p != nil; p = p.Parent {
+			if len(p.contextMenu) > 0 {
+				entries = p.contextMenu
+				break
+			}
+		}
 	}
 	hold := v.Props.DelayLongPress
 	if hold <= 0 {
 		hold = defaultLongPress
 	}
 	if a.target != nil {
+		if len(entries) > 0 {
+			hold = max(hold, 900*time.Millisecond)
+		}
 		hold = max(hold, defaultLongPress) + 200*time.Millisecond
-		a.target.pressWhile(page, hold, func() { a.target.advance(hold, true) })
+		a.target.longPress(page, hold)
+		if len(entries) > 0 {
+			a.openNativeContextMenu(entries, page)
+		}
 		a.done()
 		return
 	}
@@ -555,6 +705,22 @@ func (a *App) LongPressAt(selector string, at driver.Point) {
 	a.touchAt(driver.GestureBegan, page, 0)
 	a.pressOutside(v, page)
 	ev := a.pressEvent(v, page)
+	ev.Index = index
+	if len(entries) > 0 {
+		if pressable(v) {
+			ev.Kind = driver.EventPressDown
+			a.send(v, ev)
+		}
+		a.elapse(max(hold, defaultLongPress))
+		if pressable(v) {
+			ev.Kind = driver.EventPressUp
+			a.send(v, ev)
+		}
+		a.openNativeContextMenu(entries, page)
+		a.touchAt(driver.GestureEnded, page, max(hold, defaultLongPress))
+		a.done()
+		return
+	}
 	ev.Kind = driver.EventPressDown
 	a.send(v, ev)
 	a.elapse(hold)
@@ -573,11 +739,17 @@ func (a *App) RightClick(selector string) {
 	a.t.Helper()
 	if a.target != nil {
 		a.step("rightClick(%s)", selector)
+		var match *View
 		v := a.pick(selector, "view hearing it", func(m *View) (*View, bool) {
+			match = m
 			t := m.upTo(func(v *View) bool { return v.Events.Has(driver.EventContextMenu) })
 			return t, t != nil
 		})
-		a.target.rightClick(a.target.reveal(v))
+		at := a.target.reveal(v)
+		if v == match {
+			at = a.target.revealNamed(v, selector)
+		}
+		a.target.rightClick(at)
 		a.done()
 		return
 	}
@@ -592,22 +764,34 @@ func (a *App) RightClickAt(selector string, at driver.Point) {
 	a.t.Helper()
 	a.step("rightClickAt(%s, %v, %v)", selector, at.X, at.Y)
 	m := a.pick(selector, "view", func(m *View) (*View, bool) { return m, true })
-	page := m.pagePoint(at)
+	page := a.pointIn(m, at)
 	idx := 0
 	hears := func(v *View) bool {
-		if !v.Events.Has(driver.EventContextMenu) {
-			return false
-		}
-		if v.Kind == KindText && len(v.Spans) > 0 {
-			i := v.textIndexAt(page)
-			if !driver.ContextMenuAt(v.Spans, i) {
-				return false
+		if v.Events.Has(driver.EventContextMenu) {
+			if v.Kind == KindText && len(v.Spans) > 0 {
+				i := v.textIndexAt(page)
+				if !driver.ContextMenuAt(v.Spans, i) {
+					return false
+				}
+				idx = i
 			}
-			idx = i
+			return true
 		}
-		return true
+		if a.target == nil && !m.disabled(v) {
+			if v.Kind == KindText && len(v.Spans) > 0 {
+				i := v.textIndexAt(page)
+				if len(spanContextMenuAt(v, i)) > 0 {
+					idx = i
+					return true
+				}
+			}
+			if len(v.contextMenu) > 0 {
+				return true
+			}
+		}
+		return false
 	}
-	v := a.viewAt(page, hears)
+	v := a.viewAtFrom(a.hitRoot(m), page, hears)
 	if v == nil {
 		v = m.upTo(hears)
 	}
@@ -621,9 +805,19 @@ func (a *App) RightClickAt(selector string, at driver.Point) {
 	}
 	a.inputBy(driver.ModalityPointer)
 	a.pressOutside(v, page)
+	if !v.Events.Has(driver.EventContextMenu) {
+		entries := spanContextMenuAt(v, idx)
+		if len(entries) == 0 {
+			entries = v.contextMenu
+		}
+		a.openNativeContextMenu(entries, page)
+		a.done()
+		return
+	}
 	ev := a.pressEvent(v, page)
 	ev.Kind = driver.EventContextMenu
 	ev.Count = 0
+	ev.Modifiers = a.mergeHeldModifiers(ev.Modifiers)
 	if v.Kind == KindText && len(v.Spans) > 0 {
 		ev.Index = idx
 	}
@@ -639,12 +833,19 @@ func (a *App) RightClickAt(selector string, at driver.Point) {
 // cannot edit fails the step.
 func (a *App) inputStep(selector, step string) *View {
 	a.t.Helper()
+	return a.fieldStep(selector, step, false)
+}
+
+// fieldStep is inputStep, for a read-only field too when the step is one it takes.
+func (a *App) fieldStep(selector, step string, readonly bool) *View {
+	a.t.Helper()
 	a.step("%s(%s)", step, selector)
 	isInput := func(v *View) bool { return v.Kind == KindInput }
 	v := a.pick(selector, "text field", func(m *View) (*View, bool) {
 		t := m.downTo(isInput)
-		return t, t != nil && !t.disabled(nil) && !t.Input.Readonly
+		return t, t != nil && !t.disabled(nil) && (readonly || !t.Input.Readonly)
 	})
+	a.takeKeyboard()
 	if !v.Focused {
 		if a.target != nil {
 			a.target.focusField(v)
@@ -692,6 +893,7 @@ func (a *App) Focus(selector string) {
 			a.failWithDumpf("nsgotest: %q is not a text field, and only text fields take the keyboard focus outside a desktop or web environment: give the test one with Environment", selector)
 		}
 	}
+	a.takeKeyboard()
 	if !v.Focused {
 		switch {
 		case v.Kind != KindInput:
@@ -805,10 +1007,11 @@ func (a *App) Clear(selector string) {
 
 // Submit presses Return in the field selector names, as its
 // SubmitBehavior says: SubmitEditing, after which the focus leaves a
-// single-line field by default, or a line break in a multiline field.
+// single-line field by default, or a line break in a multiline field. A
+// read-only field submits too, and takes no line break.
 func (a *App) Submit(selector string) {
 	a.t.Helper()
-	v := a.inputStep(selector, "submit")
+	v := a.fieldStep(selector, "submit", true)
 	if a.target != nil {
 		a.target.keys(v, "Enter")
 		a.done()
@@ -821,10 +1024,10 @@ func (a *App) Submit(selector string) {
 // KeyPress types key in the field selector names, as a key the user
 // presses: its text, "Backspace" or "Enter". It reports the key, then
 // edits the text at the selection as the key would; Enter is the return
-// key.
+// key, as Submit, and the one key a read-only field takes.
 func (a *App) KeyPress(selector, key string) {
 	a.t.Helper()
-	v := a.inputStep(selector, "keyPress")
+	v := a.fieldStep(selector, "keyPress", key == "Enter")
 	if a.target != nil {
 		a.target.keys(v, key)
 		a.done()
@@ -866,10 +1069,18 @@ func (v *View) selected() (left, right int) {
 	return driver.UTF16Offset(v.Text, start), driver.UTF16Offset(v.Text, end)
 }
 
+// replaced is what an insertion in field v replaces, as byte offsets in its text: what an input method composes in it, else the selection.
+func (v *View) replaced() (left, right int) {
+	if v.inText.Start == v.inText.End {
+		return v.selected()
+	}
+	return driver.UTF16Offset(v.Text, v.inText.Start), driver.UTF16Offset(v.Text, v.inText.End)
+}
+
 // insert replaces field v's selection with text, within MaxLength, and
 // leaves the caret after it.
 func (a *App) insert(v *View, text string) {
-	left, right := v.selected()
+	left, right := v.replaced()
 	if add, ok := driver.LimitEdit(v.Text, driver.UTF16Len(v.Text[left:right]), text, v.Input.MaxLength); ok && add != "" {
 		a.editTo(v, v.Text[:left]+add+v.Text[right:], driver.UTF16Len(v.Text[:left]+add))
 	}
@@ -892,19 +1103,21 @@ func (a *App) returnKey(v *View) {
 		a.dispatch(driver.Event{Kind: driver.EventScreenSearch, ID: v.searchScreenID, Index: driver.ScreenSearchSubmit, Text: v.Text})
 		return
 	}
-	switch v.Input.Submit() {
-	case driver.SubmitBehaviorNewline:
-		a.key(v, '\n')
-		return
-	case driver.SubmitBehaviorBlurAndSubmit:
-		a.send(v, driver.Event{Kind: driver.EventKeyPress, Text: "Enter"})
-		a.send(v, driver.Event{Kind: driver.EventSubmitEditing, Text: v.Text})
-		a.setFocus(v, false)
-		a.Settle()
+	submit := v.Input.Submit()
+	if submit == driver.SubmitBehaviorNewline {
+		if !v.Input.Readonly {
+			a.key(v, '\n')
+		}
 		return
 	}
-	a.send(v, driver.Event{Kind: driver.EventKeyPress, Text: "Enter"})
+	if !v.Input.Readonly {
+		a.send(v, driver.Event{Kind: driver.EventKeyPress, Text: "Enter"})
+	}
 	a.send(v, driver.Event{Kind: driver.EventSubmitEditing, Text: v.Text})
+	if submit == driver.SubmitBehaviorBlurAndSubmit {
+		a.setFocus(v, false)
+		a.Settle()
+	}
 }
 
 // edit sets field v's text as a user's edit, the caret at its end.
@@ -914,6 +1127,12 @@ func (a *App) edit(v *View, text string) {
 
 // editTo is edit with the caret at caret, in UTF-16 units.
 func (a *App) editTo(v *View, text string, caret int) {
+	v.inText = driver.TextRange{}
+	a.change(v, text, caret)
+}
+
+// change is editTo that leaves what an input method composes in the text where composeText put it.
+func (a *App) change(v *View, text string, caret int) {
 	if v.searchScreenID != 0 {
 		v.Text = text
 		v.Selection = driver.TextRange{Start: caret, End: caret}
@@ -921,10 +1140,17 @@ func (a *App) editTo(v *View, text string, caret int) {
 		return
 	}
 	a.edits[v.ID]++
-	v.Text = text
+	before, typed := v.Selection, driver.TextRange{Start: caret, End: caret}
+	shown := v.Text
+	v.Text, v.Selection = text, typed
 	a.syncInputContent(v)
-	a.dispatch(driver.Event{Kind: driver.EventChangeText, ID: v.ID, Text: text, Count: a.edits[v.ID]})
-	a.moveSelection(v, driver.TextRange{Start: caret, End: caret})
+	a.dispatch(driver.Event{Kind: driver.EventChangeText, ID: v.ID, Text: text, Count: a.edits[v.ID], Shown: &shown})
+	if v.Text != text {
+		// The app answered with a value of its own, which moved the caret on from where the edit left it.
+		typed = v.Selection
+	}
+	v.Selection = before
+	a.moveSelection(v, typed)
 	if v.Events.Has(driver.EventCaretMove) && !a.noCaretMoves {
 		at, size := v.caret()
 		a.dispatch(driver.Event{Kind: driver.EventCaretMove, ID: v.ID, Point: at, Size: size})
@@ -1000,7 +1226,7 @@ func (a *App) SelectTab(selector string, index int) {
 	if v.Component != driver.TabBarComponent || v.Kind != KindNative {
 		a.failf("nsgotest: %s: %q is not a mobile.TabBar", a.stepName, selector)
 	}
-	if v.disabled(nil) || v.upTo(func(p *View) bool { return p.Style.Hidden }) != nil {
+	if v.disabled(nil) || v.upTo((*View).hidden) != nil {
 		a.failf("nsgotest: %s: %q is hidden or disabled", a.stepName, selector)
 	}
 	items, _ := v.NativeProps["items"].([]any)
@@ -1025,15 +1251,35 @@ func (a *App) moveSelection(v *View, r driver.TextRange) {
 	}
 }
 
+// printedFor is text, meant for the field selector names, as a step's name prints it: bullets when the field is masked.
+func (a *App) printedFor(selector, text string) string {
+	if a.masksText(selector) {
+		return driver.MaskedText(text)
+	}
+	return text
+}
+
+// masksText reports whether the field a step on selector types into, a match or the first field in it, is masked.
+func (a *App) masksText(selector string) bool {
+	sel, err := parseSelector(selector)
+	return err == nil && slices.ContainsFunc(a.resolve(sel), func(v *View) bool {
+		f := v.downTo(func(v *View) bool { return v.Kind == KindInput })
+		return f != nil && f.Input.Masked
+	})
+}
+
 // Compose has an input method compose text in the field selector names;
 // "" ends the composition, after the Type of what it commits, or Commit
-// commits it. While it lasts the field holds the values the app sets, as
-// platforms do. Under nsgo test -target it goes through the platform's
+// commits it, and Escape no binding takes drops it, as the input method does.
+// While it lasts the field holds the values the app sets, as platforms do.
+// With InlineComposition the field's text holds it at the caret and OnChange
+// hears it, as on macOS, iOS, Android and the web; Commit then commits it.
+// Under nsgo test -target it goes through the platform's
 // text input client, as an input method's does.
 func (a *App) Compose(selector, text string) {
 	a.t.Helper()
 	if a.target != nil {
-		a.step("compose(%s, %q)", selector, text)
+		a.step("compose(%s, %q)", selector, a.printedFor(selector, text))
 		a.Find(selector)
 		a.target.compose(text)
 		a.done()
@@ -1045,7 +1291,43 @@ func (a *App) Compose(selector, text string) {
 		if v.Events.Has(driver.EventCompositionChange) {
 			a.dispatch(driver.Event{Kind: driver.EventCompositionChange, ID: v.ID, Text: text})
 		}
+		// The app may have ended the composition as it heard of it.
+		if a.inlineComposition && v.Composing != "" && v.Kind == KindInput && !v.Input.Disabled && !v.Input.Readonly {
+			a.composeText(v, text, true)
+		}
 		return
+	}
+	a.endComposition(v)
+}
+
+// composeText is the input method's edit in field v's text, with InlineComposition: text replaces what it composes there, or the selection as it starts, within MaxLength, and composing says it goes on composing text. The app hears an edit that changes the text.
+func (a *App) composeText(v *View, text string, composing bool) {
+	left, right := v.replaced()
+	kept, _ := driver.LimitEdit(v.Text, driver.UTF16Len(v.Text[left:right]), text, v.Input.MaxLength)
+	next := v.Text[:left] + kept + v.Text[right:]
+	start, caret := driver.UTF16Len(v.Text[:left]), driver.UTF16Len(v.Text[:left]+kept)
+	v.inText = driver.TextRange{}
+	if composing {
+		v.inText = driver.TextRange{Start: start, End: caret}
+	}
+	if next == v.Text {
+		a.moveSelection(v, driver.TextRange{Start: caret, End: caret})
+		return
+	}
+	a.change(v, next, caret)
+}
+
+// endComposition ends what v composes, which leaves none of it in the text. The app hears no edit when a value it set meanwhile replaces the text.
+func (a *App) endComposition(v *View) {
+	if v.inText.Start != v.inText.End {
+		if v.held == nil || a.edits[v.ID] > v.held.Count {
+			a.composeText(v, "", false)
+		} else {
+			left, right := v.replaced()
+			v.Text = v.Text[:left] + v.Text[right:]
+			v.Selection = driver.TextRange{Start: v.inText.Start, End: v.inText.Start}
+			v.inText = driver.TextRange{}
+		}
 	}
 	v.Composing = ""
 	if v.Events.Has(driver.EventCompositionChange) {
@@ -1063,14 +1345,25 @@ func (a *App) Compose(selector, text string) {
 // Commit has the input method composing in the field selector names
 // commit text, ending its composition: the Type of text, then the
 // composition's end, or the platform's commit under nsgo test -target.
+// With InlineComposition text replaces what is composed as one key and one
+// edit, which OnChange does not hear when text is what was composed.
 func (a *App) Commit(selector, text string) {
 	a.t.Helper()
 	if a.target != nil {
-		a.step("commit(%s, %q)", selector, text)
+		a.step("commit(%s, %q)", selector, a.printedFor(selector, text))
 		a.Find(selector)
 		a.target.commit(text)
 		a.done()
 		return
+	}
+	if a.inlineComposition && text != "" {
+		if v := a.inputStep(selector, "commit"); v.inText.Start != v.inText.End {
+			a.send(v, driver.Event{Kind: driver.EventKeyPress, Text: text})
+			a.composeText(v, text, false)
+			a.endComposition(v)
+			a.done()
+			return
+		}
 	}
 	a.Type(selector, text)
 	a.Compose(selector, "")
@@ -1163,7 +1456,7 @@ func (a *App) KeyCommands() []KeyCommand {
 	return out
 }
 
-// Key presses a key on a hardware keyboard, as the app's keymap reads it ("mod+s", "Escape", "a", or a modifier alone, "shift"), and lets it come up: the focused view's OnKeyDown hears it first, and a key it consumes goes no further; else a binding of the keymap fires, unless the focused view uses the key itself as on a device (core.KeyAuto), a field its editing keys, a pressable view Return and Space, a slider or a tab bar its arrows; else, in a desktop or web environment, Tab and Shift+Tab move the keyboard focus between fields and pressable views, and Return or Space press the pressable view it is on with the modifiers held, except with Alt on Windows, where they go to the window menu; else the focused field takes a character, Backspace or Enter, mod+a selects all its text, and mod+c, mod+x and mod+v copy, cut and paste with Clipboard when no application-menu item has the key as its shortcut; else, in a macOS, Windows or Linux environment, the enabled application-menu item with the key as its shortcut is chosen, unless it is NotInText and a field or web view has the focus; else Escape goes back. A key nothing takes does nothing, as on a device. Then the key comes up, which OnKeyUp of the view that heard it go down hears, with the key's modifiers still held. The modifiers KeyDown holds join the key, so KeyDown("shift") then Key("a") presses shift+a.
+// Key presses a key on a hardware keyboard, as the app's keymap reads it ("mod+s", "Escape", "ArrowLeft" or "left", "a", or a modifier alone, "shift"), and lets it come up: the focused view's OnKeyDown hears it first, and a key it consumes goes no further; else a binding of the keymap fires, unless the focused view uses the key itself as on a device (core.KeyAuto), a field its editing keys, a pressable view Return and Space, a slider or a tab bar its arrows; else, in a desktop or web environment, Tab and Shift+Tab move the keyboard focus between fields and pressable views, and Return or Space press the pressable view it is on with the modifiers held, except with Alt on Windows, where they go to the window menu; then a key that types text moves the focus to the field of core.FocusOnTyping, in a desktop or web environment where nothing has it; the focused field takes a character, Backspace or Enter, which Shift or Alt makes a line break in a multiline field, mod+a selects all its text, and mod+c, mod+x and mod+v copy, cut and paste with Clipboard when no application-menu item has the key as its shortcut; else, in a macOS, Windows or Linux environment, the enabled application-menu item with the key as its shortcut is chosen, unless it is NotInText and a field or web view has the focus; else, on Windows and Linux, contextmenu and shift+f10 open the focused view's context menu or the nearest around it, as they do a focused field's own; else Escape goes back, once however long it is held. A key nothing takes does nothing, as on a device. Then the key comes up, which OnKeyUp of the view that heard it go down hears, with the key's modifiers still held. The modifiers KeyDown holds join the key, so KeyDown("shift") then Key("a") presses shift+a.
 func (a *App) Key(key string) {
 	a.t.Helper()
 	a.step("key(%s)", key)
@@ -1178,7 +1471,7 @@ func (a *App) Key(key string) {
 	a.done()
 }
 
-// KeyDown presses one key and holds it, as the keymap names it ("a", "left", "space", "shift", "mod"), never a chord, which fails the step: what Key does as a key goes down, OnKeyDown, the keymap, Tab, the focused field and the menu, without its coming up. A modifier it holds joins every later KeyDown, KeyUp and Key until KeyUp releases it, so KeyDown("shift") then Key("a") presses shift+a. A key already held goes down again as its auto-repeat, except on the iOS and tvOS simulators, where UIKit reports a held key's down once. A key still held as the test ends is released then, under nsgo test -target through the platform, whose OnKeyUp the view that heard it go down hears, so none stays held into the next test. Under nsgo test -target, a platform that cannot hold a key skips the test: Android, HarmonyOS and watchOS.
+// KeyDown presses one key and holds it, as the keymap names it ("a", "left", "space", "shift", "mod"), never a chord, which fails the step: what Key does as a key goes down, OnKeyDown, the keymap, Tab, the focused field and the menu, without its coming up. A modifier it holds joins every later KeyDown, KeyUp and Key until KeyUp releases it, so KeyDown("shift") then Key("a") presses shift+a. A key already held goes down again as its auto-repeat, except on the iOS and tvOS simulators, where UIKit reports a held key's down once. A key still held as the test ends is released then, under nsgo test -target through the platform, whose OnKeyUp the view that heard it go down hears, so none stays held into the next test. Under nsgo test -target, a platform that cannot hold a key, watchOS, skips the test.
 func (a *App) KeyDown(key string) {
 	a.t.Helper()
 	a.step("keyDown(%s)", key)
@@ -1282,6 +1575,7 @@ func (a *App) oneKey(key string) {
 
 // press does what Key does as key goes down, the modifiers KeyDown holds joining it.
 func (a *App) press(key, code string) {
+	a.takeKeyboard()
 	name := key
 	key = a.withHeld(key)
 	k := driver.NormalizeKey(key)
@@ -1290,11 +1584,6 @@ func (a *App) press(key, code string) {
 	if !a.keyModifiers(keyMods).HoldsShortcut(false) {
 		a.inputBy(driver.ModalityKeyboard)
 	}
-	if (k == "escape" || strings.HasSuffix(k, "+escape")) && a.unlockPointer() {
-		a.keyMatcher.Reset()
-		a.done()
-		return
-	}
 	names := a.keyNames(k)
 	identity := code
 	if identity == "" {
@@ -1302,6 +1591,18 @@ func (a *App) press(key, code string) {
 		identity = name
 	}
 	_, repeat := a.held[identity]
+	if (k == "escape" || strings.HasSuffix(k, "+escape")) && a.unlockPointer() {
+		if !repeat {
+			// Held from here, so its repeats do not go back.
+			if a.held == nil {
+				a.held = map[string]heldKey{}
+			}
+			a.held[identity] = heldKey{name: name, code: code}
+		}
+		a.keyMatcher.Reset()
+		a.done()
+		return
+	}
 	if a.keyDown(keyMods, name, code, identity, repeat) {
 		a.keyMatcher.Reset()
 		return
@@ -1361,23 +1662,52 @@ func (a *App) press(key, code string) {
 			}
 		}
 	}
-	// Shift+F10 opens the focused field's context menu at its bottom-start corner, on Windows and Linux, when the field asks for its menus.
-	if k == "shift+f10" && a.env != nil && (a.env.OS == driver.OSWindows || a.env.OS == driver.OSLinux) {
+	// The Menu key or Shift+F10 on Windows and Linux, and Control+Return on macOS, open the focused field's context menu at its bottom-start corner when the field asks for its menus.
+	menuKey := false
+	if a.env != nil {
+		switch a.env.OS {
+		case driver.OSWindows, driver.OSLinux:
+			menuKey = k == "shift+f10" || k == "contextmenu"
+		case driver.OSMacOS:
+			menuKey = k == "ctrl+enter"
+		}
+	}
+	if menuKey {
 		for _, v := range a.views {
 			if v.Focused && v.Kind == KindInput && !v.Input.Disabled && v.Events.Has(driver.EventContextMenu) {
 				local := driver.Point{Y: v.Frame.Size.Height}
-				a.send(v, driver.Event{Kind: driver.EventContextMenu, Point: local, Page: v.pagePoint(local),
-					Modifiers: a.keyModifiers(keyMods), Count: uint32(a.inputEdits(v))})
+				page := v.pagePoint(local)
+				a.pressOutside(v, page)
+				a.send(v, driver.Event{Kind: driver.EventContextMenu, Point: local, Page: page,
+					Modifiers: a.keyModifiers(keyMods), Count: uint32(a.inputEdits(v)), Keyboard: true})
 				return
 			}
+		}
+	}
+	if !repeat && a.tabs() && a.env.OS != driver.OSIOS && a.focusedView() == nil && driver.KeyTypes(name, code, a.keyModifiers(keyMods), a.appleKeys()) {
+		// The first key of what the user types takes the focus to the field core.FocusOnTyping names, and goes on to it.
+		if v := a.views[a.typing]; v != nil {
+			a.setFocus(v, true)
 		}
 	}
 	// The focused field takes the keys that edit it, a character shifted
 	// as the US layout shifts it.
 	shift := len(keyMods) == 1 && keyMods[0] == "shift"
 	for _, v := range a.views {
-		if !v.Focused || v.Kind != KindInput || v.Input.Readonly || v.Input.Disabled {
+		if !v.Focused || v.Kind != KindInput || v.Input.Disabled {
 			continue
+		}
+		if v.Input.Readonly {
+			// Return submits a read-only field, which takes no other key.
+			if k == "enter" {
+				a.returnKey(v)
+				return
+			}
+			continue
+		}
+		if k == "escape" && v.Composing != "" {
+			a.endComposition(v)
+			return
 		}
 		if v.Composing == "" && a.env != nil && (a.env.OS == driver.OSMacOS || a.env.OS == driver.OSIOS) && v.Input.ReportTextCommands {
 			if cmds := macTextCommands[k]; len(cmds) > 0 {
@@ -1388,7 +1718,7 @@ func (a *App) press(key, code string) {
 			}
 		}
 		if slices.Contains(names, "mod+a") {
-			if _, taken := a.menuShortcut(names); taken {
+			if _, _, taken := a.menuShortcut(names); taken {
 				break
 			}
 			a.moveSelection(v, driver.TextRange{Start: 0, End: driver.UTF16Len(v.Text)})
@@ -1405,10 +1735,21 @@ func (a *App) press(key, code string) {
 			role = driver.MenuPaste
 		}
 		if role != driver.MenuRoleNone {
-			if _, taken := a.menuShortcut(names); taken {
+			if _, _, taken := a.menuShortcut(names); taken {
 				break
 			}
 			a.editField(v, role)
+			return
+		}
+		if keyName == "enter" && len(keyMods) == 1 && (shift || keyMods[0] == "alt") {
+			// Shift or Alt with Return breaks a multiline field's line whatever its Return does, and changes nothing in a single line (field.State.Return); a single line on macOS leaves Option with Return alone, and iOS reads neither.
+			apple := a.appleKeys()
+			switch ios := a.env != nil && a.env.OS == driver.OSIOS; {
+			case v.Input.Multiline && !ios:
+				a.key(v, '\n')
+			case shift || !apple:
+				a.returnKey(v)
+			}
 			return
 		}
 		if len(keyMods) != 0 && !shift {
@@ -1431,8 +1772,13 @@ func (a *App) press(key, code string) {
 		a.typeKey(v, typed)
 		return
 	}
-	if entry, consumed := a.menuShortcut(names); consumed {
-		a.chooseMenuEntry(entry)
+	if entry, tree, consumed := a.menuShortcut(names); consumed {
+		a.chooseMenuEntry(entry, tree)
+		return
+	}
+	// Any other view with the focus opens the menu of the nearest view around it that has one, which the engine finds.
+	if v := a.focusedView(); menuKey && !repeat && v != nil && v.Kind != KindInput && v.Kind != KindWeb {
+		a.dispatch(driver.Event{Kind: driver.EventContextMenu, ID: v.ID, Modifiers: a.keyModifiers(keyMods), Keyboard: true})
 		return
 	}
 	if a.selectedArea != 0 {
@@ -1450,15 +1796,15 @@ func (a *App) press(key, code string) {
 			a.selectedArea, a.selectedText, a.selectedItem = 0, "", nil
 		}
 	}
-	if k == "escape" {
-		a.dispatch(driver.Event{Kind: driver.EventBack, ID: a.rootID})
+	if k == "escape" && !repeat { // one press closes one layer
+		a.dispatch(driver.Event{Kind: driver.EventBack, ID: a.rootID, Text: "escape"})
 	}
 }
 
-// menuShortcut finds the item of the application menu a key that the keymap, the keyboard focus and the focused field left goes to, as macOS's key equivalents and Windows' and Linux's menu shortcuts take it (driver.MenuShortcut): the item, and whether one takes the key. Only macOS, Windows and Linux show the menu.
-func (a *App) menuShortcut(names []string) (driver.MenuEntry, bool) {
+// menuShortcut finds the item of the application menu a key that the keymap, the keyboard focus and the focused field left goes to, as macOS's key equivalents and Windows' and Linux's menu shortcuts take it (driver.WindowMenuShortcut): the item, the surface that set its menu, and whether one takes the key. A window on Windows or Linux without an item for the key asks the app's own surface, which opened it. Only macOS, Windows and Linux show the menu.
+func (a *App) menuShortcut(names []string) (driver.MenuEntry, *core.Tree, bool) {
 	if a.env == nil || a.env.OS != driver.OSMacOS && a.env.OS != driver.OSWindows && a.env.OS != driver.OSLinux {
-		return driver.MenuEntry{}, false
+		return driver.MenuEntry{}, nil, false
 	}
 	editing := false
 	for _, v := range a.views {
@@ -1467,30 +1813,47 @@ func (a *App) menuShortcut(names []string) (driver.MenuEntry, bool) {
 			break
 		}
 	}
-	e, ok := driver.MenuShortcut(a.menu, names, a.env.OS, editing, a.env.Speak)
-	return e, ok
+	menu, tree := a.shownMenu()
+	app := a.app()
+	var opener []driver.MenuEntry
+	if app.appTree != nil {
+		opener = app.menus[app.appTree]
+	}
+	e, openers, ok := driver.WindowMenuShortcut(menu, opener, names, a.env.OS, editing, a.env.Speak)
+	if openers {
+		tree = app.appTree
+	}
+	return e, tree, ok
 }
 
-// chooseMenuEntry carries out the application-menu item e, chosen by its shortcut or by ChooseMenu, as the desktop platforms do: an editing role goes to the focused field first, and the item's OnSelect runs when the field does not take it; another item with OnSelect runs it; one without carries out its role (menuRole).
-func (a *App) chooseMenuEntry(e driver.MenuEntry) {
+// app is the App that has the app's own surface and services: a itself, or the owner of another window's model.
+func (a *App) app() *App {
+	if a.owner != nil {
+		return a.owner
+	}
+	return a
+}
+
+// chooseMenuEntry carries out the application-menu item e of the menu tree set, chosen by its shortcut or by ChooseMenu, as the desktop platforms do: an editing role goes to the focused field first, and the item's OnSelect runs when the field does not take it; another item with OnSelect runs it; one without carries out its role (menuRole).
+func (a *App) chooseMenuEntry(e driver.MenuEntry, tree *core.Tree) {
 	if (e.Role.EditsText() || e.Role == driver.MenuPasteAndMatchStyle) && a.menuEdit(e.Role) {
 		return
 	}
 	if e.ID != 0 {
-		a.dispatchOn(a.menuTree, driver.Event{Kind: driver.EventMenu, Count: e.ID})
+		a.dispatchOn(tree, driver.Event{Kind: driver.EventMenu, Count: e.ID})
 		return
 	}
 	a.menuRole(e.Role)
 }
 
-// menuRole carries out a standard role of an item without OnSelect: Close closes the main window as its close button does, running its OnClosing handlers; Quit asks the app's OnQuitRequest handlers and an approved request counts in Quits; Minimize, Zoom and Toggle Full Screen change the main window's state its environment reports, Minimize putting it in the background as the desktops do, the other windows staying as they are; an editing role with no focused field to take it does nothing, as on the platforms. A role the model cannot carry out fails the step, so that its key is not swallowed unnoticed.
+// menuRole carries out a standard role of an item without OnSelect: Close closes the window as its close button does, running its OnClosing handlers; Quit asks the app's OnQuitRequest handlers and an approved request counts in Quits; Minimize, Zoom and Toggle Full Screen change the window's state its environment reports, Minimize putting it in the background as the desktops do, the other windows staying as they are; an editing role with no focused field to take it does nothing, as on the platforms. A role the model cannot carry out fails the step, so that its key is not swallowed unnoticed.
 func (a *App) menuRole(role driver.MenuRole) {
 	a.t.Helper()
 	switch role {
 	case driver.MenuClose:
 		a.CloseWindow()
 	case driver.MenuQuit:
-		a.requestQuit(false)
+		a.app().requestQuit(false)
 	case driver.MenuMinimize:
 		a.changeWindowState(role, func(env *driver.Environment) { env.Minimized, env.Lifecycle = true, driver.LifecycleBackground })
 	case driver.MenuZoom:
@@ -1503,13 +1866,14 @@ func (a *App) menuRole(role driver.MenuRole) {
 	}
 }
 
-// changeWindowState changes the main window's state that its environment reports, as the window's own Minimize, Zoom and Toggle Full Screen do, leaving the app's other windows as they are.
+// changeWindowState changes the window's state that its environment reports, as the window's own Minimize, Zoom and Toggle Full Screen do, leaving the app's other windows as they are.
 func (a *App) changeWindowState(role driver.MenuRole, change func(*driver.Environment)) {
 	a.t.Helper()
-	if a.env == nil || a.appTree == nil || a.tree == a.appTree {
+	app := a.app()
+	if app.env == nil || app.appTree == nil || a.tree == app.appTree {
 		a.t.Fatalf("nsgotest: the menu role %q needs a main window open: a macOS environment, or StartApp with a Windows or Linux one", role.Label())
 	}
-	a.SetWindowEnvironment("", change)
+	app.changeEnvironment(a.tree, change)
 }
 
 // menuEdit carries out editing role in the focused field, as its own keys do, and reports whether a field took it. A focused web view's page is not modelled, so a role it would take fails the step.
@@ -1594,7 +1958,7 @@ func (a *App) editField(v *View, role driver.MenuRole) {
 		if a.Clipboard == "" {
 			return
 		}
-		a.send(v, driver.Event{Kind: driver.EventPaste, Data: &driver.PasteEvent{Text: a.Clipboard}})
+		a.send(v, driver.Event{Kind: driver.EventPaste, Data: &driver.PasteEvent{Text: a.Clipboard, HTML: a.clipboardHTML()}})
 		if v.Input.PasteBehavior != driver.PasteInsert {
 			return
 		}
@@ -1850,7 +2214,7 @@ func (a *App) tabs() bool {
 // moveFocus moves the keyboard focus to the next Tab stop, or the
 // previous one, around: editable fields and the pressable views not
 // NoFocus, disabled or out of sight and the Focusable ones, in tree
-// order within the topmost modal (when one shows) and within the
+// order within the topmost modal and what is above it (when one shows) and within the
 // innermost enclosing FocusScope when focus is inside one.
 func (a *App) moveFocus(back bool) {
 	shown := a.shown()
@@ -1863,7 +2227,7 @@ func (a *App) moveFocus(back bool) {
 	if modal != nil {
 		filtered := make([]*View, 0, len(shown))
 		for _, v := range shown {
-			if v.within(modal) || v.upTo(func(u *View) bool { return u.Props.Topmost }) != nil {
+			if v.within(modal) || v.above(modal) {
 				filtered = append(filtered, v)
 			}
 		}
@@ -1876,14 +2240,17 @@ func (a *App) moveFocus(back bool) {
 			break
 		}
 	}
+	// Nothing has the focus: Tab goes on from where a view that had it was.
+	var start *View
+	if cur == nil {
+		start, cur = a.views[a.focusStart], a.views[a.focusStartIn]
+	}
 	if cur != nil {
 		var scope *View
-		for p := cur; p != nil; p = p.Parent {
+		// One around the modal confines nothing.
+		for p := cur; p != nil && (modal == nil || p == modal || !modal.within(p)); p = p.Parent {
 			if p.Props.FocusScope {
 				scope = p
-				break
-			}
-			if p == modal || p.Props.Topmost {
 				break
 			}
 		}
@@ -1897,22 +2264,31 @@ func (a *App) moveFocus(back bool) {
 			shown = filtered
 		}
 	}
+	if start != nil && !slices.Contains(shown, start) {
+		start = a.shownBefore(start, shown)
+	}
 	var stops []*View
-	at := -1
+	at, from := -1, -1
 	for _, v := range a.tabOrder(a.inTreeOrder(shown)) {
-		if !focusable(v) {
-			continue
+		if focusable(v) {
+			if v.Focused {
+				at = len(stops)
+			}
+			stops = append(stops, v)
 		}
-		if v.Focused {
-			at = len(stops)
+		if v == start && start != nil {
+			from = len(stops)
 		}
-		stops = append(stops, v)
 	}
 	if len(stops) == 0 {
 		return
 	}
 	next := 0
 	switch {
+	case at < 0 && from >= 0 && back:
+		next = (from + len(stops) - 1) % len(stops)
+	case at < 0 && from >= 0:
+		next = from % len(stops)
 	case at >= 0 && back:
 		next = (at + len(stops) - 1) % len(stops)
 	case at >= 0:
@@ -1926,6 +2302,24 @@ func (a *App) moveFocus(back bool) {
 		}
 	}
 	a.setFocus(stops[next], true)
+}
+
+// shownBefore returns the last of shown before v in the tree's order, nil for none.
+func (a *App) shownBefore(v *View, shown []*View) (last *View) {
+	var walk func(p *View) bool
+	walk = func(p *View) bool {
+		if p == v {
+			return true
+		}
+		if slices.Contains(shown, p) {
+			last = p
+		}
+		return slices.ContainsFunc(p.treeChildren(), walk)
+	}
+	if root := a.views[a.rootID]; root != nil {
+		walk(root)
+	}
+	return last
 }
 
 // inTreeOrder returns views in the tree's order, where a ZIndex has
@@ -2029,6 +2423,15 @@ func (a *App) Back() {
 		return
 	}
 	a.dispatch(driver.Event{Kind: driver.EventBack, ID: a.rootID})
+	a.done()
+}
+
+// Forward triggers forward navigation, running the newest visible
+// Scope.OnForwardPress handler.
+func (a *App) Forward() {
+	a.t.Helper()
+	a.step("forward")
+	a.dispatch(driver.Event{Kind: driver.EventForward, ID: a.rootID})
 	a.done()
 }
 

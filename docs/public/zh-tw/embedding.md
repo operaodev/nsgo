@@ -54,6 +54,8 @@ view.register(component: "host.badge") { context in Badge(context) }
 
 - `params`、`dataDirectory` 等啟動參數要在檢視加入視窗前設定。
 - 宿主的隱私清單需要宣告 NSGo 使用的 API：`CA92.1`、`C617.1` 和 `35F9.1`（`-dynamic` framework 自帶宣告）。
+- Go 程式碼要連結 C 函式庫時，照 cgo 的方式傳：`CGO_LDFLAGS="-L<目錄> -l<函式庫>"`。`-slices` 只建置該函式庫具備的切片：`device`、`simulator` 或 `catalyst`，可以帶架構（`-slices device,simulator/arm64`）。
+- 一個行程只能有一份 Go 執行階段。宿主如果已經連結了一個 Go 靜態函式庫，改為在應用程式的 main 套件裡引入那個函式庫的匯出套件，讓 `NSGoStart` 和宿主自己的匯出都來自這一個 framework。
 - 使用 `base/terminal` 的應用程式還需要 `GhosttyVT.xcframework`，選擇 **Embed & Sign**。
 
 ## Android

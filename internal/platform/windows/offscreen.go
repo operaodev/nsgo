@@ -10,18 +10,15 @@ import (
 
 const maxOffscreenPixels = 1 << 24
 
-// offscreenEntry is a cached GPU-resident Direct2D bitmap for an
-// OffscreenCanvas keyed by (ID, Version, gfxGeneration).
+// offscreenEntry is a cached GPU-resident picture of an OffscreenCanvas
+// keyed by (ID, Version, gfxGeneration): the bitmap Direct2D draws, over a
+// texture canvas passes read.
 type offscreenEntry struct {
-	version    uint64
-	generation uint64
-	bitmap     *comObject
-	scale      float32
-	points     driver.Size
+	pictureTex
+	version uint64
+	points  driver.Size
 	// meshPixels is bitmap's BGRA pixels, read back the first time a mesh samples this version.
 	meshPixels []byte
-	// width and height are bitmap's size in pixels.
-	width, height uint32
 	// canvasTint is bitmap with its channels multiplied by canvasTintColor, for a tinted canvas draw.
 	canvasTint      *comObject
 	canvasTintColor driver.Color
@@ -29,20 +26,21 @@ type offscreenEntry struct {
 
 func (e *offscreenEntry) release() {
 	if e != nil {
-		releaseAll(&e.bitmap, &e.canvasTint)
+		e.pictureTex.release()
+		releaseAll(&e.canvasTint)
 	}
 }
 
 // tinted returns the bitmap op draws: the entry's own, or one copy of it multiplied by op's tint, read back once through a CPU-readable bitmap.
 func (e *offscreenEntry) tinted(p *painter, op *driver.DrawOp) *comObject {
-	if !op.Tinted || op.Color == 0xffffffff {
+	if !op.Tinted() || op.Color == 0xffffffff {
 		return e.bitmap
 	}
 	if e.canvasTint != nil && e.canvasTintColor == op.Color {
 		return e.canvasTint
 	}
 	releaseAll(&e.canvasTint)
-	w, h := e.width, e.height
+	w, h := e.pw, e.ph
 	props := bitmapProperties1{format: dxgiFormatBGRA, alphaMode: d2dAlphaPremultiplied, dpiX: 96 * e.scale, dpiY: 96 * e.scale,
 		options: d2dBitmapCPURead | d2dBitmapCannotDraw}
 	var readable *comObject
@@ -94,6 +92,13 @@ func (w *window) closeOffscreen() {
 	clear(w.offscreenRendering)
 }
 
+// offscreen returns off's bitmap for c to draw, and has c wait along with a drawing that still waits for an image.
+func (c *canvasPlayer) offscreen(off *driver.OffscreenCanvas) *offscreenEntry {
+	e := c.p.offscreenBitmap(c.v, off)
+	c.waited = c.waited || (c.p.resolveOffscreen == nil && e != nil && e.version != off.Version)
+	return e
+}
+
 // offscreenBitmap returns the cached GPU Direct2D bitmap for off, rendering
 // off.Drawing into a bitmap render target only on first use, after a version
 // change, or after a graphics device reset.
@@ -116,15 +121,8 @@ func (p *painter) offscreenBitmap(v *view, off *driver.OffscreenCanvas) *offscre
 		return nil
 	}
 	scale := off.EffectiveScale()
-	props := bitmapProperties1{
-		format:    dxgiFormatBGRA,
-		alphaMode: d2dAlphaPremultiplied,
-		dpiX:      96 * scale,
-		dpiY:      96 * scale,
-		options:   d2dBitmapTarget,
-	}
-	var bmp *comObject
-	if failed(p.dc.callSize(dcCreateBitmap, uint32(pw), uint32(ph), 0, 0, uintptr(unsafe.Pointer(&props)), uintptr(unsafe.Pointer(&bmp)))) {
+	e := &offscreenEntry{points: off.Size}
+	if !e.make(p.g, scale, uint32(pw), uint32(ph)) {
 		return nil
 	}
 	if w.offscreenRendering == nil {
@@ -136,19 +134,20 @@ func (p *painter) offscreenBitmap(v *view, off *driver.OffscreenCanvas) *offscre
 	waited := false
 	var dc *comObject
 	if failed(p.g.device.call(d2dDeviceCreateDeviceContext, 0, uintptr(unsafe.Pointer(&dc)))) {
-		bmp.release()
+		e.release()
 		return nil
 	}
 	defer dc.release()
-	dc.call(dcSetTarget, bmp.ptr())
+	dc.call(dcSetTarget, e.bitmap.ptr())
 	dc.callF(rtSetDpi, 0b11, f32(96*scale), f32(96*scale))
+	setTextRenderingParams(dc, w.hwnd, scale)
 	dc.call(rtBeginDraw)
 	op := &painter{w: p.w, g: p.g, dc: dc, scale: scale, m: identity, alpha: 1, brush: p.brush}
 	op.setTransform(identity)
 	clearCol := colorF{}
 	dc.call(rtClear, uintptr(unsafe.Pointer(&clearCol)))
 	c := op.newCanvasPlayer(v, off.Drawing, identity, float32(off.Size.Width), float32(off.Size.Height))
-	c.off = bmp
+	c.off = e.bitmap
 	if off.Drawing != nil {
 		c.playAll(off.Drawing.Ops)
 	}
@@ -159,7 +158,7 @@ func (p *painter) offscreenBitmap(v *view, off *driver.OffscreenCanvas) *offscre
 	hr := dc.call(rtEndDraw, 0, 0)
 	dc.call(dcSetTarget, 0)
 	if failed(hr) {
-		bmp.release()
+		e.release()
 		return nil
 	}
 
@@ -169,20 +168,11 @@ func (p *painter) offscreenBitmap(v *view, off *driver.OffscreenCanvas) *offscre
 	if old := w.offscreen[off.ID]; old != nil {
 		old.release()
 	}
-	version := off.Version
+	e.version = off.Version
 	if waited {
 		// Keep the bitmap alive through this frame, but re-render on the next
 		// pass once async images inside the offscreen drawing have loaded.
-		version = 0
-	}
-	e := &offscreenEntry{
-		version:    version,
-		generation: gfxGeneration,
-		bitmap:     bmp,
-		scale:      scale,
-		points:     off.Size,
-		width:      uint32(pw),
-		height:     uint32(ph),
+		e.version = 0
 	}
 	w.offscreen[off.ID] = e
 	return e

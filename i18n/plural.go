@@ -17,30 +17,167 @@ type pluralOperands struct {
 	f int
 }
 
+const (
+	// maxExactFloatInt is 2^53, above which every float64 is an exact integer.
+	maxExactFloatInt = float64(1 << 53)
+	// overflowOperand matches digitOperands when whole exceeds int range.
+	overflowOperand = 1_000_000_000
+	// maxIntFloatBound is the smallest float64 that exceeds math.MaxInt.
+	maxIntFloatBound = float64(uint64(1) << (strconv.IntSize - 1))
+)
+
 func operandsOf(n float64) pluralOperands {
-	s := strconv.FormatFloat(math.Abs(n), 'f', 3, 64)
-	return digitOperands(strings.TrimRight(strings.TrimRight(s, "0"), "."))
+	abs := math.Abs(n)
+	if abs < maxExactFloatInt {
+		if tr := math.Trunc(abs); tr == abs {
+			if abs < maxIntFloatBound {
+				return pluralOperands{i: int(tr)}
+			}
+			return pluralOperands{i: overflowOperand}
+		}
+		var buf [32]byte
+		b := strconv.AppendFloat(buf[:0], abs, 'f', 3, 64)
+		return parseDecimalBytes(b)
+	}
+	if abs < maxIntFloatBound {
+		return pluralOperands{i: int(abs)}
+	}
+	return pluralOperands{i: overflowOperand}
+}
+
+func parseDecimalBytes(b []byte) pluralOperands {
+	dot := -1
+	for i, c := range b {
+		if c == '.' {
+			dot = i
+			break
+		}
+	}
+	whole := b
+	var frac []byte
+	if dot >= 0 {
+		whole = b[:dot]
+		end := len(b)
+		for end > dot+1 && b[end-1] == '0' {
+			end--
+		}
+		if end > dot+1 {
+			frac = b[dot+1 : end]
+		}
+	}
+	return pluralOperands{
+		i: parseWholeDigitsBytes(whole),
+		v: len(frac),
+		f: parseFracDigitsBytes(frac),
+	}
+}
+
+func parseWholeDigitsBytes(b []byte) int {
+	if len(b) == 0 {
+		return overflowOperand
+	}
+	const cutoff = math.MaxInt / 10
+	var n int
+	for _, c := range b {
+		if c < '0' || c > '9' {
+			return overflowOperand
+		}
+		d := int(c - '0')
+		if n > cutoff || (n == cutoff && d > math.MaxInt%10) {
+			return overflowOperand
+		}
+		n = n*10 + d
+	}
+	return n
+}
+
+func parseFracDigitsBytes(b []byte) int {
+	var n int
+	for _, c := range b {
+		if c < '0' || c > '9' {
+			return 0
+		}
+		n = n*10 + int(c-'0')
+	}
+	return n
 }
 
 // digitOperands returns the operands of a number written in ASCII
 // digits, as rounded for showing: "1.50" has two visible fraction digits.
 func digitOperands(s string) pluralOperands {
 	whole, frac, _ := strings.Cut(s, ".")
-	i, err := strconv.Atoi(whole)
-	if err != nil {
-		// Beyond int's range: a million's multiple, as the rules see it.
-		i = 1_000_000_000
-	}
-	f, _ := strconv.Atoi(frac)
+	i := parseWholeDigitsString(whole)
+	f := parseFracDigitsString(frac)
 	return pluralOperands{i: i, v: len(frac), f: f}
 }
 
-func langBase(lang string) string {
-	if t, ok := cldr.ParseTag(lang); ok {
-		return t.Lang
+func parseWholeDigitsString(s string) int {
+	if len(s) == 0 {
+		return overflowOperand
 	}
-	b, _, _ := strings.Cut(strings.ToLower(strings.ReplaceAll(lang, "_", "-")), "-")
-	return b
+	const cutoff = math.MaxInt / 10
+	var n int
+	for j := 0; j < len(s); j++ {
+		c := s[j]
+		if c < '0' || c > '9' {
+			return overflowOperand
+		}
+		d := int(c - '0')
+		if n > cutoff || (n == cutoff && d > math.MaxInt%10) {
+			return overflowOperand
+		}
+		n = n*10 + d
+	}
+	return n
+}
+
+func parseFracDigitsString(s string) int {
+	var n int
+	for j := 0; j < len(s); j++ {
+		c := s[j]
+		if c < '0' || c > '9' {
+			return 0
+		}
+		n = n*10 + int(c-'0')
+	}
+	return n
+}
+
+func langBase(lang string) string {
+	end := len(lang)
+	needsLower := false
+	for j := 0; j < len(lang); j++ {
+		c := lang[j]
+		if c == '-' || c == '_' {
+			end = j
+			break
+		}
+		if c >= 'A' && c <= 'Z' || c >= 0x80 {
+			needsLower = true
+		}
+	}
+	base := lang[:end]
+	if !needsLower {
+		return base
+	}
+	return strings.ToLower(base)
+}
+
+func isPortuguesePT(lang string) bool {
+	if len(lang) <= 2 {
+		return false
+	}
+	if len(lang) == 5 && (lang[2] == '-' || lang[2] == '_') {
+		c3, c4 := lang[3]|0x20, lang[4]|0x20
+		if c3 == 'p' && c4 == 't' {
+			return true
+		}
+		if c3 == 'b' && c4 == 'r' {
+			return false
+		}
+	}
+	t, ok := cldr.ParseTag(lang)
+	return ok && t.Region == "PT"
 }
 
 // cardinalCategory implements Unicode CLDR cardinal plural rules without
@@ -72,7 +209,7 @@ func cardinalOf(lang string, op pluralOperands) Category {
 		}
 		return Other
 	case "pt":
-		if t, ok := cldr.ParseTag(lang); ok && t.Region == "PT" {
+		if isPortuguesePT(lang) {
 			// European Portuguese: one is 1 alone.
 			if i == 1 && v == 0 {
 				return One

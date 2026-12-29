@@ -20,6 +20,15 @@ type Node interface {
 	// LayoutState returns the storage layout keeps for the node. It must
 	// return the same State every time.
 	LayoutState() *State
+	// LayoutStats returns the per-tree cache statistics sink, or nil when
+	// statistics are not collected.
+	LayoutStats() *Stats
+}
+
+// Stats counts layout cache lookups and uncached computations for a tree.
+type Stats struct {
+	Lookups  uint64
+	Computed uint64
 }
 
 // stateExtra holds layout state needed only by nodes with out-of-flow
@@ -36,11 +45,15 @@ type stateExtra struct {
 	// grid is the detailed grid information of a grid container, which
 	// positions its out-of-flow children against grid areas.
 	grid *gridInfo
-	// asked are a leaf's answers to the inputs layout asked it since its
-	// cache was last cleared, each once: what every layout above it was
-	// computed from (MeasuresAsBefore).
-	asked    []answer
-	askedBuf [2]answer
+}
+
+// leafAnswers stores a leaf's recorded layout answers for MeasuresAsBefore,
+// kept separate from stateExtra so containers never pay for leaf answer slots
+// and leaves never pay for container-only fields. Four inline slots cover the
+// common flex/grid measure passes without spilling to a separate slice.
+type leafAnswers struct {
+	list []answer
+	buf  [4]answer
 }
 
 // State is what layout keeps for a node: its results, its cache and the
@@ -58,6 +71,7 @@ type State struct {
 	lastIn layoutInput
 
 	extra *stateExtra
+	asked *leafAnswers
 
 	// performed is the pass (passes) that last laid the node's children
 	// out, writing their Unrounded layouts. Round snaps the children again
@@ -125,9 +139,99 @@ type leafOutput struct {
 	marginsCanCollapseThrough bool
 }
 
+// answerIn is a compact, branchless lossless packing of layoutInput for leaf
+// answer caching (52 bytes vs 72 bytes for layoutInput).
+type answerIn struct {
+	knownW, knownH               float32
+	parentW, parentH             float32
+	availW, availH               float32
+	availMaxW, availMaxH         float32
+	availWKind, availHKind       SpaceKind
+	runMode                      runMode
+	sizingMode                   sizingMode
+	axis                         requestedAxis
+	knownWValid, knownHValid     bool
+	parentWValid, parentHValid   bool
+	availWFit, availHFit         bool
+	availWMaxValid, availHMaxVal bool
+	vMarginStart, vMarginEnd     bool
+	knownWDef, knownHDef         bool
+	ignoreSizeConstraints        bool
+}
+
+func packAnswerIn(in *layoutInput) answerIn {
+	return answerIn{
+		knownW:                in.knownDimensions.Width.Value,
+		knownH:                in.knownDimensions.Height.Value,
+		parentW:               in.parentSize.Width.Value,
+		parentH:               in.parentSize.Height.Value,
+		availW:                in.availableSpace.Width.Value,
+		availH:                in.availableSpace.Height.Value,
+		availMaxW:             in.availableSpace.Width.Max.Value,
+		availMaxH:             in.availableSpace.Height.Max.Value,
+		availWKind:            in.availableSpace.Width.Kind,
+		availHKind:            in.availableSpace.Height.Kind,
+		runMode:               in.runMode,
+		sizingMode:            in.sizingMode,
+		axis:                  in.axis,
+		knownWValid:           in.knownDimensions.Width.Valid,
+		knownHValid:           in.knownDimensions.Height.Valid,
+		parentWValid:          in.parentSize.Width.Valid,
+		parentHValid:          in.parentSize.Height.Valid,
+		availWFit:             in.availableSpace.Width.Fit,
+		availHFit:             in.availableSpace.Height.Fit,
+		availWMaxValid:        in.availableSpace.Width.Max.Valid,
+		availHMaxVal:          in.availableSpace.Height.Max.Valid,
+		vMarginStart:          in.verticalMarginsAreCollapsible.Start,
+		vMarginEnd:            in.verticalMarginsAreCollapsible.End,
+		knownWDef:             in.knownDimensionsAreDefinite.Width,
+		knownHDef:             in.knownDimensionsAreDefinite.Height,
+		ignoreSizeConstraints: in.ignoreSizeConstraints,
+	}
+}
+
+func (a answerIn) unpack() layoutInput {
+	return layoutInput{
+		knownDimensions: Size[Opt]{
+			Width:  Opt{Value: a.knownW, Valid: a.knownWValid},
+			Height: Opt{Value: a.knownH, Valid: a.knownHValid},
+		},
+		parentSize: Size[Opt]{
+			Width:  Opt{Value: a.parentW, Valid: a.parentWValid},
+			Height: Opt{Value: a.parentH, Valid: a.parentHValid},
+		},
+		availableSpace: Size[AvailableSpace]{
+			Width: AvailableSpace{
+				Value: a.availW,
+				Kind:  a.availWKind,
+				Fit:   a.availWFit,
+				Max:   Opt{Value: a.availMaxW, Valid: a.availWMaxValid},
+			},
+			Height: AvailableSpace{
+				Value: a.availH,
+				Kind:  a.availHKind,
+				Fit:   a.availHFit,
+				Max:   Opt{Value: a.availMaxH, Valid: a.availHMaxVal},
+			},
+		},
+		verticalMarginsAreCollapsible: Line[bool]{
+			Start: a.vMarginStart,
+			End:   a.vMarginEnd,
+		},
+		knownDimensionsAreDefinite: Size[bool]{
+			Width:  a.knownWDef,
+			Height: a.knownHDef,
+		},
+		runMode:               a.runMode,
+		sizingMode:            a.sizingMode,
+		axis:                  a.axis,
+		ignoreSizeConstraints: a.ignoreSizeConstraints,
+	}
+}
+
 // answer is what a leaf gave back for an input.
 type answer struct {
-	in  layoutInput
+	in  answerIn
 	out leafOutput
 }
 
@@ -141,8 +245,8 @@ const maxAsked = 8
 // It reports whether there was anything to drop, so that a caller walking up
 // the tree may stop at an ancestor already invalidated.
 func (s *State) Invalidate() bool {
-	if s.extra != nil {
-		s.extra.asked = s.extra.asked[:0]
+	if s.asked != nil {
+		s.asked.list = s.asked.list[:0]
 	}
 	s.askedOver = false
 	return s.cache.clear()
@@ -153,22 +257,30 @@ func (s *State) ask(in *layoutInput, out *layoutOutput) {
 	if s.SkipAnswers || s.askedOver {
 		return
 	}
-	ex := s.ensureExtra()
-	for i := range ex.asked {
-		if ex.asked[i].in == *in {
+	la := s.asked
+	if la == nil {
+		la = &leafAnswers{}
+		la.list = la.buf[:0]
+		s.asked = la
+	}
+	packed := packAnswerIn(in)
+	for i := range la.list {
+		if la.list[i].in == packed {
 			return
 		}
 	}
-	if len(ex.asked) == maxAsked {
-		ex.asked = ex.asked[:0]
+	if len(la.list) == maxAsked {
+		la.list = la.list[:0]
 		s.askedOver = true
 		return
 	}
-	if ex.asked == nil {
-		ex.asked = ex.askedBuf[:0]
+	if len(la.list) == cap(la.list) {
+		grown := make([]answer, len(la.list), maxAsked)
+		copy(grown, la.list)
+		la.list = grown
 	}
-	ex.asked = append(ex.asked, answer{
-		in: *in,
+	la.list = append(la.list, answer{
+		in: packed,
 		out: leafOutput{
 			size:                      out.size,
 			scrollableOverflow:        out.scrollableOverflow,
@@ -249,7 +361,9 @@ const (
 type sizingMode uint8
 
 const (
-	// contentSize ignores the node's size styles: it is sized by content.
+	// contentSize ignores the node's preferred size styles, clamping the
+	// content size by its min and max sizes unless ignoreSizeConstraints is
+	// set.
 	contentSize sizingMode = iota
 	// inherentSize applies the node's size styles.
 	inherentSize
@@ -283,6 +397,9 @@ type layoutInput struct {
 	runMode                       runMode
 	sizingMode                    sizingMode
 	axis                          requestedAxis
+	// ignoreSizeConstraints measures content ignoring its min and max sizes:
+	// an intrinsic size measurement, or a flex item's flex base size.
+	ignoreSizeConstraints bool
 }
 
 var hiddenInput = layoutInput{

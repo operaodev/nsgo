@@ -13,9 +13,11 @@ import (
 // Nested scroll views: a drag scrolls the innermost scroll view that can
 // move its content the way the finger goes. One at its edge that way lets
 // its pan fail, so the scroll views around it take the drag, and those
-// wait for the pans of the scroll views inside them to fail, so two never
-// scroll together. Horizontal drags that reach an inner scroll view's edge
-// mid-gesture hand off to an enclosing horizontal scroll view (scrollhandoff.go).
+// wait only for the pans of scroll views inside them that share a pan
+// axis, so orthogonal inner scroll views never hold up outer scrolling and
+// two views on the same axis never scroll together. Horizontal drags that
+// reach an inner scroll view's edge mid-gesture hand off to an enclosing
+// horizontal scroll view (scrollhandoff.go).
 
 var (
 	selPanRecognizer = sel("panGestureRecognizer")
@@ -35,6 +37,7 @@ func registerScrollGestures() {
 			{Cmd: sel("gestureRecognizerShouldBegin:"), Fn: zoomPanYieldShouldBegin},
 			{Cmd: sel("canPreventGestureRecognizer:"), Fn: no},
 			{Cmd: sel("canBePreventedByGestureRecognizer:"), Fn: no},
+			{Cmd: sel("nsgoZoomPanYielded:"), Fn: zoomPanYielded},
 		})
 }
 
@@ -45,6 +48,7 @@ func registerScrollGestures() {
 // only to fail its own scroll pan, never to scroll or cancel touches.
 func addZoomPanYield(scroll objc.ID) objc.ID {
 	r := objc.ID(classZoomPanYield).Send(selAlloc).Send(sel("initWithTarget:action:"), objc.ID(0), objc.SEL(0))
+	r.Send(sel("addTarget:action:"), r, sel("nsgoZoomPanYielded:"))
 	r.Send(selSetDeleg, r)
 	r.Send(sel("setMaximumNumberOfTouches:"), 1)
 	r.Send(sel("setCancelsTouchesInView:"), false)
@@ -65,12 +69,26 @@ func zoomPanYieldShouldBegin(self objc.ID, _ objc.SEL, r objc.ID) bool {
 	return scrollPanYields(self.Send(selView), r, true)
 }
 
+// zoomPanYielded fails the scroll view's own pan for this drag. The dependency alone does not: UIKit can leave the pan possible until the finger lifts, as in content zoomed out to fit, and the scroll views around it wait that long.
+func zoomPanYielded(self objc.ID, _ objc.SEL, r objc.ID) {
+	const stateBegan, statePossible = 1, 0
+	s := self.Send(selView)
+	if s == 0 || objc.Send[int](r, sel("state")) != stateBegan {
+		return
+	}
+	if pan := s.Send(selPanRecognizer); objc.Send[bool](pan, sel("isEnabled")) && objc.Send[int](pan, sel("state")) == statePossible {
+		pan.Send(sel("setEnabled:"), false)
+		pan.Send(sel("setEnabled:"), true)
+	}
+}
+
 func scrollMethods() []objc.MethodDef {
 	return []objc.MethodDef{
 		{Cmd: sel("gestureRecognizerShouldBegin:"), Fn: scrollPanShouldBegin},
 		{Cmd: sel("gestureRecognizer:shouldRequireFailureOfGestureRecognizer:"), Fn: scrollPanWaits},
 		{Cmd: selCanBecomeFocused, Fn: scrollCanBecomeFocused},
 		{Cmd: sel("didUpdateFocusInContext:withAnimationCoordinator:"), Fn: scrollDidUpdateFocus},
+		{Cmd: sel("accessibilityElements"), Fn: accessibilityElements},
 	}
 }
 
@@ -79,9 +97,6 @@ func scrollMethods() []objc.MethodDef {
 func scrollPanShouldBegin(self objc.ID, cmd objc.SEL, r objc.ID) bool {
 	if r != self.Send(selPanRecognizer) {
 		return apple.SendSuper[bool](self, cmd, r)
-	}
-	if v := scrollView(self); v != nil && v.handleBlocksPan(r) {
-		return false
 	}
 	return !scrollPanYields(self, r, false) && apple.SendSuper[bool](self, cmd, r)
 }
@@ -98,10 +113,17 @@ func scrollPanYields(s, r objc.ID, horizontalOnly bool) bool {
 			}
 		}
 	}
+	sInfo := scrollPanInfoOf(s)
 	return panYieldsToAncestor(d.X, d.Y, horizontalOnly, func(horizontal bool, delta float64) bool {
 		return canScroll(s, horizontal, delta)
 	}, func(horizontal bool, delta float64) bool {
-		return anyScrollableAncestor(s, func(p objc.ID) bool { return canScroll(p, horizontal, delta) })
+		orthogonal := !horizontalOnly && !sInfo.pansAlong(horizontal)
+		return anyScrollableAncestor(s, func(p objc.ID) bool {
+			if orthogonal {
+				return scrollPanInfoOf(p).pansAlong(horizontal)
+			}
+			return canScroll(p, horizontal, delta)
+		})
 	})
 }
 
@@ -117,21 +139,19 @@ func anyScrollableAncestor(s objc.ID, accepts func(objc.ID) bool) bool {
 }
 
 // scrollPanWaits makes a scroll view's pan wait for the pans of the
-// scroll views inside it, and for the swipe back of the screen around it,
-// which fails at once away from the screen's edge: an edge drag goes back
-// instead of scrolling.
+// scroll views inside it that share a pan axis, and for the swipe back of
+// the screen around it, which fails at once away from the screen's edge:
+// an edge drag goes back instead of scrolling.
 func scrollPanWaits(self objc.ID, cmd objc.SEL, r, other objc.ID) bool {
 	if r == self.Send(selPanRecognizer) {
-		if v := scrollView(self); v != nil && v.sc.handle.gesture != 0 && other == v.sc.handle.gesture {
-			return true
-		}
 		inner := other.Send(selView)
 		if inner != 0 && inner != self && objc.Send[bool](inner, selIsKindOf, apple.Class("UIScrollView")) &&
-			inner.Send(selPanRecognizer) == other && objc.Send[bool](inner, selIsDescendant, self) {
+			inner.Send(selPanRecognizer) == other && objc.Send[bool](inner, selIsDescendant, self) &&
+			scrollSharesPanAxis(scrollPanInfoOf(self), scrollPanInfoOf(inner)) {
 			return true
 		}
 		if inner != 0 && objc.Send[bool](other, selIsKindOf, apple.Class("UIScreenEdgePanGestureRecognizer")) &&
-			objc.Send[bool](self, selIsDescendant, inner) {
+			!isContentPopGesture(other) && objc.Send[bool](self, selIsDescendant, inner) {
 			return true
 		}
 	}
@@ -141,9 +161,57 @@ func scrollPanWaits(self objc.ID, cmd objc.SEL, r, other objc.ID) bool {
 	return false
 }
 
+func scrollPanInfoOf(s objc.ID) scrollPanInfo {
+	if s == 0 || !objc.Send[bool](s, sel("isScrollEnabled")) {
+		return scrollPanInfo{}
+	}
+	size := objc.Send[apple.CGSize](s, sel("contentSize"))
+	in := objc.Send[edgeInsets](s, sel("adjustedContentInset"))
+	seen := objc.Send[apple.CGRect](s, selBounds).Size
+	info := scrollPanInfo{
+		enabled:           true,
+		bounces:           objc.Send[bool](s, sel("bounces")),
+		alwaysBounceHoriz: objc.Send[bool](s, sel("alwaysBounceHorizontal")),
+		alwaysBounceVert:  objc.Send[bool](s, sel("alwaysBounceVertical")),
+		contentW:          size.Width,
+		contentH:          size.Height,
+		insetTop:          in.Top,
+		insetLeft:         in.Left,
+		insetBottom:       in.Bottom,
+		insetRight:        in.Right,
+		viewportW:         seen.Width,
+		viewportH:         seen.Height,
+	}
+	if v := scrollView(s); v != nil {
+		info.nsgoScroll = true
+		info.noScroll = v.sc.config.Behavior.NoScroll
+		info.horizontal = v.sc.config.Horizontal
+		info.zooms = v.sc.config.Zooms()
+		info.hasRefreshControl = v.sc.refresh != 0
+	} else {
+		if classTextView != 0 && objc.Send[bool](s, selIsKindOf, classTextView) {
+			info.textView = true
+		}
+		if !onTV() && objc.Send[bool](s, sel("respondsToSelector:"), sel("refreshControl")) {
+			info.hasRefreshControl = s.Send(sel("refreshControl")) != 0
+		}
+	}
+	return info
+}
+
 // canScroll reports whether s can move its content as a finger moves by
 // delta along the chosen axis.
 func canScroll(s objc.ID, horizontal bool, delta float64) bool {
+	if s == 0 || !objc.Send[bool](s, sel("isScrollEnabled")) {
+		return false
+	}
+	if v := scrollView(s); v != nil {
+		if v.sc.config.Behavior.NoScroll || (!v.sc.config.Zooms() && v.sc.config.Horizontal != horizontal) {
+			return false
+		}
+	} else if horizontal && classTextView != 0 && objc.Send[bool](s, selIsKindOf, classTextView) {
+		return false
+	}
 	at := objc.Send[apple.CGPoint](s, selContentOffset)
 	size := objc.Send[apple.CGSize](s, sel("contentSize"))
 	in := objc.Send[edgeInsets](s, sel("adjustedContentInset"))

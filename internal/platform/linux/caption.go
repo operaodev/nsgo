@@ -75,6 +75,8 @@ type captionState struct {
 	// titlebar is the widget the GtkWindow has as its titlebar now, 0 for GTK's own.
 	titlebar uintptr
 	controls driver.WindowControlsStyle
+	// offset moves the caption buttons in from each populated edge and into a vertical band (WindowControls.Offset).
+	offset driver.Point
 	// noButtons is set while the app draws its own buttons (WindowControls.Hidden).
 	noButtons bool
 	hover     caption.Button
@@ -135,10 +137,16 @@ func (w *window) captionPalette() captionPalette {
 	return resolveCaptionPalette(w.shownDark(), lookup, widgetColor)
 }
 
+// captionLayout is where the buttons sit for p, scale turning NSGo's lengths into the caller's unit, moved by the app's offset.
+func (w *window) captionLayout(scale func(driver.Points) driver.Points, p caption.Placement) caption.Geometry[driver.Points] {
+	h := scale(caption.Height(w.chrome.height))
+	return caption.LayoutWith(w.caption.controls, h, scale, p).Inset(scale(w.caption.offset.X), scale(w.caption.offset.Y), h)
+}
+
 // captionGeometry is where the buttons sit, in device pixels when scale is the display's.
 func (w *window) captionGeometry(scale float64) caption.Geometry[driver.Points] {
 	px := func(p driver.Points) driver.Points { return driver.Points(math.Round(float64(p) * scale)) }
-	return caption.LayoutWith(w.caption.controls, px(caption.Height(w.chrome.height)), px, w.captionPlacement())
+	return w.captionLayout(px, w.captionPlacement())
 }
 
 // captionAt is the enabled caption button at surface point p, or None.
@@ -146,7 +154,7 @@ func (w *window) captionAt(p driver.Point) caption.Button {
 	if !w.captionButtons() || w.surface == 0 {
 		return caption.None
 	}
-	b := w.captionGeometry(1).At(p.X, p.Y, driver.Points(gtkWidgetGetWidth(w.surface)))
+	b := w.captionLayout(func(p driver.Points) driver.Points { return p }, w.captionPlacement()).At(p.X, p.Y, driver.Points(gtkWidgetGetWidth(w.surface)))
 	if !caption.Enabled(b, w.chrome.constraints) {
 		return caption.None
 	}
@@ -182,15 +190,48 @@ func (w *window) setTitlebar(titlebar uintptr) {
 	bindWindowLimits()
 	mapped := gtkWidgetGetMapped(w.win) != 0
 	if (w.caption.titlebar == 0) != (titlebar == 0) && gtkWidgetGetRealized(w.win) != 0 {
-		w.limits.rewatchState = w.watchedRoot != 0
-		w.limits.native = 0
-		gtkWidgetUnrealize(w.win)
+		w.unrealize()
 	}
 	gtkWindowSetTitlebar(w.win, titlebar)
 	w.caption.titlebar = titlebar
 	if mapped && gtkWidgetGetMapped(w.win) == 0 {
 		gtkWidgetMap(w.win)
 		w.updateDecorationLayout()
+	}
+}
+
+// unrealize drops the GtkWindow's GdkSurface, which GTK makes anew as the window next shows; the toplevel's state is watched again as it maps (rewatchToplevel).
+func (w *window) unrealize() {
+	w.limits.rewatchState = w.watchedRoot != 0
+	w.limits.native = 0
+	gtkWidgetUnrealize(w.win)
+}
+
+// GTK asks a Wayland compositor for its title bar (server-side decorations) once for each wl_surface, as it makes the GdkSurface, and keeps that surface as a window hides and shows again, which only makes its xdg_toplevel anew. A compositor may tie the answer to the first toplevel and leave the next undecorated, as labwc, Budgie's compositor, does: the window comes back from the tray with no title bar to move, minimize or close it by. A server-decorated window hidden on Wayland therefore gives up its GdkSurface, and the one GTK makes as it shows asks again. A window GTK decorates itself draws its own title bar and keeps its surface, as every window does on X11, whose window manager frames each map afresh.
+
+var (
+	gtkWindowGetDecorated func(uintptr) int32
+	gtkWidgetHasCSSClass  func(uintptr, *byte) int32
+	bindDecorationQuery   = sync.OnceFunc(func() {
+		purego.RegisterLibFunc(&gtkWindowGetDecorated, gtkLib, "gtk_window_get_decorated")
+		purego.RegisterLibFunc(&gtkWidgetHasCSSClass, gtkLib, "gtk_widget_has_css_class")
+	})
+)
+
+// serverDecorated reports whether the compositor draws the window's title bar on Wayland: a decorated window of the app's own that GTK does not decorate itself, which it marks with the csd style class.
+func (w *window) serverDecorated() bool {
+	if !w.ownWindow() || w.transparent || displayServer() != "wayland" {
+		return false
+	}
+	bindDecorationQuery()
+	return gtkWindowGetDecorated(w.win) != 0 && gtkWidgetHasCSSClass(w.win, cstr("csd")) == 0 && gtkWidgetHasCSSClass(w.win, cstr("solid-csd")) == 0
+}
+
+// releaseServerDecorations has a hidden server-decorated window on Wayland give up its GdkSurface, so that it asks for its title bar again as it shows.
+func (w *window) releaseServerDecorations() {
+	bindWindowLimits()
+	if gtkWidgetGetVisible(w.win) == 0 && gtkWidgetGetRealized(w.win) != 0 && w.serverDecorated() {
+		w.unrealize()
 	}
 }
 
@@ -204,20 +245,27 @@ func (w *window) releaseTitlebars() {
 	}
 }
 
-// setControls follows WindowSetControls: the app takes the buttons away or picks their style.
+// setControls follows WindowSetControls: the app takes the buttons away, picks their style or moves them by an offset.
 func (w *window) setControls(c driver.WindowControls) {
-	if c.Hidden == w.caption.noButtons && c.Style == w.caption.controls {
-		return
+	if c.Hidden != w.caption.noButtons || c.Style != w.caption.controls {
+		w.caption.noButtons, w.caption.controls, w.caption.offset = c.Hidden, c.Style, c.Offset
+		w.caption.hover, w.caption.pressed, w.caption.held = caption.None, caption.None, false
+		if w.captionButtons() {
+			w.snapCaptionFade(time.Now(), w.currentCaptionLook())
+		} else {
+			clear(w.caption.fades[:])
+		}
+		w.updateEnvironment()
+		w.redrawCaption()
+	} else if c.Offset != w.caption.offset {
+		// A transition moves them each frame: the button under the pointer stays hovered.
+		w.caption.offset = c.Offset
+		if w.pointerIn && w.captionButtons() {
+			w.captionMotion(w.lastPointer)
+		}
+		w.updateEnvironment()
+		w.redrawCaption()
 	}
-	w.caption.noButtons, w.caption.controls = c.Hidden, c.Style
-	w.caption.hover, w.caption.pressed, w.caption.held = caption.None, caption.None, false
-	if w.captionButtons() {
-		w.snapCaptionFade(time.Now(), w.currentCaptionLook())
-	} else {
-		clear(w.caption.fades[:])
-	}
-	w.updateEnvironment()
-	w.redrawCaption()
 }
 
 // redrawCaption has the surface draw the buttons again.
@@ -230,7 +278,7 @@ func (w *window) redrawCaption() {
 // currentCaptionLook is the look the buttons show in now.
 func (w *window) currentCaptionLook() captionLook {
 	return captionLook{
-		maximized: gtkWindowIsMaximized(w.win) != 0,
+		maximized: w.isMaximized(),
 		inactive:  !windowActive(w.win),
 		dark:      w.shownDark(),
 		palette:   w.captionPalette(),
@@ -284,6 +332,7 @@ func (w *window) captionPress(at driver.Point, button uint32) bool {
 	if b == caption.None {
 		return false
 	}
+	w.pressOutside(at)
 	w.caption.held = true
 	if button == 1 {
 		w.caption.pressed = b
@@ -435,7 +484,7 @@ func (w *window) snapshotCaption(snap uintptr, width float32) {
 	scale := max(float64(w.displayScale()), 1)
 	px := func(p driver.Points) driver.Points { return driver.Points(math.Round(float64(p) * scale)) }
 	pt := func(v driver.Points) float32 { return float32(float64(v) / scale) }
-	g := caption.LayoutWith(w.caption.controls, px(caption.Height(w.chrome.height)), px, look.placement)
+	g := w.captionLayout(px, look.placement)
 	var icons *captionIcons
 	if w.caption.controls != driver.WindowControlsSystem && look.placement.LeftCount+look.placement.RightCount > 0 {
 		icons = w.captionIcons()
@@ -452,6 +501,9 @@ func (w *window) snapshotCaption(snap uintptr, width float32) {
 	g.ForEach(full, func(b caption.Button, left driver.Points) {
 		bg, fg := w.shownCaptionColors(b, look, now)
 		bx, by, bw, bh, circular := captionButtonVisual(w.caption.controls, left, g.Top, g.Width, g.Height, circle)
+		if bw <= 0 || bh <= 0 {
+			return
+		}
 		radius := float32(0)
 		if circular {
 			radius = pt(min(bw, bh)) / 2

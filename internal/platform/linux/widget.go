@@ -46,10 +46,6 @@ const (
 	gtkOrientationH   = 0
 	gtkOrientationV   = 1
 	textOverhang      = 2 // points glyphs may paint outside their view
-	indicatorAlpha    = 0.35
-	indicatorThick    = 4.0
-	indicatorInset    = 2.0
-	indicatorMinimum  = 24.0
 	shadowBlurPerUnit = 2 // GSK blurs by twice a shadow radius, as NSH does
 )
 
@@ -160,6 +156,7 @@ func registerViewType() error {
 		// Value.setCurrentValue calls to increment/decrement actions.
 		info := gInterfaceInfo{init: cbRangeIfaceInit}
 		gTypeAddInterfaceStatic(viewType, gtkAccessibleRangeGetType(), &info)
+		registerAccessOrderInterface(viewType, viewPassType)
 	})
 	return viewTypeErr
 }
@@ -181,7 +178,17 @@ func viewClassInitCallback(class, data uintptr) {
 // viewDisposeCallback unparents the children, as GTK asks of widgets
 // that parent their own, and chains up.
 func viewDisposeCallback(object uintptr) {
+	var win *window
+	if r, ok := lookupWidget(object); ok {
+		win = r.w
+		if win != nil {
+			win.clearCustomAccessParent(object)
+		}
+	}
 	for c := gtkWidgetGetFirstChild(object); c != 0; c = gtkWidgetGetFirstChild(object) {
+		if win != nil {
+			win.clearCustomAccessParent(c)
+		}
 		gtkWidgetUnparent(c)
 	}
 	forgetWidget(object)
@@ -235,7 +242,19 @@ func viewSnapshotCallback(widget, snapshot uintptr) {
 		r.w.snapshotScrollContent(r.v, snapshot)
 		return
 	}
+	if r.v.viewStyle().Hidden {
+		return // mapped for a page that loads in it
+	}
+	if gtkWidgetGetOverflow(widget) == gtkOverflowHidden {
+		dropOverflowClip(snapshot)
+	}
 	r.w.snapshotView(r.v, snapshot)
+}
+
+// dropOverflowClip takes back the clip GTK pushes right before the snapshot vfunc of a widget whose overflow is hidden. syncPickClip hides the overflow for GTK's picking alone: snapshotView clips the content itself, after the shadows and before the outline, which GTK's clip would cut to the widget's box. GTK pops once after the vfunc, so an opacity of one, which adds no node, takes the clip's place.
+func dropOverflowClip(snapshot uintptr) {
+	gtkSnapshotPop(snapshot)
+	gtkSnapshotPushOpacity(snapshot, 1)
 }
 
 // newViewWidget makes an NsgoView (or NsgoPassView for pass) for v (nil:
@@ -258,8 +277,14 @@ func (w *window) newViewWidget(v *view, pass bool) uintptr {
 			t = viewPassType
 		}
 	}
-	widget := newAccessibleWidget(t, role)
-	gObjectRefSink(widget)
+	var widget uintptr
+	if v != nil && !pass && role < 0 {
+		widget = takeSpareWidget()
+	}
+	if widget == 0 {
+		widget = newAccessibleWidget(t, role)
+		gObjectRefSink(widget)
+	}
 	setWidget(widget, widgetRef{w: w, v: v})
 	if v != nil {
 		gSignalConnectData(widget, cstrNotifyHasFocus, cbControlFocus, w.handle, 0, 0)
@@ -280,6 +305,9 @@ func (w *window) newViewWidget(v *view, pass bool) uintptr {
 func (w *window) newScrollContentWidget(v *view) uintptr {
 	widget := newAccessibleWidget(viewPassType, -1)
 	gObjectRefSink(widget)
+	if gtkWidgetSetCanTarget != nil {
+		gtkWidgetSetCanTarget(widget, boolInt(v.canTarget()))
+	}
 	setWidget(widget, widgetRef{w: w, v: v, scrollContent: true})
 	if w.embedded && w.dir != 0 {
 		gtkWidgetSetDirection(widget, w.dir)
@@ -294,6 +322,7 @@ func (w *window) dropScrollContent(v *view) {
 		return
 	}
 	for c := gtkWidgetGetFirstChild(sc); c != 0; c = gtkWidgetGetFirstChild(sc) {
+		w.clearCustomAccessParent(c)
 		gtkWidgetUnparent(c)
 	}
 	if gtkWidgetGetParent(sc) != 0 {
@@ -326,6 +355,7 @@ func (w *window) unparentWidget(widget uintptr) {
 	if widget == 0 {
 		return
 	}
+	w.clearCustomAccessParent(widget)
 	if parent := gtkWidgetGetParent(widget); parent != 0 {
 		gtkWidgetUnparent(widget)
 		w.queueAllocate(parent)
@@ -668,26 +698,194 @@ func (w *window) invalidate(v *view, inv viewInvalidation) {
 	}
 }
 
-// showWidget hides v's widget, and with it what it hosts, while v is
-// hidden.
+// showWidget hides v's widget, and with it what it hosts, while v is hidden. One a hidden page loads in stays mapped but draws nothing (viewSnapshotCallback).
 func (w *window) showWidget(v *view) {
 	if v.widget != 0 {
-		gtkWidgetSetChildVisible(v.widget, boolInt(!v.viewStyle().Hidden))
+		gtkWidgetSetChildVisible(v.widget, boolInt(!v.viewStyle().Hidden || v.loads > 0))
 		w.syncCanTarget(v)
 	}
 }
 
-// syncCanTarget tells GTK that a hidden, deleted or pointer-events:none
-// view and its subtree take no pointer, so plain views keep GTK's own C
-// contains and no callback crosses into Go for each view. A box-none view
-// stays targetable so GTK reaches its children, and its NsgoPassView
-// contains returns false so the pick passes through the view itself.
+// canTarget reports whether GTK's picking must enter v: only views that are
+// or hold a native widget taking its own pointer events (an editor, a page,
+// a video's controls or a native component). The surface hit tests every
+// other view itself, so GTK's pick, which visits every targetable widget
+// and computes its CSS style, stops at the surface or at the chain leading
+// to a native widget. That also keeps GTK's pointer target, and with it its
+// crossing events and hover state flags, from changing as views scroll
+// under a still pointer.
+func (v *view) canTarget() bool {
+	return v.pickNatives > 0 && !(v.viewStyle().Hidden || v.deleted || v.viewProps().PointerEvents == driver.PointerEventsNone)
+}
+
+// syncCanTarget sets whether GTK's picking enters v's widget (canTarget).
+// A box-none view on the way to a native widget stays targetable, and its
+// NsgoPassView contains returns false so the pick passes through it.
 func (w *window) syncCanTarget(v *view) {
 	if v.widget == 0 || gtkWidgetSetCanTarget == nil {
 		return
 	}
-	target := !(v.viewStyle().Hidden || v.deleted || v.viewProps().PointerEvents == driver.PointerEventsNone)
-	gtkWidgetSetCanTarget(v.widget, boolInt(target))
+	target := boolInt(v.canTarget())
+	gtkWidgetSetCanTarget(v.widget, target)
+	if v.scrollContent != 0 {
+		gtkWidgetSetCanTarget(v.scrollContent, target)
+	}
+}
+
+// setNativeTarget records whether v itself holds a native widget that takes
+// its own pointer events, making v and its ancestors targets for GTK's
+// picking while it does.
+func (w *window) setNativeTarget(v *view, on bool) {
+	if v.nativeTarget == on {
+		return
+	}
+	v.nativeTarget = on
+	w.pickCoversStale = true
+	if on {
+		if w.nativeTargets == nil {
+			w.nativeTargets = map[*view]struct{}{}
+		}
+		w.nativeTargets[v] = struct{}{}
+		w.addPickNatives(v, 1)
+	} else {
+		delete(w.nativeTargets, v)
+		w.addPickNatives(v, -1)
+	}
+}
+
+// syncPickCovers makes the views drawn over a native target targets for
+// GTK's picking too. Only views on the way to a native widget are targets
+// otherwise (canTarget), so GTK's picking would pass through a plain view
+// drawn over an editor, say an overlay's button, and give the editor the
+// pointer: it would show its I-beam and take the press. A view that takes
+// the pointer itself and overlaps a native target, drawn after it, stops
+// GTK's picking at its own widget, so the surface hit tests it as usual.
+func (w *window) syncPickCovers() {
+	w.pickCoversStale = false
+	var next map[*view]struct{}
+	for n := range w.nativeTargets {
+		if n.deleted {
+			continue
+		}
+		b, shown := w.surfaceBounds(n)
+		if !shown || b.Size.Width <= 0 || b.Size.Height <= 0 {
+			continue
+		}
+		for c := n; c.parent != nil; c = c.parent {
+			kids := c.parent.children
+			i := slices.Index(kids, c)
+			if i < 0 {
+				continue
+			}
+			for _, s := range kids[i+1:] {
+				next = w.collectPickCovers(s, b, next)
+			}
+		}
+	}
+	for v := range w.pickCovers {
+		if _, ok := next[v]; !ok {
+			if v.deleted {
+				// Its widget is gone, and its ancestors forgot its count as it left them.
+				v.pickCover = false
+				continue
+			}
+			w.setPickCover(v, false)
+		}
+	}
+	for v := range next {
+		w.setPickCover(v, true)
+	}
+	w.pickCovers = next
+}
+
+// collectPickCovers adds v and the views in its subtree that take the
+// pointer themselves and overlap b, in surface coordinates, to covers. A
+// view that clips its children and misses b holds none.
+func (w *window) collectPickCovers(v *view, b driver.Bounds, covers map[*view]struct{}) map[*view]struct{} {
+	if hidden, transparent := v.PointerVisibility(); v.deleted || hidden || transparent || v.viewProps().PointerEvents == driver.PointerEventsNone {
+		return covers
+	}
+	vb, _ := w.surfaceBounds(v)
+	over := boundsOverlap(vb, b)
+	clips := v.viewStyle().Clip || v.kind == driver.KindScroll
+	if !over && clips {
+		return covers
+	}
+	if over && v.viewProps().PointerEvents != driver.PointerEventsBoxNone {
+		if covers == nil {
+			covers = map[*view]struct{}{}
+		}
+		covers[v] = struct{}{}
+		if clips {
+			// Its own widget takes the pick everywhere its children show.
+			return covers
+		}
+	}
+	for _, c := range v.children {
+		covers = w.collectPickCovers(c, b, covers)
+	}
+	return covers
+}
+
+// boundsOverlap reports whether a and b share any area.
+func boundsOverlap(a, b driver.Bounds) bool {
+	return a.Origin.X < b.Origin.X+b.Size.Width && b.Origin.X < a.Origin.X+a.Size.Width &&
+		a.Origin.Y < b.Origin.Y+b.Size.Height && b.Origin.Y < a.Origin.Y+a.Size.Height
+}
+
+// setPickCover records whether v is drawn over a native target, making v
+// and its ancestors targets for GTK's picking while it is.
+func (w *window) setPickCover(v *view, on bool) {
+	if v.pickCover == on {
+		return
+	}
+	v.pickCover = on
+	if on {
+		w.addPickNatives(v, 1)
+	} else {
+		w.addPickNatives(v, -1)
+	}
+}
+
+// addPickNatives adds n to the count of native targets v and its ancestors
+// hold, syncing each whose count starts or stops being zero.
+func (w *window) addPickNatives(v *view, n int32) {
+	if n == 0 {
+		return
+	}
+	for p := v; p != nil; p = p.parent {
+		had := p.pickNatives > 0
+		p.pickNatives += n
+		if had != (p.pickNatives > 0) {
+			w.syncPickTarget(p)
+		}
+	}
+}
+
+// syncPickTarget syncs how GTK's picking treats v: whether it enters v's
+// widget, whether v's widget is an NsgoPassView, and whether it clips the
+// pick to v. Only a box-none view GTK's picking enters needs an
+// NsgoPassView, so the others never swap their widget for one.
+func (w *window) syncPickTarget(v *view) {
+	w.setViewPass(v, v.viewProps().PointerEvents == driver.PointerEventsBoxNone && v.pickNatives > 0)
+	w.syncCanTarget(v)
+	w.syncPickClip(v)
+}
+
+// syncPickClip makes GTK's pick skip the children of a view that clips them
+// (Clip or a scroll) where the point is outside the view, so a child scrolled
+// out of sight does not take the pointer from what is visible there. A
+// box-none view's contains is always false, so it cannot clip GTK's pick.
+// GTK clips what such a widget draws too, which dropOverflowClip takes back.
+func (w *window) syncPickClip(v *view) {
+	if v.widget == 0 {
+		return
+	}
+	overflow := int32(gtkOverflowVisible)
+	if (v.viewStyle().Clip || v.kind == driver.KindScroll) && !v.passWidget {
+		overflow = gtkOverflowHidden
+	}
+	gtkWidgetSetOverflow(v.widget, overflow)
 }
 
 // allocateSurface reports the size GTK gave the surface and places the
@@ -700,8 +898,10 @@ func (w *window) allocateSurface(width, height int32) {
 		w.applyMaximumHints()
 	}
 	w.finishFrameResize()
+	w.limits.chromeDirty = false
 	size := driver.Size{Width: driver.Points(width), Height: driver.Points(height)}
-	if !w.started {
+	first := !w.started
+	if first {
 		// The surface exists now, so its scale and direction are known.
 		w.started = true
 		w.updateEnvironment()
@@ -709,27 +909,9 @@ func (w *window) allocateSurface(width, height int32) {
 			w.lastWidth, w.lastHeight = size.Width, size.Height
 			w.startEngine(w.app, w.opts, size)
 		}
-		// On non-composited X11 (window.solid-csd) or themes with window border/padding,
-		// GTK's client-side frame comes out of default_size and shrinks the content
-		// below opts.Width x opts.Height. Expand default_size once by that chrome so
-		// the content matches the requested size while keeping the resize frame.
-		if w.win != 0 && !w.embedded && w.chrome.titleBar == driver.TitleBarHidden && !w.transparent && !w.opts.Maximized && w.opts.Width > 0 && w.opts.Height > 0 {
-			bindWindowLimits()
-			if surface := gtkNativeGetSurface(w.win); surface != 0 {
-				shortW := int32(w.opts.Width) - width
-				shortH := int32(w.opts.Height) - height
-				if (shortW > 0 || shortH > 0) && shortW >= 0 && shortH >= 0 && shortW <= 32 && shortH <= 32 &&
-					gdkSurfaceGetWidth(surface) >= int32(w.opts.Width) && gdkSurfaceGetHeight(surface) >= int32(w.opts.Height) {
-					wantW := int32(w.opts.Width) + shortW
-					wantH := int32(w.opts.Height) + shortH
-					w.post(func() {
-						if !w.closing.Load() && w.win != 0 && w.chrome.titleBar == driver.TitleBarHidden && !w.transparent && gtkWindowIsMaximized(w.win) == 0 {
-							gtkWindowSetDefaultSize(w.win, wantW, wantH)
-						}
-					})
-				}
-			}
-		}
+	}
+	if (first || w.limits.holdContent) && w.ownWindow() {
+		w.scheduleOpeningSizeSettle(width, height)
 	}
 	// GTK may have set the surface's input region as it allocated the window.
 	w.input.stale = true
@@ -839,17 +1021,22 @@ func (w *window) allocateView(v *view) {
 				allocateNative(c, sh.effectArea(w, v))
 			}
 		case c == v.entry && v.textView != 0:
-			b := editorBounds(v.inputConfig())
+			b, _, _ := textViewBox(v.inputConfig())
+			spaceEditorAsText(v)
 			allocateNative(c, b)
 			w.settleInputScroll(v, b)
 		case c == v.entry, c == v.hint:
+			spaceEditorAsText(v)
 			allocateNative(c, v.inputConfig().Content)
 		case v.hosted() != nil && c == v.hosted().child:
 			b := driver.Bounds{Size: v.shownFrame().Size}
 			if v.web != nil {
 				// WebKit sizes a page's surface from its widget: mapped at
 				// 0 × 0 it may never present a frame, so a page maps once
-				// its view has a size.
+				// its view has a size. One under DisplayNone has none, so it loads in a point.
+				if v.web.hiddenIn != nil {
+					b.Size.Width, b.Size.Height = max(b.Size.Width, 1), max(b.Size.Height, 1)
+				}
 				gtkWidgetSetChildVisible(c, boolInt(b.Size.Width >= 1 && b.Size.Height >= 1))
 			}
 			allocateNative(c, b)
@@ -934,7 +1121,7 @@ func (w *window) placeInScrollContent(v *view) {
 }
 
 func (w *window) placeWith(v *view, ox, oy float32, applyParentZoom bool) {
-	if v.viewStyle().Hidden {
+	if v.viewStyle().Hidden && v.loads == 0 {
 		return
 	}
 	f := v.shownFrame()
@@ -1002,7 +1189,7 @@ func (w *window) snapshotSurface(snap uintptr) {
 	w.updateInputRegion()
 	root := w.view(w.root)
 	rect := grapheneRect{0, 0, float32(gtkWidgetGetWidth(w.surface)), float32(gtkWidgetGetHeight(w.surface))}
-	if !w.transparent || !displayComposites() {
+	if (!w.transparent && w.material == driver.WindowMaterialNone) || !displayComposites() {
 		bg := driver.RGB(0xffffff)
 		if root != nil {
 			bg = background(root)
@@ -1013,6 +1200,7 @@ func (w *window) snapshotSurface(snap uintptr) {
 	if root != nil && root.widget != 0 && gtkWidgetGetParent(root.widget) == w.surface {
 		gtkWidgetSnapshotChild(w.surface, root.widget, snap)
 	}
+	w.snapshotSelectionHandles(snap)
 	w.snapshotCaption(snap, rect.w)
 	w.snapshotPerf(snap, rect.w)
 }

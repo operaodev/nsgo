@@ -189,7 +189,8 @@ func TestWebViewUnderOverlayPickAndTracking(t *testing.T) {
 		// 4. Overlay closes under a resting pointer at (75, 100) (pickHere): pick sets webOver and sends both mouseEntered: and mouseMoved: at coveredPt so the page restores :hover and its cursor without a move.
 		overlayV.setNativeHidden(true)
 		p := coveredPt
-		s.testPointer = &p
+		s.test = &testWindow{}
+		s.setTestPointer(p)
 		s.pickHere()
 		if s.webOver != webV {
 			t.Fatalf("after overlay hidden: webOver = %v, want webV", s.webOver)
@@ -425,8 +426,7 @@ window.nsgo.postMessage('ready');
 			appObj := objc.ID(apple.Class("NSApplication")).Send(sel("sharedApplication"))
 			liveCursor = topmost && objc.Send[bool](appObj, sel("isActive")) && objc.Send[bool](surf.window, sel("isKeyWindow"))
 			if !aligned {
-				p := pt
-				surf.testPointer = &p
+				surf.setTestPointer(pt)
 			} else {
 				surf.testPointer = nil
 			}

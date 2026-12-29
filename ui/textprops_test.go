@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/nsgo-dev/nsgo/base"
+	"github.com/nsgo-dev/nsgo/base/dock"
 	"github.com/nsgo-dev/nsgo/core"
 	"github.com/nsgo-dev/nsgo/icons/lucide"
 )
@@ -310,5 +311,233 @@ func TestNavHeaderBackLabelFuncUpdatesInPlace(t *testing.T) {
 	app.Find("text:戻る")
 	if app.Exists(`text:"Back"`) {
 		t.Fatal("back button tooltip kept the old language")
+	}
+}
+
+func TestTier1VisibleTextFuncsUpdateInPlace(t *testing.T) {
+	headless(t)
+	var scope *core.Scope
+	var confirmed *core.Signal[bool]
+	app, _ := start(t, desktopEnv, func(cx *core.Scope) core.Node {
+		scope = cx
+		confirmed = core.NewSignal(cx, false)
+		tr := func(en, fr string) func() string {
+			return func() string {
+				if cx.Env().Locale() == "fr" {
+					return fr
+				}
+				return en
+			}
+		}
+		return PlainShell{
+			TestID:    "shell",
+			TitleFunc: tr("Workspace", "Espace de travail"),
+			Content: []core.Node{
+				core.View{Style: core.Style{Padding: core.All(12), Gap: 8}, Children: []core.Node{
+					Collapsible{TestID: "col", Open: func() bool { return true }, TextFunc: tr("Advanced", "Avancé"), Content: core.Text{Content: "Body"}},
+					FormField{TestID: "ff", TitleFunc: tr("Username", "Nom d'utilisateur"), Input: base.Input{TestID: "ff-input"}},
+					HoldToConfirm{TestID: "hold", Confirmed: confirmed.Get, TextFunc: tr("Delete", "Supprimer"), ConfirmedTextFunc: tr("Deleted", "Supprimé"), HintFunc: tr("Hold to delete", "Maintenir pour supprimer")},
+					Link{TestID: "link", Href: "https://nsgo.dev", TextFunc: tr("Guide", "Manuel")},
+					SidebarButton{TestID: "side-btn", TextFunc: tr("Search", "Rechercher")},
+					TagInput{TestID: "tags", LabelFunc: tr("Tags", "Étiquettes"), PlaceholderFunc: tr("Add tag", "Ajouter")},
+					Combobox[string]{TestID: "combo", LabelFunc: tr("Role", "Rôle"), PlaceholderFunc: tr("Choose role", "Choisir un rôle"), EmptyFunc: tr("No roles", "Aucun rôle")},
+					DatePicker{TestID: "date", PlaceholderFunc: tr("Pick a date", "Choisir une date")},
+				}},
+			},
+		}
+	})
+
+	shellTitleID := app.Find("text:Workspace").ID
+	colTextID := app.Find("text:Advanced").ID
+	ffInputBefore := app.Find("ff-input")
+	holdBefore := app.Find("hold")
+	linkBefore := app.Find("link")
+	sideBtnBefore := app.Find("side-btn")
+	dateTextBefore := app.Find("text:Pick a date")
+	app.Focus("ff-input")
+
+	app.Post(func() { scope.SetLocale("fr") })
+	app.Settle()
+
+	if got := app.Find("text:Espace de travail"); got.ID != shellTitleID {
+		t.Fatalf("PlainShell title remounted: %v -> %v", shellTitleID, got.ID)
+	}
+	if got := app.Find("text:Avancé"); got.ID != colTextID {
+		t.Fatalf("Collapsible text remounted: %v -> %v", colTextID, got.ID)
+	}
+	ffInputAfter := app.Find("ff-input")
+	if ffInputAfter.ID != ffInputBefore.ID || !ffInputAfter.Focused || ffInputAfter.Props.Label != "Nom d'utilisateur" {
+		t.Fatalf("FormField input = %+v focused=%v id=%v (was %v)", ffInputAfter.Props, ffInputAfter.Focused, ffInputAfter.ID, ffInputBefore.ID)
+	}
+	app.Find("text:Nom d'utilisateur")
+	holdAfter := app.Find("hold")
+	if holdAfter.ID != holdBefore.ID || holdAfter.Props.Label != "Supprimer" || holdAfter.Props.Hint != "Maintenir pour supprimer" {
+		t.Fatalf("HoldToConfirm = %+v id=%v (was %v)", holdAfter.Props, holdAfter.ID, holdBefore.ID)
+	}
+	app.Post(func() { confirmed.Set(true) })
+	app.Settle()
+	if got := app.Find("hold"); got.ID != holdBefore.ID || got.Props.Label != "Supprimé" {
+		t.Fatalf("HoldToConfirm confirmed = %+v id=%v", got.Props, got.ID)
+	}
+	if linkAfter := app.Find("link"); linkAfter.ID != linkBefore.ID || linkAfter.Props.Label != "Manuel" {
+		t.Fatalf("Link = %+v id=%v (was %v)", linkAfter.Props, linkAfter.ID, linkBefore.ID)
+	}
+	app.Find("text:Manuel")
+	if sideAfter := app.Find("side-btn"); sideAfter.ID != sideBtnBefore.ID || sideAfter.Props.Label != "Rechercher" {
+		t.Fatalf("SidebarButton = %+v id=%v (was %v)", sideAfter.Props, sideAfter.ID, sideBtnBefore.ID)
+	}
+	if tagInput := app.Find("role:textbox Étiquettes"); tagInput.Input.Placeholder != "Ajouter" {
+		t.Fatalf("TagInput input placeholder = %q, want Ajouter", tagInput.Input.Placeholder)
+	}
+	if comboInput := app.Find("role:combobox Rôle"); comboInput.Input.Placeholder != "Choisir un rôle" {
+		t.Fatalf("Combobox input placeholder = %q, want Choisir un rôle", comboInput.Input.Placeholder)
+	}
+	if dateAfter := app.Find("date"); dateAfter.Props.Label != "Choisir une date" {
+		t.Fatalf("DatePicker label = %q, want Choisir une date", dateAfter.Props.Label)
+	}
+	if got := app.Find("text:Choisir une date"); got.ID != dateTextBefore.ID {
+		t.Fatalf("DatePicker placeholder text remounted: %v -> %v", dateTextBefore.ID, got.ID)
+	}
+}
+
+func TestTier2And3ComponentAndPartFuncsUpdateInPlace(t *testing.T) {
+	headless(t)
+	var scope *core.Scope
+	var stepIdx *core.Signal[int]
+	app, _ := start(t, desktopEnv, func(cx *core.Scope) core.Node {
+		scope = cx
+		stepIdx = core.NewSignal(cx, 0)
+		tr := func(en, fr string) func() string {
+			return func() string {
+				if cx.Env().Locale() == "fr" {
+					return fr
+				}
+				return en
+			}
+		}
+		return core.View{Style: core.Style{Padding: core.All(12), Gap: 8}, Children: []core.Node{
+			Accordion{TestID: "acc", Open: func(i int) bool { return i == 0 }, Items: []AccordionItem{
+				{TestID: "acc-0", TextFunc: tr("Account", "Compte"), Content: core.Text{Content: "Details"}},
+			}},
+			Stepper{
+				TestID:            "stepper",
+				Current:           stepIdx.Get,
+				LabelFunc:         tr("Checkout", "Paiement"),
+				CompleteLabelFunc: tr("All done", "Terminé"),
+				Steps: []StepperStep{
+					{LabelFunc: tr("Cart", "Panier"), DescriptionFunc: tr("Review items", "Vérifier les articles")},
+				},
+			},
+			Stepper{
+				TestID:            "compact-stepper",
+				Compact:           true,
+				Current:           stepIdx.Get,
+				CompleteLabelFunc: tr("All done", "Terminé"),
+				Steps: []StepperStep{
+					{LabelFunc: tr("Cart", "Panier")},
+				},
+			},
+			NumberInput{
+				TestID:             "num",
+				LabelFunc:          tr("Width", "Largeur"),
+				LeadingTextFunc:    tr("W", "L"),
+				IncrementLabelFunc: tr("Increase", "Augmenter"),
+				DecrementLabelFunc: tr("Decrease", "Diminuer"),
+			},
+			ImageCompare{
+				TestID:          "cmp",
+				Style:           core.Style{Width: core.Pt(180)},
+				Before:          core.View{},
+				After:           core.View{},
+				LabelFunc:       tr("Comparison", "Comparaison"),
+				BeforeLabelFunc: tr("Before", "Avant"),
+				AfterLabelFunc:  tr("After", "Après"),
+			},
+			AvatarGroup{
+				TestID:    "avatars",
+				LabelFunc: tr("Reviewers", "Relecteurs"),
+				Members:   []AvatarGroupMember{{Name: "Ada", LabelFunc: tr("Ada (online)", "Ada (en ligne)")}},
+			},
+			Pagination{
+				TestID:            "pager",
+				Page:              func() int { return 2 },
+				TotalPages:        func() int { return 4 },
+				LabelFunc:         tr("Pages", "Pagination"),
+				PreviousLabelFunc: tr("Previous page", "Page précédente"),
+				NextLabelFunc:     tr("Next page", "Page suivante"),
+			},
+			DockArea{
+				TestID:          "dock",
+				Style:           core.Style{Width: core.Pt(300), Height: core.Pt(80)},
+				HandleLabelFunc: tr("Resize dock", "Redimensionner"),
+				DefaultLayout:   dock.Layout{Center: dock.Split(base.Horizontal, dock.Tabs("editor"), dock.Tabs("logs"))},
+				RenderTab: func(cx *core.Scope, tab dock.Tab) core.Node {
+					return DockTabLabel{
+						Tab:            tab,
+						TextFunc:       tr("Tab "+tab.Key, "Onglet "+tab.Key),
+						CloseLabelFunc: tr("Close "+tab.Key, "Fermer "+tab.Key),
+					}
+				},
+				RenderPanel: func(cx *core.Scope, key string) core.Node { return core.Text{Content: key} },
+			},
+		}}
+	})
+
+	accTextID := app.Find("text:Account").ID
+	step0ID := app.Find("stepper-0").ID
+	scrubTextID := app.Find("num-scrub").Children[0].ID
+	cmpID := app.Find("cmp").ID
+	beforeTextID := app.Find("text:Before").ID
+	dockTabTextID := app.Find("text:Tab editor").ID
+	dockCloseID := app.Find("role:button Close editor").ID
+	dockHandleID := app.Find("role:adjustable Resize dock").ID
+
+	app.Post(func() { scope.SetLocale("fr") })
+	app.Settle()
+
+	if got := app.Find("text:Compte"); got.ID != accTextID {
+		t.Fatalf("AccordionItem text remounted: %v -> %v", accTextID, got.ID)
+	}
+	if got := app.Find("stepper"); got.Props.Label != "Paiement" {
+		t.Fatalf("Stepper label = %q, want Paiement", got.Props.Label)
+	}
+	if step0 := app.Find("stepper-0"); step0.ID != step0ID || step0.Props.Label != "Panier" || step0.Props.Hint != "Vérifier les articles" {
+		t.Fatalf("StepperStep = %+v id=%v (was %v)", step0.Props, step0.ID, step0ID)
+	}
+	app.Find("text:Vérifier les articles")
+	app.Post(func() { stepIdx.Set(1) })
+	app.Settle()
+	app.Find("text:Terminé")
+
+	if scrubText := app.Find("num-scrub").Children[0]; scrubText.ID != scrubTextID || scrubText.Text != "L" {
+		t.Fatalf("NumberInput LeadingTextFunc = %q id=%v (was %v)", scrubText.Text, scrubText.ID, scrubTextID)
+	}
+	app.Find("role:button Augmenter")
+	app.Find("role:button Diminuer")
+
+	if cmpView := app.Find("cmp"); cmpView.ID != cmpID || cmpView.Props.Label != "Comparaison" {
+		t.Fatalf("ImageCompare = %+v id=%v (was %v)", cmpView.Props, cmpView.ID, cmpID)
+	}
+	if got := app.Find("text:Avant"); got.ID != beforeTextID {
+		t.Fatalf("ImageCompare BeforeLabelFunc remounted: %v -> %v", beforeTextID, got.ID)
+	}
+	app.Find("text:Après")
+	if got := app.Find("avatars"); got.Props.Label != "Relecteurs" {
+		t.Fatalf("AvatarGroup label = %q, want Relecteurs", got.Props.Label)
+	}
+	app.Find("role:image Ada (en ligne)")
+	if got := app.Find("pager"); got.Props.Label != "Pagination" {
+		t.Fatalf("Pagination label = %q, want Pagination", got.Props.Label)
+	}
+	app.Find("role:button Page précédente")
+	app.Find("role:button Page suivante")
+	if got := app.Find("text:Onglet editor"); got.ID != dockTabTextID {
+		t.Fatalf("DockTabLabel text remounted: %v -> %v", dockTabTextID, got.ID)
+	}
+	if got := app.Find("role:button Fermer editor"); got.ID != dockCloseID {
+		t.Fatalf("DockTabLabel close button remounted: %v -> %v", dockCloseID, got.ID)
+	}
+	if got := app.Find("role:adjustable Redimensionner"); got.ID != dockHandleID {
+		t.Fatalf("DockArea handle remounted: %v -> %v", dockHandleID, got.ID)
 	}
 }

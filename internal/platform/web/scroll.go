@@ -67,8 +67,9 @@ type scrollState struct {
 	pinchMid             [2]float64
 	// applied counts the core's ItemScrollTo and ItemScrollBy items,
 	// reported with each offset; smooth is where a smooth scroll of the
-	// core's in flight goes, in scrollLeft and scrollTop; tracks the
-	// sticky cells by ID.
+	// core's that the browser runs goes, in scrollLeft and scrollTop, and
+	// ease one that runs here (scrollease.go); tracks the sticky cells by
+	// ID.
 	applied uint32
 	// due is set while a move waits to be reported (scrollSoon).
 	due bool
@@ -77,6 +78,7 @@ type scrollState struct {
 	extent driver.Size
 	quiet  *[2]float64
 	smooth *[2]float64
+	ease   *easing
 	tracks map[driver.NodeID]*view
 	// glide is the wheel's (wheel.go); driven counts what scrolls the view
 	// here, meanwhile the browser's scrollend is not the end, and ownEnd is
@@ -115,6 +117,9 @@ func (s *surface) newScroll(v *view) {
 	// The user takes over a smooth scroll of the core's.
 	for _, kind := range []string{"wheel", "pointerdown", "touchstart", "keydown"} {
 		v.listeners.on(v.el, kind, func(js.Value) { v.sc.smooth = nil })
+	}
+	for _, kind := range []string{"wheel", "touchstart"} {
+		v.listeners.on(v.el, kind, func(js.Value) { s.dropEase(v) })
 	}
 }
 
@@ -169,9 +174,10 @@ func (s *surface) configureScroll(v *view, c *driver.ScrollConfig) {
 }
 
 // placeContent sizes a scroll view's content. Children are framed from
-// the view's origin, but the browser scrolls inside its border; the
-// content sits inside the inset, zoomed, pulled down and centered as the
-// view says, and the spacer gives the browser the extent to scroll.
+// the view's origin and the content's size counts the border, but the
+// browser scrolls inside the border; the content sits inside the inset,
+// zoomed, pulled down and centered as the view says, and the spacer gives
+// the browser the extent to scroll.
 func (v *view) placeContent() {
 	b, sc := v.border, v.sc
 	in := sc.config.Behavior.ContentInset
@@ -190,9 +196,9 @@ func (v *view) placeContent() {
 	setAttr(v.content, zoomAttr, scale)
 	setStyle(v.content, map[string]string{
 		"left": webstyle.Px(in.Left - b.Left + driver.Points(ox)), "top": webstyle.Px(in.Top - b.Top + driver.Points(oy+sc.pull)),
-		"width": webstyle.Px(v.scroll.Width - b.Left), "height": webstyle.Px(v.scroll.Height - b.Top), "transform": transform,
+		"width": webstyle.Px(v.scroll.Width - b.Right), "height": webstyle.Px(v.scroll.Height - b.Bottom), "transform": transform,
 	})
-	sc.extent = driver.Size{Width: driver.Points(w+ox) + in.Left + in.Right - b.Left, Height: driver.Points(h+oy+sc.pull) + in.Top + in.Bottom - b.Top}
+	sc.extent = driver.Size{Width: driver.Points(w+ox) + in.Left + in.Right - b.Left - b.Right, Height: driver.Points(h+oy+sc.pull) + in.Top + in.Bottom - b.Top - b.Bottom}
 	setStyle(sc.spacer, map[string]string{"width": webstyle.Px(sc.extent.Width), "height": webstyle.Px(sc.extent.Height)})
 	if sc.spinner.Truthy() {
 		setStyle(sc.spinner, map[string]string{"top": webstyle.Px((driver.RefreshSpace-22)/2 - b.Top)})
@@ -252,17 +258,24 @@ func (v *view) offset() driver.Point {
 // scrollTo scrolls the view so its offset is p; the browser clamps it.
 // It stops the wheel's glide.
 func (s *surface) scrollTo(v *view, p driver.Point, animated bool) {
-	behavior := "auto"
-	if animated {
-		behavior = "smooth"
-	}
 	in := v.sc.config.Behavior.ContentInset
 	to := [2]float64{float64(p.X + in.Left), float64(p.Y+in.Top) + v.sc.pull}
 	v.sc.smooth = nil
-	if animated {
-		v.sc.smooth = &to
-	}
+	s.dropEase(v)
 	s.stopGlide(v, to)
+	behavior := "auto"
+	if animated && !s.motionReduced() {
+		if to = v.within(to); to == v.scrolledTo() {
+			s.scrollEvent(v, driver.EventScrollEnd) // there already: the browser would say nothing
+			return
+		}
+		if !v.snaps() {
+			s.easeTo(v, to)
+			return
+		}
+		// Snapping views stop at their snap points on each step of a scroll run here.
+		behavior, v.sc.smooth = "smooth", &to
+	}
 	v.el.Call("scrollTo", map[string]any{"left": to[0], "top": to[1], "behavior": behavior})
 	v.quietScroll()
 }
@@ -284,7 +297,12 @@ func (v *view) scrollBy(d driver.Point) {
 		v.el.Call("scrollTo", map[string]any{"left": sm[0], "top": sm[1], "behavior": "smooth"})
 		return
 	}
-	// So does the wheel's glide: its next frame would put the offset back.
+	// So do an eased scroll and the wheel's glide: their next frame would put the offset back.
+	if e := v.sc.ease; e != nil {
+		for i, by := range [2]float64{float64(d.X), float64(d.Y)} {
+			e.from[i], e.to[i], e.at[i] = e.from[i]+by, e.to[i]+by, e.at[i]+by
+		}
+	}
 	if a := v.sc.glide; a != nil {
 		a.to[0], a.to[1] = a.to[0]+float64(d.X), a.to[1]+float64(d.Y)
 		a.at[0], a.at[1] = a.at[0]+float64(d.X), a.at[1]+float64(d.Y)
@@ -296,7 +314,7 @@ func (v *view) scrollBy(d driver.Point) {
 
 // clipOverflow is overflow: clip where the browser has it, which clips
 // as hidden does but lets sticky cells inside reach the scroll view
-// around.
+// around, and which focus cannot scroll.
 var clipOverflow = func() func() string {
 	var value string
 	return func() string {
@@ -344,7 +362,7 @@ func (s *surface) scrolled(v *view) {
 	v.updateFadingEdge()
 	// The user's moves show the bar; the core's and its smooth scrolls only
 	// move it.
-	quiet := sc.smooth != nil || sc.quiet != nil && sc.quiet[0] == v.el.Get("scrollLeft").Float() && sc.quiet[1] == v.el.Get("scrollTop").Float()
+	quiet := sc.smooth != nil || sc.ease != nil || sc.quiet != nil && sc.quiet[0] == v.el.Get("scrollLeft").Float() && sc.quiet[1] == v.el.Get("scrollTop").Float()
 	sc.quiet = nil
 	if !quiet {
 		s.showBar(v)
@@ -537,11 +555,15 @@ func (s *surface) scrollTouchEnd(v *view, e js.Value) {
 			}
 			s.scrollEvent(v, driver.EventScroll)
 		}
+		// The page moved the content, so no scrollend of the browser's comes.
+		sc.released = 0
+		s.scrollEvent(v, driver.EventScrollEnd)
 	}
 }
 
 // setRefreshing shows the spinner, or the app's indicator, and its room
-// above the content, or takes them away.
+// above the content, or takes them away. Content scrolled past its top
+// stays where it is, as on macOS and iOS, the room above it.
 func (s *surface) setRefreshing(v *view, on bool) {
 	sc := v.sc
 	room := float64(sc.config.Behavior.RefreshInset())
@@ -560,16 +582,20 @@ func (s *surface) setRefreshing(v *view, on bool) {
 			sc.spinner.Set("className", "nsgo-spinner")
 			v.el.Call("insertBefore", sc.spinner, v.el.Get("firstChild"))
 		}
-		atTop := v.el.Get("scrollTop").Float() <= 0.5
+		by := room - sc.pull
 		sc.pull = room
 		v.placeContent()
-		if atTop {
-			v.el.Set("scrollTop", 0)
+		if v.el.Get("scrollTop").Float() > 0.5 {
+			v.scrollBy(driver.Point{Y: driver.Points(by)})
 		}
 	} else {
 		if sc.spinner.Truthy() {
 			sc.spinner.Call("remove")
 			sc.spinner = js.Value{}
+		}
+		if v.el.Get("scrollTop").Float() > 0.5 {
+			// Before the room goes, while the browser can still scroll as far.
+			v.scrollBy(driver.Point{Y: driver.Points(-sc.pull)})
 		}
 		sc.pull = 0
 		v.placeContent()

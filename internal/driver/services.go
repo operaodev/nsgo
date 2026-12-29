@@ -58,6 +58,9 @@ type UpdateDownloadProgress struct{ Loaded, Total int64 }
 // client. The download runs independently of the app's surfaces.
 var UpdateDownload func(context.Context, Update, string, func(UpdateDownloadProgress)) (string, error)
 
+// ErrUpdateGone is what UpdateDownload fails with once every source of the package answered 404 or 410, as when a later release replaced it.
+var ErrUpdateGone = errors.New("updater: the update's package is gone from every source")
+
 // UpdateGet is one GET of an update manifest or package through the app's own HTTP client (updater/updatehttp): it sends header, follows no redirect, writes the body of a 200 or 206 answer to body while reporting progress, and returns the status and headers, a redirect's Location among them.
 type UpdateGet func(ctx context.Context, url string, header map[string][]string, body io.Writer, progress func(loaded, total int64)) (status int, respHeader map[string][]string, err error)
 
@@ -179,8 +182,9 @@ const (
 // WindowMaterial is a translucent material behind a desktop window's
 // content, where the app draws nothing opaque. macOS shows a system
 // vibrancy material; Windows 11 22H2 and later shows Mica, Acrylic or Mica
-// Alt, choosing the closest backdrop for the other names. Other platforms
-// keep the window opaque.
+// Alt, choosing the closest backdrop for the other names; composited
+// Wayland with ext_background_effect_manager_v1 under GTK 4.24+ shows a
+// matching translucent blur tier. Other platforms keep the window opaque.
 //
 // The window starts with nsgo.WindowMaterial's and changes it with
 // WindowSetMaterial; Windows shows one only in a window started with
@@ -333,6 +337,8 @@ type SurfaceConfig struct {
 	HideOnBlur bool
 	// NoActivate keeps a panel from ever taking the keyboard or activating the app, shown, focused or clicked.
 	NoActivate bool
+	// Floating requests a freely positioned, draggable panel above normal windows.
+	Floating bool
 	// NoAnimation turns off the platform's show and hide transition for a panel (NSWindowAnimationBehaviorNone on macOS, DWMWA_TRANSITIONS_FORCEDISABLED on Windows).
 	NoAnimation bool
 	// Dock attaches a panel to a display's usable edge instead of an anchor rectangle.
@@ -439,7 +445,7 @@ type WindowControls struct {
 	// two after it. A zero X keeps them 16 points in, and a zero Y
 	// centers them in the title bar.
 	TrafficLights Point
-	// Offset moves the traffic lights this far from where TrafficLights puts them, so they follow what moves beside them without the app knowing their size. On Windows it moves the caption buttons X in from the right edge and Y down, keeping them Y above the bar's bottom too, so they stay in its middle: Windows 11's style fills that band. Negative lengths count as 0 there.
+	// Offset moves the traffic lights this far from where TrafficLights puts them, so they follow what moves beside them without the app knowing their size. On Windows and Linux it moves the caption buttons X in from each populated edge and Y down, keeping them Y above the bar's bottom too, so they stay in its middle: Windows 11's style fills that band. Negative lengths count as 0 there.
 	Offset Point
 }
 
@@ -620,13 +626,17 @@ const pointerEvents = 1<<EventPress | 1<<EventPressDown | 1<<EventPressUp | 1<<E
 	1<<EventMouseLeave | 1<<EventMouseMove | 1<<EventContextMenu | 1<<EventPan | 1<<EventPinch | 1<<EventRotation |
 	1<<EventWheel | 1<<EventTouch | 1<<EventFileDragEnter | 1<<EventFileDragLeave | 1<<EventFileDrop | 1<<EventDragFilesEnd
 
-// Painted reports whether a view takes the pointer in a window that takes it only where it draws something (WindowPointerPainted): a view that hears the pointer or drags the window, of a kind that draws its whole frame, such as a text, an image or an input, or a container whose style fills or edges it. Shadows and outlines, drawn around the frame, do not count. macOS and Windows ask it of the innermost view the pointer reaches, by its pointer events, and of the views that view is in; Linux, which gives its surface an input region rather than following the pointer, of every view, by its bounds within what clips it.
+// TakesPress reports whether presses on a view of kind, with events and props, are the app's rather than the window's in a view that drags it (WindowDrag).
+func TakesPress(kind ViewKind, events EventMask, props *ViewProps) bool {
+	const takes = 1<<EventPress | 1<<EventPressDown | 1<<EventPressUp | 1<<EventLongPress | 1<<EventContextMenu |
+		1<<EventPan | 1<<EventPinch | 1<<EventRotation
+	return kind == KindInput || kind == KindScroll || kind == KindWeb || props.TouchResponder || events&takes != 0 || DragsFiles(events, props)
+}
+
+// Painted reports whether a view takes the pointer in a window that takes it only where it draws something (WindowPointerPainted): a view that hears the pointer or drags the window, of a kind that draws its whole frame, such as a text, an image or an input, or a container whose style fills or edges it. Shadows and outlines, drawn around the frame, do not count. It leaves whether the view shows to the hit test, whose rule for hidden and transparent views decides which ones to ask it of. macOS and Windows ask it of the innermost view the pointer reaches, by its pointer events, and of the views that view is in; Linux, which gives its surface an input region rather than following the pointer, of every view, by its bounds within what clips it.
 func Painted(kind ViewKind, style *ViewStyle, events EventMask, drag WindowDrag) bool {
 	if events&pointerEvents != 0 || drag == WindowDragOn {
 		return true
-	}
-	if style.Hidden || style.Opacity <= 0 {
-		return false
 	}
 	switch kind {
 	case KindView, KindModal, KindScroll:
@@ -854,7 +864,7 @@ func (r MenuRole) HoldsMenu() bool {
 	return r == MenuServices || r == MenuWindowMenu || r == MenuHelpMenu
 }
 
-// MenuIcon is an icon shown beside a native menu item on macOS, Windows and Linux. Data holds encoded image bytes (PNG, JPEG, GIF, WebP or SVG), as TrayConfig.Icon takes; Source holds any ImageSource (asset, file or data URI, bytes or Pixels); SVG holds a parsed vector icon such as lucide.Folder(). When more than one is set, SVG takes precedence over Data, and Data over Source. Template draws a monochrome icon in the menu's text color, adapting to light and dark appearance (and selection on macOS); a monochrome SVG icon is treated as a template by default.
+// MenuIcon is an icon shown beside a native menu item on macOS, Windows, Linux, iOS and Android 10 and later. Data holds encoded image bytes (PNG, JPEG, GIF, WebP or SVG), as TrayConfig.Icon takes; Source holds any ImageSource (asset, file or data URI, bytes or Pixels); SVG holds a parsed vector icon such as lucide.Folder(). When more than one is set, SVG takes precedence over Data, and Data over Source. Template draws a monochrome icon in the menu's text color, adapting to light and dark appearance (and selection on macOS); a monochrome SVG icon is treated as a template by default.
 type MenuIcon struct {
 	// Data is encoded image bytes (PNG, JPEG, GIF, WebP or SVG).
 	Data []byte
@@ -930,6 +940,7 @@ type MenuEntry struct {
 	// on iOS and macOS 14.4+; ignored on submenus, separators and other targets.
 	Subtitle  string
 	Icon      MenuIcon
+	Symbol    string
 	Shortcut  string
 	Role      MenuRole
 	Disabled  bool
@@ -1009,6 +1020,15 @@ type StorageBackend interface {
 	Write(change StorageChange)
 }
 
+// StorageBackendWithChanges reports changes others make to the entries, such
+// as other tabs of a web app. core.StorageBackendWithChanges, which the engine
+// adapts it to, has the contract.
+type StorageBackendWithChanges interface {
+	StorageBackend
+	Watch(changed func(keys ...string))
+	Read(key string) (value string, ok bool, err error)
+}
+
 // StorageBackendWithErrors acknowledges a change only after it is kept.
 type StorageBackendWithErrors interface {
 	StorageBackend
@@ -1020,6 +1040,7 @@ type StorageBackendWithErrors interface {
 // is never touched.
 type MemoryClipboard struct {
 	Text        string
+	PrimaryText string
 	Image       []byte // PNG
 	Files       []string
 	Items       []ClipboardItem
@@ -1036,8 +1057,19 @@ type MemoryClipboard struct {
 func (c *MemoryClipboard) Take(it *MountItem) (ev Event, answer, taken bool) {
 	switch it.Kind {
 	case ItemSetClipboard:
+		if it.Primary {
+			c.PrimaryText = it.Value
+			if it.Count != 0 {
+				return Event{Kind: EventClipboard, Count: it.Count, Data: ClipboardResult{}}, true, true
+			}
+			break
+		}
 		c.Text, c.Image, c.Files = it.Value, nil, nil
-		c.Items = []ClipboardItem{{Representations: []ClipboardRepresentation{{Type: "public.utf8-plain-text", Data: []byte(it.Value)}}}}
+		reps := []ClipboardRepresentation{{Type: "public.utf8-plain-text", Data: []byte(it.Value)}}
+		if html := it.HTML(); html != "" {
+			reps = append(reps, ClipboardRepresentation{Type: "public.html", Data: []byte(html)})
+		}
+		c.Items = []ClipboardItem{{Representations: reps}}
 		c.Sensitive = it.On
 		c.ChangeCount++
 		c.Written = c.ChangeCount
@@ -1073,6 +1105,15 @@ func (c *MemoryClipboard) Take(it *MountItem) (ev Event, answer, taken bool) {
 		}
 	case ItemReadClipboard:
 		ev = Event{Kind: EventClipboard, Count: it.Count}
+		if it.Primary {
+			switch it.Clipboard {
+			case ClipboardReadText:
+				ev.Text = c.PrimaryText
+			case ClipboardReadHasText:
+				ev.Finished = c.PrimaryText != ""
+			}
+			return ev, true, true
+		}
 		switch it.Clipboard {
 		case ClipboardReadText:
 			ev.Text = c.Text

@@ -615,3 +615,53 @@ check(failure === 'file not exist', 'alipay readFile errorMessage as errMsg: ' +
 		t.Fatal(err)
 	}
 }
+
+func TestMiniProgramSetClipboardDataNormalization(t *testing.T) {
+	vm := runMiniProgramModule(t, "api.js")
+	_, err := vm.RunString(`
+;(() => {
+const { apiOf } = module.exports
+function check(cond, msg) {
+  if (!cond) throw new Error(msg)
+}
+
+for (const platform of ['wechat', 'qq', 'douyin']) {
+  const written = []
+  const api = apiOf(platform, {
+    setClipboardData(o) {
+      written.push(o.data)
+      if (o.data === 'deny') o.fail({ errMsg: 'setClipboardData:fail privacy denied' })
+      else o.success({})
+    },
+  })
+  let ok = false, err = ''
+  api.setClipboardData({ data: 'hi', success: () => (ok = true), fail: () => {} })
+  check(ok && written[0] === 'hi', platform + ' success')
+  api.setClipboardData({ data: 'deny', success: () => {}, fail: (e) => (err = e.errMsg) })
+  check(err === 'setClipboardData:fail privacy denied', platform + ' fail: ' + err)
+}
+
+const alipayWritten = []
+const alipayAPI = apiOf('alipay', {
+  setClipboard(o) {
+    alipayWritten.push(o.text)
+    if (o.text === 'deny') o.fail({ error: 2001, errorMessage: 'clipboard forbidden' })
+    else o.success({})
+  },
+})
+let aOK = false, aErr = ''
+alipayAPI.setClipboardData({ data: 'hello', success: () => (aOK = true), fail: () => {} })
+check(aOK && alipayWritten[0] === 'hello', 'alipay setClipboard success')
+alipayAPI.setClipboardData({ data: 'deny', success: () => {}, fail: (e) => (aErr = e.errMsg) })
+check(aErr === 'clipboard forbidden', 'alipay setClipboard errorMessage normalized: ' + aErr)
+
+let missingErr = ''
+const missingAlipay = apiOf('alipay', {})
+missingAlipay.setClipboardData({ data: 'x', success: () => {}, fail: (e) => (missingErr = e.errMsg) })
+check(missingErr === 'setClipboard is missing', 'alipay missing setClipboard: ' + missingErr)
+})()
+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+}

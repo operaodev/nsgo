@@ -3,6 +3,8 @@
 package windows
 
 import (
+	"image"
+	"image/draw"
 	"image/png"
 	"os"
 	"testing"
@@ -17,16 +19,23 @@ import (
 // canvas passes.
 func shadingPrograms(t testing.TB) (sdf, solid, uv *driver.ShaderProgram) {
 	t.Helper()
+	p := compileShading(t, canvastest.SDFShader, canvastest.SolidShader, canvastest.UVShader)
+	return p[0], p[1], p[2]
+}
+
+// compileShading compiles programs and links the canvas passes.
+func compileShading(t testing.TB, sources ...string) []*driver.ShaderProgram {
+	t.Helper()
 	(*window)(nil).EnableCanvasShaders()
 	var progs []*driver.ShaderProgram
-	for _, src := range []string{canvastest.SDFShader, canvastest.SolidShader, canvastest.UVShader} {
+	for _, src := range sources {
 		ir, err := shader.CompileFragment([]byte(src))
 		if err != nil {
 			t.Fatal(err)
 		}
 		progs = append(progs, &driver.ShaderProgram{IR: ir})
 	}
-	return progs[0], progs[1], progs[2]
+	return progs
 }
 
 // TestCanvasShading plays the shading sample through Direct3D (#2260).
@@ -51,6 +60,41 @@ func TestCanvasShading(t *testing.T) {
 	for _, f := range s.Check(img) {
 		t.Error(f)
 	}
+}
+
+// TestCanvasShadingOffscreen shades offscreen images in a window's canvas,
+// twice as its cache keeps them, and in RenderDrawing (#5759).
+func TestCanvasShadingOffscreen(t *testing.T) {
+	progs := compileShading(t, canvastest.TurnShader, canvastest.MaskShader)
+	s := canvastest.ShadingOffscreen(nil, progs[0], progs[1])
+	t.Run("window", func(t *testing.T) {
+		g, err := devices()
+		if err != nil {
+			t.Skip(err)
+		}
+		w := &window{scale: canvastest.Scale, animator: driver.NewAnimator(nil)}
+		defer w.closeOffscreen()
+		for range 2 {
+			img := drawImage(t, g, s.Width, s.Height, func(p *painter) {
+				p.canvas(&view{drawing: s.Drawing}, float32(s.Width), float32(s.Height))
+			}, w)
+			for _, f := range s.Check(img) {
+				t.Error(f)
+			}
+		}
+	})
+	t.Run("RenderDrawing", func(t *testing.T) {
+		img, err := RenderDrawing(s.Drawing, driver.Size{Width: driver.Points(s.Width), Height: driver.Points(s.Height)}, canvastest.Scale)
+		if err != nil {
+			t.Fatal(err)
+		}
+		over := image.NewRGBA(img.Rect)
+		draw.Draw(over, over.Rect, image.White, image.Point{}, draw.Src)
+		draw.Draw(over, over.Rect, img, image.Point{}, draw.Over)
+		for _, f := range s.Check(over) {
+			t.Error(f)
+		}
+	})
 }
 
 // sdfGlyphRun draws 500 glyphs of the SDF disc in rows, through DrawAtlas,

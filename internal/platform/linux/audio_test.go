@@ -13,6 +13,8 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"sync"
+	"syscall"
 	"testing"
 	"time"
 	"unsafe"
@@ -61,6 +63,18 @@ func audioTestSources(t *testing.T) map[string]core.AudioSource {
 	}
 }
 
+// requireAudio skips t where GStreamer is unavailable, or fails it with NSGO_REQUIRE_AUDIO=1, which CI sets where it installs GStreamer.
+func requireAudio(t *testing.T, available bool) {
+	t.Helper()
+	if available {
+		return
+	}
+	if os.Getenv("NSGO_REQUIRE_AUDIO") == "1" {
+		t.Fatal("GStreamer audio is required but unavailable")
+	}
+	t.Skip("GStreamer audio is unavailable")
+}
+
 func audioTestWindow(t *testing.T) (*window, *core.Scope) {
 	t.Helper()
 	scope := make(chan *core.Scope, 1)
@@ -69,16 +83,15 @@ func audioTestWindow(t *testing.T) (*window, *core.Scope) {
 		return core.View{}
 	}, Options{Title: t.Name(), Width: 200, Height: 100})
 	cx := awaitAudio(t, scope)
-	var available bool
+	// The window's environment reports no audio until the app first asks for it (driver.EnvLazyAudio), so ask as an app does.
+	playable := make(chan bool, 1)
+	cx.Post(func() { playable <- cx.Env().CanPlayAudio() })
+	requireAudio(t, awaitAudio(t, playable))
 	w.onLoop(t, func() {
-		available = w.env.Audio
 		if w.audio != nil {
 			t.Error("the idle window opened audio")
 		}
 	})
-	if !available {
-		t.Skip("GStreamer audio is unavailable")
-	}
 	return w, cx
 }
 
@@ -125,7 +138,7 @@ func TestLinuxAudioSounds(t *testing.T) {
 			count := 0
 			w.onLoop(t, func() {
 				if m := w.audio.mixer; m != nil {
-					count = len(m.voices)
+					count = len(m.voicesSnapshot())
 				}
 			})
 			if count == 2 {
@@ -139,7 +152,7 @@ func TestLinuxAudioSounds(t *testing.T) {
 		cx.Post(func() { got.sound.Stop(); got.sound.Close() })
 		w.engine.Sync()
 		w.onLoop(t, func() {
-			if len(w.audio.sounds) != 0 || w.audio.mixer == nil || len(w.audio.mixer.voices) != 0 {
+			if len(w.audio.sounds) != 0 || w.audio.mixer == nil || len(w.audio.mixer.voicesSnapshot()) != 0 {
 				t.Error("stopping and closing the sound left audio behind")
 			}
 		})
@@ -247,6 +260,10 @@ func TestLinuxAudioMixerOutput(t *testing.T) {
 	w.onLoop(t, func() { mixer.play(soundPlayback{id: 1, pcm: pcm, volume: 1, rate: 1, pan: -1}) })
 	hear(0.25, 0)
 	hear(0, 0)
+	// A volume above 1 amplifies the voice past the sound's own level, as the audiomixer pad's volume runs to 10.
+	w.onLoop(t, func() { mixer.play(soundPlayback{id: 1, pcm: pcm, volume: 1.3, rate: 1}) })
+	hear(0.325, 0.325)
+	hear(0, 0)
 
 	// A looping 100 ms voice still sounds after a second, past what its first fill queued, until its sound stops.
 	w.onLoop(t, func() { mixer.play(soundPlayback{id: 3, playback: 200, pcm: pcm, volume: 1, rate: 1, loop: true}) })
@@ -258,7 +275,7 @@ func TestLinuxAudioMixerOutput(t *testing.T) {
 	// A rate change reconnects the looping voice mid-copy, and it keeps repeating.
 	w.onLoop(t, func() {
 		mixer.control(3, &driver.AudioRequest{Command: driver.AudioPlaybackSet, Playback: 200, Volume: 1, Rate: 2})
-		if len(mixer.voices) != 1 || !mixer.voices[0].play.loop || mixer.voices[0].play.rate != 2 {
+		if v := mixer.voicesSnapshot(); len(v) != 1 || !v[0].play.loop || v[0].play.rate != 2 {
 			t.Error("a rate change dropped the looping voice")
 		}
 	})
@@ -268,7 +285,7 @@ func TestLinuxAudioMixerOutput(t *testing.T) {
 	hear(0.25, 0.25)
 	w.onLoop(t, func() {
 		mixer.sweep(time.Now(), 3)
-		if len(mixer.voices) != 0 {
+		if len(mixer.voicesSnapshot()) != 0 {
 			t.Error("stopping the sound kept its looping voice")
 		}
 	})
@@ -283,19 +300,30 @@ func TestLinuxAudioMixerOutput(t *testing.T) {
 		}
 		binary.LittleEndian.PutUint32(pcm[at:], math.Float32bits(level))
 	}
+	var endedMu sync.Mutex
 	var ended []uint32
+	endedContains := func(pb uint32) bool {
+		endedMu.Lock()
+		defer endedMu.Unlock()
+		return slices.Contains(ended, pb)
+	}
 	w.onLoop(t, func() {
-		mixer.ended = func(_, playback uint32) { ended = append(ended, playback) }
+		mixer.setEnded(func(_, playback uint32) {
+			endedMu.Lock()
+			ended = append(ended, playback)
+			endedMu.Unlock()
+		})
 		mixer.play(soundPlayback{id: 3, playback: 201, pcm: pcm, volume: 1, rate: 1})
 	})
 	hear(0.125, 0.125)
 	w.onLoop(t, func() {
 		mixer.play(soundPlayback{id: 3, playback: 202, pcm: pcm, rate: 1, startAt: time.Now().Add(time.Minute)})
 		mixer.control(3, &driver.AudioRequest{Command: driver.AudioPlaybackStop, Playback: 202})
-		if !slices.Contains(ended, uint32(202)) || !slices.ContainsFunc(mixer.voices, func(voice soundVoice) bool {
+		voices := mixer.voicesSnapshot()
+		if !endedContains(202) || !slices.ContainsFunc(voices, func(voice soundVoice) bool {
 			return voice.play.id == 3 && voice.play.playback == 201
 		}) {
-			t.Errorf("stopping a pending playback affected its sibling: ended=%v voices=%d", ended, len(mixer.voices))
+			t.Errorf("stopping a pending playback affected its sibling: ended=%v voices=%d", ended, len(voices))
 		}
 		mixer.control(3, &driver.AudioRequest{Command: driver.AudioPlaybackSet, Playback: 201, Rate: 1})
 	})
@@ -315,7 +343,8 @@ func TestLinuxAudioMixerOutput(t *testing.T) {
 				t.Error(message)
 			}
 			mixer.sweep(time.Now(), 0)
-			finished = slices.Contains(ended, uint32(201))
+			mixer.sync()
+			finished = endedContains(201)
 		})
 		sample := gstAppSinkTryPullSample(sink, uint64(20*time.Millisecond))
 		if sample == 0 {
@@ -341,7 +370,7 @@ func TestLinuxAudioMixerOutput(t *testing.T) {
 		for playback := uint32(300); playback < 300+driver.MaxSoundVoices+1; playback++ {
 			mixer.play(soundPlayback{id: 4, playback: playback, pcm: pcm, rate: 1})
 		}
-		if !slices.Contains(ended, uint32(300)) || len(mixer.voices) != driver.MaxSoundVoices {
+		if voices := mixer.voicesSnapshot(); !endedContains(300) || len(voices) != driver.MaxSoundVoices {
 			t.Error("the oldest playback was not retired at the native limit")
 		}
 		mixer.sweep(time.Now(), 4)
@@ -354,29 +383,108 @@ func TestLinuxAudioMixerOutput(t *testing.T) {
 		for range raised {
 			mixer.play(soundPlayback{id: 3, pcm: pcm, volume: 0.01, rate: 1, limit: raised})
 		}
-		if len(mixer.voices) != raised {
-			t.Errorf("voices at a raised limit = %d, want %d", len(mixer.voices), raised)
+		if voices := mixer.voicesSnapshot(); len(voices) != raised {
+			t.Errorf("voices at a raised limit = %d, want %d", len(voices), raised)
 			return
 		}
 		for range driver.MaxSoundVoices + 1 {
 			mixer.play(soundPlayback{id: 3, pcm: pcm, volume: 0.01, rate: 1, limit: raised * 2, restricted: true})
 		}
+		voices := mixer.voicesSnapshot()
 		restricted := 0
-		for _, v := range mixer.voices {
+		for _, v := range voices {
 			if v.play.restricted {
 				restricted++
 			}
 		}
-		if restricted != driver.MaxSoundVoices || len(mixer.voices) != raised+driver.MaxSoundVoices {
-			t.Errorf("restricted voices = %d of %d, want %d of %d", restricted, len(mixer.voices), driver.MaxSoundVoices, raised+driver.MaxSoundVoices)
+		if restricted != driver.MaxSoundVoices || len(voices) != raised+driver.MaxSoundVoices {
+			t.Errorf("restricted voices = %d of %d, want %d of %d", restricted, len(voices), driver.MaxSoundVoices, raised+driver.MaxSoundVoices)
 			return
 		}
 		mixer.play(soundPlayback{id: 3, pcm: pcm, volume: 0.01, rate: 1, limit: 4})
-		if len(mixer.voices) != 4 {
-			t.Errorf("voices after lowering the limit = %d, want 4", len(mixer.voices))
+		if voices := mixer.voicesSnapshot(); len(voices) != 4 {
+			t.Errorf("voices after lowering the limit = %d, want 4", len(voices))
 			return
 		}
 	})
+}
+
+// TestLinuxAudioMixerFadesIn plays a voice of one level with a 10 ms fade-in into the mixer's test output and checks that from its first sample the output rises linearly from silence to that level over 10 ms and then holds it, once, looping a sound shorter than the fade, and looping a region of one.
+func TestLinuxAudioMixerFadesIn(t *testing.T) {
+	w, _ := audioTestWindow(t)
+	const ramp = soundRate / 100 // 10 ms
+	for _, tc := range []struct {
+		name             string
+		frames           int
+		loop             bool
+		loopFrom, loopTo int
+	}{
+		{"once", soundRate / 2, false, 0, 0},
+		{"looping a shorter sound", soundRate / 250, true, 0, 0},
+		// The fade runs through the first pass and around the region, the middle half of the sound, ending inside it.
+		{"looping a shorter region", soundRate / 250, true, soundRate / 1000, 3 * soundRate / 1000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var mixer *soundMixer
+			var sink uintptr
+			w.onLoop(t, func() {
+				mixer = soundMixerTo("appsink name=output")
+				if mixer != nil {
+					mixer.sync()
+					sink = gstBinGetByName(mixer.pipeline, cstr("output"))
+				}
+			})
+			if mixer == nil || sink == 0 {
+				t.Fatal("the native mixer did not open its test output")
+			}
+			defer w.onLoop(t, func() { gstObjectUnref(sink); mixer.close() })
+			pcm := make([]byte, tc.frames*soundFrameBytes)
+			for at := 0; at < len(pcm); at += 4 {
+				binary.LittleEndian.PutUint32(pcm[at:], math.Float32bits(0.25))
+			}
+			w.onLoop(t, func() {
+				mixer.play(soundPlayback{id: 1, pcm: pcm, volume: 1, rate: 1, loop: tc.loop, loopFrom: tc.loopFrom, loopTo: tc.loopTo,
+					fade: driver.SoundFadeFrames(10*time.Millisecond, soundRate, 1)})
+			})
+			// The output's left channel, from the last silent frame before the voice's first sample.
+			var left []float32
+			onset := -1
+			for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline) && (onset < 0 || len(left) < onset-1+3*ramp); {
+				w.onLoop(t, func() {
+					if message := mixer.checkOutput(); message != "" {
+						t.Error(message)
+					}
+					mixer.startPending()
+					mixer.feed(time.Now())
+				})
+				sample := gstAppSinkTryPullSample(sink, uint64(20*time.Millisecond))
+				if sample == 0 {
+					continue
+				}
+				buffer := gstSampleGetBuffer(sample)
+				data := make([]byte, gstBufferGetSize(buffer))
+				if len(data) > 0 {
+					gstBufferExtract(buffer, 0, unsafe.Pointer(&data[0]), uintptr(len(data)))
+				}
+				gstMiniObjectUnref(sample)
+				for frame := 0; frame+soundFrameBytes <= len(data); frame += soundFrameBytes {
+					left = append(left, math.Float32frombits(binary.LittleEndian.Uint32(data[frame:])))
+				}
+				if onset < 0 {
+					onset = slices.IndexFunc(left, func(v float32) bool { return v != 0 })
+				}
+			}
+			if onset < 1 || len(left) < onset-1+3*ramp {
+				t.Fatalf("the voice did not play: %d frames, its first at %d", len(left), onset)
+			}
+			out := left[onset-1 : onset-1+3*ramp]
+			for k, v := range out {
+				if want := 0.25 * min(float64(k)/ramp, 1); math.Abs(float64(v)-want) > 0.0025 {
+					t.Fatalf("frame %d of the fade = %.4f, want %.4f; frames: %v", k, v, want, out[max(k-4, 0):min(len(out), k+4)])
+				}
+			}
+		})
+	}
 }
 
 // TestLinuxAudioMixerSchedulesStarts measures two voices scheduled 500 ms apart in the mixed output's timestamps.
@@ -646,6 +754,7 @@ func TestLinuxAudioPlayerSeeksToItsEnd(t *testing.T) {
 // A player closed while its seek runs keeps its stream until the seek ends: freed at once, GStreamer's streaming thread may still hold the pipeline's locks and abort the process.
 func TestLinuxAudioPlayerClosesWhileSeeking(t *testing.T) {
 	w, cx := audioTestWindow(t)
+	freed := newFreedStreams()
 	for range 20 {
 		played := make(chan error, 1)
 		var p *core.AudioPlayer
@@ -656,24 +765,18 @@ func TestLinuxAudioPlayerClosesWhileSeeking(t *testing.T) {
 		if err := awaitAudio(t, played); err != nil {
 			t.Fatal(err)
 		}
+		w.onLoop(t, func() {
+			for _, p := range w.audioRoot().audio.players {
+				freed.watch(p.stream)
+			}
+		})
 		cx.Post(func() {
 			p.Seek(600 * time.Millisecond)
 			p.Close()
 		})
 	}
-	// The retired streams go once their seeks end.
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		var left int
-		w.onLoop(t, func() { left = len(w.audioRoot().audio.retired) })
-		if left == 0 {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("%d closed streams still held", left)
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
+	// The closed streams go once their seeks end.
+	freed.await(t)
 }
 
 func TestLinuxAudioPlayerLoopsFromItsStart(t *testing.T) {
@@ -872,6 +975,35 @@ func TestLinuxAudioPlayerLoopsBySeekingWithoutTrack(t *testing.T) {
 	})
 }
 
+// closeMixerUnder closes the mixer once p's voice has played in it for longer than trackRestartAfter, within which a closed output fails the player, and returns that voice. The mixer's thread is busy meanwhile, as it is while an output stops, so that the player ticks before the voice is gone. With asked, the player has just asked for another voice, which the mixer no longer answers.
+func closeMixerUnder(t *testing.T, w *window, p *linuxPlayer, asked bool) (old *trackVoice) {
+	t.Helper()
+	for deadline := time.Now().Add(6 * time.Second); old == nil; time.Sleep(10 * time.Millisecond) {
+		w.onLoop(t, func() {
+			// The voice's start moves with the mixer's clock, which falls behind on a busy machine.
+			if p.voice == nil || time.Since(p.voice.started) < trackRestartAfter+100*time.Millisecond {
+				return
+			}
+			old = p.voice
+			busy := make(chan struct{})
+			w.audio.mixer.send(func() {
+				close(busy)
+				time.Sleep(300 * time.Millisecond)
+			})
+			<-busy
+			if asked {
+				p.restartTrack()
+			}
+			w.audio.mixer.close()
+			w.audio.mixer = nil
+		})
+		if old == nil && time.Now().After(deadline) {
+			t.Fatal("the looping player did not play its decoded track")
+		}
+	}
+	return old
+}
+
 // TestLinuxAudioPlayerOutlivesItsMixer closes the mixer under a looping player's decoded track, as an output error does when the system's audio device changes: the track plays on in a new mixer.
 func TestLinuxAudioPlayerOutlivesItsMixer(t *testing.T) {
 	w, cx := audioTestWindow(t)
@@ -893,43 +1025,24 @@ func TestLinuxAudioPlayerOutlivesItsMixer(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := audioTestPlayer(t, w)
-	// A voice the output closes within trackRestartAfter fails the player, so the mixer closes after it.
-	var started time.Time
-	for deadline := time.Now().Add(4 * time.Second); started.IsZero(); time.Sleep(10 * time.Millisecond) {
+	for _, asked := range []bool{false, true} {
+		old := closeMixerUnder(t, w, p, asked)
+		// Laps counted before the mixer closed do not count.
+		for len(progress) > 0 {
+			<-progress
+		}
+		awaitLoopsFrom(t, progress, ended, loopStart)
+		select {
+		case err := <-failed:
+			t.Fatalf("the player failed when its mixer closed: %v", err)
+		default:
+		}
 		w.onLoop(t, func() {
-			if p.voice != nil {
-				started = p.voice.started
+			if p.voice == nil || p.voice == old || p.voice.gone.Load() || !p.playing {
+				t.Error("the player did not play on in a new mixer")
 			}
 		})
-		if time.Now().After(deadline) {
-			t.Fatal("the looping player did not play its decoded track")
-		}
 	}
-	time.Sleep(time.Until(started.Add(trackRestartAfter + 100*time.Millisecond)))
-	var old *trackVoice
-	w.onLoop(t, func() {
-		old = p.voice
-		if old == nil || w.audio.mixer == nil {
-			t.Fatal("the looping player did not play its decoded track")
-		}
-		w.audio.mixer.close()
-		w.audio.mixer = nil
-	})
-	// Laps counted before the mixer closed do not count.
-	for len(progress) > 0 {
-		<-progress
-	}
-	awaitLoopsFrom(t, progress, ended, loopStart)
-	select {
-	case err := <-failed:
-		t.Fatalf("the player failed when its mixer closed: %v", err)
-	default:
-	}
-	w.onLoop(t, func() {
-		if p.voice == nil || p.voice == old || p.voice.gone || !p.playing {
-			t.Error("the player did not play on in a new mixer")
-		}
-	})
 }
 
 // TestLinuxAudioPlayerHandsOverToTrack turns the loop on while GtkMediaFile loads and plays: the track decodes while the stream plays, and takes over at the stream's end.
@@ -1269,9 +1382,11 @@ func TestLinuxAudioPlayerStreamsTrackThatDecodesSlowly(t *testing.T) {
 
 // TestLinuxAudioTrackDecoderDrainsItsBus seeks a streaming decoder back and forth, as a loop does at each repeat, and leaves no messages on its bus.
 func TestLinuxAudioTrackDecoderDrainsItsBus(t *testing.T) {
-	if !loadSound() {
-		t.Skip("GStreamer is unavailable")
+	// The decoder sets its source through GObject functions that only openLibs binds.
+	if err := openLibs(); err != nil {
+		t.Skip(err)
 	}
+	requireAudio(t, loadSound())
 	path := filepath.Join(t.TempDir(), "track.wav")
 	if err := os.WriteFile(path, audioTestWAV(time.Second), 0o600); err != nil {
 		t.Fatal(err)
@@ -1298,6 +1413,46 @@ func TestLinuxAudioTrackDecoderDrainsItsBus(t *testing.T) {
 	}
 }
 
+// TestLinuxAudioMixerMonoFromTheStart switches mixers to one channel while they start, as openMixer does for a user who hears everything in mono, and hears a sound that is on the left alone from both sides.
+func TestLinuxAudioMixerMonoFromTheStart(t *testing.T) {
+	w, _ := audioTestWindow(t)
+	pcm := make([]byte, soundRate*soundFrameBytes)
+	for at := 0; at < len(pcm); at += soundFrameBytes {
+		binary.LittleEndian.PutUint32(pcm[at:], math.Float32bits(0.5))
+	}
+	for i := range 25 {
+		var mixer *soundMixer
+		var sink uintptr
+		w.onLoop(t, func() {
+			if mixer = soundMixerTo("appsink name=output max-buffers=4 drop=true"); mixer != nil {
+				mixer.setMono(true)
+				sink = gstBinGetByName(mixer.pipeline, cstr("output"))
+				mixer.play(soundPlayback{id: 1, playback: 1, pcm: pcm, volume: 1, rate: 1})
+			}
+		})
+		if mixer == nil || sink == 0 {
+			t.Fatal("the native mixer did not open its test output")
+		}
+		var left, right float32
+		for deadline := time.Now().Add(3 * time.Second); left < 0.1 && mixer.checkOutput() == "" && time.Now().Before(deadline); {
+			mixer.startPending()
+			sample := gstAppSinkTryPullSample(sink, uint64(20*time.Millisecond))
+			if sample == 0 {
+				continue
+			}
+			var data [8]byte
+			gstBufferExtract(gstSampleGetBuffer(sample), 0, unsafe.Pointer(&data[0]), 8)
+			gstMiniObjectUnref(sample)
+			left, right = math.Float32frombits(binary.LittleEndian.Uint32(data[:4])), math.Float32frombits(binary.LittleEndian.Uint32(data[4:]))
+		}
+		failure := mixer.checkOutput()
+		w.onLoop(t, func() { gstObjectUnref(sink); mixer.close() })
+		if failure != "" || left < 0.1 || math.Abs(float64(left-right)) > 0.01 {
+			t.Fatalf("mixer %d plays %v on the left and %v on the right, and failed with %q", i, left, right, failure)
+		}
+	}
+}
+
 func TestLinuxAudioMixerPauseResumeAndMono(t *testing.T) {
 	w, _ := audioTestWindow(t)
 	var mixer *soundMixer
@@ -1306,7 +1461,7 @@ func TestLinuxAudioMixerPauseResumeAndMono(t *testing.T) {
 	w.onLoop(t, func() {
 		mixer = soundMixerTo("appsink name=output max-buffers=4 drop=true")
 		if mixer != nil {
-			mixer.ended = func(_, playback uint32) { ended <- playback }
+			mixer.setEnded(func(_, playback uint32) { ended <- playback })
 			sink = gstBinGetByName(mixer.pipeline, cstr("output"))
 		}
 	})
@@ -1499,10 +1654,199 @@ func TestLinuxAudioSoundLoopsARegion(t *testing.T) {
 
 	w.onLoop(t, func() {
 		w.audio.mixer.control(1, &driver.AudioRequest{Command: driver.AudioPlaybackPause, Playback: 1})
-		if v := w.audio.mixer.voices; len(v) != 1 || !v[0].paused {
+		if v := w.audio.mixer.voicesSnapshot(); len(v) != 1 || !v[0].paused {
 			t.Error("the looping voice did not pause")
 		} else if skip := v[0].play.skip; skip < soundRate/10 || skip >= 3*soundRate/10 {
 			t.Errorf("the voice paused at frame %d, want inside its loop of %d to %d", skip, soundRate/10, 3*soundRate/10)
 		}
 	})
+}
+
+func TestLinuxAudioPlayerRetainsAudioFilterAndTogglesMono(t *testing.T) {
+	if err := openLibs(); err != nil {
+		t.Skip(err)
+	}
+	requireAudio(t, loadSound())
+	path := filepath.Join(t.TempDir(), "track.wav")
+	if err := os.WriteFile(path, audioTestWAV(600*time.Millisecond), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	w := startTestWindow(t, func(*core.Scope) core.Node { return core.View{} }, Options{Title: t.Name(), Width: 200, Height: 100})
+	var p *linuxPlayer
+	w.onLoop(t, func() {
+		a := &linuxAudio{root: w, sounds: map[uint32]*linuxSound{}, players: map[uint32]*linuxPlayer{}}
+		p = &linuxPlayer{owner: w, audio: a, id: 1, volume: 1}
+		p.openFile(path)
+	})
+	defer w.onLoop(t, func() {
+		if p != nil {
+			p.close()
+		}
+	})
+
+	readFilterChannels := func() int32 {
+		var ch int32
+		w.onLoop(t, func() {
+			if p.stream == 0 || p.monoFilter == 0 {
+				t.Fatalf("stream=%#x monoFilter=%#x, want non-zero", p.stream, p.monoFilter)
+			}
+			var filter uintptr
+			key := cstr("audio-filter")
+			gObjectGet(p.stream, key, &filter, uintptr(0))
+			runtime.KeepAlive(key)
+			if filter == 0 {
+				t.Fatal("playbin audio-filter property is nil")
+			}
+			defer gstObjectUnref(filter)
+
+			mono := gstBinGetByName(filter, cstr("mono"))
+			if mono == 0 {
+				t.Fatal("playbin audio-filter lost its mono capsfilter child")
+			}
+			defer gstObjectUnref(mono)
+			if mono != p.monoFilter {
+				t.Fatalf("mono capsfilter = %#x, want %#x", mono, p.monoFilter)
+			}
+
+			var caps uintptr
+			capsKey := cstr("caps")
+			gObjectGet(p.monoFilter, capsKey, &caps, uintptr(0))
+			runtime.KeepAlive(capsKey)
+			if caps == 0 {
+				t.Fatal("mono capsfilter has nil caps")
+			}
+			defer gstMiniObjectUnref(caps)
+			st := gstCapsGetStructure(caps, 0)
+			if st == 0 || gstStructureGetInt(st, cstr("channels"), &ch) == 0 {
+				t.Fatal("mono capsfilter caps missing channels field")
+			}
+		})
+		return ch
+	}
+
+	if got := readFilterChannels(); got != 2 {
+		t.Fatalf("initial audio-filter channels = %d, want 2", got)
+	}
+	w.onLoop(t, func() { p.setMono(true) })
+	if got := readFilterChannels(); got != 1 {
+		t.Fatalf("mono audio-filter channels = %d, want 1", got)
+	}
+	w.onLoop(t, func() { p.setMono(false) })
+	if got := readFilterChannels(); got != 2 {
+		t.Fatalf("restored audio-filter channels = %d, want 2", got)
+	}
+}
+
+func TestWrapPulseMainloopLockPinsOSThread(t *testing.T) {
+	var mu sync.Mutex
+	var ownerTID int
+	lock, unlock := wrapPulseMainloopLock(
+		func(ml uintptr) {
+			if ml != 0x42 {
+				t.Errorf("lock ml = %#x, want 0x42", ml)
+			}
+			mu.Lock()
+			ownerTID = syscall.Gettid()
+		},
+		func(ml uintptr) {
+			if ml != 0x42 {
+				t.Errorf("unlock ml = %#x, want 0x42", ml)
+			}
+			if got := syscall.Gettid(); got != ownerTID {
+				t.Errorf("rawUnlock ran on TID %d, want lock owner TID %d", got, ownerTID)
+			}
+			ownerTID = 0
+			mu.Unlock()
+		},
+	)
+
+	stopChurn := make(chan struct{})
+	var churnWG sync.WaitGroup
+	for range 4 {
+		churnWG.Go(func() {
+			for {
+				select {
+				case <-stopChurn:
+					return
+				default:
+					runtime.LockOSThread()
+					runtime.Gosched()
+					runtime.UnlockOSThread()
+				}
+			}
+		})
+	}
+	defer func() {
+		close(stopChurn)
+		churnWG.Wait()
+	}()
+
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			for range 16 {
+				lock(0x42)
+				runtime.Gosched()
+				time.Sleep(100 * time.Microsecond)
+				unlock(0x42)
+			}
+		})
+	}
+	wg.Wait()
+
+	panicLock, _ := wrapPulseMainloopLock(
+		func(uintptr) { panic("boom") },
+		func(uintptr) {},
+	)
+	func() {
+		defer func() {
+			if r := recover(); r != "boom" {
+				t.Fatalf("recover = %v, want boom", r)
+			}
+		}()
+		panicLock(0x42)
+	}()
+}
+
+// TestLinuxAudioSoundStartsAtItsOffset queues playbacks of a 400 ms sound at their offsets in the mixer: one 150 ms in queues the 250 ms after it, a looping one over 100 to 300 ms that starts 350 ms in starts its first copy 150 ms in, inside its loop, and one at the end that does not loop queues nothing.
+func TestLinuxAudioSoundStartsAtItsOffset(t *testing.T) {
+	w, _ := audioTestWindow(t)
+	const total = 4 * soundRate / 10
+	pcm := make([]byte, total*soundFrameBytes)
+	queued := map[uint32]soundPlayback{}
+	opened := false
+	w.onLoop(t, func() {
+		mixer := soundMixerTo("fakesink sync=true")
+		if mixer == nil {
+			return
+		}
+		opened = true
+		defer mixer.close()
+		w.audio = &linuxAudio{root: w, sounds: map[uint32]*linuxSound{1: {owner: w, pcm: pcm}}, players: map[uint32]*linuxPlayer{}, mixer: mixer}
+		w.audio.play(1, &driver.AudioRequest{Command: driver.AudioPlay, Playback: 1, Volume: 0, Rate: 1, Position: 150 * time.Millisecond})
+		w.audio.play(1, &driver.AudioRequest{Command: driver.AudioPlay, Playback: 2, Volume: 0, Rate: 1, Loop: true, LoopStart: 100 * time.Millisecond, LoopEnd: 300 * time.Millisecond, Position: 350 * time.Millisecond})
+		w.audio.play(1, &driver.AudioRequest{Command: driver.AudioPlay, Playback: 3, Volume: 0, Rate: 1, Position: 400 * time.Millisecond})
+		mixer.send(func() {
+			for _, p := range mixer.pending {
+				queued[p.playback] = p
+			}
+			for _, v := range mixer.voices {
+				queued[v.play.playback] = v.play
+			}
+		})
+		mixer.sync()
+		w.audio.mixer = nil
+	})
+	if !opened {
+		t.Fatal("the native mixer did not open its test output")
+	}
+	if p, ok := queued[1]; !ok || len(p.pcm) != (total-15*soundRate/100)*soundFrameBytes {
+		t.Errorf("the playback 150 ms in queued %d frames (%v), want the %d after its offset", len(p.pcm)/soundFrameBytes, ok, total-15*soundRate/100)
+	}
+	if p, ok := queued[2]; !ok || p.skip != 15*soundRate/100 || p.loopFrom != soundRate/10 || p.loopTo != 3*soundRate/10 {
+		t.Errorf("the looping playback 350 ms in starts at frame %d and loops %d to %d (%v), want %d, inside %d to %d", p.skip, p.loopFrom, p.loopTo, ok, 15*soundRate/100, soundRate/10, 3*soundRate/10)
+	}
+	if _, ok := queued[3]; ok {
+		t.Error("the playback at the end of its sound was queued")
+	}
 }

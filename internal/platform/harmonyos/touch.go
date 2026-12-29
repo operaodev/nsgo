@@ -24,9 +24,17 @@ type touchNode struct {
 	zoomMax         float32
 	zoomSet         bool
 	horizontal      bool
-	sticky          []driver.StickyCell
-	shift           driver.Point
-	deleted         bool
+	// content is a scroll view's content size, and refreshable, refreshing and refreshAt its pull to refresh and how far a pull goes for one.
+	content                 driver.Size
+	refreshable, refreshing bool
+	refreshAt               driver.Points
+	// header is how far down a screen its system header covers it.
+	header driver.Points
+	// native says ArkUI's own content takes the touches on it: a text field, a web page, a native component or a video with controls.
+	native  bool
+	sticky  []driver.StickyCell
+	shift   driver.Point
+	deleted bool
 }
 
 func (n *touchNode) viewStyle() *driver.ViewStyle {
@@ -52,14 +60,21 @@ func (n *touchNode) shownFrame() driver.Bounds {
 
 // touchScene maintains the HarmonyOS view hierarchy for presentation-space touch hit testing and local coordinate snapshotting.
 type touchScene struct {
-	nodes   map[driver.NodeID]*touchNode
-	root    driver.NodeID
-	anim    *driver.Animator
+	nodes map[driver.NodeID]*touchNode
+	root  driver.NodeID
+	anim  *driver.Animator
+	// style returns the in-flight transitioned style the mounter currently
+	// draws for a view (before bound animated values), when wired.
+	style   func(driver.NodeID) (driver.ViewStyle, bool)
 	tracker driver.TouchTracker
 }
 
 func newTouchScene(anim *driver.Animator) *touchScene {
 	return &touchScene{nodes: map[driver.NodeID]*touchNode{}, anim: anim}
+}
+
+func (n *touchNode) compactDetached() {
+	n.children = slices.DeleteFunc(n.children, func(c *touchNode) bool { return c.parent != n })
 }
 
 func (s *touchScene) detach(n *touchNode) {
@@ -78,25 +93,35 @@ func (s *touchScene) detach(n *touchNode) {
 
 // applyBatch applies a whole mount batch, including animation bindings, for unit tests and standalone callers.
 func (s *touchScene) applyBatch(b *driver.MountBatch) {
+	var detached driver.DetachBatch[touchNode]
 	for i := range b.Items {
 		it := &b.Items[i]
+		if it.Kind != driver.ItemRemove && it.Kind != driver.ItemDelete {
+			detached.Flush((*touchNode).compactDetached)
+		}
 		if it.Kind == driver.ItemAnimation {
 			if s.anim != nil {
 				s.anim.Apply(it.Animation())
 			}
 			continue
 		}
-		s.applyItem(b.Root, it)
+		s.applyItemBatched(b.Root, it, &detached)
 	}
+	detached.Flush((*touchNode).compactDetached)
 }
 
 // applyItem records the view-tree and presentation geometry effects of it.
 func (s *touchScene) applyItem(root driver.NodeID, it *driver.MountItem) {
+	s.applyItemBatched(root, it, nil)
+}
+
+func (s *touchScene) applyItemBatched(root driver.NodeID, it *driver.MountItem, detached *driver.DetachBatch[touchNode]) {
 	switch it.Kind {
 	case driver.ItemCreate:
 		n := &touchNode{
 			id:      it.ID,
 			kind:    it.View,
+			native:  it.View == driver.KindInput || it.View == driver.KindWeb || it.View == driver.KindNative,
 			style:   &driver.DefaultViewStyle,
 			zoom:    1,
 			zoomMin: 1,
@@ -127,11 +152,19 @@ func (s *touchScene) applyItem(root driver.NodeID, it *driver.MountItem) {
 		n.parent = parent
 	case driver.ItemRemove:
 		if n := s.nodes[it.ID]; n != nil {
-			s.detach(n)
+			if detached != nil {
+				detached.Detach(&n.parent)
+			} else {
+				s.detach(n)
+			}
 		}
 	case driver.ItemDelete:
 		if n := s.nodes[it.ID]; n != nil {
-			s.detach(n)
+			if detached != nil {
+				detached.Detach(&n.parent)
+			} else {
+				s.detach(n)
+			}
 			for _, c := range n.children {
 				c.parent = nil
 			}
@@ -165,6 +198,8 @@ func (s *touchScene) applyItem(root driver.NodeID, it *driver.MountItem) {
 	case driver.ItemScrollConfig:
 		if n := s.nodes[it.ID]; n != nil && it.Scroll() != nil {
 			n.horizontal = it.Scroll().Horizontal
+			n.refreshable, n.refreshing = it.Scroll().Refreshable, it.Scroll().Refreshing
+			n.refreshAt = it.Scroll().Behavior.RefreshThreshold()
 			zmin, zmax := it.Scroll().MinZoomScale, it.Scroll().MaxZoomScale
 			if zmin <= 0 {
 				zmin = 1
@@ -181,6 +216,21 @@ func (s *touchScene) applyItem(root driver.NodeID, it *driver.MountItem) {
 				n.zoom = min(max(n.zoom, zmin), zmax)
 			}
 			s.stick(n)
+		}
+	case driver.ItemScrollContent:
+		if n := s.nodes[it.ID]; n != nil {
+			n.content = it.Size
+		}
+	case driver.ItemVideo:
+		if n := s.nodes[it.ID]; n != nil && it.Video() != nil {
+			n.native = it.Video().Controls
+		}
+	case driver.ItemScreen:
+		if n := s.nodes[it.ID]; n != nil {
+			n.header = 0
+			if c := it.Screen(); c != nil && !c.HeaderHidden {
+				n.header = c.HeaderHeight
+			}
 		}
 	case driver.ItemZoomTo:
 		if it.Zoom() != nil {
@@ -240,6 +290,11 @@ func (s *touchScene) stick(n *touchNode) {
 
 func (s *touchScene) shownStyle(n *touchNode) driver.ViewStyle {
 	st := *n.viewStyle()
+	if s.style != nil {
+		if drawn, ok := s.style(n.id); ok {
+			st = drawn
+		}
+	}
 	if s.anim != nil {
 		if vals, ok := s.anim.Values(n.id); ok {
 			st = vals.Apply(st)
@@ -282,6 +337,47 @@ func (s *touchScene) surfacePoint(n *touchNode, p driver.Point) (driver.Point, b
 	return driver.IntoView(n.shownFrame(), s.pointerMatrix(n), p)
 }
 
+// reaches reports whether page still reaches n itself under the currently
+// shown styles, transforms and ancestor clips.
+func (s *touchScene) reaches(n *touchNode, page driver.Point) bool {
+	at, ok := s.reachTo(n, page)
+	if !ok {
+		return false
+	}
+	st := s.shownStyle(n)
+	if st.Hidden || (n.kind != driver.KindModal && st.Opacity <= 0) {
+		return false
+	}
+	self, _ := driver.ReachView(n.frame.Size, n.viewProps(), driver.Bounds{}, false, st.ClipPath(), at)
+	return self
+}
+
+func (s *touchScene) reachTo(n *touchNode, p driver.Point) (driver.Point, bool) {
+	if pNode := n.parent; pNode != nil {
+		var ok bool
+		p, ok = s.reachTo(pNode, p)
+		if !ok {
+			return driver.Point{}, false
+		}
+		pst := s.shownStyle(pNode)
+		if pst.Hidden || (pNode.kind != driver.KindModal && pst.Opacity <= 0) {
+			return driver.Point{}, false
+		}
+		if _, children := driver.ReachView(pNode.frame.Size, pNode.viewProps(), driver.Bounds{}, !pst.Clip && pNode.kind != driver.KindScroll, pst.ClipPath(), p); !children {
+			return driver.Point{}, false
+		}
+		if pNode.kind == driver.KindScroll {
+			p.X += pNode.offset.X
+			p.Y += pNode.offset.Y
+			if pNode.zoom > 0 && pNode.zoom != 1 {
+				p.X /= driver.Points(pNode.zoom)
+				p.Y /= driver.Points(pNode.zoom)
+			}
+		}
+	}
+	return driver.IntoView(n.shownFrame(), s.pointerMatrix(n), p)
+}
+
 func (s *touchScene) hasTransformedDescendant(n *touchNode) bool {
 	for _, c := range n.children {
 		if c == nil || c.deleted {
@@ -306,7 +402,7 @@ func (s *touchScene) hit(n *touchNode, p driver.Point) *touchNode {
 		return nil
 	}
 	st := s.shownStyle(n)
-	if st.Hidden {
+	if st.Hidden || (n.kind != driver.KindModal && st.Opacity <= 0) {
 		return nil
 	}
 	f := n.shownFrame()

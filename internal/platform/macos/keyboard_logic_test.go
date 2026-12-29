@@ -146,3 +146,15 @@ func TestMacAdjustCursorLocation(t *testing.T) {
 		})
 	}
 }
+
+// A PC keyboard's Insert reaches a Mac as the Help key, whose characters are a control character and a function key's, and F13 to F20 as control characters or none.
+func TestMacNamesThePCAndLongFunctionKeys(t *testing.T) {
+	for code, want := range map[uint16]string{114: "insert", 105: "f13", 107: "f14", 113: "f15", 106: "f16", 64: "f17", 79: "f18", 80: "f19", 90: "f20"} {
+		if ev := buildMacKeyboardKeyEvent(code, "\x10", "\uf746", 0, false, false); ev.Key != want || ev.Text != "" {
+			t.Errorf("key code %d is %q typing %q, want %q alone", code, ev.Key, ev.Text, want)
+		}
+	}
+	if key, mods := keyEquivalent("shift+insert"); key != "\uf746" || mods != 1<<17 {
+		t.Errorf("shift+insert is the key equivalent %q with %#x", key, mods)
+	}
+}

@@ -9,6 +9,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/nsgo-dev/nsgo/core"
 	"github.com/nsgo-dev/nsgo/internal/driver"
@@ -596,6 +597,75 @@ func TestInputInsertTextSingleEventSet(t *testing.T) {
 					gtkTextBufferUndo(v.buffer)
 					if got := w.editorText(v); got != "Hello world" {
 						t.Fatalf("after undo = %q, want %q", got, "Hello world")
+					}
+				}
+			})
+		})
+	}
+}
+
+// TestInputValueKeepsUndo types in a focused editor, has the app change the text as it does while the user types, types on, and undoes it all.
+func TestInputValueKeepsUndo(t *testing.T) {
+	if testing.Short() {
+		t.Skip("opens a window")
+	}
+
+	const title = "nsgo-linux-value-undo"
+	w := startTestWindow(t, func(cx *core.Scope) core.Node {
+		cx.SetTitle(title)
+		return core.View{
+			Style: core.Style{Width: driver.Pt(260), Height: driver.Pt(180), Background: driver.RGB(0xffffff)},
+			Children: []core.Node{
+				core.Input{TestID: "single", Style: core.Style{Width: driver.Pt(220), Height: driver.Pt(28), FontSize: 14}},
+				core.Input{TestID: "multi", Multiline: true, Style: core.Style{Width: driver.Pt(220), Height: driver.Pt(90), FontSize: 14}},
+			},
+		}
+	}, Options{Title: title, Width: 260, Height: 180})
+	waitForTitle(t, w, title)
+
+	for _, tc := range []struct {
+		id, typed, value, then string
+	}{
+		{id: "single", typed: "👋 a -> b", value: "👋 a → b", then: "!"},
+		{id: "multi", typed: "- 👋\n", value: "- 👋\n- ", then: "two"},
+	} {
+		t.Run(tc.id, func(t *testing.T) {
+			var v *view
+			for deadline := time.Now().Add(5 * time.Second); v == nil && time.Now().Before(deadline); time.Sleep(15 * time.Millisecond) {
+				w.onLoop(t, func() {
+					for _, cand := range w.views {
+						if cand != nil && cand.viewProps().TestID == tc.id && cand.entry != 0 {
+							v = cand
+						}
+					}
+				})
+			}
+			if v == nil {
+				t.Fatalf("%s editor not mounted", tc.id)
+			}
+			w.onLoop(t, func() {
+				w.focusEntry(v)
+				w.insertText(v, tc.typed)
+				edits := v.fs.Count
+				w.setValue(v, tc.value, edits)
+				if got := w.editorText(v); got != tc.value || v.fs.Count != edits {
+					t.Fatalf("the app's text left %q after %d edits, want %q after %d", got, v.fs.Count, tc.value, edits)
+				}
+				if s, e := w.selection(v); s != utf8.RuneCountInString(tc.value) || e != s {
+					t.Fatalf("the caret is at %d..%d, want the end of %q", s, e, tc.value)
+				}
+				w.insertText(v, tc.then)
+				// GTK joins and splits steps in its own ways, so undo runs until each text is back.
+				for _, want := range []string{tc.typed, ""} {
+					for n := 0; w.editorText(v) != want; n++ {
+						if n == 5 {
+							t.Fatalf("undo does not bring back %q; it left %q", want, w.editorText(v))
+						}
+						if v.buffer != 0 {
+							gtkTextBufferUndo(v.buffer)
+						} else {
+							gtkWidgetActivateAction(gtkEditableGetDelegate(v.entry), cstr("text.undo"), 0)
+						}
 					}
 				}
 			})

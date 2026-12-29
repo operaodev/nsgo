@@ -62,7 +62,10 @@ const (
 	// opens; Count is then the EditAction bits the field can run as it
 	// reports it (Cut and Copy with a selection, Paste with text on the
 	// clipboard, Undo and Redo as its history has them, Select All with
-	// text).
+	// text). With Keyboard, the platform's menu key or shortcut asked for
+	// it on the focused view ID, whatever its mask, once nothing took the
+	// key: a field gives Point and Page at its caret, and the engine finds
+	// the place, and the view around it that listens, for any other.
 	EventContextMenu
 	// EventPan follows an active pan: its phase (Phase), translation
 	// (Point), velocity (Velocity) and initiating device (PointerKind).
@@ -170,6 +173,8 @@ const (
 	// the press has the bit (AuxClicks follows the press); the core hands
 	// it to the views that listen from the innermost one both share out.
 	EventAuxClick
+	// EventWebFullScreen reports that web view ID's page put an element in full screen (Finished true) or left it (false).
+	EventWebFullScreen
 
 	// eventMaskEnd is one past the last view-subscribable EventKind; it
 	// must stay <= 64 so every maskable kind has its own bit in EventMask.
@@ -187,8 +192,12 @@ const (
 	// back; the engine routes it to the topmost overlay, modal or stack.
 	// With the ID of a screen it is that screen's header's back button or
 	// swipe, which goes to the screen's stack while the screen is on top.
+	// Count, when set, is the view whose stacks alone take it, after the
+	// overlays, modals and back handlers: the column a collapsed split shows.
 	// When Phase is GestureEnded (Android 14+ predictive back completion),
 	// Index is BackEdgeLeft or BackEdgeRight and Value is 1.
+	// Text is "escape" for an Escape key Android's own back does not
+	// answer, which never leaves the app: without ItemBackUnhandled.
 	EventBack EventKind = 64 + iota
 	// EventBackStarted says a back gesture began, before its EventBack or
 	// EventBackCancelled: the engine answers with ItemBackPreview and lays
@@ -355,7 +364,7 @@ const (
 	EventMiniProgramSignIn
 	// EventMediaCommand carries a MediaCommand in Data for publication Count. It has no EventMask bit.
 	EventMediaCommand
-	// EventTrayVisible reports whether tray icon Count can be seen (Finished), as the platform finds it changed: an icon the menu bar has no room for, such as one behind a MacBook's notch, cannot. A platform that never sends it leaves every icon it shows visible. It has no EventMask bit.
+	// EventTrayVisible reports whether tray icon Count can be seen (Finished), as the platform finds it changed: an icon the menu bar has no room for before macOS 27, such as one behind a MacBook's notch, cannot. A platform that never sends it leaves every icon it shows visible. It has no EventMask bit.
 	EventTrayVisible
 	// EventIdleTime answers ItemIdleTime Count. Finished reports availability, and Duration is the time since the user's last input in any app. It has no EventMask bit.
 	EventIdleTime
@@ -428,6 +437,23 @@ const (
 	// keys and the web report after moving so lists can follow or release their
 	// target. It has no EventMask bit.
 	EventKeyScroll
+	// EventWebDownloadStart asks the engine where to save (or whether to cancel)
+	// a download starting in web view ID whose WebConfig.DownloadStart is set
+	// (Data, a *WebDownloadRequest), answered by ItemWebCommand(WebDecideDownload).
+	// It has no EventMask bit.
+	EventWebDownloadStart
+	// EventBackgroundTimeExpired reports that the system refused ItemHoldBackgroundTime Count or took its time back. It names no view and has no EventMask bit.
+	EventBackgroundTimeExpired
+	// EventForward is the desktop forward navigation gesture, mouse forward
+	// button, or Cmd-] / Option-Right shortcut. It names no view and has no
+	// EventMask bit.
+	EventForward
+	// EventSwipeNav reports continuous progress for a desktop trackpad
+	// horizontal navigation swipe: Phase is GestureBegan/Changed/Ended/Cancelled,
+	// Index is 0 (back / left edge) or 1 (forward / right edge), Value is
+	// normalized progress in [0, 1] (>= 1.0 armed), and Finished is true on
+	// GestureEnded when committed. It names no view and has no EventMask bit.
+	EventSwipeNav
 )
 
 // KeyMoveKind describes how a scroll key moves along a scroll view's axis
@@ -477,9 +503,10 @@ const (
 	OverlaySideRight
 )
 
-// SharedItem is text or a file copied from an incoming share.
+// SharedItem is text or a file copied from an incoming share. Subject carries
+// the sender's subject (Android Intent.EXTRA_SUBJECT) for shared text, or "".
 type SharedItem struct {
-	Text, Path, Name, MIME string
+	Text, Subject, Path, Name, MIME string
 }
 
 // SharedDelivery keeps a durable incoming share until an app handler has received it. Acknowledge runs on the engine goroutine after the callback; a backend must schedule any disk I/O elsewhere.
@@ -548,6 +575,10 @@ type Event struct {
 	// Button is the mouse button a mouse event holds down.
 	Button MouseButton
 	Size   Size
+	// Bounds carries a surface-coordinate rectangle when an event reports one
+	// alongside Point/Page (for example an input's selection bounds on
+	// EventContextMenu).
+	Bounds Bounds
 	// Loaded and Total are an image's bytes loaded and expected.
 	Loaded, Total int64
 	Index         int
@@ -593,8 +624,12 @@ type Event struct {
 	// SelectionFocus.
 	SelectionGeometry *SelectionGeometry
 
+	// Shown is the text a text field showed as the user edited it (EventChangeText) or moved its selection (EventSelectionChange), nil on a platform that does not say. It is not the app's value while one the app set is on its way.
+	Shown *string
 	// Repeat is whether EventKeyDown's key is a held key's auto-repeat.
 	Repeat bool
+	// Keyboard is whether a key asked for EventContextMenu.
+	Keyboard bool
 	// Composing is whether an input method is actively composing during an EventKeyDown or EventKeyUp.
 	Composing bool
 	// KeyCode is the physical position of an EventKeyDown or EventKeyUp, named as KeyboardEvent.code. It is empty when the position is unknown.
@@ -607,6 +642,11 @@ type Event struct {
 	// Clauses are how the input method styles EventCompositionChange's
 	// text, nil where it says nothing.
 	Clauses []CompositionClause
+	// CompositionSelection is the caret or selected range within
+	// EventCompositionChange's text, in UTF-16 units, when
+	// HasCompositionSelection is true.
+	CompositionSelection    TextRange
+	HasCompositionSelection bool
 	// Insets are what system UI covers of a modal (EventModalSize).
 	Insets Edges
 	// Touches are EventTouch's fingers.
@@ -636,7 +676,7 @@ func (e Event) Mergeable() bool {
 	switch e.Kind {
 	case EventScroll, EventVirtualScroll, EventProgress, EventMouseMove, EventCaretMove, EventValueDragMove:
 		return true
-	case EventPan, EventPinch, EventRotation, EventTouch, EventBackProgress:
+	case EventPan, EventPinch, EventRotation, EventTouch, EventBackProgress, EventSwipeNav:
 		return e.Phase == GestureChanged
 	case EventPointerWatch:
 		if p, ok := e.Data.(*PointerEvent); ok && p != nil {
@@ -652,16 +692,20 @@ type Modifiers struct {
 	// Platform is Command on Apple platforms, the Windows or Super key
 	// elsewhere.
 	Platform bool
+	// AltGraph is the AltGr / level-3 shift modifier when reported by the
+	// platform (such as DOM getModifierState("AltGraph")).
+	AltGraph bool
 }
 
 // HoldsShortcut reports whether a key pressed with m is a shortcut rather
 // than the keyboard navigating or typing: Control, Alt or Platform is held
-// and the key does not type from the layout's AltGr level (altGraph). Such
-// a key reports no ModalityKeyboard, so a shortcut leaves focus-visible as
-// the last pointer or key decided, as browsers' :focus-visible does. Shift
-// alone is navigation, as Shift+Tab and Shift+arrows are.
+// and the key does not type from the layout's AltGr level (altGraph or
+// m.AltGraph). Such a key reports no ModalityKeyboard, so a shortcut leaves
+// focus-visible as the last pointer or key decided, as browsers'
+// :focus-visible does. Shift alone is navigation, as Shift+Tab and
+// Shift+arrows are.
 func (m Modifiers) HoldsShortcut(altGraph bool) bool {
-	return (m.Control || m.Alt || m.Platform) && !altGraph
+	return (m.Control || m.Alt || m.Platform) && !altGraph && !m.AltGraph
 }
 
 // MouseButton is a button of the mouse; the zero value is none.
@@ -736,13 +780,13 @@ func Reach(frame Bounds, props *ViewProps, area Bounds, p Point) (self, children
 	in := frame.Contains(p)
 	if pe != PointerEventsBoxNone {
 		self = in || slop != (Edges{}) && Bounds{
-			Origin: Point{frame.Origin.X - slop.Left, frame.Origin.Y - slop.Top},
-			Size:   Size{frame.Size.Width + slop.Horizontal(), frame.Size.Height + slop.Vertical()},
+			Origin: Point{X: frame.Origin.X - slop.Left, Y: frame.Origin.Y - slop.Top},
+			Size:   Size{Width: frame.Size.Width + slop.Horizontal(), Height: frame.Size.Height + slop.Vertical()},
 		}.Contains(p)
 	}
 	if pe != PointerEventsBoxOnly {
 		children = in || area.Size.Width > 0 && area.Size.Height > 0 && Bounds{
-			Origin: Point{frame.Origin.X + area.Origin.X, frame.Origin.Y + area.Origin.Y}, Size: area.Size,
+			Origin: Point{X: frame.Origin.X + area.Origin.X, Y: frame.Origin.Y + area.Origin.Y}, Size: area.Size,
 		}.Contains(p)
 	}
 	return self, children
@@ -822,6 +866,66 @@ func abs(v Points) Points {
 		return -v
 	}
 	return v
+}
+
+// WheelSource selects which scroll input devices a view's OnWheel considers.
+type WheelSource uint8
+
+const (
+	// WheelAny considers both discrete mouse-wheel notches and continuous
+	// touchpad scrolls.
+	WheelAny WheelSource = iota
+	// WheelNotches considers only discrete mouse-wheel notches; continuous
+	// touchpad gestures pass on to enclosing scroll views.
+	WheelNotches
+	// WheelTouchpad considers only continuous touchpad gestures; discrete
+	// mouse-wheel notches pass on to enclosing scroll views.
+	WheelTouchpad
+)
+
+// WheelActivation restricts which wheel or touchpad scroll gestures a view's
+// OnWheel claims before enclosing scroll views. Zero value claims every wheel
+// and touchpad scroll.
+type WheelActivation struct {
+	// Source selects whether OnWheel considers every scroll, discrete
+	// mouse-wheel notches only, or continuous touchpad gestures only.
+	Source WheelSource
+	// MinHorizontalRatio, when > 0, claims a gesture only when horizontal
+	// movement is at least MinHorizontalRatio times vertical movement
+	// (|dx| >= MinHorizontalRatio * |dy|). Steeper gestures pass through to
+	// enclosing scroll views.
+	MinHorizontalRatio float32
+}
+
+// IsZero reports whether no wheel filter is configured.
+func (a WheelActivation) IsZero() bool {
+	return a.Source == WheelAny && a.MinHorizontalRatio <= 0
+}
+
+// TakesSource reports whether a considers a touchpad gesture (when touchpad is
+// true) or a discrete mouse-wheel turn (when touchpad is false).
+func (a WheelActivation) TakesSource(touchpad bool) bool {
+	switch a.Source {
+	case WheelNotches:
+		return !touchpad
+	case WheelTouchpad:
+		return touchpad
+	default:
+		return true
+	}
+}
+
+// Matches reports whether a wheel or touchpad scroll with delta (dx, dy)
+// satisfies a.
+func (a WheelActivation) Matches(touchpad bool, dx, dy float64) bool {
+	if !a.TakesSource(touchpad) {
+		return false
+	}
+	if a.MinHorizontalRatio > 0 {
+		adx, ady := math.Abs(dx), math.Abs(dy)
+		return adx > 0 && adx >= float64(a.MinHorizontalRatio)*ady
+	}
+	return true
 }
 
 // Touch is one finger of a TouchEvent, or a pen or the mouse a platform

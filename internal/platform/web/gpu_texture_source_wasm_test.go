@@ -57,70 +57,17 @@ func assertWebPixelsClose(t *testing.T, label string, got, want []byte, maxDiff 
 	}
 }
 
-func runWebTextureFromSourceSuite(t *testing.T, forceGL2 bool) {
-	doc := js.Global().Get("document")
-	if !doc.Truthy() {
-		t.Skip("no document here: run with nsgo test -target web")
-	}
-	if !js.Global().Get("createImageBitmap").Truthy() {
-		t.Skip("createImageBitmap unavailable")
-	}
-	if forceGL2 && !probeWebGL2(js.Global()) {
-		t.Skip("WebGL 2 unavailable")
-	}
+// TestWebTextureFromSource decodes textures from a PNG's bytes and its data URI, premultiplied and straight, and reports the sources that fail.
+func TestWebTextureFromSource(t *testing.T) {
+	onEachGPUBackend(t, checkTextureFromSource)
+}
 
-	prevForce := gpuForceWebGL2
-	gpuForceWebGL2 = forceGL2
-	defer func() { gpuForceWebGL2 = prevForce }()
-
-	s := &surface{doc: doc}
-	s.env.PixelRatio = 1
-	v := s.create(10, driver.KindGPU)
-	v.size = driver.Size{Width: 32, Height: 32}
-	doc.Get("body").Call("appendChild", v.el)
-	defer func() {
-		if v.gpu != nil {
-			v.gpu.release()
-		}
-		v.el.Call("remove")
-	}()
-
-	readyCh := make(chan *driver.GPUEvent, 1)
-	srcCh := make(chan *driver.GPUEvent, 16)
-	rbCh := make(chan *driver.GPUEvent, 16)
-	g := v.gpu
-	g.onEvent = func(ev *driver.GPUEvent) {
-		switch ev.Kind {
-		case driver.GPUEventDeviceReady:
-			readyCh <- ev
-		case driver.GPUEventTextureSource:
-			srcCh <- ev
-		case driver.GPUEventReadback:
-			rbCh <- ev
-		}
-	}
-
-	s.configureGPU(v, driver.GPUViewConfig{ColorFormat: driver.GPUFormatRGBA8Unorm, SampleCount: 1})
-	s.initPendingGPUs()
-
-	var gen uint32
-	if g.ctrl.State == webgl.StateReady {
-		gen = g.ctrl.Generation
-	} else {
-		select {
-		case ev := <-readyCh:
-			gen = ev.Generation
-		case <-time.After(5 * time.Second):
-			t.Fatalf("timed out waiting for ready (forceGL2=%v)", forceGL2)
-		}
-	}
-
+func checkTextureFromSource(t *testing.T, backend webgl.BackendKind) {
+	g := newTestGPU(t, backend)
 	pngBytes, straightWant, premulWant := makeWebTestPatternPNG(t)
 	dataURI := "data:image/png;base64," + base64.StdEncoding.EncodeToString(pngBytes)
 
-	s.SubmitGPU(driver.GPUFrame{
-		ViewID:     v.id,
-		Generation: gen,
+	g.submit(driver.GPUFrame{
 		Ops: []driver.GPUResourceOp{
 			{
 				Kind: driver.GPUOpCreateTextureFromSource,
@@ -180,12 +127,8 @@ func runWebTextureFromSourceSuite(t *testing.T, forceGL2 bool) {
 
 	results := map[uint64]*driver.GPUEvent{}
 	for len(results) < 5 {
-		select {
-		case ev := <-srcCh:
-			results[ev.RequestID] = ev
-		case <-time.After(5 * time.Second):
-			t.Fatalf("timed out waiting for texture source events (got %d/5)", len(results))
-		}
+		ev := g.next(t, driver.GPUEventTextureSource)
+		results[ev.RequestID] = ev
 	}
 
 	for _, id := range []uint64{1, 2, 3} {
@@ -204,9 +147,7 @@ func runWebTextureFromSourceSuite(t *testing.T, forceGL2 bool) {
 		t.Fatalf("missing asset ImageError = %q, want %q (ev=%+v)", results[5].ImageError, driver.ImageNetwork, results[5])
 	}
 
-	s.SubmitGPU(driver.GPUFrame{
-		ViewID:     v.id,
-		Generation: gen,
+	g.submit(driver.GPUFrame{
 		Ops: []driver.GPUResourceOp{
 			{Kind: driver.GPUOpReadTexture, ID: 1, ReadbackID: 1},
 			{Kind: driver.GPUOpReadTexture, ID: 2, ReadbackID: 2},
@@ -217,12 +158,8 @@ func runWebTextureFromSourceSuite(t *testing.T, forceGL2 bool) {
 
 	reads := map[uint64]*driver.GPUEvent{}
 	for len(reads) < 4 {
-		select {
-		case ev := <-rbCh:
-			reads[ev.ReadbackID] = ev
-		case <-time.After(5 * time.Second):
-			t.Fatalf("timed out waiting for readbacks (got %d/4)", len(reads))
-		}
+		ev := g.next(t, driver.GPUEventReadback)
+		reads[ev.ReadbackID] = ev
 	}
 	for id, ev := range reads {
 		if ev.Message != "" {
@@ -237,28 +174,16 @@ func runWebTextureFromSourceSuite(t *testing.T, forceGL2 bool) {
 	}
 }
 
-func TestWebGL2TextureFromSource(t *testing.T) {
-	runWebTextureFromSourceSuite(t, true)
-}
-
-func TestWebGPUTextureFromSource(t *testing.T) {
-	if !hasNavigatorGPU() {
-		t.Skip("WebGPU unavailable in this browser")
-	}
-	runWebTextureFromSourceSuite(t, false)
-}
-
 // TestWebTextureFromSourceNonBlockingAndHeap verifies the acceptance criteria for #2685:
 // loading twenty 2048x2048 PNG textures via browser ImageBitmap keeps animation frames under 50ms
 // and avoids growing the Go wasm heap by the 320 MiB decoded pixel size.
 func TestWebTextureFromSourceNonBlockingAndHeap(t *testing.T) {
-	doc := js.Global().Get("document")
-	if !doc.Truthy() || !js.Global().Get("createImageBitmap").Truthy() || !probeWebGL2(js.Global()) {
-		t.Skip("requires browser with WebGL 2 and createImageBitmap")
-	}
-	prevForce := gpuForceWebGL2
-	gpuForceWebGL2 = true
-	defer func() { gpuForceWebGL2 = prevForce }()
+	onEachGPUBackend(t, checkTextureFromSourceHeap)
+}
+
+func checkTextureFromSourceHeap(t *testing.T, backend webgl.BackendKind) {
+	g := newTestGPU(t, backend)
+	doc := g.s.doc
 
 	// Build one solid-color 2048x2048 PNG on an OffscreenCanvas/canvas in JS so encoding does not inflate Go's wasm heap either.
 	c := doc.Call("createElement", "canvas")
@@ -278,28 +203,6 @@ func TestWebTextureFromSourceNonBlockingAndHeap(t *testing.T) {
 	c.Call("toBlob", toBlobFn, "image/png")
 	blobURL := <-blobURLCh
 	defer js.Global().Get("URL").Call("revokeObjectURL", blobURL)
-
-	s := &surface{doc: doc}
-	s.env.PixelRatio = 1
-	v := s.create(20, driver.KindGPU)
-	v.size = driver.Size{Width: 32, Height: 32}
-	doc.Get("body").Call("appendChild", v.el)
-	defer func() {
-		if v.gpu != nil {
-			v.gpu.release()
-		}
-		v.el.Call("remove")
-	}()
-
-	srcCh := make(chan *driver.GPUEvent, 20)
-	v.gpu.onEvent = func(ev *driver.GPUEvent) {
-		if ev.Kind == driver.GPUEventTextureSource {
-			srcCh <- ev
-		}
-	}
-	s.configureGPU(v, driver.GPUViewConfig{ColorFormat: driver.GPUFormatRGBA8Unorm, SampleCount: 1})
-	s.initPendingGPUs()
-	gen := v.gpu.ctrl.Generation
 
 	runtime.GC()
 	var before, after runtime.MemStats
@@ -341,16 +244,12 @@ func TestWebTextureFromSourceNonBlockingAndHeap(t *testing.T) {
 	js.Global().Call("requestAnimationFrame", rafFn)
 	defer rafFn.Release()
 
-	s.SubmitGPU(driver.GPUFrame{ViewID: v.id, Generation: gen, Ops: ops})
+	g.submit(driver.GPUFrame{Ops: ops})
 
 	for i := range count {
-		select {
-		case ev := <-srcCh:
-			if ev.ErrorCode != 0 || ev.ImageError != "" || ev.Width != 2048 || ev.Height != 2048 {
-				t.Fatalf("2048x2048 texture %d failed: %+v", i, ev)
-			}
-		case <-time.After(30 * time.Second):
-			t.Fatalf("timed out loading 20x 2048x2048 textures (got %d/%d)", i, count)
+		ev := g.next(t, driver.GPUEventTextureSource)
+		if ev.ErrorCode != 0 || ev.ImageError != "" || ev.Width != 2048 || ev.Height != 2048 {
+			t.Fatalf("2048x2048 texture %d failed: %+v", i, ev)
 		}
 	}
 	doneLoading = true
@@ -606,65 +505,15 @@ func TestWebGPUTextureSourceBindGroupRebuildAndNoLeak(t *testing.T) {
 	}
 }
 
-// TestWebGPURestoredTextureFromSourceRendersDecodedPixels verifies on real WebGPU that a
+// TestWebGPURestoredTextureFromSourceRendersDecodedPixels verifies that a
 // BindGroup referencing a restored CreateTextureFromSource texture (plus a post-load
 // WriteTexture overlay) renders decoded pixels rather than a black placeholder (#3836).
 func TestWebGPURestoredTextureFromSourceRendersDecodedPixels(t *testing.T) {
-	doc := js.Global().Get("document")
-	if !doc.Truthy() || !js.Global().Get("createImageBitmap").Truthy() || !hasNavigatorGPU() {
-		t.Skip("WebGPU unavailable in this browser")
-	}
-	prevForce := gpuForceWebGL2
-	gpuForceWebGL2 = false
-	defer func() { gpuForceWebGL2 = prevForce }()
+	onEachGPUBackend(t, checkRestoredTextureFromSource)
+}
 
-	s := &surface{doc: doc}
-	s.env.PixelRatio = 1
-	v := s.create(30, driver.KindGPU)
-	v.size = driver.Size{Width: 16, Height: 16}
-	doc.Get("body").Call("appendChild", v.el)
-	defer func() {
-		if v.gpu != nil {
-			v.gpu.release()
-		}
-		v.el.Call("remove")
-	}()
-
-	readyCh := make(chan *driver.GPUEvent, 1)
-	srcCh := make(chan *driver.GPUEvent, 4)
-	rbCh := make(chan *driver.GPUEvent, 4)
-	errCh := make(chan *driver.GPUEvent, 4)
-	g := v.gpu
-	g.onEvent = func(ev *driver.GPUEvent) {
-		switch ev.Kind {
-		case driver.GPUEventDeviceReady:
-			readyCh <- ev
-		case driver.GPUEventTextureSource:
-			srcCh <- ev
-		case driver.GPUEventReadback:
-			rbCh <- ev
-		case driver.GPUEventError:
-			errCh <- ev
-		}
-	}
-
-	s.configureGPU(v, driver.GPUViewConfig{ColorFormat: driver.GPUFormatRGBA8Unorm, SampleCount: 1})
-	s.initPendingGPUs()
-
-	var gen uint32
-	if g.ctrl.State == webgl.StateReady {
-		gen = g.ctrl.Generation
-	} else {
-		select {
-		case ev := <-readyCh:
-			gen = ev.Generation
-		case <-time.After(5 * time.Second):
-			t.Fatal("timed out waiting for WebGPU device ready")
-		}
-	}
-	if _, ok := g.backend.(*webgpuBackend); !ok {
-		t.Skipf("fell back to %T instead of WebGPU", g.backend)
-	}
+func checkRestoredTextureFromSource(t *testing.T, backend webgl.BackendKind) {
+	g := newTestGPU(t, backend)
 
 	// Build a solid crimson 4x4 PNG.
 	redImg := goimage.NewNRGBA(goimage.Rect(0, 0, 4, 4))
@@ -692,9 +541,7 @@ func TestWebGPURestoredTextureFromSourceRendersDecodedPixels(t *testing.T) {
 
 	// Submit restore-order ops: CreateTextureFromSource + CreateBindGroup in the same frame,
 	// plus an early draw pass before decode completes (must not emit a WebGPU validation error).
-	s.SubmitGPU(driver.GPUFrame{
-		ViewID:     v.id,
-		Generation: gen,
+	g.submit(driver.GPUFrame{
 		Ops: []driver.GPUResourceOp{
 			{
 				Kind: driver.GPUOpCreateBuffer,
@@ -793,13 +640,8 @@ func TestWebGPURestoredTextureFromSourceRendersDecodedPixels(t *testing.T) {
 		}},
 	})
 
-	select {
-	case ev := <-srcCh:
-		if ev.ErrorCode != 0 || ev.ImageError != "" {
-			t.Fatalf("CreateTextureFromSource failed: %+v", ev)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("timed out waiting for WebGPU CreateTextureFromSource")
+	if ev := g.next(t, driver.GPUEventTextureSource); ev.ErrorCode != 0 || ev.ImageError != "" {
+		t.Fatalf("CreateTextureFromSource failed: %+v", ev)
 	}
 
 	// Apply a 2x2 green post-load WriteTexture overlay at (2, 2) strictly after
@@ -809,9 +651,7 @@ func TestWebGPURestoredTextureFromSourceRendersDecodedPixels(t *testing.T) {
 		20, 230, 40, 255, 20, 230, 40, 255,
 		20, 230, 40, 255, 20, 230, 40, 255,
 	}
-	s.SubmitGPU(driver.GPUFrame{
-		ViewID:     v.id,
-		Generation: gen,
+	g.submit(driver.GPUFrame{
 		Ops: []driver.GPUResourceOp{
 			{
 				Kind: driver.GPUOpWriteTexture,
@@ -849,14 +689,7 @@ func TestWebGPURestoredTextureFromSourceRendersDecodedPixels(t *testing.T) {
 		}},
 	})
 
-	var rb *driver.GPUEvent
-	select {
-	case rb = <-rbCh:
-	case errEv := <-errCh:
-		t.Fatalf("unexpected WebGPU error: code=%d msg=%q", errEv.ErrorCode, errEv.Message)
-	case <-time.After(5 * time.Second):
-		t.Fatal("timed out waiting for WebGPU readback")
-	}
+	rb := g.next(t, driver.GPUEventReadback)
 	if rb.Message != "" {
 		t.Fatalf("readback error: %s", rb.Message)
 	}

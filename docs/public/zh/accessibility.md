@@ -13,6 +13,7 @@ order: 32
 - `Role`：它是什么，比如 `core.RoleButton`、`RoleHeader`、`RoleCheckbox` 或 `RoleAdjustable`。
 - `Hint`：激活它会做什么。
 - `LabelFunc` 和 `HintFunc` 跟随 signal，比如语言切换。
+- `KeyShortcuts`（`KeyShortcutsFunc`）告诉屏幕阅读器哪些按键会激活控件，写法与 `cx.OnKey` 相同，多个可选快捷键用空格隔开，比如 `"mod+k"` 或 `"3 f5"`。它不绑定按键，仍需调用 `cx.OnKey`。`base.Button`、`base.Toggle`、`base.Checkbox` 和 `base.MenuItem` 都有它，`ui` 中带 `Shortcut` 的控件会报告该快捷键。macOS、Windows、Linux（GTK 4.18 及以上）和网页会报告它；iOS、Android 和其他平台没有对应的属性。
 
 ```go
 core.View{
@@ -37,6 +38,7 @@ core.View{Accessible: true, Label: "苹果，每公斤 12 元", Children: []core
 - `AccessibilityValue` 给出值，比如滑块的数字。
 - `AccessibilityOrientation` 说明控件的方向，比如竖直的滑块；`base.Slider` 会设置它。
 - `Checked`、`Selected`、`Expanded`、`Busy` 和 `Invalid` 报告控件的状态。
+- `AccessibilityCurrent` 标记一组项目中的当前项，比如分页的页码或向导的步骤；`base.Pagination`、`base.Link`、`ui.Breadcrumbs` 和 `ui.Stepper` 会设置它。
 
 ## 可见标签
 
@@ -51,6 +53,20 @@ return core.View{Children: []core.Node{
 ```
 
 `LabelledBy` 用多个元素为控件命名。
+
+## 列表和标签页面板
+
+`RoleList` 包含若干 `RoleListItem`，屏幕阅读器会连同项目数一起读出，比如排行榜或商店的各行。标签页在 `Controls` 中列出的 `RoleTabPanel` 视图以该标签页命名；多个标签页共用一个面板时，以选中的那个命名：
+
+```go
+panel := new(core.Ref)
+base.Tabs{Children: []core.Node{base.Tab{Label: "糖果", Controls: []*core.Ref{panel}, Selected: candy}}}
+core.View{Ref: panel, Role: core.RoleTabPanel, Children: []core.Node{
+	core.View{Role: core.RoleList, Children: rows}, // 每行是一个 RoleListItem 的 core.View
+}}
+```
+
+测试中用 `role:list`、`role:listitem` 和 `role:tabpanel` 找到它们。
 
 ## 操作
 
@@ -84,12 +100,15 @@ core.Text{ContentFunc: func() string { return fmt.Sprintf("购物车里有 %d �
 	LiveRegion: core.LiveRegionPolite}
 ```
 
+倒计时或时钟用 `RoleTimer`：屏幕阅读器走到它时读出时间，不会每跳一次就播报一次。测试中用 `role:timer` 找到它。
+
 ## 焦点与键盘
 
 在桌面、Web 和 Apple TV 上，能按的视图都是 Tab 停靠点。回车和空格按下聚焦的视图，方向键在标签、单选组和菜单中移动。
 
 - `NoFocus` 去掉停靠点；`Focusable` 添加停靠点。
 - `Style.FocusVisible` 只在键盘聚焦时画焦点环。
+- 代码编辑器默认保留 Tab 用于缩进，按 Ctrl+M（Apple 平台为 Ctrl+Shift+M）后改由 Tab 移动焦点（[代码编辑](text.md#代码编辑)）。
 - `Ref.Focus()` 移动焦点；`core.FocusedRef(cx)` 记住焦点所在，以便之后恢复。
 - 接了硬件键盘的手机也能聚焦可按的视图。
 
@@ -107,7 +126,7 @@ core.Text{ContentFunc: func() string { return fmt.Sprintf("购物车里有 %d �
 
 ## 画布无障碍
 
-自绘的 `core.Canvas` 控件通过 `Drawing.Node(core.CanvasNode{...})` 向屏幕阅读器和 `nsgotest` 暴露语义子节点。每个节点可携带 `ID`、`Bounds`、`Role`、`Label`、`Hint`、数值范围（`Value`、`Min`、`Max`、`Step`）和 `ValueText`、状态（`Selected`、`Disabled`、`Expanded`、三态 `Checked`、`Busy`）、`Live` 区域以及 `Actions`。在 `core.Canvas.OnAccessibilityAction` 中处理屏幕阅读器操作，并用 `Ref.SetAccessibilityFocusNode(id)` 以编程方式移动焦点。
+自绘的 `core.Canvas` 控件通过 `Drawing.Node(core.CanvasNode{...})` 向屏幕阅读器和 `nsgotest` 暴露语义子节点。每个节点可携带 `ID`、`Bounds`、`Role`、`Label`、`Hint`、数值范围（`Value`、`Min`、`Max`、`Step`）和 `ValueText`、状态（`Selected`、`Disabled`、`Expanded`、三态 `Checked`、`Busy`）、与视图的 `AccessibilityOrientation` 相同的 `Orientation`、`Live` 区域以及 `Actions`。在 `core.Canvas.OnAccessibilityAction` 中处理屏幕阅读器操作，并用 `Ref.SetAccessibilityFocusNode(id)` 以编程方式移动焦点。
 
 画布对辅助技术而言是一张图片，由它的 `Label` 命名；没有标签的画布是一张无标签图片，无障碍审查会报告它。只做装饰、或绘制的场景含义由其他视图表达的画布，设置 `ElementsHidden` 即可在所有平台上隐藏它及其节点（在 Web 上为 `aria-hidden`）。
 

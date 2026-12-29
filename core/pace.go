@@ -472,6 +472,8 @@ func (t *Tree) cullWalk(p, scope *node, pinned map[*node]bool, origin Point) boo
 // a walk is due, the columns it noted, and the counts tests read.
 type cullState struct {
 	dirty bool
+	// reflow records placeholder changes during the current cull walk.
+	reflow bool
 	// full is whether the walk running looks at every view again: after
 	// a layout, a remount or pacing, rather than a scroll alone.
 	full bool
@@ -652,7 +654,49 @@ func (c *cullColumn) madeIn(kids []*node, ranges [][2]int) [2]int {
 	return made
 }
 
-// settlePlaceholders sizes the placeholders of every lazy Each from the rows built beside them, dropping those whose region left the tree. A sizer can build rows (eachState.disablePlaceholders), whose own lazy Each or Element placeholders add sizers while the loop runs, so it walks the slice by index to its current end and keeps those too.
+// materializeIncompatiblePlaceholders materializes Element placeholders before
+// layout when their mounted parent cannot keep vertical height-estimated
+// placeholders (horizontal scrolls, non-vertical flex/grid/wrap containers,
+// parents with out-of-flow rows, non-culling parents, or pacing disabled).
+func (t *Tree) materializeIncompatiblePlaceholders() bool {
+	if len(t.placeholderSizers) == 0 {
+		return false
+	}
+	before := len(t.placeholderAsks)
+	live := 0
+	for i := 0; i < len(t.placeholderSizers); i++ {
+		st := t.placeholderSizers[i]
+		g, ok := st.(*placeholderParent)
+		if !ok {
+			t.placeholderSizers[live] = st
+			live++
+			continue
+		}
+		if g.parent.deleted {
+			continue
+		}
+		if t.detached(g.parent) || g.parent.hidden {
+			t.placeholderSizers[live] = st
+			live++
+			continue
+		}
+		if t.views.off || t.cullScope(g.parent) == nil || !g.parent.verticalFlowChildren() || g.parent.hasOutOfFlowRow() {
+			g.disablePlaceholders(t)
+			continue
+		}
+		t.placeholderSizers[live] = st
+		live++
+	}
+	clear(t.placeholderSizers[live:])
+	t.placeholderSizers = t.placeholderSizers[:live]
+	if len(t.placeholderAsks) == before {
+		return false
+	}
+	t.flushPlaceholderAsks()
+	return true
+}
+
+// settlePlaceholders sizes the placeholders of every lazy Each from the rows built beside them, dropping those whose region left the tree. A sizer can build rows (eachState.buildPending), whose own lazy Each or Element placeholders add sizers while the loop runs, so it walks the slice by index to its current end and keeps those too.
 func (t *Tree) settlePlaceholders() {
 	live := 0
 	for i := 0; i < len(t.placeholderSizers); i++ {
@@ -790,6 +834,16 @@ func (t *Tree) makeCommanded() {
 			if n == nil || n.deleted || t.detached(n) && (!n.created || commandNeedsPlacement(it.Kind)) {
 				continue
 			}
+			if it.Kind == driver.ItemFocus {
+				if page := t.coveredPage(n); page != nil {
+					// As in a press that pushes a page and closes the menu it came from: the trigger has the focus once the page is back.
+					page.screen.focus = n
+					continue
+				}
+			}
+			if it.Kind == driver.ItemFocus && t.focusUnderModal(n) {
+				continue
+			}
 			switch it.Kind {
 			case driver.ItemFocus, driver.ItemBlur, driver.ItemAccessibilityFocus:
 				if deferOverlayFocus(n, it) {
@@ -799,10 +853,13 @@ func (t *Tree) makeCommanded() {
 			if it.Kind == driver.ItemFocus && n.input != nil && n.hidden {
 				continue
 			}
+			if it.Kind == driver.ItemTextLoupe && it.On && n.hidden {
+				continue
+			}
 			if t.deferHidden(n) {
 				switch it.Kind {
 				case driver.ItemFocus, driver.ItemBlur, driver.ItemAccessibilityFocus,
-					driver.ItemEditMenu, driver.ItemPointerLock, driver.ItemStickyCells:
+					driver.ItemEditMenu, driver.ItemTextLoupe, driver.ItemPointerLock, driver.ItemStickyCells:
 					continue
 				case driver.ItemScrollTo:
 					if sc := n.scroll; sc != nil {
@@ -862,6 +919,10 @@ func (t *Tree) makeCommanded() {
 			}
 			if !n.created {
 				t.makeNow(n)
+				// Made, the web view loads its source: reloading it as well would load it twice.
+				if it.Kind == driver.ItemWebCommand && it.WebCommand == driver.WebReload {
+					continue
+				}
 			}
 		}
 		for _, c := range it.Sticky() {
@@ -882,7 +943,7 @@ func (t *Tree) makeCommanded() {
 func commandNeedsPlacement(kind driver.ItemKind) bool {
 	switch kind {
 	case driver.ItemFocus, driver.ItemBlur, driver.ItemAccessibilityFocus,
-		driver.ItemScrollTo, driver.ItemScrollBy, driver.ItemZoomTo, driver.ItemEditMenu:
+		driver.ItemScrollTo, driver.ItemScrollBy, driver.ItemZoomTo, driver.ItemEditMenu, driver.ItemTextLoupe:
 		return true
 	}
 	return false

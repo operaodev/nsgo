@@ -16,12 +16,18 @@ import (
 	"unsafe"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
+	"github.com/nsgo-dev/nsgo/internal/logging"
+	"github.com/nsgo-dev/nsgo/internal/platform/field"
 )
 
 var (
 	msftedit                 = syscall.NewLazyDLL("msftedit.dll")
 	createTextServicesProc   = msftedit.NewProc("CreateTextServices")
 	shutdownTextServicesProc = msftedit.NewProc("ShutdownTextServices")
+
+	coIncrementMTAUsage = ole32.NewProc("CoIncrementMTAUsage")
+	resolveLocaleName   = kernel32.NewProc("ResolveLocaleName")
+	localeNameToLCID    = kernel32.NewProc("LocaleNameToLCID")
 
 	richEditGetDC       = user32.NewProc("GetDC")
 	richEditReleaseDC   = user32.NewProc("ReleaseDC")
@@ -32,6 +38,7 @@ var (
 	iidTextServices2 = parseGUID(iidTextServices2Str)
 	iidTextHost      = parseGUID(iidTextHostStr)
 	iidTextHost2     = parseGUID(iidTextHost2Str)
+	iidTextDocument  = parseGUID(iidTextDocumentStr)
 )
 
 // richEditTimerBase is the first Win32 timer ID reserved on a window for RichEdit's TxSetTimer callbacks (window's own timers use 1..5).
@@ -44,9 +51,13 @@ type richEditTimerEntry struct {
 }
 
 // richEditAvailable reports whether this process can host 64-bit windowless RichEdit via msftedit.dll's CreateTextServices. On 32-bit x86, ITextHost and ITextServices use __thiscall (this in ECX), so 32-bit falls back cleanly.
+// Once msftedit.dll loads, it also holds a process-lifetime COM MTA usage
+// cookie via CoIncrementMTAUsage so the last COM apartment ending cannot unload
+// DLLs backing RichEdit's process-wide COM objects (such as its spell checker).
 var (
 	richEditAvailableOnce sync.Once
 	richEditAvailableVal  bool
+	richEditMTACookie     uintptr
 )
 
 func richEditAvailable() bool {
@@ -55,10 +66,46 @@ func richEditAvailable() bool {
 			if unsafe.Sizeof(uintptr(0)) != 8 {
 				return false
 			}
-			return createTextServicesProc.Find() == nil
+			if createTextServicesProc.Find() != nil {
+				return false
+			}
+			if coIncrementMTAUsage.Find() == nil {
+				if hr, _, _ := coIncrementMTAUsage.Call(uintptr(unsafe.Pointer(&richEditMTACookie))); failed(hr) {
+					logging.Warnf("windows: COM may unload RichEdit's components: %#08x", uint32(hr))
+				}
+			}
+			return true
 		}()
 	})
 	return richEditAvailableVal
+}
+
+const localeCustomUnspecified uint32 = 0x1000
+
+// localeToLCID maps a BCP 47 language tag (such as "zh-CN" or "ja") to a
+// concrete Win32 LCID for RichEdit's CHARFORMAT2W.lcid, resolving neutral tags
+// first so RichEdit receives a specific LCID rather than
+// LOCALE_CUSTOM_UNSPECIFIED.
+func localeToLCID(lang string) uint32 {
+	if lang == "" {
+		return 0
+	}
+	w := wide(lang)
+	var resolved [85]uint16
+	var lcid uintptr
+	if resolveLocaleName.Find() == nil {
+		if n, _, _ := resolveLocaleName.Call(uintptr(unsafe.Pointer(w)), uintptr(unsafe.Pointer(&resolved[0])), uintptr(len(resolved))); n > 0 {
+			lcid, _, _ = localeNameToLCID.Call(uintptr(unsafe.Pointer(&resolved[0])), 0)
+		}
+	}
+	if lcid == 0 && localeNameToLCID.Find() == nil {
+		lcid, _, _ = localeNameToLCID.Call(uintptr(unsafe.Pointer(w)), 0)
+	}
+	id := uint32(lcid)
+	if id == 0 || id == localeCustomUnspecified {
+		return 0
+	}
+	return id
 }
 
 // richEditHost implements ITextHost and ITextHost2 for one textInput. Its first field MUST be vtbl so its address is a valid COM interface pointer.
@@ -71,11 +118,14 @@ type richEditHost struct {
 	unk *comObject // IUnknown returned by CreateTextServices
 	ts2 *comObject // ITextServices2 queried from unk
 
-	cf charFormat2W
-	pf paraFormat2
+	cf    charFormat2W
+	pf    paraFormat2
+	rich  bool // whether the editor is in rich text mode (richEditRich), which it keeps
+	plain plainTextCallback
+	lcid  uint32
 
 	width, height float32 // content box size in DIPs
-	yOffset       float32 // vertical alignment offset in DIPs (centering + half-leading - line0Top)
+	yOffset       float32 // vertical alignment offset in DIPs (richEditYOffset)
 	line0Top      float32 // unscrolled top of line 0 reported by RichEdit's EM_POSFROMCHAR(0), in DIPs
 	line0TopValid bool
 	clientBottom  int32 // last reported clientRect().Bottom in physical pixels
@@ -93,12 +143,36 @@ type richEditHost struct {
 	tsfComposing          bool
 	tsfCurrent            *tsfComposition
 	tsfChanged, tsfPosted bool
+	// tsfKeys hears of the keys the input method gets.
+	tsfKeys *tsfKeySink
 
 	// suppressNotify silences re-entrant TxNotify callbacks while NSGo applies programmatic text/selection/config updates to RichEdit.
 	suppressNotify int
 
-	caret  richEditCaretState
-	scroll richEditScrollState
+	// probingCursor suppresses SetCursor side effects while isMarginPoint
+	// queries OnTxSetCursor; marginCursor records whether RichEdit chose its
+	// selection-bar reverse-arrow cursor, and cursorApplied records whether
+	// OnTxSetCursor applied a cursor.
+	probingCursor bool
+	marginCursor  bool
+	cursorApplied bool
+
+	// peeking is set while drawUnderPadding has RichEdit scrolled elsewhere to draw: what RichEdit reports of it asks for no redraw, which would never end, and moves nothing.
+	peeking bool
+
+	caret richEditCaretState
+	// dropCaret is where dragged text would drop, in RichEdit's client pixels, while a drag shows it (dropCaretShown).
+	dropCaret      rect
+	dropCaretShown bool
+	scroll         richEditScrollState
+
+	// zoomed is the zoom the text is laid out at (syncZoom).
+	zoomed zoomRatio
+	// measureScale is set on the host that only measures (richEditMeasurer), to the scale of the window it lays out for. It has no window itself.
+	measureScale float64
+	// asked is set while contentHeight asks RichEdit for the height, which comes to TxNotify, and askedHeight holds it.
+	asked       bool
+	askedHeight int32
 }
 
 var (
@@ -172,13 +246,35 @@ func newRichEditHost(in *textInput) *richEditHost {
 	if in == nil || in.w == nil || in.w.hwnd == 0 || !richEditAvailable() {
 		return nil
 	}
-	h := &richEditHost{
-		vtbl:   &richEditHostVtbl,
-		in:     in,
-		width:  richEditLayoutWidth(in.config, in.width),
-		height: max(in.height, 1),
+	h := makeRichEditHost(&richEditHost{in: in})
+	if h != nil {
+		if h.rich {
+			h.keepPlain()
+		}
+		h.activate()
 	}
-	h.cf = buildCharFormat2W(in.config, fontName(in.config.Style.Font.Family))
+	return h
+}
+
+// activate makes h's text services active, which lays the text out in the client rectangle.
+func (h *richEditHost) activate() {
+	h.suppressNotify++
+	rc := h.clientRect()
+	h.clientBottom = rc.Bottom
+	h.ts2.call(tsOnTxInPlaceActivate, uintptr(unsafe.Pointer(&rc)))
+	h.activated = true
+	h.syncYOffset(false)
+	h.suppressNotify--
+}
+
+// makeRichEditHost makes the text services of h's input, not yet active, and returns h, or nil if it cannot.
+func makeRichEditHost(h *richEditHost) *richEditHost {
+	in := h.in
+	h.vtbl = &richEditHostVtbl
+	h.rich = richEditRich(in.config)
+	h.width, h.height = richEditLayoutWidth(in.config, in.width), max(in.height, 1)
+	h.lcid = localeToLCID(in.config.Style.Font.Language)
+	h.cf = buildCharFormat2W(in.config, fontName(in.config.Style.Font.Family), h.lcid)
 	h.pf = buildParaFormat2(in.config)
 	h.refs.Store(1)
 	h.pin.Pin(h)
@@ -211,11 +307,6 @@ func newRichEditHost(in *textInput) *richEditHost {
 
 	h.suppressNotify++
 	h.applyAllConfig(true)
-	rc := h.clientRect()
-	h.clientBottom = rc.Bottom
-	h.ts2.call(tsOnTxInPlaceActivate, uintptr(unsafe.Pointer(&rc)))
-	h.activated = true
-	h.syncYOffset(false)
 	h.suppressNotify--
 
 	return h
@@ -255,6 +346,9 @@ func (h *richEditHost) close() {
 }
 
 func (h *richEditHost) scale() float64 {
+	if h != nil && h.measureScale > 0 {
+		return h.measureScale
+	}
 	if h != nil && h.in != nil && h.in.w != nil && h.in.w.scale > 0 {
 		return h.in.w.scale
 	}
@@ -307,14 +401,17 @@ func (h *richEditHost) computeYOffset() float32 {
 	if fontH <= 0 {
 		fontH = size * 1.25
 	}
-	line0Top := h.measureLine0Top()
-	return richEditYOffset(h.in.multiline(), h.height, float32(s.LineHeight), fontH, line0Top)
+	if h.rich {
+		return richTextYOffset(float32(s.LineHeight), fontH, m.descent*size, float32(h.scale()), h.measureLine0Top())
+	}
+	return richEditYOffset(h.in.multiline(), h.height, float32(s.LineHeight), fontH, h.measureLine0Top())
 }
 
 func (h *richEditHost) syncYOffset(forceNotify bool) {
 	if h == nil || h.ts2 == nil {
 		return
 	}
+	forceNotify = h.syncZoom() || forceNotify
 	h.yOffset = h.computeYOffset()
 	rc := h.clientRect()
 	if !forceNotify && rc.Bottom == h.clientBottom {
@@ -355,6 +452,7 @@ func (h *richEditHost) focusGain(imeEnabled bool) {
 		h.imeActive = true
 	}
 	h.adviseTSF()
+	h.adviseKeys()
 }
 
 // focusLose deactivates the windowless RichEdit's TSF focus, IME context,
@@ -372,6 +470,7 @@ func (h *richEditHost) focusLose() {
 	// the field to apply, before RichEdit gives up TSF's focus.
 	h.terminateTSFComposition()
 	h.unadviseTSF()
+	h.unadviseKeys()
 	h.sendMessage(wmKillFocus, 0, 0)
 	if h.imeActive {
 		h.sendMessage(wmImeSetContext, 0, iscShowUIAll&^iscShowUIComposit)
@@ -380,12 +479,94 @@ func (h *richEditHost) focusLose() {
 	h.ts2.call(tsOnTxUIDeactivate)
 }
 
+// withoutUndo suspends RichEdit's undo recording (tomSuspend/tomResume) while
+// fn runs so programmatic formatting or LCID updates do not pollute the user's
+// undo stack.
+func (h *richEditHost) withoutUndo(fn func()) {
+	if h == nil || h.ts2 == nil {
+		return
+	}
+	doc := h.ts2.query(&iidTextDocument)
+	if doc != nil {
+		var ignored int32
+		doc.call(tdUndo, uintptr(tomSuspend), uintptr(unsafe.Pointer(&ignored)))
+	}
+	fn()
+	if doc != nil {
+		var ignored int32
+		doc.call(tdUndo, uintptr(tomResume), uintptr(unsafe.Pointer(&ignored)))
+		doc.release()
+	}
+}
+
+// applyLCID updates RichEdit's LCID on existing runs first (CFM_LCID only,
+// leaving bound CJK charsets untouched) and then on SCF_DEFAULT with
+// CFM_LCID | CFM_CHARSET (ANSI_CHARSET) so CJK-capable UI faces like
+// Microsoft YaHei UI do not switch typed ASCII runs to Calibri.
+func (h *richEditHost) applyLCID(lcid uint32) {
+	if h == nil || h.ts2 == nil {
+		return
+	}
+	allCF, defCF := buildLCIDFormats(lcid)
+	h.withoutUndo(func() {
+		h.sendMessage(emSetCharFormat, scfAll|scfNoKBUpdate, uintptr(unsafe.Pointer(&allCF)))
+		h.sendMessage(emSetCharFormat, scfDefault|scfNoKBUpdate, uintptr(unsafe.Pointer(&defCF)))
+	})
+}
+
+// setRangeLCID sets the language ID on UTF-16 range [start, end) via TOM
+// without disturbing the selection, keyboard layout, or undo stack.
+func (h *richEditHost) setRangeLCID(start, end int, lcid uint32) {
+	if h == nil || h.ts2 == nil || lcid == 0 || start >= end {
+		return
+	}
+	doc := h.ts2.query(&iidTextDocument)
+	if doc == nil {
+		return
+	}
+	defer doc.release()
+	h.withoutUndo(func() {
+		var rng *comObject
+		if failed(doc.call(tdRange, uintptr(int32(start)), uintptr(int32(end)), uintptr(unsafe.Pointer(&rng)))) || rng == nil {
+			return
+		}
+		defer rng.release()
+		var font *comObject
+		if failed(rng.call(trGetFont, uintptr(unsafe.Pointer(&font)))) || font == nil {
+			return
+		}
+		defer font.release()
+		font.call(tfSetLanguageID, uintptr(int32(lcid)))
+	})
+}
+
+// typeText sends typed text to RichEdit: characters covered by ANSI_CHARSET
+// (<= U+00FF) go as WM_CHAR, and non-ANSI runs (> U+00FF) go as undoable
+// EM_REPLACESEL so RichEdit binds a font with glyphs for CJK and other scripts
+// and inserts surrogate pairs together.
+func (h *richEditHost) typeText(text string) {
+	if h == nil || h.ts2 == nil || text == "" {
+		return
+	}
+	for _, run := range splitRichEditTypedRuns(text) {
+		if run.ansi {
+			for _, r := range run.text {
+				h.sendMessage(wmChar, uintptr(r), 1)
+			}
+		} else {
+			h.replaceSel(run.text, true)
+		}
+	}
+}
+
 func (h *richEditHost) applyAllConfig(initial bool) {
 	if h == nil || h.ts2 == nil || h.in == nil {
 		return
 	}
 	cfg := h.in.config
-	h.cf = buildCharFormat2W(cfg, fontName(cfg.Style.Font.Family))
+	lcid := localeToLCID(cfg.Style.Font.Language)
+	h.lcid = lcid
+	h.cf = buildCharFormat2W(cfg, fontName(cfg.Style.Font.Family), lcid)
 	h.pf = buildParaFormat2(cfg)
 	h.line0Top = 0
 	h.line0TopValid = false
@@ -394,7 +575,7 @@ func (h *richEditHost) applyAllConfig(initial bool) {
 	mask := txtBitMultiline | txtBitReadOnly | txtBitUsePassword |
 		txtBitHideSelection | txtBitSaveSelection | txtBitAutoWordSel | txtBitWordWrap |
 		txtBitAllowBeep | txtBitD2DDWrite
-	// Set plain-text mode before seeding the editor. Notifying RichEdit about
+	// Set the text mode before seeding the editor. Notifying RichEdit about
 	// its text mode again after it has text can reject the entire update,
 	// including changes to read-only state.
 	if initial {
@@ -411,9 +592,12 @@ func (h *richEditHost) applyAllConfig(initial bool) {
 	h.sendMessage(emSetLangOptions, 0, uintptr(richEditLangOptions(cfg)))
 	h.sendMessage(emExLimitText, 0, uintptr(richEditMaxLength(cfg)))
 	h.sendMessage(emSetPasswordChar, uintptr(richEditPasswordChar(cfg)), 0)
-	h.sendMessage(emSetCharFormat, scfDefault, uintptr(unsafe.Pointer(&h.cf)))
-	h.sendMessage(emSetCharFormat, scfAll, uintptr(unsafe.Pointer(&h.cf)))
-	h.sendMessage(emSetParaFormat, 0, uintptr(unsafe.Pointer(&h.pf)))
+	h.withoutUndo(func() {
+		h.sendMessage(emSetCharFormat, scfAll|scfNoKBUpdate, uintptr(unsafe.Pointer(&h.cf)))
+		h.sendMessage(emSetCharFormat, scfDefault|scfNoKBUpdate, uintptr(unsafe.Pointer(&h.cf)))
+	})
+	h.applyLCID(lcid)
+	h.withoutUndo(func() { h.sendMessage(emSetParaFormat, 0, uintptr(unsafe.Pointer(&h.pf))) })
 	h.sendMessage(emSetEventMask, 0, uintptr(enmChange|enmSelChange|enmScroll|enmRequestResize))
 	h.ts2.call(tsOnTxPropertyBitsChange, uintptr(txtBitCharFormatChange|txtBitParaFormatChange|txtBitScrollBarChange|txtBitMaxLengthChange|txtBitBackStyleChange),
 		uintptr(txtBitCharFormatChange|txtBitParaFormatChange|txtBitScrollBarChange|txtBitMaxLengthChange|txtBitBackStyleChange))
@@ -427,10 +611,23 @@ func (h *richEditHost) configure(old, cur driver.InputConfig) {
 	h.suppressNotify++
 	defer func() { h.suppressNotify-- }()
 
-	if !old.Style.Equal(cur.Style) || old.Multiline != cur.Multiline || old.Masked != cur.Masked ||
+	oldNoLang, curNoLang := old.Style, cur.Style
+	oldNoLang.Font.Language, curNoLang.Font.Language = "", ""
+	nonLangChanged := !oldNoLang.Equal(curNoLang) || old.Multiline != cur.Multiline || old.Masked != cur.Masked ||
 		old.Readonly != cur.Readonly || old.Disabled != cur.Disabled ||
-		old.MaxLength != cur.MaxLength || old.NoAutoCorrect != cur.NoAutoCorrect || old.HideCaret != cur.HideCaret {
+		old.MaxLength != cur.MaxLength || old.NoAutoCorrect != cur.NoAutoCorrect || old.HideCaret != cur.HideCaret
+	if nonLangChanged {
 		h.applyAllConfig(false)
+	} else if old.Style.Font.Language != cur.Style.Font.Language {
+		lcid := localeToLCID(cur.Style.Font.Language)
+		h.lcid = lcid
+		h.cf.lcid = lcid
+		if lcid != 0 {
+			h.cf.mask |= cfmLCID
+		} else {
+			h.cf.mask &^= cfmLCID
+		}
+		h.applyLCID(lcid)
 	}
 	h.resize(float32(cur.Content.Size.Width), float32(cur.Content.Size.Height))
 }
@@ -445,11 +642,36 @@ func (h *richEditHost) resize(width, height float32) {
 	}
 	w := richEditLayoutWidth(cfg, width)
 	ht := max(height, 1)
-	if w == h.width && ht == h.height {
+	if w == h.width && ht == h.height && h.zoom() == h.zoomed {
 		return
 	}
 	h.width, h.height = w, ht
 	h.syncYOffset(true)
+}
+
+// rescaleEditors lays the editors out again at the window's new scale: one whose box keeps its size in points gets no new one from the engine.
+func (w *window) rescaleEditors() {
+	for _, v := range w.views {
+		if v != nil && v.field != nil && v.field.re != nil {
+			v.field.re.resize(v.field.width, v.field.height)
+		}
+	}
+}
+
+func (h *richEditHost) zoom() zoomRatio {
+	return richEditZoom(h.cf.yHeight, h.scale(), systemScale())
+}
+
+// syncZoom has RichEdit, which lays out at the scale the process started with, lay out at the window's, and reports whether that changed. Left to itself it takes its zoom from TxGetClientRect over TxGetExtent, which are whole pixels and hundredths of a millimeter, so the size of its text, and where its lines break, would vary a little with the field's height.
+func (h *richEditHost) syncZoom() bool {
+	z := h.zoom()
+	if h.ts2 == nil || z == h.zoomed {
+		return false
+	}
+	h.zoomed = z
+	h.line0TopValid = false
+	h.sendMessage(emSetZoom, uintptr(z.num), uintptr(z.den))
+	return true
 }
 
 // isEmpty reports whether the control holds zero characters via EM_GETTEXTLENGTHEX,
@@ -481,6 +703,9 @@ func (h *richEditHost) getText() string {
 		return ""
 	}
 	units := unsafe.Slice(bstr, int(n))
+	if h.rich && units[n-1] == '\r' {
+		units = units[:n-1] // the last paragraph's own mark
+	}
 	return richEditToNSGoText(string(utf16.Decode(units)))
 }
 
@@ -493,11 +718,44 @@ func (h *richEditHost) setText(text string) {
 	defer func() { h.suppressNotify-- }()
 
 	st := setTextEx{flags: stDefault | stUnicode, codepage: cpUnicode}
-	w := wide(nsgoToRichEditText(text))
-	h.sendMessage(emSetTextEx, uintptr(unsafe.Pointer(&st)), uintptr(unsafe.Pointer(w)))
+	set := nsgoToRichEditText(text)
+	rest := ""
+	if h.rich && readsAsRTF(set) {
+		set, rest = set[:1], set[1:] // no longer RTF in either part
+	}
+	h.sendMessage(emSetTextEx, uintptr(unsafe.Pointer(&st)), uintptr(unsafe.Pointer(wide(set))))
+	if rest != "" {
+		h.setSel(1, 1)
+		st.flags = stSelection | stUnicode
+		h.sendMessage(emSetTextEx, uintptr(unsafe.Pointer(&st)), uintptr(unsafe.Pointer(wide(rest))))
+		h.setSel(0, 0)
+	}
+	h.zoomed = zoomRatio{} // which the message resets
+	h.syncZoom()
 	h.sendMessage(emEmptyUndoBuffer, 0, 0)
-	h.sendMessage(emSetCharFormat, scfAll, uintptr(unsafe.Pointer(&h.cf)))
+	h.sendMessage(emSetCharFormat, scfAll|scfNoKBUpdate, uintptr(unsafe.Pointer(&h.cf)))
+	if h.lcid != 0 {
+		h.applyLCID(h.lcid)
+	}
 	h.sendMessage(emSetParaFormat, 0, uintptr(unsafe.Pointer(&h.pf)))
+	h.syncYOffset(false)
+}
+
+// replaceText turns the text old into text by replacing the part that differs, without firing user edit notifications, as an undo step of its own.
+func (h *richEditHost) replaceText(old, text string) {
+	if h == nil || h.ts2 == nil {
+		return
+	}
+	h.suppressNotify++
+	defer func() { h.suppressNotify-- }()
+	start, end, insert := field.Replaced(old, text)
+	h.setSel(start, end)
+	h.stopGroupTyping()
+	h.replaceSel(insert, true)
+	if h.lcid != 0 && insert != "" {
+		h.setRangeLCID(start, start+driver.UTF16Len(insert), h.lcid)
+	}
+	h.stopGroupTyping()
 	h.syncYOffset(false)
 }
 
@@ -510,8 +768,37 @@ func (h *richEditHost) replaceSel(text string, canUndo bool) {
 	if canUndo {
 		undoFlag = 1
 	}
+	if h.rich && readsAsRTF(text) && h.replaceSelLiterally(text) {
+		return
+	}
 	w := wide(nsgoToRichEditText(text))
 	h.sendMessage(emReplaceSel, undoFlag, uintptr(unsafe.Pointer(w)))
+}
+
+// replaceSelLiterally replaces the selection with text that EM_REPLACESEL would read as RTF, through TOM, which does not, and reports whether it could.
+func (h *richEditHost) replaceSelLiterally(text string) bool {
+	doc := h.ts2.query(&iidTextDocument)
+	if doc == nil {
+		return false
+	}
+	defer doc.release()
+	start, end := h.getSel()
+	var rng *comObject
+	if failed(doc.call(tdRange, uintptr(int32(start)), uintptr(int32(end)), uintptr(unsafe.Pointer(&rng)))) || rng == nil {
+		return false
+	}
+	defer rng.release()
+	bstr, _, _ := sysAllocString.Call(uintptr(unsafe.Pointer(wide(nsgoToRichEditText(text)))))
+	if bstr == 0 {
+		return false
+	}
+	defer sysFreeString.Call(bstr)
+	if failed(rng.call(trSetText, bstr)) {
+		return false
+	}
+	at := start + driver.UTF16Len(text)
+	h.setSel(at, at)
+	return true
 }
 
 // getSel returns the current selection range in UTF-16 code units.
@@ -526,6 +813,14 @@ func (h *richEditHost) getSel() (start, end int) {
 		s = 0
 	}
 	e = max(e, s)
+	if h.rich && e > s {
+		// The last paragraph's own mark, which selecting all takes in, is not the text's.
+		gtl := getTextLengthEx{flags: gtlNumChars, codepage: cpUnicode}
+		if n, ok := h.sendMessage(emGetTextLengthEx, uintptr(unsafe.Pointer(&gtl)), 0); ok && int32(n) >= 0 {
+			e = min(e, int(n))
+			s = min(s, e)
+		}
+	}
 	return s, e
 }
 
@@ -584,7 +879,8 @@ func (h *richEditHost) caretRect() (x, y, height float32, ok bool) {
 		return 0, 0, 0, false
 	}
 	scale := float32(h.scale())
-	if h.caret.hasPos && h.caret.h > 0 {
+	// RichEdit moves a caret out of view to -32000.
+	if h.caret.hasPos && h.caret.h > 0 && h.caret.x > -32000 {
 		return float32(h.caret.x) / scale, float32(h.caret.y)/scale + h.yOffset, float32(h.caret.h) / scale, true
 	}
 	_, end := h.getSel()
@@ -645,7 +941,7 @@ func (h *richEditHost) rangeRects(from, to int) []driver.Bounds {
 	return out
 }
 
-// vScrollMetrics returns the vertical scroll offset and total content height in DIPs. The offset is EM_GETSCROLLPOS's. Windowless RichEdit keeps no scroll range of its own unless it shows a scroll bar through the host, which NSGo draws itself, so TxGetVScroll and TxSetScrollRange report none (as on Windows 11 26300): the content height is measured from where the text ends instead, unless TxGetVScroll does report a range.
+// vScrollMetrics returns the vertical scroll offset and total content height in DIPs. The offset is EM_GETSCROLLPOS's. Windowless RichEdit keeps no scroll range of its own unless it shows a scroll bar through the host, which NSGo draws itself, so TxGetVScroll and TxSetScrollRange report none (as on Windows 11 26300): the content height is contentHeight's instead, unless TxGetVScroll does report a range.
 func (h *richEditHost) vScrollMetrics() (pos, contentHeight float32, ok bool) {
 	if h == nil || h.ts2 == nil {
 		return 0, 0, false
@@ -666,30 +962,23 @@ func (h *richEditHost) vScrollMetrics() (pos, contentHeight float32, ok bool) {
 	if !failed(hr) && maxV > minV {
 		return pos, max(float32(maxV-minV)/scale+h.yOffset, h.height), true
 	}
-	return pos, max(h.textBottom(cur.Y)/scale+h.yOffset, h.height), true
+	height, _ := h.contentHeight()
+	return pos, max(height, h.height), true
 }
 
-// textBottom returns the bottom of the text's last line in RichEdit's unscrolled physical pixels, given the current vertical scroll position scrollY: the top of the position after the last character plus that line's height.
-func (h *richEditHost) textBottom(scrollY int32) float32 {
-	lines, _ := h.sendMessage(emGetLineCount, 0, 0)
-	end, _ := h.sendMessage(emLineIndex, uintptr(max(int(lines)-1, 0)), 0)
-	var last point
-	h.sendMessage(emPosFromChar, uintptr(unsafe.Pointer(&last)), end)
-	lineH := float32(0)
-	if lines > 1 {
-		prev, _ := h.sendMessage(emLineIndex, uintptr(lines-2), 0)
-		var above point
-		h.sendMessage(emPosFromChar, uintptr(unsafe.Pointer(&above)), prev)
-		lineH = float32(last.Y - above.Y)
+// contentHeight returns the height of the text's lines in DIPs, with the space yOffset keeps above them, which in rich text mode is part of their line height. EM_REQUESTRESIZE answers with it through TxNotify.
+func (h *richEditHost) contentHeight() (float32, bool) {
+	if h == nil || h.ts2 == nil {
+		return 0, false
 	}
-	if lineH <= 0 {
-		lineH = float32(h.in.config.Style.LineHeight)
-		if lineH <= 0 {
-			lineH = max(float32(h.in.config.Style.Font.Size)*1.25, 12)
-		}
-		lineH *= float32(h.scale())
+	h.asked, h.askedHeight = true, 0
+	h.sendMessage(emRequestResize, 0, 0)
+	h.asked = false
+	height := float32(float64(h.askedHeight) / h.scale())
+	if !h.rich {
+		height += h.yOffset
 	}
-	return float32(last.Y+scrollY) + lineH
+	return height, h.askedHeight > 0
 }
 
 // setVScroll scrolls RichEdit vertically to y DIPs and reports whether the scroll offset changed.
@@ -710,13 +999,55 @@ func (h *richEditHost) setVScroll(y float32) bool {
 	return after.Y != cur.Y
 }
 
-// packLocalPoint maps a client point (in window DIPs) into a packed WM_MOUSE* lParam in RichEdit's local physical pixel coordinates.
-func (h *richEditHost) packLocalPoint(at driver.Point) uintptr {
+func (h *richEditHost) localPixelPoint(at driver.Point) (px, py int32) {
 	lx, ly := h.in.local(at)
 	s := h.scale()
-	px := int32(math.Round(float64(lx) * s))
-	py := int32(math.Round(float64(ly-h.yOffset) * s))
+	px = int32(math.Round(float64(lx) * s))
+	py = int32(math.Round(float64(ly-h.yOffset) * s))
+	return px, py
+}
+
+func packPointLParam(px, py int32) uintptr {
 	return uintptr(uint16(int16(px))) | uintptr(uint16(int16(py)))<<16
+}
+
+// packLocalPoint maps a client point (in window DIPs) into a packed WM_MOUSE* lParam in RichEdit's local physical pixel coordinates.
+func (h *richEditHost) packLocalPoint(at driver.Point) uintptr {
+	px, py := h.localPixelPoint(at)
+	return packPointLParam(px, py)
+}
+
+// isMarginPoint reports whether RichEdit treats local pixel (px, py) as its
+// selection-bar margin (where it shows a reverse arrow and selects whole lines).
+func (h *richEditHost) isMarginPoint(px, py int32) bool {
+	if h == nil || h.ts2 == nil {
+		return false
+	}
+	rc := h.clientRect()
+	if px < rc.Left || px >= rc.Right || rc.Bottom <= rc.Top {
+		return false
+	}
+	qy := min(max(py, rc.Top), rc.Bottom-1)
+	h.probingCursor = true
+	h.marginCursor = false
+	hr := h.ts2.call(tsOnTxSetCursor,
+		dvAspectContent, 0, 0, 0, 0, 0,
+		uintptr(unsafe.Pointer(&rc)), uintptr(px), uintptr(qy))
+	h.probingCursor = false
+	return !failed(hr) && h.marginCursor
+}
+
+// pressLocalPoint maps a press point into RichEdit's local physical pixels,
+// clamping points in RichEdit's leading selection-bar margin onto the line's
+// leading edge so clicks and drags act on characters instead of whole lines (#5063).
+func (h *richEditHost) pressLocalPoint(at driver.Point) (px, py int32, inMargin bool) {
+	px, py = h.localPixelPoint(at)
+	rc := h.clientRect()
+	rtl := h.pf.effects&pfeRTLPara != 0
+	clamped, inMargin := clampRichEditPressX(px, rc.Right, rtl, func(x int32) bool {
+		return h.isMarginPoint(x, py)
+	})
+	return clamped, py, inMargin
 }
 
 // localToScreen converts a RichEdit local physical pixel point to screen pixels.
@@ -729,12 +1060,7 @@ func (h *richEditHost) localToScreen(pt *point) bool {
 	c := in.config.Content.Origin
 	lx := float64(pt.X)/s + float64(c.X)
 	ly := float64(pt.Y)/s + float64(c.Y) + float64(h.yOffset)
-	world := in.world
-	if !in.drawn {
-		b, _ := in.w.surfaceBounds(in.v)
-		world = translation(float64(b.Origin.X), float64(b.Origin.Y))
-	}
-	gx, gy := world.apply(lx, ly)
+	gx, gy := in.toSurface().apply(lx, ly)
 	pt.X = int32(math.Round(gx * s))
 	pt.Y = int32(math.Round(gy * s))
 	r, _, _ := clientToScreen.Call(in.w.hwnd, uintptr(unsafe.Pointer(pt)))
@@ -764,15 +1090,34 @@ func (h *richEditHost) onSetCursor(at driver.Point) bool {
 	if h == nil || h.ts2 == nil || h.in == nil {
 		return false
 	}
-	lx, ly := h.in.local(at)
-	s := h.scale()
-	px := int32(math.Round(float64(lx) * s))
-	py := int32(math.Round(float64(ly-h.yOffset) * s))
+	px, py := h.localPixelPoint(at)
 	rc := h.clientRect()
+	if px < rc.Left || px >= rc.Right || py < rc.Top || py >= rc.Bottom {
+		return false
+	}
+	h.cursorApplied = false
 	hr := h.ts2.call(tsOnTxSetCursor,
 		dvAspectContent, 0, 0, 0, 0, 0,
 		uintptr(unsafe.Pointer(&rc)), uintptr(px), uintptr(py))
-	return !failed(hr)
+	return !failed(hr) && h.cursorApplied
+}
+
+func (h *richEditHost) applyCursor(hcur uintptr, isText bool) uintptr {
+	arrow := systemCursor(driver.CursorDefault)
+	ibeam := systemCursor(driver.CursorText)
+	if h != nil && h.probingCursor {
+		h.marginCursor = richEditMarginCursor(hcur, isText, arrow, ibeam)
+		return 0
+	}
+	resolved := richEditCursorHandle(hcur, isText, arrow, ibeam)
+	if resolved != 0 {
+		if h != nil {
+			h.cursorApplied = true
+		}
+		prev, _, _ := setCursor.Call(resolved)
+		return prev
+	}
+	return 0
 }
 
 // drawD2D draws the RichEdit control into p.dc at the content box's origin (shifted by yOffset for single-line centering).
@@ -786,20 +1131,160 @@ func (h *richEditHost) drawD2D(p *painter, world matrix) bool {
 	if !textColorPaints(in.config.Style.Color) {
 		return true
 	}
-	c := in.config.Content
+	ok := h.drawLines(p, world, 0)
+	if in.multiline() {
+		h.drawUnderPadding(p, world)
+	}
+	return ok
+}
 
+// drawLines draws the lines in RichEdit's client rectangle into p.dc, moved down by down pixels.
+func (h *richEditHost) drawLines(p *painter, world matrix, down int32) bool {
+	c := h.in.config.Content
 	p.realize()
-	drawM := translation(float64(c.Origin.X), float64(c.Origin.Y)+float64(h.yOffset)).then(world)
-	p.setTransform(drawM)
+	place := translation(float64(c.Origin.X), float64(c.Origin.Y)+float64(h.yOffset)+float64(down)/h.scale()).then(world)
 
 	bounds := h.clientRect()
-	hr := h.ts2.call(ts2TxDrawD2D, p.dc.ptr(), uintptr(unsafe.Pointer(&bounds)), 0, uintptr(uint32(txtViewActive)))
+	// Without the update rectangle RichEdit draws each line of its client rectangle, a field's whole text where it grows with it.
+	update := visibleLines(bounds, scaling(1/h.scale(), 1/h.scale()).then(place), p.clipBounds(), h.lineOverhang())
+	if update.empty() {
+		return true
+	}
+	// RichEdit lays out in the window's pixels, but draws and clips its lines on those of the scale the process started with, whatever DPI the target has: at that DPI its pixels are the target's, where scaling the transform instead cut the last pixels off some lines.
+	toStarted := h.scale() / systemScale()
+	var hr uintptr
+	draw := func() {
+		dpi := f32(96 * p.scale / float32(toStarted))
+		p.dc.callF(rtSetDpi, 0b11, dpi, dpi)
+		at := place
+		at.e, at.f = place.e*toStarted, place.f*toStarted
+		p.set = false
+		p.setTransform(at)
+		hr = h.ts2.call(ts2TxDrawD2D, p.dc.ptr(), uintptr(unsafe.Pointer(&bounds)), uintptr(unsafe.Pointer(&update)), uintptr(uint32(txtViewActive)))
+		p.dc.callF(rtSetDpi, 0b11, f32(96*p.scale), f32(96*p.scale))
+	}
+	if toStarted == 1 || !p.recording() {
+		draw()
+	} else {
+		// A command list, which a filter, a blend mode or a shadow records the view into, keeps no DPI: the text would replay toStarted times its size. One of its own, drawn scaled, keeps the size and whole lines.
+		var list *comObject
+		if failed(p.dc.call(dcCreateCommandList, uintptr(unsafe.Pointer(&list)))) {
+			return false
+		}
+		defer list.release()
+		p.flatten(func() {
+			var target *comObject
+			p.dc.call(dcGetTarget, uintptr(unsafe.Pointer(&target)))
+			p.dc.call(dcSetTarget, list.ptr())
+			draw()
+			p.dc.call(dcSetTarget, target.ptr())
+			target.release()
+			p.set = false
+		})
+		if failed(list.call(commandListClose)) {
+			return false
+		}
+		p.set = false
+		p.setTransform(scaling(1/toStarted, 1/toStarted))
+		p.dc.call(dcDrawImage, list.ptr(), 0, 0, d2dInterpolationLinear, 0)
+	}
 
 	// TxDrawD2D may alter the render target's transform internally; force the painter to re-emit world on the next draw call.
 	p.set = false
 	p.setTransform(world)
 
 	return !failed(hr)
+}
+
+// drawUnderPadding draws the lines of a multiline editor that show over its top and bottom padding. RichEdit cuts its lines at its client rectangle, the content box, so it draws these scrolled by up to the padding, or by its own height at a time, and scrolls back.
+func (h *richEditHost) drawUnderPadding(p *painter, world matrix) {
+	in, s, client := h.in, h.scale(), h.clientRect()
+	pad := in.config.Padding
+	// The padding box's edges in the client's pixels.
+	top := int32(math.Floor(-(float64(pad.Top) + float64(h.yOffset)) * s))
+	bottom := int32(math.Ceil((float64(in.height) + float64(pad.Bottom) - float64(h.yOffset)) * s))
+	var from point
+	if _, ok := h.sendMessage(emGetScrollPos, 0, uintptr(unsafe.Pointer(&from))); !ok {
+		return
+	}
+	top = max(top, -from.Y) // above it is no text
+	if top >= 0 && bottom <= client.Bottom {
+		return
+	}
+	box := in.paddingBox()
+	// strip is what lies between two heights of the client, as wide as the padding box.
+	strip := func(y0, y1 int32) rectF {
+		at := func(y int32) float32 { return float32(in.config.Content.Origin.Y) + h.yOffset + float32(float64(y)/s) }
+		return rectF{box.left, at(y0), box.right, at(y1)}
+	}
+	seen := func(y0, y1 int32) bool { return !mapBounds(world, strip(y0, y1)).intersect(p.clipBounds()).empty() }
+	scroll := func(by int32) (moved int32) {
+		to := point{X: from.X, Y: from.Y + by}
+		h.sendMessage(emSetScrollPos, 0, uintptr(unsafe.Pointer(&to)))
+		h.sendMessage(emGetScrollPos, 0, uintptr(unsafe.Pointer(&to)))
+		return to.Y - from.Y
+	}
+	draw := func(y0, y1, moved int32) {
+		p.pushClipRect(strip(y0, y1))
+		h.drawLines(p, world, moved)
+		p.pop()
+	}
+
+	h.suppressNotify++
+	h.peeking = true
+	caret, scrolled := h.caret, false
+	for edge := int32(0); edge > top; {
+		next := max(edge-client.Bottom, top)
+		if seen(next, edge) {
+			scrolled = true
+			moved := scroll(next)
+			draw(next, edge, moved)
+		}
+		edge = next
+	}
+	for edge := client.Bottom; edge < bottom; {
+		next := min(edge+client.Bottom, bottom)
+		if seen(edge, next) {
+			scrolled = true
+			// It scrolls no further than its text goes.
+			moved := scroll(next - client.Bottom)
+			next = min(next, client.Bottom+moved)
+			if next <= edge {
+				break
+			}
+			draw(edge, next, moved)
+		}
+		edge = next
+	}
+	if scrolled {
+		scroll(0)
+		h.caret = caret
+	}
+	h.peeking = false
+	h.suppressNotify--
+}
+
+// visibleLines returns the part of an editor's client rectangle to draw so that clip, in the target's coordinates, shows what it would with all of it drawn: as wide as the client, and overhang taller than what is visible, for the glyphs that reach out of the lines beside it. toTarget maps the client's pixels there.
+func visibleLines(client rect, toTarget matrix, clip rectF, overhang int32) rect {
+	if toTarget.a*toTarget.d == toTarget.b*toTarget.c {
+		return rect{}
+	}
+	seen := mapBounds(toTarget.invert(), clip)
+	if seen.left >= float32(client.Right) || seen.right <= float32(client.Left) {
+		return rect{}
+	}
+	top, bottom := float64(client.Top), float64(client.Bottom)
+	return rect{
+		Left:   client.Left,
+		Top:    int32(math.Floor(min(max(float64(seen.top)-float64(overhang), top), bottom))),
+		Right:  client.Right,
+		Bottom: int32(math.Ceil(min(max(float64(seen.bottom)+float64(overhang), top), bottom))),
+	}
+}
+
+// lineOverhang is how far, in RichEdit's pixels, a line's glyphs are taken to reach out of it at most, such as stacked marks: two ems.
+func (h *richEditHost) lineOverhang() int32 {
+	return int32(math.Ceil(2 * max(float64(h.in.config.Style.Font.Size), 16) * h.scale()))
 }
 
 // --- Window timer bridge for RichEdit ---------------------------------------
@@ -900,10 +1385,10 @@ func reHostRelease(h *richEditHost) uintptr {
 
 func reHostTxGetDC(h *richEditHost) uintptr {
 	hwnd := h.hwnd()
-	if hwnd == 0 {
+	if hwnd == 0 && h.measureScale == 0 {
 		return 0
 	}
-	dc, _, _ := richEditGetDC.Call(hwnd)
+	dc, _, _ := richEditGetDC.Call(hwnd) // the screen's to measure
 	return dc
 }
 
@@ -934,6 +1419,9 @@ func reHostTxSetScrollRange(h *richEditHost, fnBar, nMinPos, nMaxPos, fRedraw ui
 }
 
 func reHostTxSetScrollPos(h *richEditHost, fnBar, nPos, fRedraw uintptr) uintptr {
+	if h.peeking {
+		return 1
+	}
 	h.scroll.setPos(int32(fnBar), int32(nPos))
 	if int32(fnBar) == sbVert && h.in != nil {
 		s := float32(h.scale())
@@ -950,6 +1438,9 @@ func reHostTxSetScrollPos(h *richEditHost, fnBar, nPos, fRedraw uintptr) uintptr
 }
 
 func reHostTxInvalidateRect(h *richEditHost, prc, fMode uintptr) uintptr {
+	if h.peeking {
+		return 0
+	}
 	if h.in != nil && h.in.w != nil {
 		if h.in.v != nil {
 			h.in.w.redrawView(h.in.v)
@@ -961,6 +1452,9 @@ func reHostTxInvalidateRect(h *richEditHost, prc, fMode uintptr) uintptr {
 }
 
 func reHostTxViewChange(h *richEditHost, fUpdate uintptr) uintptr {
+	if h.peeking {
+		return 0
+	}
 	if h.in != nil && h.in.w != nil {
 		if h.in.v != nil {
 			h.in.w.redrawView(h.in.v)
@@ -978,7 +1472,8 @@ func reHostTxCreateCaret(h *richEditHost, hbmp, xWidth, yHeight uintptr) uintptr
 
 func reHostTxShowCaret(h *richEditHost, fShow uintptr) uintptr {
 	h.caret.show(fShow != 0)
-	if h.in != nil && h.in.w != nil && h.in.v != nil {
+	// RichEdit hides the caret and shows it again to say how tall its text is, which drawing asks: a redraw for that would never end.
+	if !h.asked && !h.peeking && h.in != nil && h.in.w != nil && h.in.v != nil {
 		h.in.w.redrawView(h.in.v)
 	}
 	return 1
@@ -986,7 +1481,7 @@ func reHostTxShowCaret(h *richEditHost, fShow uintptr) uintptr {
 
 func reHostTxSetCaretPos(h *richEditHost, x, y uintptr) uintptr {
 	h.caret.setPos(int32(x), int32(y))
-	if h.in != nil && h.in.w != nil {
+	if !h.peeking && h.in != nil && h.in.w != nil {
 		if h.suppressNotify == 0 {
 			h.in.caretMoved()
 			h.in.w.followCaretIME()
@@ -1013,6 +1508,9 @@ func reHostTxKillTimer(h *richEditHost, idTimer uintptr) uintptr {
 }
 
 func reHostTxScrollWindowEx(h *richEditHost, dx, dy, lprcScroll, lprcClip, hrgnUpdate, lprcUpdate, fuScroll uintptr) uintptr {
+	if h.peeking {
+		return 0
+	}
 	if h.in != nil && h.in.w != nil {
 		if h.in.v != nil {
 			h.in.w.redrawView(h.in.v)
@@ -1047,12 +1545,7 @@ func reHostTxSetFocus(h *richEditHost) uintptr {
 }
 
 func reHostTxSetCursor(h *richEditHost, hcur, fText uintptr) uintptr {
-	if hcur == 0 && fText != 0 {
-		hcur, _, _ = loadCursorW.Call(0, idcIBeam)
-	}
-	if hcur != 0 {
-		setCursor.Call(hcur)
-	}
+	h.applyCursor(hcur, fText != 0)
 	return 0
 }
 
@@ -1248,6 +1741,11 @@ func reHostTxGetPropertyBits(h *richEditHost, dwMask uintptr, pdwBits *uint32) u
 }
 
 func reHostTxNotify(h *richEditHost, iNotify uintptr, pv unsafe.Pointer) uintptr {
+	if h.asked && uint32(iNotify) == enRequestResize && pv != nil {
+		rc := (*reqResize)(pv).rc
+		h.askedHeight = rc.Bottom - rc.Top
+		return sOK
+	}
 	if h.suppressNotify > 0 || h.in == nil || h.in.v == nil || h.in.v.deleted {
 		return sOK
 	}
@@ -1327,14 +1825,7 @@ func reHostTxGetEastAsianFlags(h *richEditHost, pFlags *int32) uintptr {
 }
 
 func reHostTxSetCursor2(h *richEditHost, hcur, bText uintptr) uintptr {
-	if hcur == 0 && bText != 0 {
-		hcur, _, _ = loadCursorW.Call(0, idcIBeam)
-	}
-	if hcur != 0 {
-		prev, _, _ := setCursor.Call(hcur)
-		return prev
-	}
-	return 0
+	return h.applyCursor(hcur, bText != 0)
 }
 
 func reHostTxFreeTextServicesNotification(h *richEditHost) uintptr {
@@ -1362,7 +1853,15 @@ func reHostTxGetWindowStyles(h *richEditHost, pdwStyle, pdwExStyle *uint32) uint
 	return sOK
 }
 
-func reHostTxShowDropCaret(h *richEditHost, fShow, hdc, prc uintptr) uintptr {
+// reHostTxShowDropCaret has the host draw the caret that follows a drag of text over the control.
+func reHostTxShowDropCaret(h *richEditHost, fShow, hdc uintptr, prc *rect) uintptr {
+	h.dropCaretShown = fShow != 0 && prc != nil
+	if h.dropCaretShown {
+		h.dropCaret = *prc
+	}
+	if h.in != nil && h.in.w != nil && h.in.v != nil {
+		h.in.w.redrawView(h.in.v)
+	}
 	return sOK
 }
 
@@ -1376,4 +1875,20 @@ func reHostTxDestroyCaret(h *richEditHost) uintptr {
 
 func reHostTxGetHorzExtent(h *richEditHost, plHorzExtent *int32) uintptr {
 	return eNotImpl
+}
+
+// recording reports whether the painter draws into a command list rather than a bitmap.
+func (p *painter) recording() bool {
+	var target *comObject
+	p.dc.call(dcGetTarget, uintptr(unsafe.Pointer(&target)))
+	if target == nil {
+		return false
+	}
+	defer target.release()
+	bitmap := target.query(&iidD2D1Bitmap)
+	if bitmap == nil {
+		return true
+	}
+	bitmap.release()
+	return false
 }

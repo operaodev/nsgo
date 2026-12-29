@@ -20,6 +20,8 @@ var (
 	webImageTrim          driver.Service[func(*surface)]
 	webCanvasImages       driver.Service[func(*surface, *view) func(driver.ImageSource, bool) (js.Value, float64, bool)]
 	webCanvasTextures     driver.Service[func(*surface, *view) func(driver.ImageSource) canvasmesh.Texture]
+	webTintRelease        driver.Service[func(js.Value)]
+	webTintClear          driver.Service[func()]
 	webRenderDrawings     driver.Service[func(*surface, uint32, *driver.RenderDrawingRequest)]
 	webOffscreenCanvas    driver.Service[func(*surface, *driver.OffscreenCanvas, *view) (js.Value, float64, bool)]
 	webReleaseOffscreens  driver.Service[func(*surface, uint64)]
@@ -28,6 +30,8 @@ var (
 	webAudios             driver.Service[func(*surface, *driver.MountItem)]
 	webAudioActivate      driver.Service[func(*surface, js.Value)]
 	webAudioClose         driver.Service[func(*surface)]
+	webNowPlayings        driver.Service[func(*surface, uint32, *driver.NowPlayingUpdate)]
+	webNowPlayingClear    driver.Service[func(*surface)]
 	webPermissions        driver.Service[func(*surface, uint32, driver.PermissionRequest)]
 	webSensors            driver.Service[func(*surface, *driver.MountItem)]
 	webSensorsClose       driver.Service[func(*surface)]
@@ -48,6 +52,8 @@ var (
 	webAwakeClear         driver.Service[func(*surface)]
 	webAlerts             driver.Service[func(*surface, *driver.AlertConfig)]
 	webAlertsClose        driver.Service[func(*surface)]
+	webPopupMenus         driver.Service[func(*surface, *driver.MountItem)]
+	webPopupMenuClose     driver.Service[func(*surface)]
 )
 
 // EnableImages implements driver.ImageEnabler.
@@ -59,6 +65,20 @@ func (*surface) EnableImages() {
 	webImageTrim.Enable((*surface).trimImageCaches)
 }
 
+// releaseTints frees the tinted copies canvases keep of img, which the surface lets go (canvas2d.ReleaseTints).
+func releaseTints(img js.Value) {
+	if release, ok := webTintRelease.Get(); ok && img.Truthy() {
+		release(img)
+	}
+}
+
+// clearTints frees every tinted copy canvases keep (canvas2d.ClearTints).
+func clearTints() {
+	if fn, ok := webTintClear.Get(); ok {
+		fn()
+	}
+}
+
 // EnableImageSizes implements driver.ImageSizeEnabler.
 func (*surface) EnableImageSizes() { webImageSizes.Enable((*surface).imageInfo) }
 
@@ -66,6 +86,8 @@ func (*surface) EnableImageSizes() { webImageSizes.Enable((*surface).imageInfo) 
 func (*surface) EnableCanvasImages() {
 	canvas2d.EnableImages()
 	webCanvasImages.Enable((*surface).canvasImageResolver)
+	webTintRelease.Enable(canvas2d.ReleaseTints)
+	webTintClear.Enable(canvas2d.ClearTints)
 	webImageKeep.Enable((*surface).keepCanvasImage)
 	webImageRelease.Enable((*surface).releaseCanvasImage)
 	webImageLimit.Enable((*surface).setImageCacheLimit)
@@ -113,6 +135,12 @@ func (*surface) EnableAudio() {
 	})
 	webAudioActivate.Enable((*surface).activateAudio)
 	webAudioClose.Enable((*surface).closeAudio)
+}
+
+// EnableNowPlaying implements driver.NowPlayingEnabler.
+func (*surface) EnableNowPlaying() {
+	webNowPlayings.Enable((*surface).setNowPlaying)
+	webNowPlayingClear.Enable((*surface).clearNowPlaying)
 }
 
 // EnablePermissions implements driver.PermissionEnabler.
@@ -168,6 +196,8 @@ func (*surface) EnableFilePickers() {
 		switch it.Kind {
 		case driver.ItemPickImages:
 			s.pickImages(*it.Pick(), it.Count)
+		case driver.ItemPickMedia:
+			s.pickFiles(it.Media().FilesRequest(), it.Count)
 		case driver.ItemPickFiles:
 			s.pickFiles(*it.Files(), it.Count)
 		case driver.ItemPickDirectories:
@@ -203,4 +233,10 @@ func (*surface) EnableAwake() {
 func (*surface) EnableAlerts() {
 	webAlerts.Enable((*surface).showAlert)
 	webAlertsClose.Enable((*surface).closeAlerts)
+}
+
+// EnablePopupMenus implements driver.PopupMenuEnabler.
+func (*surface) EnablePopupMenus() {
+	webPopupMenus.Enable((*surface).showPopup)
+	webPopupMenuClose.Enable((*surface).closePopup)
 }

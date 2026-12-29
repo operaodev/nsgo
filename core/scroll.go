@@ -31,6 +31,10 @@ type ScrollEvent struct {
 	// the app asked for (Ref.ScrollTo, ScrollToEnd): the content is on
 	// its way elsewhere, and Offset is not where the user moved it.
 	Stale bool
+	// Programmatic reports whether this scroll event was caused by a
+	// programmatic scroll command (Ref.ScrollTo, ScrollToEnd, ScrollBy,
+	// ListAlignEnd follow, or measurement anchoring) rather than user input.
+	Programmatic bool
 }
 
 // ScrollRange maps a scroll view's scroll bar onto a larger logical content
@@ -80,6 +84,18 @@ func (n *node) fittedContent(c *driver.ScrollConfig) Size {
 		size.Height = min(size.Height, max(room, n.contentBottom(), 0))
 	}
 	return size
+}
+
+// showsAllContent reports whether scroll view n under config c has nothing past its edges along its axis, but for what rounding to pixels adds.
+func (n *node) showsAllContent(c *driver.ScrollConfig) bool {
+	size, in := n.fittedContent(c), c.Behavior.ContentInset
+	switch {
+	case c.Zooms():
+		return false
+	case c.Horizontal:
+		return size.Width+in.Left+in.Right < n.frame.Size.Width+1
+	}
+	return size.Height+in.Top+in.Bottom < n.frame.Size.Height+1
 }
 
 // visibleScrollOffset replays only the moves the pending commands make at
@@ -195,22 +211,27 @@ func (t *Tree) scrollInsets(n *node) Edges {
 // scrollBounds returns n's main-axis scroll range [lo, hi], accounting for
 // zoom and content insets. Unmeasured content counts as the viewport at scale 1.
 func (t *Tree) scrollBounds(n *node) (Points, Points, bool) {
-	sc := n.scroll
-	if sc == nil {
+	if n.scroll == nil {
 		return 0, 0, false
 	}
+	return t.scrollBoundsOf(n, n.scroll.content)
+}
+
+// scrollBoundsOf is scrollBounds as if n's content had size.
+func (t *Tree) scrollBoundsOf(n *node, size Size) (Points, Points, bool) {
+	sc := n.scroll
 	in := t.scrollInsets(n)
 	var lead, trail, viewport, content Points
 	if sc.config.Horizontal {
-		lead, trail, viewport, content = in.Left, in.Right, n.frame.Size.Width, sc.content.Width
+		lead, trail, viewport, content = in.Left, in.Right, n.frame.Size.Width, size.Width
 	} else {
-		lead, trail, viewport, content = in.Top, in.Bottom, n.frame.Size.Height, sc.content.Height
+		lead, trail, viewport, content = in.Top, in.Bottom, n.frame.Size.Height, size.Height
 	}
 	if isNaN(viewport) || viewport <= 0 {
 		return 0, 0, false
 	}
 	zoom := sc.zoom
-	if sc.content == (Size{}) {
+	if size == (Size{}) {
 		content, zoom = viewport, 1
 	}
 	lo, hi := scrollAxisRange(content, viewport, lead, trail, zoom)
@@ -325,7 +346,7 @@ func (t *Tree) flushPendingScrollForPhase(n *node, kind driver.EventKind) {
 // scrollEvent is where scroll view n is, with its offset at p.
 func (n *node) scrollEvent(p Point) ScrollEvent {
 	sc := n.scroll
-	return ScrollEvent{Offset: p, ZoomScale: sc.zoom, Size: n.frame.Size, Stale: !sc.settled(),
+	return ScrollEvent{Offset: p, ZoomScale: sc.zoom, Size: n.frame.Size, Stale: !sc.settled(), Programmatic: sc.programmatic,
 		ContentSize: Size{Width: sc.content.Width * Points(sc.zoom), Height: sc.content.Height * Points(sc.zoom)}}
 }
 
@@ -346,21 +367,32 @@ func (t *Tree) dispatchScroll(n *node, ev driver.Event) {
 	}
 	switch ev.Kind {
 	case driver.EventScrollDragStart:
+		sc.dragging = true
+		sc.animating = false
+		sc.programmatic = false
 		if ln := n.list; ln != nil && !ln.st.parent {
 			ln.st.cancelFollowAnim()
 		}
 		call(sc.on.onDragStart)
 	case driver.EventScrollDragEnd:
+		sc.dragging = false
 		call(sc.on.onDragEnd)
 	case driver.EventMomentumStart:
+		sc.animating = false
+		sc.programmatic = false
 		call(sc.on.onMomentum)
 	case driver.EventMomentumEnd:
+		sc.animating = false
+		sc.programmatic = false
 		call(sc.on.onMomentumEnd)
 	case driver.EventScrollEnd:
+		sc.dragging = false
 		if ln := n.list; ln != nil && !ln.st.parent && sc.settled() && ln.st.ownership != ownershipDragging {
 			ln.st.endFollowAnim()
 		}
 		call(sc.on.onScrollEnd)
+		sc.animating = false
+		sc.programmatic = false
 	case driver.EventVirtualScroll:
 		if fn := sc.on.onVirtualScroll; fn != nil {
 			t.within(n.owner, func() { fn(ev.VirtualOffset) })

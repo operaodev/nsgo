@@ -23,6 +23,8 @@ cx.BiometricAvailability(func(kind core.BiometricKind) {
 
 面容 ID 需要 `apple.info` 中的 `NSFaceIDUsageDescription`；Android 需要 `USE_BIOMETRIC`。
 
+在 Linux 上，`cx.AuthenticateBiometric` 不可用；请改用 `cx.AuthenticateUser` 并设置 `core.UserAuthOptions{AllowDeviceCredential: true}`，它会显示桌面自己的 polkit 对话框，接受登录密码，系统配置了指纹时也接受指纹。它在 `.deb` 和 Arch 软件包里可用，因为软件包会安装它需要的 polkit 操作；在 AppImage、Flatpak 或 `nsgo dev` 里，或者会话中没有 polkit 代理时，`cx.DeviceCredentialAvailable` 回答 false。对话框会写出应用的名字，但不能显示你给的理由，所以请先在应用里说明原因再请求。KDE Plasma 不区分取消和失败，在那里取消对话框得到的是 `core.BiometricFailure`。想自己写对话框的文字，可以在 `linux.share` 的 `polkit-1/actions/<应用 ID>.policy` 放一个含 `<应用 ID>.authenticate` 操作的策略文件；两处的 ID 中，字母、数字、句点和连字符以外的字符都写成连字符。
+
 ## 登录
 
 `cx.AuthSession` 通过系统的登录会话或浏览器（而不是网页视图）用 OAuth 服务商登录。协议由应用负责：它生成 PKCE verifier 和 state，并检查回调。

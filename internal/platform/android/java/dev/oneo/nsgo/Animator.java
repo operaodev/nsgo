@@ -11,6 +11,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.function.BiConsumer;
+import java.util.function.IntPredicate;
 
 /**
  * The animation graph on the UI thread: a port of internal/driver/animator.go,
@@ -121,18 +122,33 @@ final class Animator {
     /** The values scroll views' pulls past their tops set. */
     private final Map<Integer, Integer> pulls = new HashMap<>();
     private final Map<Integer, double[]> starts = new HashMap<>();
+    private final LinkedHashSet<Integer> changedViews = new LinkedHashSet<>();
     private final LinkedHashSet<Integer> unbound = new LinkedHashSet<>();
     private boolean viewsStale;
     private final Values scratchValues = new Values();
-    /** Canvas views' bound drawing arguments, and whether values changed since changedCanvases looked. */
+    /** Canvas, shader and native views' bound arguments, and which views changed since changedCanvases looked. */
     private final Map<Integer, ACanvas> canvases = new HashMap<>();
+    private final LinkedHashSet<Integer> dirtyCanvases = new LinkedHashSet<>();
     private boolean canvasesStale;
+    /** Scroll views' bound sticky inset node IDs for visibility reachability (wantsFrames). */
+    private final Map<Integer, int[]> stickies = new HashMap<>();
+    /** Reverse indices from graph nodes to derived nodes and bound consumers. */
+    private final Map<Integer, ArrayList<Integer>> deps = new HashMap<>();
+    private final Map<Integer, ArrayList<Integer>> viewUsers = new HashMap<>();
+    private final Map<Integer, ArrayList<Integer>> canvasUsers = new HashMap<>();
+    private final Map<Integer, ArrayList<Integer>> stickyUsers = new HashMap<>();
     /** Where the values each run moves were as it started, for a reset: node, value pairs. */
     private final Map<Integer, double[]> runStarts = new HashMap<>();
     /** The snapping diff clamps easing to a bound. */
     private final LinkedHashSet<ANode> settling = new LinkedHashSet<>();
+    private long driversEpoch;
+    private boolean wantsCacheValid, wantsCacheVal;
+    private long wantsCacheEpoch;
     /** How long a snapping diff clamp takes to its bound, in seconds. */
     private static final double SETTLE = 0.2;
+    private static final double CHECK_SECONDS = 0.1;
+    private static final double FIRST_FRAME_STALL = 0.050;
+    private static final double FIRST_FRAME_STEP = 1.0 / 60.0;
     private final Reporter report;
     private long gen; // bumped when any value changes
     private double now; // seconds of the last step
@@ -143,6 +159,7 @@ final class Animator {
 
     /** A node of the graph. */
     private static final class ANode {
+        int id;
         int kind; // the op that made it
         double value, offset;
         double vel; // units per second, from the driver moving it
@@ -573,20 +590,83 @@ final class Animator {
         return o;
     }
 
-    /** Reusable scratch buffers for depth-bounded BFS and snap stepping. */
+    /** Reusable scratch buffers for depth-bounded BFS, incremental dirty propagation, reachability and snap stepping. */
     private final ArrayDeque<Integer> dependsQueue = new ArrayDeque<>();
     private final HashSet<Integer> dependsSeen = new HashSet<>();
+    private final ArrayDeque<Integer> dirtyQueue = new ArrayDeque<>();
+    private final HashSet<Integer> dirtySeen = new HashSet<>();
+    private final ArrayDeque<Integer> reachQueue = new ArrayDeque<>();
+    private final HashSet<Integer> reachSeen = new HashSet<>();
+    private final ArrayList<Integer> valScratch = new ArrayList<>();
     private final ArrayList<ANode> snapBuf = new ArrayList<>();
     private static final int MAX_DEPENDS_DEPTH = 64;
 
+    private void removeSnap(ANode n) {
+        if (settling.remove(n)) {
+            driversEpoch++;
+        }
+    }
+
+    private static void addEdge(Map<Integer, ArrayList<Integer>> m, int key, int val) {
+        ArrayList<Integer> list = m.computeIfAbsent(key, k -> new ArrayList<>());
+        if (!list.contains(val)) list.add(val);
+    }
+
+    private static void removeEdge(Map<Integer, ArrayList<Integer>> m, int key, int val) {
+        ArrayList<Integer> list = m.get(key);
+        if (list == null) return;
+        int idx = list.indexOf(val);
+        if (idx < 0) return;
+        int last = list.size() - 1;
+        if (idx != last) list.set(idx, list.get(last));
+        list.remove(last);
+        if (list.isEmpty()) m.remove(key);
+    }
+
+    private void linkDeps(ANode n) {
+        switch (n.kind) {
+            case CREATE_INTERPOLATE:
+            case CREATE_DIFF_CLAMP:
+            case CREATE_RUBBER_BAND:
+                if (n.op.input != 0) addEdge(deps, n.op.input, n.id);
+                break;
+            case CREATE_MATH:
+                if (n.op.aNode != 0) addEdge(deps, n.op.aNode, n.id);
+                if (n.op.bNode != 0 && n.op.bNode != n.op.aNode) addEdge(deps, n.op.bNode, n.id);
+                break;
+            default:
+                break;
+        }
+    }
+
+    private void unlinkDeps(ANode n) {
+        switch (n.kind) {
+            case CREATE_INTERPOLATE:
+            case CREATE_DIFF_CLAMP:
+            case CREATE_RUBBER_BAND:
+                if (n.op.input != 0) removeEdge(deps, n.op.input, n.id);
+                break;
+            case CREATE_MATH:
+                if (n.op.aNode != 0) removeEdge(deps, n.op.aNode, n.id);
+                if (n.op.bNode != 0 && n.op.bNode != n.op.aNode) removeEdge(deps, n.op.bNode, n.id);
+                break;
+            default:
+                break;
+        }
+    }
+
     private void replaceNode(int id, ANode n) {
+        n.id = id;
         ANode old = nodes.get(id);
         if (old != null) {
             interrupt(old);
-            settling.remove(old);
+            removeSnap(old);
+            unlinkDeps(old);
         }
         nodes.put(id, n);
-        touch();
+        linkDeps(n);
+        wantsCacheValid = false;
+        touchNode(id);
     }
 
     /** Applies one change to the graph. */
@@ -635,7 +715,7 @@ final class Animator {
                     default:
                         break;
                 }
-                touch();
+                touchNode(o.node);
                 break;
             }
             case READ: {
@@ -647,7 +727,7 @@ final class Animator {
             }
             case START: {
                 if (o.animation == null) return;
-                Run r = new Run(o.id, build(o.animation), o.frameRate);
+                Run r = new Run(o.id, build(o.animation), endless(o.animation), o.frameRate);
                 List<Integer> moved = new ArrayList<>();
                 r.root.values(moved);
                 double[] starts = new double[moved.size() * 2];
@@ -660,6 +740,7 @@ final class Animator {
                 }
                 runStarts.put(o.id, java.util.Arrays.copyOf(starts, k));
                 runs.put(o.id, r);
+                driversEpoch++;
                 r.root.bind(r);
                 r.root.start(this, -1);
                 break;
@@ -675,14 +756,15 @@ final class Animator {
                 double[] starts = runStarts.get(o.id);
                 if (starts != null) {
                     for (int i = 0; i + 1 < starts.length; i += 2) {
-                        ANode n = value((int) starts[i]);
+                        int nid = (int) starts[i];
+                        ANode n = value(nid);
                         if (n == null) continue;
                         interrupt(n);
                         n.value = starts[i + 1];
                         n.vel = 0;
+                        touchNode(nid);
                     }
                 }
-                touch();
                 break;
             }
             case FORGET_RUN:
@@ -695,13 +777,28 @@ final class Animator {
                     v = new AView();
                     views.put(o.view, v);
                 }
-                v.nodes[o.prop] = o.node;
+                int oldNode = v.nodes[o.prop];
+                if (oldNode != o.node) {
+                    v.nodes[o.prop] = o.node;
+                    if (oldNode != 0) {
+                        boolean stillUsed = false;
+                        for (int nid : v.nodes) {
+                            if (nid == oldNode) {
+                                stillUsed = true;
+                                break;
+                            }
+                        }
+                        if (!stillUsed) removeEdge(viewUsers, oldNode, o.view);
+                    }
+                    if (o.node != 0) addEdge(viewUsers, o.node, o.view);
+                    wantsCacheValid = false;
+                }
+                changedViews.add(o.view);
                 if (v.empty()) {
                     views.remove(o.view);
                     unbound.add(o.view);
                 } else {
                     unbound.remove(o.view);
-                    viewsStale = true;
                 }
                 break;
             }
@@ -724,9 +821,11 @@ final class Animator {
                 ANode n = nodes.get(o.node);
                 if (n != null) {
                     interrupt(n);
-                    settling.remove(n);
+                    removeSnap(n);
+                    unlinkDeps(n);
                     nodes.remove(o.node);
-                    touch();
+                    wantsCacheValid = false;
+                    touchNode(o.node);
                 }
                 break;
             }
@@ -735,42 +834,189 @@ final class Animator {
         }
     }
 
-    /** Notes that values changed, so bound views are evaluated again. */
-    private void touch() {
+    /** Notes that node id changed and marks only consumers reachable from id as dirty. */
+    private void touchNode(int id) {
         gen++;
-        viewsStale = true;
-        canvasesStale = true;
+        if (id == 0) return;
+        dirtySeen.clear();
+        dirtyQueue.clear();
+        dirtySeen.add(id);
+        dirtyQueue.add(id);
+        while (!dirtyQueue.isEmpty()) {
+            int cur = dirtyQueue.poll();
+            ArrayList<Integer> vUsers = viewUsers.get(cur);
+            if (vUsers != null) changedViews.addAll(vUsers);
+            ArrayList<Integer> cUsers = canvasUsers.get(cur);
+            if (cUsers != null) dirtyCanvases.addAll(cUsers);
+            ArrayList<Integer> nexts = deps.get(cur);
+            if (nexts != null) {
+                for (int i = 0; i < nexts.size(); i++) {
+                    int next = nexts.get(i);
+                    if (dirtySeen.add(next)) dirtyQueue.add(next);
+                }
+            }
+        }
     }
 
-    /** Has nodes drive arguments of canvas view's drawing, replacing what it bound. */
-    void bindCanvas(int view, int[] nodes) {
-        if (nodes.length == 0) {
-            canvases.remove(view);
+    /** Marks every bound view and canvas/shader/native consumer dirty (used on reveal after suppression). */
+    void markBoundDirty() {
+        gen++;
+        if (!views.isEmpty()) viewsStale = true;
+        if (!canvases.isEmpty()) canvasesStale = true;
+    }
+
+    /** Invalidates the cached wantsFrames result after visibility or attachment changes. */
+    void invalidateVisibility() {
+        wantsCacheValid = false;
+    }
+
+    /** Monotonic counter incremented when active runs or settling diff clamps are added or removed. */
+    long driversEpoch() {
+        return driversEpoch;
+    }
+
+    /** Whether any bound view or canvas/shader/native consumer has pending updates. */
+    boolean hasPending() {
+        return !changedViews.isEmpty() || !unbound.isEmpty() || viewsStale
+                || !dirtyCanvases.isEmpty() || canvasesStale;
+    }
+
+    private static boolean anyVisible(ArrayList<Integer> users, IntPredicate visible) {
+        if (users == null) return false;
+        for (int i = 0; i < users.size(); i++) {
+            if (visible.test(users.get(i))) return true;
+        }
+        return false;
+    }
+
+    /**
+     * Whether any active run or settling diff clamp reaches a consumer whose
+     * view is visible according to visible, cached per driversEpoch.
+     */
+    boolean wantsFrames(IntPredicate visible) {
+        if (!running()) return false;
+        if (visible == null) return true;
+        if (wantsCacheValid && wantsCacheEpoch == driversEpoch) return wantsCacheVal;
+        reachSeen.clear();
+        reachQueue.clear();
+        for (Run r : runs.values()) {
+            valScratch.clear();
+            r.root.values(valScratch);
+            for (int i = 0; i < valScratch.size(); i++) {
+                int id = valScratch.get(i);
+                if (id != 0 && reachSeen.add(id)) reachQueue.add(id);
+            }
+        }
+        for (ANode n : settling) {
+            if (n.id != 0 && reachSeen.add(n.id)) reachQueue.add(n.id);
+        }
+        boolean found = false;
+        while (!reachQueue.isEmpty()) {
+            int cur = reachQueue.poll();
+            if (anyVisible(viewUsers.get(cur), visible)
+                    || anyVisible(canvasUsers.get(cur), visible)
+                    || anyVisible(stickyUsers.get(cur), visible)) {
+                found = true;
+                break;
+            }
+            ArrayList<Integer> nexts = deps.get(cur);
+            if (nexts != null) {
+                for (int i = 0; i < nexts.size(); i++) {
+                    int next = nexts.get(i);
+                    if (next != 0 && reachSeen.add(next)) reachQueue.add(next);
+                }
+            }
+        }
+        reachQueue.clear();
+        wantsCacheValid = true;
+        wantsCacheEpoch = driversEpoch;
+        wantsCacheVal = found;
+        return found;
+    }
+
+    /** Registers animated node IDs driving sticky cell insets inside scroll view view. */
+    void bindSticky(int view, int[] nodeIds) {
+        int[] old = stickies.remove(view);
+        if (old != null) {
+            for (int nid : old) removeEdge(stickyUsers, nid, view);
+            wantsCacheValid = false;
+        }
+        if (nodeIds == null || nodeIds.length == 0) return;
+        int[] unique = new int[nodeIds.length];
+        int count = 0;
+        for (int nid : nodeIds) {
+            if (nid == 0) continue;
+            boolean dup = false;
+            for (int i = 0; i < count; i++) {
+                if (unique[i] == nid) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) {
+                unique[count++] = nid;
+                addEdge(stickyUsers, nid, view);
+            }
+        }
+        if (count > 0) {
+            stickies.put(view, count == unique.length ? unique : java.util.Arrays.copyOf(unique, count));
+            wantsCacheValid = false;
+        }
+    }
+
+    /** Has nodes drive arguments of canvas/shader/native view's drawing, replacing what it bound. */
+    void bindCanvas(int view, int[] nodeIds) {
+        ACanvas old = canvases.remove(view);
+        if (old != null) {
+            for (int nid : old.nodes) {
+                if (nid != 0) removeEdge(canvasUsers, nid, view);
+            }
+        }
+        if (nodeIds == null || nodeIds.length == 0) {
+            dirtyCanvases.remove(view);
+            wantsCacheValid = false;
             return;
         }
-        canvases.put(view, new ACanvas(nodes));
-        canvasesStale = true;
+        canvases.put(view, new ACanvas(nodeIds));
+        for (int nid : nodeIds) {
+            if (nid != 0) addEdge(canvasUsers, nid, view);
+        }
+        dirtyCanvases.add(view);
+        wantsCacheValid = false;
+    }
+
+    private void checkCanvas(int id, ACanvas c, BiConsumer<Integer, ACanvas> fn) {
+        boolean changed = !c.sent;
+        c.sent = true;
+        for (int i = 0; i < c.nodes.length; i++) {
+            ANode n = nodes.get(c.nodes[i]);
+            double num = n != null ? eval(n) : 0;
+            int color = n != null ? n.color : 0;
+            if (num != c.nums[i] || color != c.colors[i]) {
+                c.nums[i] = num;
+                c.colors[i] = color;
+                changed = true;
+            }
+        }
+        if (changed) fn.accept(id, c);
     }
 
     /** Calls fn with each canvas whose bound values changed since the last call, its nodes' numbers and colors. */
     void changedCanvases(BiConsumer<Integer, ACanvas> fn) {
-        if (!canvasesStale) return;
-        canvasesStale = false;
-        for (Map.Entry<Integer, ACanvas> e : canvases.entrySet()) {
-            ACanvas c = e.getValue();
-            boolean changed = !c.sent;
-            c.sent = true;
-            for (int i = 0; i < c.nodes.length; i++) {
-                ANode n = nodes.get(c.nodes[i]);
-                double num = n != null ? eval(n) : 0;
-                int color = n != null ? n.color : 0;
-                if (num != c.nums[i] || color != c.colors[i]) {
-                    c.nums[i] = num;
-                    c.colors[i] = color;
-                    changed = true;
-                }
+        if (canvasesStale) {
+            canvasesStale = false;
+            dirtyCanvases.clear();
+            for (Map.Entry<Integer, ACanvas> e : canvases.entrySet()) {
+                checkCanvas(e.getKey(), e.getValue(), fn);
             }
-            if (changed) fn.accept(e.getKey(), c);
+            return;
+        }
+        if (dirtyCanvases.isEmpty()) return;
+        Integer[] ids = dirtyCanvases.toArray(new Integer[0]);
+        dirtyCanvases.clear();
+        for (int id : ids) {
+            ACanvas c = canvases.get(id);
+            if (c != null) checkCanvas(id, c, fn);
         }
     }
 
@@ -791,7 +1037,9 @@ final class Animator {
 
     /** Finishes run r, reporting whether it ran to its end. */
     private void end(Run r, boolean finished) {
-        runs.remove(r.id);
+        if (runs.remove(r.id) != null) {
+            driversEpoch++;
+        }
         r.root.stop(this);
         report.report(r.id, 0, finished);
     }
@@ -799,6 +1047,57 @@ final class Animator {
     /** Whether an animation runs or a snapping diff clamp settles, so the view keeps its frame callback. */
     boolean running() {
         return !runs.isEmpty() || !settling.isEmpty();
+    }
+
+    /** Whether something runs that ends on its own: a finite animation or a settling clamp. */
+    boolean ending() {
+        if (!settling.isEmpty()) return true;
+        for (Run r : runs.values()) {
+            if (!r.forever) return true;
+        }
+        return false;
+    }
+
+    /**
+     * Earliest monotonic nanosecond time at which a finite running animation or
+     * settling diff clamp next needs a step (with 1 ms slack past a future end),
+     * or -1 when only endless animations (or none) are active.
+     */
+    long deadline(long nowNanos) {
+        if (!running()) return -1L;
+        double nowSec = seconds(nowNanos);
+        double best = 0;
+        boolean has = false;
+        for (Run r : runs.values()) {
+            if (r.forever) continue;
+            double at = r.root.deadline(nowSec);
+            if (!Double.isNaN(at) && (!has || at < best)) {
+                best = at;
+                has = true;
+            }
+        }
+        for (ANode n : settling) {
+            double at = n.settleStarted < 0 ? nowSec : n.settleStarted + SETTLE;
+            if (!has || at < best) {
+                best = at;
+                has = true;
+            }
+        }
+        if (!has) return -1L;
+        if (best <= nowSec) return nowNanos;
+        return (long) Math.ceil(best * 1_000_000_000.0) + 1_000_000L;
+    }
+
+    /**
+     * Advances running animations for a display frame at nanos, shifting the
+     * start once when an animation's first display frame stalled past 50 ms.
+     */
+    void stepFrame(long nanos) {
+        double nowSec = seconds(nanos);
+        for (Run r : runs.values()) {
+            r.root.commitFirstFrame(nowSec, r.rate);
+        }
+        step(nanos);
     }
 
     /** Advances the running animations to now, monotonic nanoseconds. */
@@ -827,12 +1126,12 @@ final class Animator {
                 double p = (now - n.settleStarted) / SETTLE;
                 if (p >= 1) {
                     n.last = n.settleTo;
-                    settling.remove(n);
+                    removeSnap(n);
                 } else {
                     double e = 1 - Math.pow(1 - Math.max(p, 0), 3);
                     n.last = n.settleFrom + (n.settleTo - n.settleFrom) * e;
                 }
-                touch();
+                touchNode(n.id);
             }
             snapBuf.clear();
         }
@@ -855,7 +1154,9 @@ final class Animator {
             n.settleFrom = n.last;
             n.settleTo = to;
             n.settleStarted = -1;
-            settling.add(n);
+            if (settling.add(n)) {
+                driversEpoch++;
+            }
         }
     }
 
@@ -918,12 +1219,26 @@ final class Animator {
 
     /** Calls fn with each bound view whose values may have changed since the last call, and their values. */
     void changed(BiConsumer<Integer, Values> fn) {
-        if (!viewsStale && unbound.isEmpty()) return;
         if (!unbound.isEmpty()) {
-            for (int id : unbound) {
+            Integer[] ids = unbound.toArray(new Integer[0]);
+            unbound.clear();
+            for (int id : ids) {
+                changedViews.remove(id);
                 if (!views.containsKey(id)) fn.accept(id, new Values());
             }
-            unbound.clear();
+        }
+        if (!changedViews.isEmpty()) {
+            Integer[] ids = changedViews.toArray(new Integer[0]);
+            changedViews.clear();
+            for (int id : ids) {
+                AView vw = views.get(id);
+                if (vw == null) continue;
+                evalViewInto(vw, scratchValues);
+                if (scratchValues.equals(vw.sent)) continue;
+                Values vals = scratchValues.copy();
+                vw.sent = vals;
+                fn.accept(id, vals);
+            }
         }
         if (!viewsStale) return;
         viewsStale = false;
@@ -1000,6 +1315,8 @@ final class Animator {
             if (began || phase == Protocol.GESTURE_ENDED || phase == Protocol.GESTURE_CANCELLED) {
                 out = new float[] {(float) current(ids[0], 0), (float) current(ids[1], 0)};
             }
+            touchNode(ids[0]);
+            touchNode(ids[1]);
         } else if (kind == Protocol.EVENT_PINCH || kind == Protocol.EVENT_ROTATION) {
             boolean pinch = kind == Protocol.EVENT_PINCH;
             Integer id = (pinch ? pinches : rotations).get(view);
@@ -1007,10 +1324,10 @@ final class Animator {
             int slot = pinch ? 2 : 3;
             if (began) s[slot] = current(id, pinch ? 1 : 0);
             set(id, pinch ? s[slot] * value : s[slot] + value);
+            touchNode(id);
         } else {
             return null;
         }
-        touch();
         return out;
     }
 
@@ -1046,8 +1363,13 @@ final class Animator {
             ny.value = y;
         }
         // Scrolling again ends the settling where it is.
-        if (!settling.isEmpty()) settling.removeIf(n -> dependsOn(n.op.input, ids));
-        touch();
+        if (!settling.isEmpty()) {
+            if (settling.removeIf(n -> dependsOn(n.op.input, ids))) {
+                driversEpoch++;
+            }
+        }
+        touchNode(ids[0]);
+        touchNode(ids[1]);
         return true;
     }
 
@@ -1063,20 +1385,35 @@ final class Animator {
         if (n == null || n.value == distance) return false;
         interrupt(n);
         n.value = distance;
-        touch();
+        touchNode(id);
         return true;
     }
 
     /** Drops what is bound to a deleted view. */
     void forget(int view) {
+        ACanvas c = canvases.remove(view);
+        if (c != null) {
+            for (int nid : c.nodes) {
+                if (nid != 0) removeEdge(canvasUsers, nid, view);
+            }
+            dirtyCanvases.remove(view);
+            wantsCacheValid = false;
+        }
+        AView vw = views.remove(view);
+        if (vw != null) {
+            for (int nid : vw.nodes) {
+                if (nid != 0) removeEdge(viewUsers, nid, view);
+            }
+            wantsCacheValid = false;
+        }
+        bindSticky(view, null);
         pulls.remove(view);
-        canvases.remove(view);
-        views.remove(view);
         pans.remove(view);
         scrolls.remove(view);
         pinches.remove(view);
         rotations.remove(view);
         starts.remove(view);
+        changedViews.remove(view);
         unbound.remove(view);
     }
 
@@ -1159,16 +1496,38 @@ final class Animator {
     private static final class Run {
         final int id;
         final Step root;
+        final boolean forever;
         /** Its frame rate, 0 for every step; last is when it last moved, once moved. */
         final double rate;
         double last;
         boolean moved;
 
-        Run(int id, Step root, double rate) {
+        Run(int id, Step root, boolean forever, double rate) {
             this.id = id;
             this.root = root;
+            this.forever = forever;
             this.rate = rate;
         }
+    }
+
+    static boolean endless(Spec an) {
+        if (an == null) return false;
+        if (an.kind == LOOP && an.iterations == 0) return true;
+        if (an.steps != null) {
+            for (Spec c : an.steps) {
+                if (endless(c)) return true;
+            }
+        }
+        return false;
+    }
+
+    private static double firstFrameShift(double t0, double now, double rate) {
+        double limit = FIRST_FRAME_STALL;
+        if (rate > 0) {
+            limit = Math.max(limit, 2.0 / rate);
+        }
+        double gap = now - t0;
+        return gap > limit ? gap - FIRST_FRAME_STEP : 0.0;
     }
 
     /**
@@ -1188,6 +1547,12 @@ final class Animator {
 
         /** Advances to now and reports whether the step is done; end says when it ended. */
         abstract boolean step(Animator a, double now);
+
+        /** Shifts the start of an active step forward once if its first display frame stalled. */
+        abstract void commitFirstFrame(double now, double rate);
+
+        /** Earliest finite end time in seconds for this step, or NaN when endless. */
+        abstract double deadline(double now);
 
         /** Releases the values it moves. */
         abstract void stop(Animator a);
@@ -1246,6 +1611,7 @@ final class Animator {
         double vel; // initial velocity, units per second
         double t0;
         boolean started; // has its start time
+        boolean firstFrame;
         // Decay segments: a bounce starts a new one at a bound.
         double segFrom, segVel, segT0;
         boolean done;
@@ -1281,9 +1647,44 @@ final class Animator {
             if (spec.kind == DECAY && spec.decayVelocity != 0) vel = spec.decayVelocity;
             t0 = at;
             started = at >= 0;
+            firstFrame = false;
             segFrom = from;
             segVel = vel;
             segT0 = at;
+        }
+
+        @Override
+        void commitFirstFrame(double now, double rate) {
+            if (!firstFrame || !started || done || now <= t0) return;
+            firstFrame = false;
+            double shift = firstFrameShift(t0, now, rate);
+            if (shift > 0) {
+                t0 += shift;
+                segT0 += shift;
+            }
+        }
+
+        @Override
+        double deadline(double now) {
+            if (done || node == null || !started) return now;
+            switch (spec.kind) {
+                case TIMING:
+                    return t0 + seconds(spec.timingDelay) + seconds(spec.duration);
+                case SPRING:
+                    return now + CHECK_SECONDS;
+                case DECAY: {
+                    if (spec.clamp) return now + CHECK_SECONDS;
+                    double k = 1 - spec.deceleration;
+                    double v = Math.abs(segVel) / 1000;
+                    final double restSpeed = 0.0005;
+                    if (k <= 0 || v < restSpeed) return now;
+                    double dt = Math.log(v / restSpeed) / k / 1000;
+                    double endAt = segT0 + Math.min(Math.max(dt, 0), 60);
+                    return Math.max(endAt, now);
+                }
+                default:
+                    return now;
+            }
         }
 
         @Override
@@ -1306,6 +1707,9 @@ final class Animator {
                 t0 = now;
                 segT0 = now;
                 started = true;
+                firstFrame = true;
+            } else if (now > t0) {
+                firstFrame = false;
             }
             double[] r;
             switch (spec.kind) {
@@ -1323,7 +1727,7 @@ final class Animator {
             end = spec.kind == TIMING ? r[3] : now;
             n.value = r[0];
             n.vel = r[1];
-            a.touch();
+            a.touchNode(n.id);
             if (finished) {
                 done = true;
                 n.driver = null;
@@ -1406,6 +1810,7 @@ final class Animator {
         final double d;
         double t0;
         boolean started;
+        boolean firstFrame;
 
         Wait(double d) {
             this.d = d;
@@ -1415,6 +1820,20 @@ final class Animator {
         void start(Animator a, double at) {
             t0 = at;
             started = at >= 0;
+            firstFrame = false;
+        }
+
+        @Override
+        void commitFirstFrame(double now, double rate) {
+            if (!firstFrame || !started || now <= t0) return;
+            firstFrame = false;
+            double shift = firstFrameShift(t0, now, rate);
+            if (shift > 0) t0 += shift;
+        }
+
+        @Override
+        double deadline(double now) {
+            return !started ? now : t0 + d;
         }
 
         @Override
@@ -1431,6 +1850,9 @@ final class Animator {
             if (!started) {
                 t0 = now;
                 started = true;
+                firstFrame = true;
+            } else if (now > t0) {
+                firstFrame = false;
             }
             end = t0 + d;
             return now >= end - 1e-9;
@@ -1446,6 +1868,16 @@ final class Animator {
         void start(Animator a, double at) {
             i = 0;
             if (!steps.isEmpty()) steps.get(0).start(a, at);
+        }
+
+        @Override
+        void commitFirstFrame(double now, double rate) {
+            if (i < steps.size()) steps.get(i).commitFirstFrame(now, rate);
+        }
+
+        @Override
+        double deadline(double now) {
+            return i >= steps.size() ? now : steps.get(i).deadline(now);
         }
 
         @Override
@@ -1487,6 +1919,28 @@ final class Animator {
         void start(Animator a, double at) {
             done = new boolean[steps.size()];
             for (Step st : steps) st.start(a, at);
+        }
+
+        @Override
+        void commitFirstFrame(double now, double rate) {
+            for (int i = 0; i < steps.size(); i++) {
+                if (done != null && i < done.length && !done[i]) {
+                    steps.get(i).commitFirstFrame(now, rate);
+                }
+            }
+        }
+
+        @Override
+        double deadline(double now) {
+            double best = Double.NaN;
+            for (int i = 0; i < steps.size(); i++) {
+                if (done != null && i < done.length && done[i]) continue;
+                double at = steps.get(i).deadline(now);
+                if (!Double.isNaN(at) && (Double.isNaN(best) || at < best)) {
+                    best = at;
+                }
+            }
+            return best;
         }
 
         @Override
@@ -1544,12 +1998,26 @@ final class Animator {
         private void startAt(Animator a, double at) {
             if (!noReset) {
                 for (int k = 0; k < ids.size(); k++) {
-                    ANode v = a.value(ids.get(k));
-                    if (v != null) v.value = initial.get(k);
+                    int id = ids.get(k);
+                    ANode v = a.value(id);
+                    if (v != null) {
+                        v.value = initial.get(k);
+                        a.touchNode(id);
+                    }
                 }
-                a.touch();
             }
             body.start(a, at);
+        }
+
+        @Override
+        void commitFirstFrame(double now, double rate) {
+            if (body != null) body.commitFirstFrame(now, rate);
+        }
+
+        @Override
+        double deadline(double now) {
+            if (n == 0 || body == null) return Double.NaN;
+            return body.deadline(now);
         }
 
         @Override

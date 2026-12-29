@@ -40,7 +40,8 @@ func (b *gridItemBatcher) next(items []*gridItem) ([]*gridItem, bool, bool) {
 
 	next := len(items)
 	if !b.currentIsFlex {
-		for i, it := range items {
+		for i := b.indexOffset + 1; i < len(items); i++ {
+			it := items[i]
 			if it.crossesFlexibleTrack(b.axis) || it.span(b.axis) > b.currentSpan {
 				next = i
 				break
@@ -295,25 +296,37 @@ func resolveItemBaselines(axis AbstractAxis, items []gridItem, innerNodeSize Siz
 	// Sort the items by their start in the other axis (row) so that items in
 	// the same row can be visited together.
 	other := axis.other()
-	sorted := make([]*gridItem, len(items))
+	ptrBuf := gridItemPtrBuffers.Get().(*[]*gridItem)
+	sorted := (*ptrBuf)[:0]
+	if cap(sorted) < len(items) {
+		sorted = make([]*gridItem, len(items))
+	} else {
+		sorted = sorted[:len(items)]
+	}
+	defer func() {
+		clear(sorted)
+		*ptrBuf = sorted[:0]
+		gridItemPtrBuffers.Put(ptrBuf)
+	}()
 	for i := range items {
 		sorted[i] = &items[i]
 	}
 	slices.SortStableFunc(sorted, func(a, b *gridItem) int {
 		return cmp.Compare(a.placement(other).Start, b.placement(other).Start)
 	})
+	rem := sorted
 
-	for len(sorted) > 0 {
-		currentRow := sorted[0].placement(other).Start
-		n := len(sorted)
-		for i, it := range sorted {
+	for len(rem) > 0 {
+		currentRow := rem[0].placement(other).Start
+		n := len(rem)
+		for i, it := range rem {
 			if it.placement(other).Start != currentRow {
 				n = i
 				break
 			}
 		}
-		rowItems := sorted[:n]
-		sorted = sorted[n:]
+		rowItems := rem[:n]
+		rem = rem[n:]
 
 		// With one or no baseline-aligned item in the row, baseline alignment
 		// does nothing.
@@ -389,7 +402,18 @@ func resolveIntrinsicTrackSizes(axis AbstractAxis, axisTracks, otherAxisTracks [
 	// (whatever their span), so they only move to the end of the list; and
 	// the order within a batch does not change the result, so the others are
 	// sorted only if any of them spans several tracks.
-	sorted := make([]*gridItem, len(items))
+	ptrBuf := gridItemPtrBuffers.Get().(*[]*gridItem)
+	sorted := (*ptrBuf)[:0]
+	if cap(sorted) < len(items) {
+		sorted = make([]*gridItem, len(items))
+	} else {
+		sorted = sorted[:len(items)]
+	}
+	defer func() {
+		clear(sorted)
+		*ptrBuf = sorted[:0]
+		gridItemPtrBuffers.Put(ptrBuf)
+	}()
 	front, back := 0, len(items)
 	needsSort := false
 	for i := range items {
@@ -410,6 +434,11 @@ func resolveIntrinsicTrackSizes(axis AbstractAxis, axisTracks, otherAxisTracks [
 
 	axisInnerNodeSize := innerNodeSize.getAbstract(axis)
 	sizer := gridIntrinsicSizer{otherAxisTracks: otherAxisTracks, axis: axis, innerNodeSize: innerNodeSize, estimate: estimate}
+	hasIntrinsicMin := func(t *gridTrack) bool { return !t.min.definiteValue(axisInnerNodeSize).Valid }
+	hasIntrinsicMax := func(t *gridTrack) bool { return !t.max.hasDefiniteValue(axisInnerNodeSize) }
+	hasMaxContentMax := func(t *gridTrack) bool {
+		return t.max.isMaxContentAlike() || (t.max.usesPercentage() && !axisInnerNodeSize.Valid)
+	}
 
 	// Steps 2, 3 and 4.
 	// 2 & 3. Visit the items that don't cross a flexible track, in ascending
@@ -480,7 +509,6 @@ func resolveIntrinsicTrackSizes(axis AbstractAxis, axisTracks, otherAxisTracks [
 			}
 			tracks := item.spannedTracks(axis, axisTracks)
 			if space > 0 {
-				hasIntrinsicMin := func(t *gridTrack) bool { return !t.min.definiteValue(axisInnerNodeSize).Valid }
 				if item.overflowOn(axis).isScrollContainer() {
 					distributeItemSpaceToBaseSize(isFlex, space, tracks, hasIntrinsicMin,
 						(*gridTrack).fitContentLimitedGrowthLimit, contributionMinimum)
@@ -496,19 +524,18 @@ func resolveIntrinsicTrackSizes(axis AbstractAxis, axisTracks, otherAxisTracks [
 		// with a min track sizing function of min-content or max-content by
 		// distributing extra space as needed for these items' min-content
 		// contributions.
-		hasMinOrMaxContentMin := func(t *gridTrack) bool { return t.min.isMinOrMaxContent() }
 		for _, item := range batch {
-			if !item.spansTrackMatching(axis, axisTracks, hasMinOrMaxContentMin) {
+			if !item.spansTrackMatching(axis, axisTracks, trackHasMinOrMaxContentMin) {
 				continue
 			}
 			space := sizer.minContentContribution(item, axisTracks)
 			tracks := item.spannedTracks(axis, axisTracks)
 			if space > 0 {
 				if item.overflowOn(axis).isScrollContainer() {
-					distributeItemSpaceToBaseSize(isFlex, space, tracks, hasMinOrMaxContentMin,
+					distributeItemSpaceToBaseSize(isFlex, space, tracks, trackHasMinOrMaxContentMin,
 						(*gridTrack).fitContentLimitedGrowthLimit, contributionMinimum)
 				} else {
-					distributeItemSpaceToBaseSize(isFlex, space, tracks, hasMinOrMaxContentMin, trackGrowthLimit,
+					distributeItemSpaceToBaseSize(isFlex, space, tracks, trackHasMinOrMaxContentMin, trackGrowthLimit,
 						contributionMinimum)
 				}
 			}
@@ -521,12 +548,8 @@ func resolveIntrinsicTrackSizes(axis AbstractAxis, axisTracks, otherAxisTracks [
 		// distributing extra space as needed for these items' limited
 		// max-content contributions.
 		if axisAvailableGridSpace.isMaxContent() {
-			hasAutoMin := func(t *gridTrack) bool { return t.min.IsAuto() && !t.max.isMinContent() }
-			hasMaxContentMin := func(t *gridTrack) bool { return t.min.isMaxContent() }
 			for _, item := range batch {
-				if !item.spansTrackMatching(axis, axisTracks, func(t *gridTrack) bool {
-					return hasAutoMin(t) || hasMaxContentMin(t)
-				}) {
+				if !item.spansTrackMatching(axis, axisTracks, trackHasAutoOrMaxContentMin) {
 					continue
 				}
 				maxContent := sizer.maxContentContribution(item, axisTracks)
@@ -557,16 +580,16 @@ func resolveIntrinsicTrackSizes(axis AbstractAxis, axisTracks, otherAxisTracks [
 					// https://www.w3.org/TR/css-grid-1/#track-size-max-content-min
 					anyMaxContent := false
 					for i := range tracks {
-						if hasMaxContentMin(&tracks[i]) {
+						if trackHasMaxContentMin(&tracks[i]) {
 							anyMaxContent = true
 							break
 						}
 					}
 					if anyMaxContent {
-						distributeItemSpaceToBaseSize(isFlex, space, tracks, hasMaxContentMin,
-							func(*gridTrack) float32 { return inf32 }, contributionMaximum)
+						distributeItemSpaceToBaseSize(isFlex, space, tracks, trackHasMaxContentMin,
+							trackInfLimit, contributionMaximum)
 					} else {
-						distributeItemSpaceToBaseSize(isFlex, space, tracks, hasAutoMin,
+						distributeItemSpaceToBaseSize(isFlex, space, tracks, trackHasAutoMin,
 							(*gridTrack).fitContentLimitedGrowthLimit, contributionMaximum)
 					}
 				}
@@ -577,15 +600,14 @@ func resolveIntrinsicTrackSizes(axis AbstractAxis, axisTracks, otherAxisTracks [
 		// In all cases, continue to increase the base size of tracks with a
 		// max-content min track sizing function by distributing extra space as
 		// needed for these items' max-content contributions.
-		hasMaxContentMin := func(t *gridTrack) bool { return t.min.isMaxContent() }
 		for _, item := range batch {
-			if !item.spansTrackMatching(axis, axisTracks, hasMaxContentMin) {
+			if !item.spansTrackMatching(axis, axisTracks, trackHasMaxContentMin) {
 				continue
 			}
 			space := sizer.maxContentContribution(item, axisTracks)
 			tracks := item.spannedTracks(axis, axisTracks)
 			if space > 0 {
-				distributeItemSpaceToBaseSize(isFlex, space, tracks, hasMaxContentMin, trackGrowthLimit,
+				distributeItemSpaceToBaseSize(isFlex, space, tracks, trackHasMaxContentMin, trackGrowthLimit,
 					contributionMaximum)
 			}
 		}
@@ -606,7 +628,6 @@ func resolveIntrinsicTrackSizes(axis AbstractAxis, axisTracks, otherAxisTracks [
 		// 5. For intrinsic maximums: next increase the growth limit of tracks
 		// with an intrinsic max track sizing function by distributing extra
 		// space as needed for these items' min-content contributions.
-		hasIntrinsicMax := func(t *gridTrack) bool { return !t.max.hasDefiniteValue(axisInnerNodeSize) }
 		for _, item := range batch {
 			if !item.spansTrackMatching(axis, axisTracks, hasIntrinsicMax) {
 				continue
@@ -626,9 +647,6 @@ func resolveIntrinsicTrackSizes(axis AbstractAxis, axisTracks, otherAxisTracks [
 		// distributing extra space as needed for these items' max-content
 		// contributions, limiting the growth of fit-content() tracks by their
 		// argument.
-		hasMaxContentMax := func(t *gridTrack) bool {
-			return t.max.isMaxContentAlike() || (t.max.usesPercentage() && !axisInnerNodeSize.Valid)
-		}
 		for _, item := range batch {
 			if !item.spansTrackMatching(axis, axisTracks, hasMaxContentMax) {
 				continue
@@ -652,7 +670,18 @@ func resolveIntrinsicTrackSizes(axis AbstractAxis, axisTracks, otherAxisTracks [
 	}
 }
 
-func trackGrowthLimit(t *gridTrack) float32 { return t.growthLimit }
+func trackGrowthLimit(t *gridTrack) float32        { return t.growthLimit }
+func trackFitContentLimit(t *gridTrack) float32    { return t.fitContentLimit }
+func trackInfLimit(*gridTrack) float32             { return inf32 }
+func trackAlwaysTrue(*gridTrack) bool              { return true }
+func trackHasMinOrMaxContentMin(t *gridTrack) bool { return t.min.isMinOrMaxContent() }
+func trackHasMaxContentMin(t *gridTrack) bool      { return t.min.isMaxContent() }
+func trackHasAutoMin(t *gridTrack) bool            { return t.min.IsAuto() && !t.max.isMinContent() }
+func trackHasAutoOrMaxContentMin(t *gridTrack) bool {
+	return trackHasAutoMin(t) || trackHasMaxContentMin(t)
+}
+func trackHasIntrinsicMax(t *gridTrack) bool       { return t.max.isIntrinsic() }
+func trackHasMaxOrFitContentMax(t *gridTrack) bool { return t.max.isMaxOrFitContent() }
 
 func inflexibleTrackSizes(tracks []gridTrack) float32 {
 	var sum float32
@@ -677,17 +706,32 @@ func crossedFlexFactorSum(tracks []gridTrack) float32 {
 // resolveSpanOneItems is step 2 for items spanning one track.
 func resolveSpanOneItems(sizer *gridIntrinsicSizer, batch []*gridItem, axis AbstractAxis, axisTracks []gridTrack,
 	axisAvailableGridSpace AvailableSpace, axisInnerNodeSize Opt) {
+	isDefiniteAvail := axisAvailableGridSpace.isDefinite()
 	for _, item := range batch {
 		trackIndex := int(item.placementIndexes(axis).Start) + 1
 		track := &axisTracks[trackIndex]
+
+		maxFn := track.max
+		hasIntrinsicMin := track.min.isMinContent() || track.min.isMaxContent() || track.min.behavesAsAuto(axisInnerNodeSize)
+		hasIntrinsicTrack := track.hasIntrinsicSizingFunction()
+		maxIsFit := maxFn.isFitContent()
+		maxIsMaxContent := maxFn.isMaxContentAlike() || (maxFn.usesPercentage() && !axisInnerNodeSize.Valid)
+
+		var area, available Size[Opt]
+		var marginOnAxis float32
+		if hasIntrinsicMin || hasIntrinsicTrack || maxIsFit || maxIsMaxContent {
+			area = sizer.gridAreaSize(item, axisTracks)
+			available = area.withAbstract(axis, None)
+			marginOnAxis = item.marginsAxisSumsWithBaselineShims(available.Width).getAbstract(axis)
+		}
 
 		// Base sizes.
 		var newBaseSize float32
 		switch {
 		case track.min.isMinContent():
-			newBaseSize = fmax(track.baseSize, sizer.minContentContribution(item, axisTracks))
+			newBaseSize = fmax(track.baseSize, item.minContentContributionCached(axis, area, available)+marginOnAxis)
 		case track.min.isMaxContent():
-			newBaseSize = fmax(track.baseSize, sizer.maxContentContribution(item, axisTracks))
+			newBaseSize = fmax(track.baseSize, item.maxContentContributionCached(axis, area, available)+marginOnAxis)
 		case track.min.behavesAsAuto(axisInnerNodeSize):
 			// A percentage track with an indefinite, unresolved container size
 			// is treated as auto.
@@ -695,13 +739,13 @@ func resolveSpanOneItems(sizer *gridIntrinsicSizer, batch []*gridItem, axis Abst
 			// QUIRK: see the intrinsic minimums step: browsers use limited
 			// min-content contributions under a min- or max-content constraint
 			// only for items that are not scroll containers.
-			if !axisAvailableGridSpace.isDefinite() && !item.overflowOn(axis).isScrollContainer() {
-				minimum := sizer.minimumContribution(item, axisTracks)
-				minContent := sizer.minContentContribution(item, axisTracks)
+			if !isDefiniteAvail && !item.overflowOn(axis).isScrollContainer() {
+				minimum := item.minimumContributionCached(axis, axisTracks, area, sizer.innerNodeSize) + marginOnAxis
+				minContent := item.minContentContributionCached(axis, area, available) + marginOnAxis
 				limit := track.max.definiteLimit(axisInnerNodeSize)
 				space = fmax(fminOpt(minContent, limit), minimum)
 			} else {
-				space = sizer.minimumContribution(item, axisTracks)
+				space = item.minimumContributionCached(axis, axisTracks, area, sizer.innerNodeSize) + marginOnAxis
 			}
 			newBaseSize = fmax(track.baseSize, space)
 		default:
@@ -717,18 +761,17 @@ func resolveSpanOneItems(sizer *gridIntrinsicSizer, batch []*gridItem, axis Abst
 		// intrinsic track (even where only the max-content contribution sets
 		// the growth limit), as the check for re-running track sizing compares
 		// each such item's min-content contribution with the one cached here.
-		maxFn := track.max
 		fitContentLimit := track.fitContentLimit
 		var minContent Opt
-		if track.hasIntrinsicSizingFunction() {
-			minContent = Some(sizer.minContentContribution(item, axisTracks))
+		if hasIntrinsicTrack {
+			minContent = Some(item.minContentContributionCached(axis, area, available) + marginOnAxis)
 		}
 		var planned Opt
 		switch {
-		case maxFn.isFitContent():
+		case maxIsFit:
 			// The growth limit is at least the fit-content limited max-content
 			// contribution...
-			maxContent := fmin(sizer.maxContentContribution(item, axisTracks), fitContentLimit)
+			maxContent := fmin(item.maxContentContributionCached(axis, area, available)+marginOnAxis, fitContentLimit)
 			// ...and, if the item is not a scroll container, its min-content
 			// contribution.
 			if minContent.Valid && !item.overflowOn(axis).isScrollContainer() {
@@ -736,10 +779,10 @@ func resolveSpanOneItems(sizer *gridIntrinsicSizer, batch []*gridItem, axis Abst
 			} else {
 				planned = Some(maxContent)
 			}
-		case maxFn.isMaxContentAlike() || (maxFn.usesPercentage() && !axisInnerNodeSize.Valid):
+		case maxIsMaxContent:
 			// A percentage track with an indefinite, unresolved container size
 			// is treated as auto (as Chrome does).
-			planned = Some(sizer.maxContentContribution(item, axisTracks))
+			planned = Some(item.maxContentContributionCached(axis, area, available) + marginOnAxis)
 		case maxFn.isIntrinsic():
 			planned = minContent
 		}
@@ -830,9 +873,9 @@ func distributeItemSpaceToBaseSizeInner(space float32, tracks []gridTrack, affec
 		// tracks that also have an intrinsic max track sizing function. When
 		// accommodating max-content contributions: to affected tracks that
 		// also have a max-content max track sizing function.
-		filter := func(t *gridTrack) bool { return t.max.isIntrinsic() }
+		filter := trackHasIntrinsicMax
 		if contribution == contributionMaximum {
-			filter = func(t *gridTrack) bool { return t.max.isMaxOrFitContent() }
+			filter = trackHasMaxOrFitContentMax
 		}
 
 		// If there are no such tracks, use all affected tracks.
@@ -843,13 +886,13 @@ func distributeItemSpaceToBaseSizeInner(space float32, tracks []gridTrack, affec
 			}
 		}
 		if count == 0 {
-			filter = func(*gridTrack) bool { return true }
+			// Beyond limits, growth limits are ignored, but a fit-content()
+			// argument still caps growth.
+			distributeSpaceUpToLimits(extraSpace, tracks, affected, proportion, trackBaseSize, trackFitContentLimit)
+		} else {
+			distributeSpaceUpToLimits(extraSpace, tracks, func(t *gridTrack) bool { return affected(t) && filter(t) },
+				proportion, trackBaseSize, trackFitContentLimit)
 		}
-
-		// Beyond limits, growth limits are ignored, but a fit-content()
-		// argument still caps growth.
-		distributeSpaceUpToLimits(extraSpace, tracks, func(t *gridTrack) bool { return affected(t) && filter(t) },
-			proportion, trackBaseSize, func(t *gridTrack) float32 { return t.fitContentLimit })
 	}
 
 	// 4. For each affected track, a larger item-incurred increase than its
@@ -897,16 +940,15 @@ func distributeItemSpaceToGrowthLimit(space float32, tracks []gridTrack, affecte
 	// growth limit still infinite), in which case it is its fit-content()
 	// argument, or infinity without one. As the affected size of a track that
 	// is not growable is its growth limit, such tracks get no space here.
-	fitContentLimit := func(t *gridTrack) float32 { return t.fitContentLimit }
 	extraSpace = distributeSpaceUpToLimits(extraSpace, tracks, func(t *gridTrack) bool {
 		return affected(t) && (t.infinitelyGrowable || t.growthLimit == inf32)
-	}, oneProportion, growthLimitOrBaseSize, fitContentLimit)
+	}, oneProportion, growthLimitOrBaseSize, trackFitContentLimit)
 
 	// 3. Distribute space beyond limits: if space remains after all tracks
 	// are frozen, unfreeze and keep distributing to the item-incurred
 	// increase of all affected tracks.
 	if extraSpace > 0 {
-		distributeSpaceUpToLimits(extraSpace, tracks, affected, oneProportion, growthLimitOrBaseSize, fitContentLimit)
+		distributeSpaceUpToLimits(extraSpace, tracks, affected, oneProportion, growthLimitOrBaseSize, trackFitContentLimit)
 	}
 
 	// 4. For each affected track, a larger item-incurred increase than its
@@ -931,7 +973,7 @@ func maximiseTracks(tracks []gridTrack, available AvailableSpace) {
 			tracks[i].baseSize = tracks[i].growthLimit
 		}
 	case free > 0:
-		distributeSpaceUpToLimits(free, tracks, func(*gridTrack) bool { return true }, oneProportion, trackBaseSize,
+		distributeSpaceUpToLimits(free, tracks, trackAlwaysTrue, oneProportion, trackBaseSize,
 			(*gridTrack).fitContentLimitedGrowthLimit)
 		for i := range tracks {
 			tracks[i].baseSize += tracks[i].itemIncurredIncrease

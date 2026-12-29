@@ -73,8 +73,12 @@ var (
 	awakeKeep           driver.Service[func(*surface, uint32, driver.KeepAwake)]
 	awakeRelease        driver.Service[func(*surface, uint32)]
 	awakeReleaseAll     driver.Service[func(*surface)]
+	bgTimeHold          driver.Service[func(*surface, uint32, string)]
+	bgTimeRelease       driver.Service[func(*surface, uint32)]
+	bgTimeReleaseAll    driver.Service[func(*surface)]
 	nowPlayings         driver.Service[func(*surface, uint32, *driver.NowPlayingUpdate)]
 	nowPlayingClears    driver.Service[func(*surface)]
+	menuBitmaps         driver.Service[func(driver.MenuIcon, float64, int) objc.ID]
 	iosCacheDir         string
 )
 
@@ -88,6 +92,9 @@ func (*surface) EnableImages() {
 		return iv
 	})
 }
+
+// EnableViewMenuIcons implements driver.ViewMenuIconEnabler.
+func (*surface) EnableViewMenuIcons() { menuBitmaps.Enable(menuBitmap) }
 
 // EnableImageSizes implements driver.ImageSizeEnabler.
 func (*surface) EnableImageSizes() {
@@ -231,6 +238,8 @@ func (*surface) EnableFilePickers() {
 		switch it.Kind {
 		case driver.ItemPickImages:
 			s.pickImages(*it.Pick(), it.Count)
+		case driver.ItemPickMedia:
+			s.pickMedia(*it.Media(), it.Count)
 		case driver.ItemPickFiles:
 			s.pickFiles(*it.Files(), it.Count)
 		case driver.ItemPickDirectories:
@@ -244,9 +253,12 @@ func (*surface) EnableFilePickers() {
 		case driver.ItemShare:
 			s.share(*it.Share(), it.Count)
 		case driver.ItemSaveFile:
-			if it.Save().Photo {
+			switch {
+			case it.Save().Photo:
 				s.savePhoto(*it.Save(), it.Count)
-			} else {
+			case it.Save().Video:
+				s.saveVideo(*it.Save(), it.Count)
+			default:
 				s.saveFile(*it.Save(), it.Count)
 			}
 		}
@@ -274,6 +286,13 @@ func (*surface) EnableAwake() {
 	awakeKeep.Enable((*surface).keepAwake)
 	awakeRelease.Enable((*surface).releaseAwake)
 	awakeReleaseAll.Enable((*surface).releaseAllAwake)
+}
+
+// EnableBackgroundTime implements driver.BackgroundTimeEnabler.
+func (*surface) EnableBackgroundTime() {
+	bgTimeHold.Enable((*surface).holdBackgroundTime)
+	bgTimeRelease.Enable((*surface).releaseBackgroundTime)
+	bgTimeReleaseAll.Enable((*surface).releaseAllBackgroundTime)
 }
 
 // EnableNowPlaying implements driver.NowPlayingEnabler.

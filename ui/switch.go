@@ -23,6 +23,8 @@ type Switch struct {
 	LabelFunc  func() string
 	Size       Size
 	TestID     string
+	// OnFocusIn and OnFocusOut are base.Switch's.
+	OnFocusIn, OnFocusOut func()
 }
 
 // Render implements core.Node.
@@ -38,18 +40,31 @@ func (s Switch) Render(cx *core.Scope) core.Node {
 	return s.own(cx)
 }
 
+// switchPressPad is the room the switch takes to press around its track,
+// balanced by an equal negative margin.
+const switchPressPad core.Points = 8
+
+// switchFocusRing sits 2 points outside the track, inside the press padding.
+var switchFocusRing = FocusRing(-(switchPressPad - 2))
+
 // own is the switch in ui's look.
 func (s Switch) own(cx *core.Scope) core.Node {
 	look := NewSwitchLook(cx, s.Checked, s.Size)
-	// More to press on every side, without taking more room.
-	return base.Switch{Ref: s.Ref, LabelledBy: s.LabelledBy, Invalid: s.Invalid, Disabled: s.Disabled, Checked: s.Checked, OnChange: s.OnChange, Label: s.Label, LabelFunc: s.LabelFunc, TestID: s.TestID,
-		Style:          core.Style{Margin: core.All(-8), Padding: core.All(8)},
+	_, height := switchSize(s.Size)
+	// More to press on every side, without taking more room. The corner
+	// radius keeps the focus ring concentric with the track's capsule.
+	return base.Switch{OnFocusIn: s.OnFocusIn, OnFocusOut: s.OnFocusOut, Ref: s.Ref, LabelledBy: s.LabelledBy, Invalid: s.Invalid, Disabled: s.Disabled, Checked: s.Checked, OnChange: s.OnChange, Label: s.Label, LabelFunc: s.LabelFunc, TestID: s.TestID,
+		Style: core.Style{Margin: core.All(-switchPressPad), Padding: core.All(switchPressPad),
+			CornerRadius: height/2 + switchPressPad, FocusVisible: switchFocusRing},
+		// The track has no border, which would move its knob.
+		TrackStyle:     core.Style{AriaInvalid: &core.Style{OutlineWidth: 1, OutlineColor: core.ColorDanger}},
 		TrackStyleFunc: look.Track, ThumbStyleFunc: look.Thumb}
 }
 
 // SwitchLook is ui's switch as the styles of base.Switch's parts: a
 // track that turns to the accent and a capsule knob that slides across,
-// both on the platform.
+// both on the platform. The track fades, its knob with it, while the
+// switch is disabled.
 type SwitchLook struct {
 	Track, Thumb func() core.Style
 }
@@ -58,7 +73,7 @@ type SwitchLook struct {
 // large. on is the value the app owns; the knob follows it.
 func NewSwitchLook(cx *core.Scope, on func() bool, size Size) SwitchLook {
 	colors := ColorsOf(cx)
-	width, height := sized[core.Points](size, 40, 30, 48), sized[core.Points](size, 20, 16, 24)
+	width, height := switchSize(size)
 	const pad core.Points = 2
 	knobH := height - 2*pad
 	knobW := knobH * 1.3
@@ -91,11 +106,16 @@ func NewSwitchLook(cx *core.Scope, on func() bool, size Size) SwitchLook {
 		}
 	})
 	track := func() core.Style {
-		return core.Style{Width: core.Pt(width), Height: core.Pt(height), CornerRadius: height / 2, Padding: core.All(pad), Background: colors.Track(),
+		return core.Style{Width: core.Pt(width), Height: core.Pt(height), CornerRadius: height / 2, Padding: core.All(pad), Background: colors.Track(), Disabled: Dimmed(),
 			Animated: &core.AnimatedStyle{Background: core.Interpolate(t, core.Interpolation{Input: []float64{0, 1}, Colors: []core.Color{colors.Track(), colors.AccentFill()}})}}
 	}
 	return SwitchLook{Track: track, Thumb: func() core.Style {
 		return core.Style{Width: core.Pt(knobW), Height: core.Pt(knobH), CornerRadius: knobH / 2, Background: colors.Knob(),
 			Shadows: FinOf(cx).Knob().Shadows, Animated: &core.AnimatedStyle{TranslateX: x}}
 	}}
+}
+
+// switchSize is a switch track's width and height at size.
+func switchSize(size Size) (width, height core.Points) {
+	return sized[core.Points](size, 40, 30, 48), sized[core.Points](size, 20, 16, 24)
 }

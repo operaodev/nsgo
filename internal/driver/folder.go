@@ -20,8 +20,9 @@ import (
 // FolderEntry is a file or folder a folder holds, as its platform lists
 // it.
 type FolderEntry struct {
-	Name     string
-	Dir      bool
+	Name string
+	Dir  bool
+	// Size is a file's length, negative when the platform does not know it.
 	Size     int64
 	Modified time.Time
 	// Handle is what the platform reads it by: a document's ID on
@@ -389,10 +390,17 @@ func dirEntries(entries []FolderEntry) []fs.DirEntry {
 type folderInfo struct{ e FolderEntry }
 
 func (i folderInfo) Name() string       { return i.e.Name }
-func (i folderInfo) Size() int64        { return i.e.Size }
 func (i folderInfo) ModTime() time.Time { return i.e.Modified }
 func (i folderInfo) IsDir() bool        { return i.e.Dir }
 func (i folderInfo) Sys() any           { return nil }
+
+// Size is the file's length, -1 when the platform does not know it: fs.ReadFile takes -1 for an unknown length and panics on less, and net/http's ContentLength means the same by it. A folder's is never unknown, as it holds no bytes.
+func (i folderInfo) Size() int64 {
+	if i.e.Dir {
+		return max(i.e.Size, 0)
+	}
+	return max(i.e.Size, -1)
+}
 
 func (i folderInfo) Mode() fs.FileMode {
 	if i.e.Dir {

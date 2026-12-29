@@ -30,13 +30,18 @@ const settleQuiet = 500 * time.Millisecond
 // Positions run along the main axis in natural coordinates: from the
 // start of the content (padding, header, rows, footer). An inverted list
 // lays the same content out from the end (item 0 at the bottom) and keeps
-// its distance from the end as content changes.
+// its distance from the end as content changes. So does a horizontal list
+// right to left, whose item 0 is at the right (setMirrored); it is no chat,
+// and keeps its visible rows as one left to right does.
 type listState struct {
 	count     int
 	estimated Points
 	columns   int
 	// sizes are the items' measured main-axis sizes; NaN until measured.
 	sizes []Points
+	// freshBuf is a scratch buffer reused by spliceKept to avoid allocating a
+	// temporary sizes slice on every splice.
+	freshBuf []Points
 	// rows holds each row's size (its largest item) plus the gap after it.
 	rows   fenwick
 	extras [3]listExtra
@@ -46,6 +51,9 @@ type listState struct {
 	crossStart, crossEnd Points
 	gap, crossGap        Points
 	horizontal, inverted bool
+	// mirrored: a horizontal list right to left, which swaps the end item 0
+	// is at (setMirrored).
+	mirrored bool
 	// endAligned rests the list at its end (ListAlignEnd): content
 	// shorter than the viewport sits at its end, after lead.
 	endAligned bool
@@ -141,6 +149,7 @@ type listBlocks struct{ header, body, footer, total Points }
 // list follows it as estimated sizes become real ones.
 type listPin struct {
 	end          bool // ScrollToEnd; else ScrollToIndex
+	nearest      bool // RevealIndex: the least scroll that shows the row
 	index        int
 	viewPosition float32
 	viewOffset   Points
@@ -175,14 +184,35 @@ func (s *listState) effective(i int) Points {
 	return s.estimated
 }
 
-func (s *listState) rowCount() int   { return (s.count + s.columns - 1) / s.columns }
-func (s *listState) rowOf(i int) int { return i / s.columns }
+func (s *listState) rowCount() int {
+	if s.columns <= 1 {
+		return s.count
+	}
+	return (s.count + s.columns - 1) / s.columns
+}
+
+func (s *listState) rowOf(i int) int {
+	if s.columns <= 1 {
+		return i
+	}
+	return i / s.columns
+}
+
 func (s *listState) columnOf(i int) int {
+	if s.columns <= 1 {
+		return 0
+	}
 	return i % s.columns
 }
 
 // rowSize is row r's size: its largest item.
 func (s *listState) rowSize(r int) Points {
+	if s.columns <= 1 {
+		if r < len(s.sizes) {
+			return s.effective(r)
+		}
+		return 0
+	}
 	var m Points
 	for i := r * s.columns; i < min((r+1)*s.columns, len(s.sizes)); i++ {
 		m = max(m, s.effective(i))
@@ -191,11 +221,16 @@ func (s *listState) rowSize(r int) Points {
 }
 
 func (s *listState) rebuild() {
-	rows := make([]Points, s.rowCount())
-	for r := range rows {
-		rows[r] = s.rowSize(r) + s.gap
+	n := s.rowCount()
+	if cap(s.rows.vals) >= n {
+		s.rows.vals = s.rows.vals[:n]
+	} else {
+		s.rows.vals = make([]Points, n)
 	}
-	s.rows = newFenwick(rows)
+	for r := range s.rows.vals {
+		s.rows.vals[r] = s.rowSize(r) + s.gap
+	}
+	s.rows.build()
 }
 
 // itemsLen is the rows' length without the gap after the last.
@@ -236,12 +271,15 @@ func (s *listState) blocks() listBlocks {
 // list fills what the content insets leave of its viewport so short content
 // sits between them, and an end-aligned list fills its viewport.
 func (s *listState) contentLen() Points {
-	total := s.blocks().total
-	if s.inverted {
-		return max(total, max(s.viewport-s.inset[0]-s.inset[1], 0))
-	}
+	return s.contentLenWith(s.blocks().total)
+}
+
+func (s *listState) contentLenWith(total Points) Points {
 	if s.endAligned {
 		return max(total, s.viewport)
+	}
+	if (s.inverted || s.chat()) && !s.parent {
+		return max(total, max(s.viewport-s.inset[0]-s.inset[1], 0))
 	}
 	return total
 }
@@ -262,13 +300,41 @@ func (s *listState) leadRoom() Points {
 	return max(s.viewport-s.blocks().total, 0)
 }
 
+func (s *listState) leadRoomWith(total Points) Points {
+	if !s.endAligned {
+		return 0
+	}
+	return max(s.viewport-total, 0)
+}
+
 // toContent is the content coordinate of a span at natural position at.
 func (s *listState) toContent(at, size Points) Points {
 	if s.inverted {
-		return s.contentLen() - at - size
+		return s.contentLen() - s.leadRoom() - at - size
 	}
 	return at + s.leadRoom()
 }
+
+// setMirrored says whether the list runs right to left along its axis: its
+// items start at the other end. A list already shown keeps its first visible
+// item.
+func (s *listState) setMirrored(mirrored bool) {
+	if mirrored == s.mirrored {
+		return
+	}
+	if s.viewport > 0 && s.pin == nil {
+		if i, _, ok := s.position(); ok {
+			s.pin = &listPin{index: i}
+		}
+	}
+	s.cancelFollowAnim()
+	s.mirrored, s.inverted = mirrored, !s.inverted
+	s.anchoredEnd, s.spliceRow = nan, 0
+}
+
+// chat reports whether the list is List.Inverted, whichever end that puts
+// item 0 at: it keeps showing item 0 while at it.
+func (s *listState) chat() bool { return s.inverted != s.mirrored }
 
 // naturalOffset is the viewport's start in natural coordinates. For an
 // inverted list that has been anchored, s.offset is relative to
@@ -278,9 +344,9 @@ func (s *listState) toContent(at, size Points) Points {
 func (s *listState) naturalOffset() Points {
 	if s.inverted {
 		if !isNaN(s.anchoredEnd) {
-			return s.anchoredEnd - s.inset[1] - s.offset
+			return s.anchoredEnd - s.inset[1] - s.offset - s.leadRoom()
 		}
-		return s.contentLen() - s.offset - s.viewport
+		return s.contentLen() - s.offset - s.viewport - s.leadRoom()
 	}
 	return s.offset - s.leadRoom()
 }
@@ -363,6 +429,24 @@ func (s *listState) setSticky(indices []int) {
 
 // splice replaces removed items at at by inserted new ones; kept maps the replaced items that come back among the inserted ones to their new indices (listKept). Measurements follow the items that stay, and when the change is above the first visible item, or that item stays, the visible content keeps its place (spliceAnchor).
 func (s *listState) splice(at, removed, inserted int, kept map[int]int) {
+	if len(kept) == 0 {
+		s.spliceKept(at, removed, inserted, keptIndex{})
+		return
+	}
+	clampedAt := min(at, s.count)
+	clampedRemoved := min(removed, s.count-clampedAt)
+	to := make([]int32, clampedRemoved)
+	count := 0
+	for from, dst := range kept {
+		if from >= clampedAt && from < clampedAt+clampedRemoved {
+			to[from-clampedAt] = int32(dst + 1)
+			count++
+		}
+	}
+	s.spliceKept(at, removed, inserted, keptIndex{at: clampedAt, to: to, count: count})
+}
+
+func (s *listState) spliceKept(at, removed, inserted int, kept keptIndex) {
 	at = min(at, s.count)
 	removed = min(removed, s.count-at)
 	if removed == 0 && inserted == 0 {
@@ -373,36 +457,82 @@ func (s *listState) splice(at, removed, inserted int, kept map[int]int) {
 	if removed != 0 || at != s.count {
 		s.hasPrefetched = false
 	}
+	replaced := s.endAligned && removed == s.count && kept.count == 0 && inserted > 0
 	s.pin = nil
 	s.spliceRow = 0
-	// The first visible item and where it is in the viewport. An inverted
-	// list at its start (item 0 in view at the bottom) keeps its distance
-	// from the end instead, so what arrives there shows. In its parent's
-	// viewport, only while the list's start is scrolled past.
-	anchor, fromTop, anchored := 0, Points(0), false
-	if s.keepsVisibleRows() && s.count > 0 && s.viewport > 0 && (!s.parent || s.offset > 0) {
+	// The first visible item that kept its place among its neighbors, and
+	// where it is in the viewport. Lists that are no chat, resting at
+	// their start (naturalOffset at -startInset, within pinSlack), skip
+	// splice anchoring so top reorders or prepends show instead of drifting
+	// downward, unless they load earlier rows (anchorsHere). A chat at its
+	// start (item 0 in view at the bottom) keeps its distance from the end
+	// instead, so what arrives there shows. In its parent's viewport, only
+	// while the list's start is scrolled past.
+	oldCount := s.count
+	newIndex := func(i int) (int, bool) {
+		if i < 0 || i >= oldCount {
+			return 0, false
+		}
+		if i < at {
+			return i, true
+		}
+		if i >= at+removed {
+			return i - removed + inserted, true
+		}
+		return kept.get(i)
+	}
+	spliceStayed := func(i int) (int, bool) {
+		to, ok := newIndex(i)
+		if !ok {
+			return 0, false
+		}
+		before, beforeOK := newIndex(i - 1)
+		after, afterOK := newIndex(i + 1)
+		if (beforeOK && before >= to) || (afterOK && after <= to) {
+			return 0, false
+		}
+		return to, true
+	}
+	anchor, moved, fromTop, anchored := 0, 0, Points(0), false
+	if !replaced && s.keepsVisibleRows() && s.count > 0 && s.viewport > 0 && (!s.parent || s.naturalOffset() > 0) && s.anchorsHere() {
 		top := s.naturalOffset()
+		bottom := top + s.viewport
 		row := s.rows.find(max(top-s.blocks().body, 0))
-		anchor = min(row*s.columns, s.count-1)
-		fromTop = s.itemAt(anchor) - top
-		anchored = true
+		for i := min(row*s.columns, s.count-1); i < s.count && s.itemAt(i) < bottom; i++ {
+			if to, ok := spliceStayed(i); ok {
+				anchor, moved, fromTop, anchored = i, to, s.itemAt(i)-top, true
+				break
+			}
+		}
 	}
 	naturalBefore := s.naturalOffset()
-	fresh := make([]Points, inserted)
-	for i := range fresh {
-		fresh[i] = nan
-	}
-	for from, to := range kept {
-		fresh[to-at] = s.sizes[from]
+	var fresh []Points
+	if inserted > 0 {
+		if cap(s.freshBuf) >= inserted {
+			s.freshBuf = s.freshBuf[:inserted]
+		} else {
+			s.freshBuf = make([]Points, inserted)
+		}
+		fresh = s.freshBuf
+		for i := range fresh {
+			fresh[i] = nan
+		}
+		if kept.count > 0 {
+			for off, v := range kept.to {
+				if v != 0 {
+					fresh[int(v)-1-at] = s.sizes[at+off]
+				}
+			}
+		}
 	}
 	s.sizes = slices.Replace(s.sizes, at, at+removed, fresh...)
 	s.count = s.count - removed + inserted
 	s.rebuild()
-	moved, stays := anchor-removed+inserted, anchor >= at+removed
-	if to, ok := kept[anchor]; ok {
-		moved, stays = to, true
+	if replaced {
+		// A new dataset starts at the end, as when the list opened.
+		s.pin = &listPin{end: true}
 	}
-	if anchored && stays {
+	if anchored {
 		if !s.inverted && fromTop > 0 && moved > anchor {
 			s.spliceRow = s.rowOf(moved) + 1
 		}
@@ -420,14 +550,32 @@ func (s *listState) splice(at, removed, inserted int, kept map[int]int) {
 	}
 }
 
+// anchorsHere reports whether a change to the rows may keep the visible
+// ones in place where the list is scrolled: not for a list resting at its
+// start, unless it is a chat or loads what comes before its rows, which
+// would otherwise show there as they arrive and have it ask for more.
+func (s *listState) anchorsHere() bool {
+	return s.chat() || s.loadsAtStart || s.naturalOffset()+s.startInset() > pinSlack
+}
+
 // keepsVisibleRows reports whether changes before the viewport keep the
-// visible rows in place: always for a list that is not inverted. An
-// inverted one keeps its distance from the end (the bottom) unless it
-// loads at its start and is laid out and scrolled away from it: at its
-// start (naturalOffset == -inset[1]) it keeps showing item 0, a chat's newest
-// message.
+// visible rows in place: always for a list that is no chat. A chat keeps
+// its distance from item 0's end (the bottom) unless it loads at its start
+// and is laid out and scrolled away from it: at its start (naturalOffset ==
+// -startInset) it keeps showing item 0, its newest message.
 func (s *listState) keepsVisibleRows() bool {
-	return !s.inverted || s.loadsAtStart && !isNaN(s.anchoredEnd) && s.naturalOffset()+s.inset[1] > pinSlack
+	if s.inverted && isNaN(s.anchoredEnd) {
+		return false
+	}
+	return !s.chat() || s.loadsAtStart && s.naturalOffset()+s.startInset() > pinSlack
+}
+
+// startInset is the content inset at item 0's end.
+func (s *listState) startInset() Points {
+	if s.inverted {
+		return s.inset[1]
+	}
+	return s.inset[0]
 }
 
 // beforeViewportChanged is the scroll that keeps the visible rows in
@@ -466,7 +614,7 @@ func (s *listState) measured(i int, size Points) Points {
 	// An inverted list lays its rows out from the bottom, but each row still
 	// reads from its top: an already-measured row ending below the viewport's
 	// top keeps its top in place so the rows above it stay put.
-	readFromTop := s.inverted && !unseen && start+before <= natural+s.viewport
+	readFromTop := s.chat() && s.inverted && !unseen && start+before <= natural+s.viewport
 	keep := ((start < natural && start+before <= natural) || readFromTop) && s.keepsVisibleRows()
 	if s.spliceRow != 0 {
 		keep = row+1 < s.spliceRow
@@ -603,9 +751,9 @@ func (s *listState) measureBatch(items []measuredItem, extras [3]Points, hasExtr
 
 // watchesScrollOwnership reports whether the list mounts scroll lifecycle
 // events for itself to pause following its end while a user gesture owns the
-// scroll: non-inverted own-viewport lists that follow their end.
+// scroll: own-viewport lists other than chats that follow their end.
 func (s *listState) watchesScrollOwnership() bool {
-	return !s.parent && !s.inverted && s.followEnd >= 0
+	return !s.parent && !s.chat() && s.followEnd >= 0
 }
 
 // scrollLifecycle updates gesture ownership for a scroll lifecycle event.
@@ -792,7 +940,16 @@ func (s *listState) anchorEndStep(commit int, beforeAnchor Points, allowAnimate 
 	}
 	var d Points
 	if isNaN(s.anchoredEnd) {
+		if s.parent {
+			// The view around it says where it starts.
+			s.anchoredEnd = end
+			return 0, 0, false, false
+		}
 		d = end - s.offset
+	} else if last := s.endOffset(); !s.chat() && s.followEnd >= 0 && s.pin == nil && end != s.anchoredEnd &&
+		!s.userOwnsScroll(now) && s.offset-beforeAnchor-last <= s.followEnd {
+		// Right to left the last item is at the left, which stays where it is as rows arrive there.
+		d = last - s.offset
 	} else {
 		d = end - s.anchoredEnd
 	}
@@ -869,13 +1026,34 @@ func (s *listState) targetOffset(p *listPin) Points {
 	if p.end {
 		return s.endOffset()
 	}
+	if p.nearest {
+		return s.nearestOffset(p.index)
+	}
 	return s.offsetForIndex(p.index, p.viewPosition, p.viewOffset)
+}
+
+// nearestOffset is the offset nearest the list's that shows item index
+// whole, as Reveal's ScrollAlignNearest: the list's own while it does,
+// and the one showing the item's start when it is longer than the
+// viewport.
+func (s *listState) nearestOffset(index int) Points {
+	start, end := s.offsetForIndex(index, 0, 0), s.offsetForIndex(index, 1, 0)
+	if s.rowSize(s.rowOf(min(index, max(s.count-1, 0)))) > s.viewport {
+		return start
+	}
+	return min(max(s.offset, min(start, end)), max(start, end))
 }
 
 // movedTo records the offset the platform reports, with every scroll the
 // core issued applied when settled: a pinned target the list is away
 // from then was left by the user.
+//
+// A splice moves the offset at once, but its scroll goes out with the next commit, so a report that comes in between lacks it: the offset adds it, while the scrolls already sent are compared with the report itself. Without it an end-following list would seem to be at its end already, and the splice's scroll would then take it away from there. In its parent's viewport the list reads its view's offset anew in each update (setOuter).
 func (s *listState) movedTo(at Points, settled bool, now time.Time) {
+	reported := at
+	if !s.parent {
+		at += s.spliceAnchor
+	}
 	if step := at - s.offset; step != 0 {
 		if s.ownership == ownershipSettling && !now.IsZero() {
 			s.settleSince = now
@@ -893,19 +1071,19 @@ func (s *listState) movedTo(at Points, settled bool, now time.Time) {
 	s.offset = at
 	if s.followAnim {
 		switch {
-		case at < s.followProgress-pinSlack:
+		case reported < s.followProgress-pinSlack:
 			s.endFollowAnim()
-		case settled && abs32(at-s.followTarget) <= pinSlack:
+		case settled && abs32(reported-s.followTarget) <= pinSlack:
 			s.endFollowAnim()
-		case at > s.followProgress:
-			s.followProgress = at
+		case reported > s.followProgress:
+			s.followProgress = reported
 		}
 	}
 	p := s.pin
 	if p == nil || !settled {
 		return
 	}
-	if abs32(at-p.at) <= pinSlack {
+	if abs32(reported-p.at) <= pinSlack {
 		p.animating = false
 	} else if !p.animating {
 		s.pin = nil
@@ -1132,7 +1310,7 @@ func (s *listState) paceOrder(items []int) {
 }
 
 func (s *listState) stickyEnabled() bool {
-	return len(s.sticky) > 0 && s.columns == 1 && !s.inverted
+	return len(s.sticky) > 0 && s.columns == 1 && !s.chat()
 }
 
 // activeSticky is the sticky item pinned now: the last one starting
@@ -1164,6 +1342,12 @@ func (s *listState) stickyRange(index int, cell NodeID, size Points) stickyRange
 		end = max(s.itemAt(s.sticky[k])-size-s.stickyOffset, start)
 	} else if s.parent {
 		end = max(s.blocks().total-s.padEnd-size-s.stickyOffset, start)
+	}
+	if s.inverted {
+		// Right to left it pins to the viewport's right, as a view does to an end inset.
+		travel := end - start
+		start = s.toContent(s.itemAt(index), size) + size + s.stickyOffset - s.viewport
+		end = start - travel
 	}
 	if s.parent {
 		start += s.outerStart
@@ -1232,6 +1416,104 @@ func listSplice(old, new []any) (at, removed, inserted int, changed bool) {
 	return at, removed, inserted, removed > 0 || inserted > 0
 }
 
+// keptIndex maps old indices in [at, at+removed) that survive a splice to
+// their new indices in [at, at+inserted). Entry k corresponds to old index
+// at+k and stores newIndex+1 (0 means not kept).
+type keptIndex struct {
+	at    int
+	to    []int32
+	count int
+}
+
+func (k keptIndex) get(i int) (int, bool) {
+	off := i - k.at
+	if off < 0 || off >= len(k.to) {
+		return 0, false
+	}
+	v := k.to[off]
+	if v == 0 {
+		return 0, false
+	}
+	return int(v) - 1, true
+}
+
+// listKeptInto fills a compact keptIndex using reusable scratch storage in and
+// buf. in is cleared before returning so no key references are retained.
+func listKeptInto(old, new []any, at, removed, inserted int, in map[any]int, buf []int32) (keptIndex, map[any]int, []int32) {
+	if removed == 0 || inserted == 0 {
+		return keptIndex{}, in, buf
+	}
+	// Fast path for tiny single-element splices without touching the hash map.
+	if removed == 1 {
+		target := old[at]
+		for j := at; j < at+inserted; j++ {
+			if new[j] == target {
+				var to []int32
+				if cap(buf) >= 1 {
+					to = buf[:1]
+				} else {
+					to = make([]int32, 1)
+					buf = to
+				}
+				to[0] = int32(j + 1)
+				return keptIndex{at: at, to: to, count: 1}, in, buf
+			}
+		}
+		return keptIndex{}, in, buf
+	}
+	if inserted == 1 {
+		target := new[at]
+		for i := at; i < at+removed; i++ {
+			if old[i] == target {
+				var to []int32
+				if cap(buf) >= removed {
+					to = buf[:removed]
+					clear(to)
+				} else {
+					to = make([]int32, removed)
+					buf = to
+				}
+				to[i-at] = int32(at + 1)
+				return keptIndex{at: at, to: to, count: 1}, in, buf
+			}
+		}
+		return keptIndex{}, in, buf
+	}
+	if in == nil {
+		in = make(map[any]int, inserted)
+	} else if len(in) > 0 {
+		clear(in)
+	}
+	for j := at + inserted - 1; j >= at; j-- {
+		in[new[j]] = j
+	}
+	var to []int32
+	count := 0
+	for i := at; i < at+removed; i++ {
+		j, ok := in[old[i]]
+		if !ok {
+			continue
+		}
+		if to == nil {
+			if cap(buf) >= removed {
+				to = buf[:removed]
+				clear(to)
+			} else {
+				to = make([]int32, removed)
+				buf = to
+			}
+		}
+		to[i-at] = int32(j + 1)
+		count++
+		delete(in, old[i])
+	}
+	clear(in)
+	if count == 0 {
+		return keptIndex{}, in, buf
+	}
+	return keptIndex{at: at, to: to, count: count}, in, buf
+}
+
 // listKept maps the items a splice of old into new replaces whose keys come back among the inserted ones, as an item between two changes, from their old indices to their new ones; nil for none.
 func listKept(old, new []any, at, removed, inserted int) map[int]int {
 	if removed == 0 || inserted == 0 {
@@ -1248,7 +1530,7 @@ func listKept(old, new []any, at, removed, inserted int) map[int]int {
 			continue
 		}
 		if kept == nil {
-			kept = map[int]int{}
+			kept = make(map[int]int, min(removed, inserted))
 		}
 		kept[i] = j
 		delete(in, old[i])

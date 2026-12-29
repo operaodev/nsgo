@@ -220,18 +220,29 @@ func newTableColumns(specs []columnSpec) *tableColumns {
 // the order they moved to for the columns that stay; oldOf gives a new
 // column's old def, or -1.
 func (c *tableColumns) updated(specs []columnSpec, oldOf func(def int) int) *tableColumns {
-	next := newTableColumns(specs)
-	position := make([]int, len(specs))
+	n := len(specs)
+	next := &tableColumns{specs: specs, widths: make([]float32, n), order: make([]int, n)}
+	position := make([]int, n)
 	for def, s := range specs {
-		position[def] = math.MaxInt
+		next.order[def] = def
+		switch s.group() {
+		case 0:
+			next.fixed++
+		case 2:
+			next.right++
+		}
 		old := oldOf(def)
-		if old < 0 || old >= len(c.widths) {
-			continue
+		if old >= 0 && old < len(c.widths) {
+			if c.specs[old].width == s.width {
+				next.widths[def] = s.clamp(c.widths[old])
+			} else {
+				next.widths[def] = s.clamp(s.width)
+			}
+			position[def] = c.shown[old]
+		} else {
+			next.widths[def] = s.clamp(s.width)
+			position[def] = math.MaxInt
 		}
-		if c.specs[old].width == s.width {
-			next.widths[def] = s.clamp(c.widths[old])
-		}
-		position[def] = c.shown[old]
 	}
 	slices.SortStableFunc(next.order, func(da, db int) int {
 		return cmp.Or(

@@ -1,6 +1,8 @@
 package project
 
 import (
+	"crypto/ecdh"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -57,6 +59,8 @@ var (
 		"http": true, "https": true, "file": true, "ftp": true, "mailto": true, "tel": true, "sms": true, "facetime": true,
 		"data": true, "about": true, "blob": true, "javascript": true, "asset": true, "x-apple-helpviewer": true,
 	}
+
+	iosDevices = []string{"iphone", "ipad"}
 
 	iosOrientations = []string{"portrait", "portrait_upside_down", "landscape_left", "landscape_right"}
 
@@ -322,6 +326,67 @@ func (c *Config) validateAppleMinimums() error {
 	return nil
 }
 
+// validateAppleDevices checks apple.devices: each device family once, at least one.
+func (c *Config) validateAppleDevices() error {
+	if c.Apple.Devices != nil && len(c.Apple.Devices) == 0 {
+		return errors.New("apple.devices is empty; list iphone, ipad or both, or leave it out for both")
+	}
+	for i, device := range c.Apple.Devices {
+		if !slices.Contains(iosDevices, device) {
+			return fmt.Errorf("apple.devices has %q; use iphone or ipad", device)
+		}
+		if slices.Index(c.Apple.Devices, device) < i {
+			return fmt.Errorf("apple.devices repeats %q", device)
+		}
+	}
+	return nil
+}
+
+// validateAppleInfo refuses the apple.info keys NSGo's packages write
+// themselves, which their Info.plist would otherwise hold twice, naming the
+// setting to use instead. A key only some projects' settings write is refused
+// only with those settings.
+func (c *Config) validateAppleInfo() error {
+	documents := slices.ContainsFunc(c.FileTypes, func(f FileType) bool { return f.On("macos") || f.On("ios") })
+	for _, k := range []struct {
+		key, setting string
+		written      bool
+	}{
+		{"CFBundleExecutable", "name", true},
+		{"CFBundleName", "name", true},
+		{"CFBundleIdentifier", "id", true},
+		{"CFBundleShortVersionString", "version", true},
+		{"CFBundleVersion", "build_number", true},
+		{"CFBundlePackageType", "", true},
+		{"CFBundleSupportedPlatforms", "", true},
+		{"NSHighResolutionCapable", "", true},
+		{"CADisableMinimumFrameDurationOnPhone", "", true},
+		{"WKApplication", "", true},
+		{"WKWatchOnly", "", true},
+		{"UIDeviceFamily", "apple.devices", true},
+		{"UIRequiresFullScreen", "apple.requires_full_screen", true},
+		{"UISupportedInterfaceOrientations~ipad", "apple.orientations", true},
+		{"UIApplicationSceneManifest", "apple.multiple_scenes", true},
+		{"UIApplicationSupportsMultipleScenes", "apple.multiple_scenes", true},
+		{"UIUserInterfaceStyle", "appearance", true},
+		{"NSRequiresAquaSystemAppearance", "appearance", c.Appearance == "light"},
+		{"LSApplicationCategoryType", "macos.category", c.MacOS.Category != ""},
+		{"CFBundleURLTypes", "url_schemes", len(c.URLSchemes) > 0},
+		{"CFBundleDocumentTypes", "file_types", documents},
+		{"NSSupportsLiveActivities", "live_activities", c.LiveActivities.Enabled},
+		{"NSSupportsLiveActivitiesFrequentUpdates", "live_activities.frequent_updates", c.LiveActivities.Enabled && c.LiveActivities.FrequentUpdates},
+	} {
+		if _, ok := c.Apple.Info[k.key]; !ok || !k.written {
+			continue
+		}
+		if k.setting == "" {
+			return fmt.Errorf("apple.info sets %s, which NSGo writes; leave it out", k.key)
+		}
+		return fmt.Errorf("apple.info sets %s, which NSGo writes; set %s instead", k.key, k.setting)
+	}
+	return nil
+}
+
 func (c *Config) validateIPadMultitasking() error {
 	seen := make(map[string]bool, len(c.Apple.Orientations))
 	for _, orientation := range c.Apple.Orientations {
@@ -336,14 +401,8 @@ func (c *Config) validateIPadMultitasking() error {
 	if !c.IOSRequiresFullScreen() && len(c.Apple.Orientations) > 0 && len(c.Apple.Orientations) < len(iosOrientations) {
 		return fmt.Errorf("nsgo.yaml: apple.requires_full_screen is false, so apple.orientations must list all four orientations, as an iPad app that multitasks supports each; leave it out to declare them all")
 	}
-	for _, k := range [][2]string{
-		{"UIRequiresFullScreen", "apple.requires_full_screen"},
-		{"UISupportedInterfaceOrientations~ipad", "apple.orientations"},
-		{"UIApplicationSupportsMultipleScenes", "apple.multiple_scenes"},
-	} {
-		if _, ok := c.Apple.Info[k[0]]; ok {
-			return fmt.Errorf("nsgo.yaml: apple.info sets %s, which the iOS package writes; set %s instead", k[0], k[1])
-		}
+	if len(c.Apple.Orientations) > 0 && !c.IOSSupports("ipad") {
+		return fmt.Errorf("nsgo.yaml: apple.orientations are an iPad's, which apple.devices leaves out; add ipad to it or remove apple.orientations")
 	}
 	return nil
 }
@@ -354,6 +413,37 @@ func validateAllowResources(paths []string) error {
 		if name == "." || !fs.ValidPath(name) || strings.ContainsAny(name, "\\:*?[]{}\x00\r\n") {
 			return fmt.Errorf("nsgo.yaml: build.allow_resources entry %q must be an exact project-relative path with forward slashes and no globs", entry)
 		}
+	}
+	return nil
+}
+
+// validateResources resolves the listed resources directories and refuses those packaging could not read or that would ship the project itself.
+func (c *Config) validateResources() error {
+	if c.Resources != nil && len(c.Resources) == 0 {
+		return fmt.Errorf("resources is empty; list the directories whose files ship, or leave it out for resources/")
+	}
+	for i, entry := range c.Resources {
+		if strings.TrimSpace(entry) == "" {
+			return fmt.Errorf("resources has a blank entry; list the directories whose files ship")
+		}
+		dir := filepath.Clean(c.Resolve(entry))
+		if inside, err := filepath.Rel(dir, c.Dir); err == nil && filepath.IsLocal(inside) {
+			return fmt.Errorf("resources entry %q holds the project itself; list a directory of only files to ship", entry)
+		}
+		if slices.Contains(c.Resources[:i], dir) {
+			return fmt.Errorf("resources lists %q twice", entry)
+		}
+		info, err := os.Lstat(dir)
+		if err != nil {
+			return fmt.Errorf("resources entry %q: %w", entry, err)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("resources entry %q is a symbolic link; list the directory it leads to", entry)
+		}
+		if !info.IsDir() {
+			return fmt.Errorf("resources entry %q must be a directory", entry)
+		}
+		c.Resources[i] = dir
 	}
 	return nil
 }
@@ -694,8 +784,8 @@ func (c *Config) validateFileTypes() error {
 		}
 		if f.Icon != "" {
 			f.Icon = c.Resolve(f.Icon)
-			if ext := filepath.Ext(f.Icon); ext != ".icns" && ext != ".png" {
-				return fmt.Errorf("%s.icon: %s is neither an .icns nor a .png", key, rel(f.Icon))
+			if ext := strings.ToLower(filepath.Ext(f.Icon)); ext != ".icns" && ext != ".png" && ext != ".svg" {
+				return fmt.Errorf("%s.icon: %s is neither an .icns, a .png nor an .svg", key, rel(f.Icon))
 			}
 			if _, err := os.Stat(f.Icon); err != nil {
 				return fmt.Errorf("%s.icon: %w", key, err)
@@ -728,23 +818,107 @@ func (c *Config) validateURLSchemes() error {
 	return nil
 }
 
+// isWindowsReservedDeviceName reports whether Windows treats name as a
+// reserved device name (CON, PRN, AUX, NUL, CONIN$, CONOUT$, COM1-COM9,
+// LPT1-LPT9, and the ISO-8859-1 superscript ports COM¹-COM³, LPT¹-LPT³):
+// the part before the first dot, ignoring case and trailing spaces, names
+// the device whatever extension follows.
+func isWindowsReservedDeviceName(name string) bool {
+	stem, _, _ := strings.Cut(name, ".")
+	stem = strings.ToUpper(strings.TrimRight(stem, " "))
+	switch stem {
+	case "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$":
+		return true
+	}
+	for _, prefix := range []string{"COM", "LPT"} {
+		rest, ok := strings.CutPrefix(stem, prefix)
+		if !ok {
+			continue
+		}
+		switch rest {
+		case "1", "2", "3", "4", "5", "6", "7", "8", "9", "\u00b9", "\u00b2", "\u00b3":
+			return true
+		}
+	}
+	return false
+}
+
+// ValidateMSIXIdentity checks an MSIX Package/Identity/@Name against the
+// Windows ST_PackageName schema limits: 3 to 50 ASCII letters, digits, '.'
+// or '-', without leading or trailing '.', and free of Windows reserved
+// package names (device names and xn-- punycode prefixes).
+func validateMSIXIdentityName(name string) error {
+	if len(name) < 3 || len(name) > 50 {
+		return fmt.Errorf("must be 3 to 50 ASCII letters, digits, '.' or '-', not %q", name)
+	}
+	if strings.HasPrefix(name, ".") || strings.HasSuffix(name, ".") {
+		return fmt.Errorf("must not start or end with '.', not %q", name)
+	}
+	for i := range len(name) {
+		c := name[i]
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '.' || c == '-') {
+			return fmt.Errorf("must use only ASCII letters, digits, '.' or '-', not %q", name)
+		}
+	}
+	if strings.HasPrefix(strings.ToLower(name), "xn--") {
+		return fmt.Errorf("%q is a reserved Windows package name", name)
+	}
+	for seg := range strings.SplitSeq(name, ".") {
+		if seg == "" {
+			return fmt.Errorf("must not contain empty '.' segments, not %q", name)
+		}
+		if isWindowsReservedDeviceName(seg) || strings.HasPrefix(strings.ToLower(seg), "xn--") {
+			return fmt.Errorf("%q uses reserved Windows package name %q", name, seg)
+		}
+	}
+	return nil
+}
+
+func (c *Config) validateWindowsStore() error {
+	s := c.Windows.Store
+	if s.Identity != "" {
+		if err := validateMSIXIdentityName(s.Identity); err != nil {
+			return fmt.Errorf("windows.store.identity: %w", err)
+		}
+	}
+	if s.Publisher != "" {
+		if len(s.Publisher) > 8192 || strings.IndexFunc(s.Publisher, unicode.IsControl) >= 0 {
+			return fmt.Errorf("windows.store.publisher must be at most 8192 characters without control characters")
+		}
+		key, val, ok := strings.Cut(s.Publisher, "=")
+		if !ok || strings.TrimSpace(key) == "" || strings.TrimSpace(val) == "" {
+			return fmt.Errorf("windows.store.publisher %q must be a distinguished name such as CN=Example", s.Publisher)
+		}
+	}
+	if s.PublisherName != "" {
+		if len(s.PublisherName) > 256 || strings.IndexFunc(s.PublisherName, unicode.IsControl) >= 0 {
+			return fmt.Errorf("windows.store.publisher_name must be at most 256 characters without control characters")
+		}
+	}
+	return nil
+}
+
 func (c *Config) validateWindowsUninstall() error {
 	for i, arg := range c.Windows.BeforeUninstall {
 		if strings.TrimSpace(arg) == "" || strings.ContainsRune(arg, 0) {
 			return fmt.Errorf("windows.before_uninstall entry %d is blank; list the arguments the uninstaller runs the app with, such as [--restore]", i+1)
 		}
 	}
-	for i, name := range c.Windows.RemoveOnUninstall {
-		if !fs.ValidPath(name) || strings.ContainsAny(name, "\\:*?\"<>|\x00\r\n") {
-			return fmt.Errorf("windows.remove_on_uninstall entry %d must be a relative path under the app's data directory, such as cache/pages", i+1)
-		}
-		for part := range strings.SplitSeq(name, "/") {
-			stem, _, _ := strings.Cut(part, ".")
-			stem = strings.ToUpper(strings.TrimRight(stem, " "))
-			device := slices.Contains([]string{"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"}, stem)
-			port := len(stem) == 4 && (strings.HasPrefix(stem, "COM") || strings.HasPrefix(stem, "LPT")) && stem[3] >= '1' && stem[3] <= '9'
-			if strings.HasSuffix(part, ".") || strings.HasSuffix(part, " ") || device || port {
-				return fmt.Errorf("windows.remove_on_uninstall entry %d contains an invalid Windows name %q", i+1, part)
+	for _, list := range []struct {
+		key, requirement string
+		paths            []string
+	}{
+		{"windows.remove_on_uninstall", "data directory, such as cache/pages", c.Windows.RemoveOnUninstall},
+		{"windows.remove_cache_on_uninstall", "cache directory, such as WebView2", c.Windows.RemoveCacheOnUninstall},
+	} {
+		for i, name := range list.paths {
+			if !fs.ValidPath(name) || strings.ContainsAny(name, "\\:*?\"<>|\x00\r\n") {
+				return fmt.Errorf("%s entry %d must be a relative path under the app's %s", list.key, i+1, list.requirement)
+			}
+			for part := range strings.SplitSeq(name, "/") {
+				if strings.HasSuffix(part, ".") || strings.HasSuffix(part, " ") || isWindowsReservedDeviceName(part) {
+					return fmt.Errorf("%s entry %d contains an invalid Windows name %q", list.key, i+1, part)
+				}
 			}
 		}
 	}
@@ -784,6 +958,9 @@ func (c *Config) validateShortcuts() error {
 	}
 	if _, ok := c.Apple.Info["UIApplicationShortcutItems"]; ok {
 		return errors.New("shortcuts and apple.info.UIApplicationShortcutItems both declare iOS static shortcuts")
+	}
+	if _, ok := c.Linux.Desktop["Actions"]; ok {
+		return errors.New("shortcuts and linux.desktop.Actions both declare Linux desktop actions")
 	}
 	seen := map[string]bool{}
 	for i := range c.Shortcuts {
@@ -830,6 +1007,90 @@ func (c *Config) validateShortcuts() error {
 	return nil
 }
 
+const (
+	// maxAppShortcuts is how many App Shortcuts the system takes of an app.
+	maxAppShortcuts = 10
+	// intentAppName is the app's name in an intent's phrase.
+	intentAppName = "{app}"
+)
+
+func (c *Config) validateIntents() error {
+	seen, shortcuts := map[string]bool{}, 0
+	oneLine := func(key, s string) error {
+		if strings.TrimSpace(s) == "" || strings.ContainsAny(s, "\x00\r\n") {
+			return fmt.Errorf("%s is required and must be a single line", key)
+		}
+		return nil
+	}
+	for i, in := range c.Intents {
+		key := fmt.Sprintf("intents[%d]", i)
+		if !widgetKindPattern.MatchString(in.ID) {
+			return fmt.Errorf("%s.id %q must use letters, digits, '.', '_' and '-', up to 64 characters", key, in.ID)
+		}
+		if seen[in.ID] {
+			return fmt.Errorf("%s: the id %q is listed twice", key, in.ID)
+		}
+		seen[in.ID] = true
+		if err := oneLine(key+".title", in.Title); err != nil {
+			return err
+		}
+		if strings.ContainsAny(in.Description, "\x00\r\n") {
+			return fmt.Errorf("%s.description must be a single line", key)
+		}
+		if strings.IndexFunc(in.Icon, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) >= 0 {
+			return fmt.Errorf("%s.icon %q must not contain spaces or control characters", key, in.Icon)
+		}
+		if len(in.Phrases) > 0 {
+			shortcuts++
+		}
+		for j, phrase := range in.Phrases {
+			at := fmt.Sprintf("%s.phrases[%d]", key, j)
+			if err := oneLine(at, phrase); err != nil {
+				return err
+			}
+			// Without a space it may be a catalog key, which the build looks up.
+			if n := strings.Count(phrase, intentAppName); n > 1 || n == 0 && (c.I18n.Dir == "" || strings.Contains(phrase, " ")) {
+				return fmt.Errorf("%s %q must name the app once, as {app}", at, phrase)
+			}
+		}
+		link, params := in.Link, map[string]bool{}
+		for j, param := range in.Parameters {
+			at := fmt.Sprintf("%s.parameters[%d]", key, j)
+			if !widgetParameterPattern.MatchString(param.Name) {
+				return fmt.Errorf("%s.name %q is not a parameter name: a letter, then letters, digits and '_', up to 32", at, param.Name)
+			}
+			if params[param.Name] {
+				return fmt.Errorf("%s: %q is listed twice", at, param.Name)
+			}
+			params[param.Name] = true
+			if err := oneLine(at+".title", param.Title); err != nil {
+				return err
+			}
+			if in.Link != "" && !strings.Contains(in.Link, "{"+param.Name+"}") {
+				return fmt.Errorf("%s.link does not name {%s}", key, param.Name)
+			}
+			link = strings.ReplaceAll(link, "{"+param.Name+"}", "x")
+		}
+		if in.Link == "" {
+			continue
+		}
+		if strings.ContainsAny(link, "{}") {
+			return fmt.Errorf("%s.link %q names what is no parameter", key, in.Link)
+		}
+		if err := validateShortcutLink(link); err != nil {
+			return fmt.Errorf("%s.link: %w", key, err)
+		}
+		// The app opens the link itself, which reaches it by a scheme of its own alone.
+		if scheme, _, _ := strings.Cut(link, ":"); !slices.ContainsFunc(c.URLSchemes, func(s string) bool { return strings.EqualFold(s, scheme) }) {
+			return fmt.Errorf("%s.link: %s is not one of url_schemes", key, scheme)
+		}
+	}
+	if shortcuts > maxAppShortcuts {
+		return fmt.Errorf("intents lists %d intents with phrases, more than the %d the system takes", shortcuts, maxAppShortcuts)
+	}
+	return nil
+}
+
 func validateShortcutLink(raw string) error {
 	if raw == "" {
 		return errors.New("is required")
@@ -862,7 +1123,7 @@ func (c *Config) validatePackage() error {
 		return fmt.Errorf("package %q must be at least two lowercase ASCII letters, digits or single hyphens, starting and ending with a letter or digit", c.Package)
 	}
 	base := strings.ToUpper(c.Package)
-	if slices.Contains([]string{"CON", "PRN", "AUX", "NUL", "UNINSTALL", "APPRUN"}, base) || len(base) == 4 && (strings.HasPrefix(base, "COM") || strings.HasPrefix(base, "LPT")) && base[3] >= '1' && base[3] <= '9' {
+	if isWindowsReservedDeviceName(c.Package) || base == "UNINSTALL" || base == "APPRUN" {
 		return fmt.Errorf("package %q is a reserved name", c.Package)
 	}
 	return nil
@@ -874,8 +1135,7 @@ func (c *Config) validateCommands() error {
 		if !ValidCommandName(cmd.Name) {
 			return fmt.Errorf("commands entry %d: name %q must be letters, digits, '-' and '_', starting with a letter or a digit", i+1, cmd.Name)
 		}
-		base := strings.ToUpper(cmd.Name)
-		if slices.Contains([]string{"CON", "PRN", "AUX", "NUL"}, base) || len(base) == 4 && (strings.HasPrefix(base, "COM") || strings.HasPrefix(base, "LPT")) && base[3] >= '1' && base[3] <= '9' {
+		if isWindowsReservedDeviceName(cmd.Name) {
 			return fmt.Errorf("commands: %s is a reserved Windows file name", cmd.Name)
 		}
 		for _, taken := range []string{c.Name, pkgSlug, "Uninstall", "AppRun"} {
@@ -927,6 +1187,12 @@ func (c *Config) validateDevServices() error {
 		if name == "" || strings.ContainsAny(name, "=\x00") {
 			return fmt.Errorf("dev.env: %q is not an environment variable's name", name)
 		}
+	}
+	for i, path := range c.Dev.Ignore {
+		if strings.TrimSpace(path) == "" {
+			return fmt.Errorf("dev.ignore entry %d is empty", i+1)
+		}
+		c.Dev.Ignore[i] = c.Resolve(path)
 	}
 	return c.validateDevHeaders()
 }
@@ -1068,15 +1334,17 @@ func (c *Config) validateIOSShareTypes() error {
 
 func (c *Config) validateWidgets() error {
 	// A WidgetBundle holds ten widgets: Live Activities take one, and the kinds with parameters one more together, as their configurable forms of iOS 17 and macOS 14 share a block of their own.
-	limit := maxWidgets
-	if c.LiveActivities.Enabled {
-		limit--
-	}
-	if slices.ContainsFunc(c.Widgets, func(w WidgetKind) bool { return len(w.Parameters) > 0 }) {
-		limit--
-	}
-	if len(c.Widgets) > limit {
-		return fmt.Errorf("widgets lists %d kinds, more than the %d a widget extension holds", len(c.Widgets), limit)
+	for _, platform := range []string{"ios", "macos"} {
+		kinds, limit := c.WidgetsOn(platform), maxWidgets
+		if platform == "ios" && c.LiveActivities.Enabled {
+			limit--
+		}
+		if slices.ContainsFunc(kinds, func(w WidgetKind) bool { return len(w.Parameters) > 0 }) {
+			limit--
+		}
+		if len(kinds) > limit {
+			return fmt.Errorf("widgets lists %d kinds for %s, more than the %d a widget extension holds", len(kinds), platform, limit)
+		}
 	}
 	seen := map[string]bool{}
 	for i, w := range c.Widgets {
@@ -1090,6 +1358,17 @@ func (c *Config) validateWidgets() error {
 		for _, f := range w.Families {
 			if !slices.Contains(widgetFamilies, f) {
 				return fmt.Errorf("widgets[%d].families: %q is none of %s", i, f, strings.Join(widgetFamilies, ", "))
+			}
+		}
+		if w.Platforms != nil && len(w.Platforms) == 0 {
+			return fmt.Errorf("widgets[%d].platforms: list at least one of %s, or omit it for all", i, strings.Join(WidgetPlatforms, ", "))
+		}
+		for j, platform := range w.Platforms {
+			if !slices.Contains(WidgetPlatforms, platform) {
+				return fmt.Errorf("widgets[%d].platforms: %q is not one of %s", i, platform, strings.Join(WidgetPlatforms, ", "))
+			}
+			if slices.Contains(w.Platforms[:j], platform) {
+				return fmt.Errorf("widgets[%d].platforms: %q is listed twice", i, platform)
 			}
 		}
 		params := map[string]bool{}
@@ -1508,31 +1787,52 @@ func (c *Config) resolveIconSet(set *Icons, key, suffix string) error {
 	if ext := filepath.Ext(set.Apple); set.Apple != "" && ext != ".icon" && ext != ".icns" {
 		return fmt.Errorf("%s.apple: %s is neither an .icon nor an .icns", key, rel(set.Apple))
 	}
-	if set.PNG, err = c.iconPath(key, set.PNG, "Icon"+suffix+".png"); err != nil {
+	if set.PNG != "" && set.SVG != "" {
+		return fmt.Errorf("%s: set png or svg, not both", key)
+	}
+	if set.SVG != "" {
+		if set.SVG, err = c.iconPath(key+".svg", set.SVG); err != nil {
+			return err
+		}
+		if !strings.EqualFold(filepath.Ext(set.SVG), ".svg") {
+			return fmt.Errorf("%s.svg: %s is not an .svg", key, rel(set.SVG))
+		}
+	} else if set.PNG != "" {
+		if set.PNG, err = c.iconPath(key+".png", set.PNG); err != nil {
+			return err
+		}
+	} else {
+		if set.PNG, err = c.iconPath(key, "", "Icon"+suffix+".png"); err != nil {
+			return err
+		}
+		if set.PNG == "" {
+			if set.SVG, err = c.iconPath(key, "", "Icon"+suffix+".svg"); err != nil {
+				return err
+			}
+		}
+	}
+	if set.TVOS, err = c.iconPath(key, set.TVOS, "AppIconTV"+suffix+".brandassets", "AppIconTV"+suffix+".png", "AppIconTV"+suffix+".svg"); err != nil {
 		return err
 	}
-	if set.TVOS, err = c.iconPath(key, set.TVOS, "AppIconTV"+suffix+".brandassets", "AppIconTV"+suffix+".png"); err != nil {
-		return err
-	}
-	switch ext := filepath.Ext(set.TVOS); ext {
-	case "", ".png":
+	switch ext := strings.ToLower(filepath.Ext(set.TVOS)); ext {
+	case "", ".png", ".svg":
 	case ".brandassets":
 		if info, err := os.Stat(set.TVOS); err != nil || !info.IsDir() {
 			return fmt.Errorf("%s.tvos: %s is not a .brandassets folder", key, rel(set.TVOS))
 		}
 	default:
-		return fmt.Errorf("%s.tvos: %s is neither a .brandassets nor a .png", key, rel(set.TVOS))
+		return fmt.Errorf("%s.tvos: %s is neither a .brandassets, a .png nor an .svg", key, rel(set.TVOS))
 	}
-	if set.WatchOS, err = c.iconPath(key, set.WatchOS, "AppIconWatch"+suffix+".icon", "AppIconWatch"+suffix+".png"); err != nil {
+	if set.WatchOS, err = c.iconPath(key, set.WatchOS, "AppIconWatch"+suffix+".icon", "AppIconWatch"+suffix+".png", "AppIconWatch"+suffix+".svg"); err != nil {
 		return err
 	}
-	if ext := filepath.Ext(set.WatchOS); set.WatchOS != "" && ext != ".icon" && ext != ".png" {
-		return fmt.Errorf("%s.watchos: %s is neither an .icon nor a .png", key, rel(set.WatchOS))
+	if ext := strings.ToLower(filepath.Ext(set.WatchOS)); set.WatchOS != "" && ext != ".icon" && ext != ".png" && ext != ".svg" {
+		return fmt.Errorf("%s.watchos: %s is neither an .icon, a .png nor an .svg", key, rel(set.WatchOS))
 	}
-	if set.Windows, err = c.iconPath(key+".windows", set.Windows, "IconWindows"+suffix+".png"); err != nil {
+	if set.Windows, err = c.iconPath(key+".windows", set.Windows, "IconWindows"+suffix+".png", "IconWindows"+suffix+".svg"); err != nil {
 		return err
 	}
-	if set.Linux, err = c.iconPath(key+".linux", set.Linux, "IconLinux"+suffix+".png"); err != nil {
+	if set.Linux, err = c.iconPath(key+".linux", set.Linux, "IconLinux"+suffix+".png", "IconLinux"+suffix+".svg"); err != nil {
 		return err
 	}
 	if set.Android != nil {
@@ -1601,9 +1901,9 @@ func (c *Config) resolveInstallerFiles() error {
 		exts []string
 	}{
 		{"macos.dmg_background", &c.MacOS.DMGBackground, []string{".png"}},
-		{"macos.dmg_icon", &c.MacOS.DMGIcon, []string{".icns", ".png"}},
-		{"windows.installer_icon", &c.Windows.InstallerIcon, []string{".ico", ".png"}},
-		{"windows.uninstaller_icon", &c.Windows.UninstallerIcon, []string{".ico", ".png"}},
+		{"macos.dmg_icon", &c.MacOS.DMGIcon, []string{".icns", ".png", ".svg"}},
+		{"windows.installer_icon", &c.Windows.InstallerIcon, []string{".ico", ".png", ".svg"}},
+		{"windows.uninstaller_icon", &c.Windows.UninstallerIcon, []string{".ico", ".png", ".svg"}},
 	} {
 		if *f.path == "" {
 			continue
@@ -1960,10 +2260,34 @@ func (c *Config) validateSteam() error {
 const (
 	androidRuntimeMinSDK    = 28
 	androidDefaultTargetSDK = 36
+	harmonyRuntimeMinSDK    = 20
+	harmonyTargetSDK        = 26
 )
+
+// HarmonyOrientations are the values harmonyos.orientation takes: HarmonyOS's own for module.json5's abilities[].orientation.
+var HarmonyOrientations = []string{
+	"unspecified",
+	"landscape",
+	"portrait",
+	"follow_recent",
+	"landscape_inverted",
+	"portrait_inverted",
+	"auto_rotation",
+	"auto_rotation_landscape",
+	"auto_rotation_portrait",
+	"auto_rotation_restricted",
+	"auto_rotation_landscape_restricted",
+	"auto_rotation_portrait_restricted",
+	"locked",
+	"auto_rotation_unspecified",
+	"follow_desktop",
+}
 
 // androidChannelName is a valid channel key in nsgo.yaml's android.channels.
 var androidChannelName = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
+
+// AndroidPushUnifiedPush is the value android.push takes.
+const AndroidPushUnifiedPush = "unifiedpush"
 
 // AndroidScreenOrientations are the values android.screen_orientation takes: Android's own for <activity android:screenOrientation>.
 var AndroidScreenOrientations = []string{
@@ -1994,6 +2318,36 @@ func (c *Config) validateAndroid() error {
 	}
 	if a.ScreenOrientation != "" && !slices.Contains(AndroidScreenOrientations, a.ScreenOrientation) {
 		return fmt.Errorf("android.screen_orientation: %q is not one of %s", a.ScreenOrientation, strings.Join(AndroidScreenOrientations, ", "))
+	}
+	if a.Push != "" && a.Push != AndroidPushUnifiedPush {
+		return fmt.Errorf("android.push: %q is not %s", a.Push, AndroidPushUnifiedPush)
+	}
+	if f := a.FCM; f.Enabled() {
+		if a.Push != AndroidPushUnifiedPush {
+			return fmt.Errorf("android.fcm: needs android.push: %s", AndroidPushUnifiedPush)
+		}
+		key, err := base64.RawURLEncoding.Strict().DecodeString(f.VAPID)
+		if _, keyErr := ecdh.P256().NewPublicKey(key); err != nil || keyErr != nil || strings.ContainsAny(f.VAPID, "\r\n") {
+			return errors.New("android.fcm.vapid: expected an uncompressed P-256 public key in unpadded base64url")
+		}
+		if u, err := url.Parse(f.Endpoint); err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || !strings.HasSuffix(f.Endpoint, "/") || strings.ContainsAny(f.Endpoint, "?#") {
+			return fmt.Errorf("android.fcm.endpoint: %q is not an https URL ending in /", f.Endpoint)
+		}
+	}
+	return nil
+}
+
+// validateHarmony checks harmonyos.min_sdk and harmonyos.orientation.
+func (c *Config) validateHarmony() error {
+	h := c.Harmonyos
+	if h.MinSDK < 0 || (h.MinSDK > 0 && h.MinSDK < harmonyRuntimeMinSDK) {
+		return fmt.Errorf("harmonyos.min_sdk: %d is below the HarmonyOS runtime floor %d", h.MinSDK, harmonyRuntimeMinSDK)
+	}
+	if h.MinSDK > harmonyTargetSDK {
+		return fmt.Errorf("harmonyos.min_sdk: %d exceeds the HarmonyOS target SDK %d", h.MinSDK, harmonyTargetSDK)
+	}
+	if h.Orientation != "" && !slices.Contains(HarmonyOrientations, h.Orientation) {
+		return fmt.Errorf("harmonyos.orientation: %q is not one of %s", h.Orientation, strings.Join(HarmonyOrientations, ", "))
 	}
 	return nil
 }

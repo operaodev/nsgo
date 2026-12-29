@@ -167,6 +167,24 @@ public final class WebGoneCheck {
         check(third.client.onRenderProcessGone(third, detail(true)), "onRenderProcessGone returned false");
         check("<p>hi</p>".equals(node.view.lastLoadedHTML), "the app's HTML did not load again");
 
+        // Inline <script> in WebHTML receives a pre-seeded document-start bridge before onPageStarted,
+        // preserving <!DOCTYPE html> and keeping the same bridge token across onPageStarted/onPageFinished.
+        configure(node, "", "<!DOCTYPE html><script>window.nsgo.postMessage('loaded');</script>", "", true, false, false, "app.example", "", "", "");
+        String seededHTML = node.view.lastLoadedHTML;
+        check(seededHTML.startsWith("<!DOCTYPE html><script>") && seededHTML.endsWith("<script>window.nsgo.postMessage('loaded');</script>"),
+                "inline HTML bridge script was not placed right after DOCTYPE: " + seededHTML);
+        String seededToken = extractBridgeToken(seededHTML);
+        check(!seededToken.isEmpty(), "could not extract pre-seeded bridge token from inline HTML");
+        Object htmlBridge = node.view.jsInterfaces.get(WebNode.INTERFACE);
+        postMethod.invoke(htmlBridge, seededToken, "loaded");
+        node.view.currentUrl = "about:blank";
+        node.view.client.onPageStarted(node.view, "data:text/html;charset=UTF-8,test", null);
+        node.view.client.onPageFinished(node.view, "data:text/html;charset=UTF-8,test");
+        postMethod.invoke(htmlBridge, seededToken, "shown");
+        check(messages.size() == 2 && "about:blank|loaded".equals(messages.get(0)) && "about:blank|shown".equals(messages.get(1)),
+                "pre-seeded inline HTML bridge dropped early or post-load message: " + messages);
+        messages.clear();
+
         // Normal cancellation (StopLoading) and intentional destroy() detach clients before
         // stopLoading and never report ErrWebProcessGone.
         int errsBeforeTeardown = frames.size();

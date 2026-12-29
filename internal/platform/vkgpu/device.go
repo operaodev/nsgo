@@ -104,6 +104,12 @@ type Headless struct {
 	accelProps        vkPhysicalDeviceAccelPropsKHR
 	hasRayQuery       bool
 	accelFloat2Format bool
+	// preservesNaNInf is whether shaders may declare SignedZeroInfNanPreserve for 32-bit floats, as PreciseMath's do.
+	preservesNaNInf bool
+	// compression holds the TextureCompressionBC, ETC2 and ASTC flags and the compressed formats the device samples and copies (compressedFormatSupport).
+	compression driver.GPUFeatures
+	// formatUsages is what the device does with the 16-bit formats (formatUsages).
+	formatUsages map[driver.GPUTextureFormat]driver.GPUFormatUsage
 
 	cmdPool  uint64
 	cmdFree  []*cmdSlot
@@ -145,10 +151,11 @@ type cmdSlot struct {
 	destroys []func()
 }
 
-// NewHeadless initializes a hardware Vulkan 1.2+ compute device (preferring a
-// discrete GPU with VK_KHR_ray_query + VK_KHR_acceleration_structure) and
-// skips CPU/software implementations such as lavapipe or SwiftShader.
-func NewHeadless(cfg driver.GPUViewConfig, width, height int, emit func(*driver.GPUEvent)) (*Headless, error) {
+// NewHeadless initializes a Vulkan 1.2+ compute device: a hardware one
+// (preferring a discrete GPU with VK_KHR_ray_query +
+// VK_KHR_acceleration_structure), or with software an implementation that
+// computes on the CPU, such as lavapipe or SwiftShader.
+func NewHeadless(cfg driver.GPUViewConfig, width, height int, software bool, emit func(*driver.GPUEvent)) (*Headless, error) {
 	if width <= 0 {
 		width = 1
 	}
@@ -226,6 +233,7 @@ func NewHeadless(cfg driver.GPUViewConfig, width, height int, emit func(*driver.
 	enumDevs := instProc("vkEnumeratePhysicalDevices")
 	getProps := instProc("vkGetPhysicalDeviceProperties")
 	getProps2 := instProc("vkGetPhysicalDeviceProperties2")
+	getFeats := instProc("vkGetPhysicalDeviceFeatures")
 	getFeats2 := instProc("vkGetPhysicalDeviceFeatures2")
 	getQueueProps := instProc("vkGetPhysicalDeviceQueueFamilyProperties")
 	enumDevExts := instProc("vkEnumerateDeviceExtensionProperties")
@@ -267,7 +275,7 @@ func NewHeadless(cfg driver.GPUViewConfig, width, height int, emit func(*driver.
 		var props vkPhysicalDeviceProperties
 		vkCall(getProps, pd, uintptr(unsafe.Pointer(&props)))
 		devName := cstrToGo(props.deviceName[:])
-		if isSoftwareVulkanDevice(props.deviceType, devName) {
+		if isSoftwareVulkanDevice(props.deviceType, devName) != software {
 			continue
 		}
 		if props.apiVersion < vkAPI11 {
@@ -377,11 +385,23 @@ func NewHeadless(cfg driver.GPUViewConfig, width, height int, emit func(*driver.
 
 	if best == nil {
 		cleanupInst()
+		if software {
+			return nil, errors.New("no software Vulkan compute device available")
+		}
 		return nil, errors.New("no hardware Vulkan compute device available")
 	}
 
 	var memProps vkPhysicalDeviceMemoryProps
 	vkCall(getMemProps, best.pd, uintptr(unsafe.Pointer(&memProps)))
+
+	// Every device chosen has these properties: from Vulkan 1.2, or from VK_KHR_shader_float_controls, which SPIR-V 1.4 needs before it.
+	floatControls := vkPhysicalDeviceFloatControlsProps{sType: vkStructPhysicalDeviceFloatControlsProperties}
+	if getProps2 != 0 {
+		p2 := vkPhysicalDeviceProperties2{sType: vkStructPhysicalDeviceProperties2, pNext: uintptr(unsafe.Pointer(&floatControls))}
+		vkCall(getProps2, best.pd, uintptr(unsafe.Pointer(&p2)))
+		runtime.KeepAlive(&p2)
+		runtime.KeepAlive(&floatControls)
+	}
 
 	accelFloat2 := false
 	if best.hasRayQuery && getFormatProps != 0 {
@@ -389,6 +409,24 @@ func NewHeadless(cfg driver.GPUViewConfig, width, height int, emit func(*driver.
 		vkCall(getFormatProps, best.pd, vkFormatR32G32Sfloat, uintptr(unsafe.Pointer(&fp)))
 		accelFloat2 = fp.bufferFeatures&vkFormatFeatureAccelVertexBufferBitKHR != 0
 	}
+
+	// Enable the texture compression features the device has, which its compressed formats need.
+	var supportedFeats, enabledFeats vkPhysicalDeviceFeatures
+	if getFeats != 0 {
+		vkCall(getFeats, best.pd, uintptr(unsafe.Pointer(&supportedFeats)))
+	}
+	for _, i := range []int{vkFeatureTextureCompressionBC, vkFeatureTextureCompressionETC2, vkFeatureTextureCompressionASTCLDR} {
+		enabledFeats.flags[i] = supportedFeats.flags[i]
+	}
+	formatFeatures := func(format uint32) uint32 {
+		if getFormatProps == 0 {
+			return 0
+		}
+		var fp vkFormatProperties
+		vkCall(getFormatProps, best.pd, uintptr(format), uintptr(unsafe.Pointer(&fp)))
+		return fp.optimalTilingFeatures
+	}
+	compression, usages := compressedFormatSupport(enabledFeats, formatFeatures), formatUsages(formatFeatures)
 
 	// Create logical device.
 	prio := float32(1.0)
@@ -435,6 +473,7 @@ func NewHeadless(cfg driver.GPUViewConfig, width, height int, emit func(*driver.
 		pNext:                pNext,
 		queueCreateInfoCount: 1,
 		pQueueCreateInfos:    uintptr(unsafe.Pointer(&qci)),
+		pEnabledFeatures:     uintptr(unsafe.Pointer(&enabledFeats)),
 	}
 	if len(extNames) > 0 {
 		dci.enabledExtensionCount = uint32(len(extNames))
@@ -447,6 +486,7 @@ func NewHeadless(cfg driver.GPUViewConfig, width, height int, emit func(*driver.
 	runtime.KeepAlive(&bdaFeats)
 	runtime.KeepAlive(&asFeats)
 	runtime.KeepAlive(&rqFeats)
+	runtime.KeepAlive(&enabledFeats)
 	runtime.KeepAlive(extNames)
 	runtime.KeepAlive(&dci)
 	if r != vkSuccess || dev == 0 {
@@ -471,6 +511,9 @@ func NewHeadless(cfg driver.GPUViewConfig, width, height int, emit func(*driver.
 		accelProps:        best.accelProps,
 		hasRayQuery:       best.hasRayQuery,
 		accelFloat2Format: accelFloat2,
+		preservesNaNInf:   floatControls.signedZeroInfNanPreserve[1] != 0,
+		compression:       compression,
+		formatUsages:      usages,
 		width:             width,
 		height:            height,
 		surfaceRGBA:       make([]byte, width*height*4),
@@ -681,14 +724,23 @@ func (h *Headless) buildReadyEvent(cfg driver.GPUViewConfig) *driver.GPUEvent {
 		lim.MaxTLASInstances = clampU32(h.accelProps.maxInstanceCount, 1<<20)
 	}
 
+	name := cstrToGo(h.props.deviceName[:])
+	software := isSoftwareVulkanDevice(h.props.deviceType, name)
 	feat := driver.GPUFeatures{
-		StorageBuffers:   true,
-		StorageTextures:  true,
-		Compute:          true,
-		ExtendedFormats:  true,
-		Texture3D:        true,
-		RayQuery:         h.hasRayQuery,
-		RayQueryHardware: h.hasRayQuery,
+		ComputeOnly:            true,
+		StorageBuffers:         true,
+		StorageTextures:        true,
+		StorageSubresources:    true,
+		Compute:                true,
+		ExtendedFormats:        true,
+		FormatUsages:           h.formatUsages,
+		Texture3D:              true,
+		RayQuery:               h.hasRayQuery,
+		RayQueryHardware:       h.hasRayQuery && !software,
+		TextureCompressionBC:   h.compression.TextureCompressionBC,
+		TextureCompressionETC2: h.compression.TextureCompressionETC2,
+		TextureCompressionASTC: h.compression.TextureCompressionASTC,
+		CompressedFormats:      h.compression.CompressedFormats,
 	}
 
 	return &driver.GPUEvent{
@@ -704,7 +756,8 @@ func (h *Headless) buildReadyEvent(cfg driver.GPUViewConfig) *driver.GPUEvent {
 		Adapter: driver.GPUAdapterInfo{
 			API:         driver.GPUAPIVulkan,
 			Vendor:      vkVendorName(h.props.vendorID),
-			Description: cstrToGo(h.props.deviceName[:]),
+			Description: name,
+			Software:    software,
 		},
 	}
 }

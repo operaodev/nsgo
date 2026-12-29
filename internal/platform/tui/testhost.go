@@ -178,7 +178,7 @@ func (t *testSurface) Key(key string) error {
 			mods |= tcell.ModMeta
 		}
 	}
-	keys := map[string]tcell.Key{"enter": tcell.KeyEnter, "tab": tcell.KeyTab, "escape": tcell.KeyEscape, "backspace": tcell.KeyBackspace, "delete": tcell.KeyDelete, "left": tcell.KeyLeft, "right": tcell.KeyRight, "up": tcell.KeyUp, "down": tcell.KeyDown, "home": tcell.KeyHome, "end": tcell.KeyEnd, "pageup": tcell.KeyPgUp, "pagedown": tcell.KeyPgDn}
+	keys := map[string]tcell.Key{"enter": tcell.KeyEnter, "tab": tcell.KeyTab, "escape": tcell.KeyEscape, "backspace": tcell.KeyBackspace, "delete": tcell.KeyDelete, "left": tcell.KeyLeft, "right": tcell.KeyRight, "up": tcell.KeyUp, "down": tcell.KeyDown, "home": tcell.KeyHome, "end": tcell.KeyEnd, "pageup": tcell.KeyPgUp, "pagedown": tcell.KeyPgDn, "insert": tcell.KeyInsert, "printscreen": tcell.KeyPrint}
 	k, text := tcell.KeyRune, name
 	if v, ok := keys[name]; ok {
 		k, text = v, ""

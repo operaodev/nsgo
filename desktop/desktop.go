@@ -29,13 +29,14 @@ type (
 	WindowConstraints = core.WindowConstraints
 	// MenuBarMode says when Windows and Linux show the menu bar.
 	MenuBarMode = core.MenuBarMode
-	// WindowControls is how a hidden title bar shows the system's window controls: hidden for the app to draw its own, or macOS's traffic lights or Windows' caption buttons moved.
+	// WindowControls is how a hidden title bar shows the system's window controls: hidden for the app to draw its own, or macOS's traffic lights or Windows' and Linux's caption buttons moved.
 	WindowControls = core.WindowControls
 	// WindowControlsStyle chooses the look of the caption buttons NSGo draws on Windows and Linux.
 	WindowControlsStyle = core.WindowControlsStyle
 	// WindowMaterial is a translucent material behind the window's
-	// content: one of macOS's vibrancy materials, or of Windows 11's
-	// system backdrops, each platform showing its closest.
+	// content: one of macOS's vibrancy materials, one of Windows 11's
+	// system backdrops, or a translucent blur tier on Wayland, each
+	// platform showing its closest.
 	WindowMaterial = core.WindowMaterial
 )
 
@@ -143,7 +144,7 @@ func SetTitleBar(cx *core.Scope, style TitleBarStyle, height core.Points) {
 // TitleBar returns what a hidden title bar covers: Top is its height, Left and Right the widths the system's window controls take at its ends. It is zero while the system draws the title bar, in a transparent window, in full screen and off desktops. A window opened with a hidden title bar (WindowOptions.TitleBar, nsgo.WindowTitleBar) reads the bar's height on top as its content mounts, and the platform's area, the controls' widths and its own height for 0 included, from the first frame it shows; one hidden with SetTitleBar reads it once the platform applies it.
 func TitleBar(cx *core.Scope) core.Edges { return cx.Env().TitleBar() }
 
-// SetWindowControls hides the system's window controls in a hidden title bar, or moves macOS's traffic lights or Windows' caption buttons in it, from any time on:
+// SetWindowControls hides the system's window controls in a hidden title bar, or moves macOS's traffic lights or Windows' and Linux's caption buttons in it, from any time on:
 //
 //	desktop.SetWindowControls(cx, desktop.WindowControls{TrafficLights: core.Point{X: 20, Y: 18}})
 //
@@ -154,9 +155,10 @@ func SetWindowControls(cx *core.Scope, c WindowControls) { cx.SetWindowControls(
 
 // SetWindowMaterial puts m behind the window's content, or makes the
 // window opaque again with WindowMaterialNone; nsgo.WindowMaterial
-// starts the window with one. macOS changes it any time; Windows 11 22H2
-// and later only in a window started with a material, others staying
-// opaque.
+// starts the window with one. macOS changes it any time; Linux does on
+// composited Wayland with backdrop blur under GTK 4.24+, staying opaque
+// elsewhere; Windows 11 22H2 and later only in a window started with a
+// material, others staying opaque.
 func SetWindowMaterial(cx *core.Scope, m WindowMaterial) { cx.SetWindowMaterial(m) }
 
 // SetWindowTransparent makes the window transparent, without a background or frame, so what is behind it shows wherever the app draws nothing, or gives it back both; WindowOptions.Transparent and nsgo.WindowTransparent open a window so. It takes effect where CanMakeWindowsTransparent is true: macOS and Linux change it any time, and Windows only in a window opened transparent, whose composition holds from its creation; such a window is opaque, white behind the app's views, while framed.

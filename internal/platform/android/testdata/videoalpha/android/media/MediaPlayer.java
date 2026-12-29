@@ -24,7 +24,11 @@ public class MediaPlayer {
     public static int nextDuration = 120_000;
     public static boolean nextFailSeek;
 
-    private final PlaybackParams params = new PlaybackParams();
+    private float speed = 1.0f;
+    public float maxSupportedRate = Float.POSITIVE_INFINITY;
+    public RuntimeException getParamsFailure;
+    public RuntimeException setParamsFailure;
+    public int setParamsCalls;
     private OnPreparedListener preparedListener;
     private OnVideoSizeChangedListener sizeListener;
     private OnInfoListener infoListener;
@@ -91,6 +95,16 @@ public class MediaPlayer {
     public int getVideoWidth() { return videoWidth; }
     public int getVideoHeight() { return videoHeight; }
     public int getAudioSessionId() { return 0; }
-    public PlaybackParams getPlaybackParams() { return params; }
-    public void setPlaybackParams(PlaybackParams p) {}
+    public PlaybackParams getPlaybackParams() {
+        if (getParamsFailure != null) throw getParamsFailure;
+        return new PlaybackParams().setSpeed(speed);
+    }
+    public void setPlaybackParams(PlaybackParams p) {
+        setParamsCalls++;
+        if (setParamsFailure != null) throw setParamsFailure;
+        if (p.getSpeed() > maxSupportedRate) {
+            throw new IllegalArgumentException("unsupported playback rate " + p.getSpeed());
+        }
+        speed = p.getSpeed();
+    }
 }

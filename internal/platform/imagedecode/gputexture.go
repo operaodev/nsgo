@@ -135,7 +135,7 @@ type GPUTextureData struct {
 // validation failures and driver.GPUErrorFailed with driver.ImageDecode for decode errors.
 func DecodeGPUTexture(data []byte, format driver.GPUTextureFormat, alpha driver.GPUAlphaMode, mipLevels uint32, generateMipmaps bool, maxDim uint32) (GPUTextureData, driver.GPUErrorCode, string, error) {
 	layout := RGBA
-	if format == driver.GPUFormatBGRA8Unorm || format == driver.GPUFormatBGRA8UnormSRGB {
+	if format.IsBGRA() {
 		layout = BGRA
 	}
 	img, err := Decode(data, Options{

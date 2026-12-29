@@ -161,7 +161,7 @@ func (b *macDevBundle) build(ctx context.Context, p *project, dir, arch string) 
 	}
 	_, skippedProfile, skippedAdHoc := p.macEntitlements("-")
 	warnSkippedMacEntitlements(ctx, skippedProfile, skippedAdHoc)
-	if len(p.Widgets) > 0 {
+	if len(p.WidgetsOn("macos")) > 0 {
 		// The app starts from its binary, which registers no extension
 		// with the system: register its widgets.
 		if err := run(ctx, "pluginkit", "-a", macWidgetsAppex(builtApp)); err != nil {
@@ -267,10 +267,10 @@ func macConfigInputs(p *project) string {
 		fmt.Fprintf(&b, "nsgo.yaml %x\n", sha256.Sum256(data))
 	}
 	var paths []string
-	for _, name := range []string{"AppIcon.icon", "AppIcon-dev.icon", "Icon.icns", "Icon-dev.icns", "Icon.png", "Icon-dev.png"} {
+	for _, name := range []string{"AppIcon.icon", "AppIcon-dev.icon", "Icon.icns", "Icon-dev.icns", "Icon.png", "Icon-dev.png", "Icon.svg", "Icon-dev.svg"} {
 		paths = append(paths, filepath.Join(p.Dir, assetsDir, name))
 	}
-	for _, path := range []string{p.Icon.Apple, p.Icon.PNG} {
+	for _, path := range []string{p.Icon.Apple, p.Icon.PNG, p.Icon.SVG} {
 		if path != "" {
 			paths = append(paths, path)
 		}

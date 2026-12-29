@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -193,5 +194,20 @@ func TestIsolatedState(t *testing.T) {
 	}
 	if got := wasmFetches.Load(); got != 1 {
 		t.Fatalf("app.wasm fetched %d times across 3 serial runs, want 1", got)
+	}
+}
+
+// TestWebKeyNames checks the keys whose DOM names a test cannot guess from their own, on the web as on the desktops: Insert in a chord, and mod held alone.
+func TestWebKeyNames(t *testing.T) {
+	k, _, mods, err := parseWebKey("shift+insert")
+	if err != nil || k.key != "Insert" || k.code != "Insert" || k.vk != 45 || mods != 8 {
+		t.Errorf("shift+insert = %+v with modifiers %d, %v", k, mods, err)
+	}
+	want := "Control"
+	if runtime.GOOS == "darwin" {
+		want = "Meta"
+	}
+	if k, _, mods, err := parseWebKey("mod"); err != nil || k.key != want || mods != 0 {
+		t.Errorf("mod = %+v with modifiers %d, %v, want %s alone", k, mods, err, want)
 	}
 }

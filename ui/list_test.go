@@ -1,11 +1,15 @@
 package ui
 
 import (
+	"bytes"
 	"fmt"
+	"log"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/nsgo-dev/nsgo/core"
+	"github.com/nsgo-dev/nsgo/nsgotest"
 )
 
 // fruits is a list's rows in the tests.
@@ -60,6 +64,26 @@ func TestListSelects(t *testing.T) {
 	})
 }
 
+// TestListLoadsMoreAtTheStart forwards base.List's OnLoadMoreAtStart and its threshold.
+func TestListLoadsMoreAtTheStart(t *testing.T) {
+	rows := fruits(100)
+	ref, loads := new(core.Ref), 0
+	app, _ := start(t, core.Environment{Idiom: core.IdiomDesktop}, func(*core.Scope) core.Node {
+		return List{Ref: ref, Count: func() int { return len(rows) }, Key: func(i int) any { return rows[i] },
+			Row: func(_ *core.Scope, r core.ListRow) core.Node {
+				return core.Text{ContentFunc: func() string { return rows[r.Index()] }}
+			}, OnLoadMoreAtStart: func() { loads++ }, LoadMoreAtStartThreshold: 3, Style: core.Style{Height: core.Pt(300)}, EstimatedSize: 30}
+	})
+	ref.ScrollToIndex(50, false)
+	app.Settle()
+	// Some two viewports and a half from the start, within 3.
+	ref.ScrollToIndex(25, false)
+	app.Settle()
+	if loads != 1 {
+		t.Errorf("scrolling near the start loaded %d times, want once", loads)
+	}
+}
+
 // TestListMultiple extends a multiple selection with Shift, chooses every
 // row with Mod+A, and moves through a grid's lines.
 func TestListMultiple(t *testing.T) {
@@ -102,7 +126,7 @@ func TestListMultiple(t *testing.T) {
 func TestListFocus(t *testing.T) {
 	rows := fruits(10)
 	var sel *Selection
-	app, p := start(t, desktopEnv, func(cx *core.Scope) core.Node {
+	app, _ := start(t, desktopEnv, func(cx *core.Scope) core.Node {
 		sel = NewSelection(cx, false)
 		return core.View{Children: []core.Node{
 			List{TestID: "list", Count: func() int { return len(rows) }, RowLabel: func(i int) string { return rows[i] }, Selection: sel,
@@ -117,7 +141,7 @@ func TestListFocus(t *testing.T) {
 	if got := sel.Keys(); !slices.Equal(got, []any{0}) {
 		t.Fatalf("down from no row chose %v, want the first by index", got)
 	}
-	if app.Find("label:Fruit 0").Style.Outline.Color != p.Info {
+	if app.Find("label:Fruit 0").Style.Outline.Color != core.DefaultTheme().Light.Focus {
 		t.Fatal("the cursor's row shows no ring while the list has the focus")
 	}
 	app.Key("tab")
@@ -166,4 +190,98 @@ func TestListStyleFuncRestylesInPlace(t *testing.T) {
 			t.Fatalf("the rows' background is %v, want ListStyle's %v", after.Style.Background, tint)
 		}
 	})
+}
+
+// TestListPullsToRefresh has a pull past the top ask the app for a refresh, whose spinner shows while it runs, and leaves a list without OnRefresh as it was.
+func TestListPullsToRefresh(t *testing.T) {
+	var refreshing *core.Signal[bool]
+	refreshes := 0
+	rows := func(id string) List {
+		return List{TestID: id, Count: func() int { return 40 }, Style: core.Style{Height: core.Pt(300)},
+			Row: func(_ *core.Scope, r core.ListRow) core.Node {
+				return core.Text{ContentFunc: func() string { return fmt.Sprint(id, " ", r.Index()) }}
+			}}
+	}
+	app, _ := start(t, phoneEnv, func(cx *core.Scope) core.Node {
+		refreshing = core.NewSignal(cx, false)
+		fresh := rows("fresh")
+		fresh.OnRefresh, fresh.Refreshing = func() { refreshes++; refreshing.Set(true) }, refreshing.Get
+		return core.View{Children: []core.Node{fresh, rows("plain")}}
+	})
+	scroll := func(id string) nsgotest.ScrollConfig { return app.Find(id).Children[0].Scroll }
+	if s := scroll("plain"); s.Refreshable || s.Refreshing {
+		t.Fatalf("a list without OnRefresh is refreshable: %+v", s)
+	}
+	if s := scroll("fresh"); !s.Refreshable || s.Refreshing {
+		t.Fatalf("at rest Refreshable is %v and Refreshing %v", s.Refreshable, s.Refreshing)
+	}
+	app.Drag("text:fresh 0", core.Point{Y: 200})
+	if refreshes != 1 || !scroll("fresh").Refreshing {
+		t.Fatalf("a pull asked for %d refreshes, spinner %v", refreshes, scroll("fresh").Refreshing)
+	}
+	refreshing.Set(false)
+	app.Settle()
+	if scroll("fresh").Refreshing {
+		t.Fatal("the spinner stays after the refresh")
+	}
+}
+
+// TestListRowTypePoolsByKindAndNoChurn verifies ui.List forwards RowType so
+// mixed row layouts pool by kind without reuse-churn warnings.
+func TestListRowTypePoolsByKindAndNoChurn(t *testing.T) {
+	var logBuf bytes.Buffer
+	oldOut := log.Writer()
+	log.SetOutput(&logBuf)
+	defer log.SetOutput(oldOut)
+
+	kindOf := func(i int) any {
+		if i%5 == 0 {
+			return "header"
+		}
+		return "item"
+	}
+	built := map[any]int{}
+	app, _ := start(t, desktopEnv, func(cx *core.Scope) core.Node {
+		return List{
+			TestID:        "ui-typed-list",
+			Count:         func() int { return 200 },
+			EstimatedSize: 40,
+			RowType:       kindOf,
+			Row: func(cx *core.Scope, r core.ListRow) core.Node {
+				rt := r.Type()
+				built[rt]++
+				if rt != kindOf(r.Index()) {
+					t.Errorf("initial row %d got type %v, want %v", r.Index(), rt, kindOf(r.Index()))
+				}
+				return core.Text{ContentFunc: func() string {
+					i := r.Index()
+					if kindOf(i) != rt {
+						t.Errorf("reused cell of type %v bound to row %d of type %v", rt, i, kindOf(i))
+					}
+					return fmt.Sprintf("%v-%d", rt, i)
+				}}
+			},
+			Style: core.Style{Height: core.Pt(240)},
+		}
+	})
+
+	initialHeaders, initialItems := built["header"], built["item"]
+	if initialHeaders == 0 || initialItems == 0 {
+		t.Fatalf("expected both header and item cells built, got %v", built)
+	}
+
+	for range 12 {
+		app.Scroll("id:ui-typed-list", 300)
+		app.Settle()
+	}
+
+	if built["header"] > 12 {
+		t.Fatalf("built %d header cells (initial %d), expected typed reuse", built["header"], initialHeaders)
+	}
+	if built["item"] > 36 {
+		t.Fatalf("built %d item cells (initial %d), expected typed reuse", built["item"], initialItems)
+	}
+	if out := logBuf.String(); strings.Contains(out, "while reusing") {
+		t.Fatalf("unexpected reuse-churn warning: %q", out)
+	}
 }

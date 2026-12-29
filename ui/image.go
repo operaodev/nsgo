@@ -16,8 +16,9 @@ import (
 // offscreen drawings show immediately with no load event. With a Label
 // it is an image to assistive technology; without one, decoration.
 type Image struct {
-	Source core.ImageSource
-	Label  string
+	Source    core.ImageSource
+	Label     string
+	LabelFunc func() string
 	// ResizeMode fits the picture into the well: Cover when 0.
 	ResizeMode  core.ResizeMode
 	AspectRatio float32
@@ -85,8 +86,9 @@ func (i Image) Render(cx *core.Scope) core.Node {
 		}},
 	}
 	if !src.Empty() {
+		label, labelFunc := textPair(i.Label, i.LabelFunc)
 		children = append(children, core.Show{When: func() bool { return !failed.Get() }, Then: func(cx *core.Scope) core.Node {
-			return core.Image{Source: src, ResizeMode: i.ResizeMode, FadeDuration: fade, Label: i.Label, TestID: i.TestID, Style: fill,
+			return core.Image{Source: src, ResizeMode: i.ResizeMode, FadeDuration: fade, Label: label, LabelFunc: labelFunc, TestID: i.TestID, Style: fill,
 				OnLoad: func(px core.Size) {
 					loaded.Set(true)
 					if i.OnLoad != nil {

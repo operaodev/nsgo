@@ -11,7 +11,7 @@ import (
 	"github.com/nsgo-dev/nsgo/internal/driver"
 )
 
-// GTK 4 leaves where a toplevel goes to the window manager, and on Wayland to the compositor, which no client can ask for a position. On X11 a panel is placed through its X window with Xlib, as global shortcuts are grabbed, and one that never takes the focus is left unmanaged (override-redirect), as menus and tooltips are: no window manager decorates, places, lists or focuses it, so the app the user types in keeps the keyboard.
+// GTK 4 leaves where a toplevel goes to the window manager, and on Wayland to the compositor, which no client can ask for a position. On X11 a panel is placed through its X window with Xlib, as global shortcuts are grabbed, and one that never takes the focus is left unmanaged (override-redirect), as menus and tooltips are: no window manager decorates, places, lists or focuses it, so the app the user types in keeps the keyboard. wlroots compositors such as sway focus unmanaged windows of Xwayland too, unless their type says they take no input (refuseInput).
 var (
 	gtkWidgetRealize          func(widget uintptr)
 	gdkX11DisplayGetType      func() uintptr
@@ -21,7 +21,12 @@ var (
 	x11ResizeWindow           func(display, window uintptr, width, height uint32) int32
 	x11MoveResizeWindow       func(display, window uintptr, x, y int32, width, height uint32) int32
 	x11ChangeWindowAttributes func(display, window, mask uintptr, attributes *x11WindowAttributes) int32
+	x11ChangeProperty         func(display, window, property, kind uintptr, format, mode int32, data *uintptr, count int32) int32
+	x11GetWMHints             func(display, window uintptr) *x11WMHints
+	x11SetWMHints             func(display, window uintptr, hints *x11WMHints) int32
+	x11FreeWMHints            func(hints *x11WMHints) int32
 	x11Flush                  func(display uintptr) int32
+	x11RaiseWindow            func(display, window uintptr) int32
 	x11PanelsReady            bool
 	bindX11Panels             = sync.OnceFunc(func() {
 		// GDK's display, not the environment, says whether it draws on X11: an app run with GDK_BACKEND=x11 in a Wayland session has WAYLAND_DISPLAY set and still draws on Xwayland, where its panels can be placed.
@@ -44,7 +49,12 @@ var (
 		purego.RegisterLibFunc(&x11ResizeWindow, lib, "XResizeWindow")
 		purego.RegisterLibFunc(&x11MoveResizeWindow, lib, "XMoveResizeWindow")
 		purego.RegisterLibFunc(&x11ChangeWindowAttributes, lib, "XChangeWindowAttributes")
+		purego.RegisterLibFunc(&x11ChangeProperty, lib, "XChangeProperty")
+		purego.RegisterLibFunc(&x11GetWMHints, lib, "XGetWMHints")
+		purego.RegisterLibFunc(&x11SetWMHints, lib, "XSetWMHints")
+		purego.RegisterLibFunc(&x11FreeWMHints, lib, "XFree")
 		purego.RegisterLibFunc(&x11Flush, lib, "XFlush")
+		purego.RegisterLibFunc(&x11RaiseWindow, lib, "XRaiseWindow")
 		x11PanelsReady = true
 	})
 )
@@ -62,6 +72,18 @@ type x11WindowAttributes struct {
 
 // x11CWOverrideRedirect is XChangeWindowAttributes' mask for overrideRedirect.
 const x11CWOverrideRedirect = 1 << 9
+
+// x11WMHints is Xlib's XWMHints, the ICCCM's WM_HINTS.
+type x11WMHints struct {
+	flags                  int
+	input, initialState    int32
+	iconPixmap, iconWindow uintptr
+	iconX, iconY           int32
+	iconMask, windowGroup  uintptr
+}
+
+// x11InputHint is WM_HINTS' flag for input.
+const x11InputHint = 1 << 0
 
 // x11Window returns the Xlib display and the X window of the panel's GtkWindow, realizing it, or false where GDK does not draw on X11.
 func (w *window) x11Window() (display, xid uintptr, ok bool) {
@@ -132,8 +154,29 @@ func (w *window) leaveUnmanaged() bool {
 		return false
 	}
 	x11ChangeWindowAttributes(display, xid, x11CWOverrideRedirect, &x11WindowAttributes{overrideRedirect: 1})
-	x11Flush(display)
+	w.refuseInput(display, xid)
 	return true
+}
+
+// refuseInput says on an unmanaged panel's X window that it takes no keyboard. wlroots, and so sway, focuses an override-redirect window as it maps or is pressed unless its _NET_WM_WINDOW_TYPE is one of a list that has UTILITY, a palette or an on-screen keyboard as here, but not DOCK; it does not read WM_HINTS there. WM_HINTS' input is what the ICCCM has for the same. GTK leaves the type alone once the surface is made, and writes WM_HINTS with input set each time it maps the window, so windowMappedCallback calls this again.
+func (w *window) refuseInput(display, xid uintptr) {
+	const (
+		xaAtom          = 4 // XA_ATOM
+		propModeReplace = 0
+	)
+	if drawsOnX11() { // binds x11InternAtom
+		utility := x11InternAtom(display, cstr("_NET_WM_WINDOW_TYPE_UTILITY"), 0)
+		x11ChangeProperty(display, xid, x11InternAtom(display, cstr("_NET_WM_WINDOW_TYPE"), 0), xaAtom, 32, propModeReplace, &utility, 1)
+	}
+	hints := x11WMHints{}
+	if set := x11GetWMHints(display, xid); set != nil {
+		hints = *set
+		x11FreeWMHints(set)
+	}
+	hints.flags |= x11InputHint
+	hints.input = 0
+	x11SetWMHints(display, xid, &hints)
+	x11Flush(display)
 }
 
 // panelSize returns the panel's logical size in GTK pixels: its last fitted size when set, else its window's default size.
@@ -152,6 +195,10 @@ func (w *window) showPanel(at driver.Bounds, side driver.WindowPlacement, align 
 		w.showDockedPanel()
 		return
 	}
+	if w.floating && !drawsOnX11() {
+		w.showFloatingLayer()
+		return
+	}
 	w.anchorBounds, w.panelSide, w.panelAlign = at, side, align
 	if side != driver.WindowPlaceDefault {
 		w.panelFramed = false
@@ -166,7 +213,7 @@ func (w *window) showPanel(at driver.Bounds, side driver.WindowPlacement, align 
 	if w.noActivate {
 		return
 	}
-	gtkWindowPresent(w.win)
+	w.presentWindow()
 	// A window manager places a window it manages as it maps, so this one moves once it shows.
 	if side != driver.WindowPlaceDefault {
 		if !w.placePanel() {
@@ -242,6 +289,12 @@ func (w *window) applyFit() {
 		return
 	}
 	gtkWindowSetDefaultSize(w.win, w.fitWidth, w.fitHeight)
+	if w.floatingLayer {
+		if w.visible {
+			w.placeFloatingLayer()
+		}
+		return
+	}
 	bindWindowLimits()
 	if gtkWidgetGetRealized(w.win) == 0 {
 		return

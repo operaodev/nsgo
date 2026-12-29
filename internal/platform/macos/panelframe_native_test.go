@@ -254,7 +254,6 @@ func TestPanelFrameRepicksStationaryNativeHover(t *testing.T) {
 		// Same window-local point throughout: the left and bottom edges
 		// stay fixed. No test NSEvent or physical mouse movement is needed.
 		at := apple.CGPoint{X: 70, Y: 45}
-		s.testPointer = &at
 		var target *view
 		for _, v := range s.views {
 			if v != nil && v.viewProps().TestID == "panel-hover" {
@@ -266,6 +265,7 @@ func TestPanelFrameRepicksStationaryNativeHover(t *testing.T) {
 			t.Fatal("the panel's hover target did not mount")
 		}
 		s.showPanel(0, driver.Bounds{}, driver.WindowPlaceDefault, driver.WindowAlignCenter)
+		s.setTestPointer(at)
 		point := objc.Send[apple.CGPoint](s.window, sel("convertPointToScreen:"), at)
 		front := func() int {
 			return objc.Send[int](objc.ID(apple.Class("NSWindow")), sel("windowNumberAtPoint:belowWindowWithWindowNumber:"), point, 0)
@@ -288,6 +288,22 @@ func TestPanelFrameRepicksStationaryNativeHover(t *testing.T) {
 		if target.over || len(events) != 0 {
 			t.Fatal("covered panel hovered through the window above it")
 		}
+		// A test host's pointer reaches the panel whatever window, such as another app's or the lock screen, is above it (#5175).
+		s.test = &testWindow{}
+		s.pickHere()
+		if !target.over {
+			t.Fatal("a window above the panel took a test host's pointer")
+		}
+		s.test = nil
+		s.pickHere()
+		if target.over {
+			t.Fatal("covered panel stayed hovered by the pointer of the system")
+		}
+		if !panelTestPump(func() bool { return len(events) == 2 }, time.Second) {
+			t.Fatalf("the panel reported %d events, want an enter and a leave", len(events))
+		}
+		<-events
+		<-events
 		s.setWindowFrame(driver.WindowFrame{Width: 6})
 		cover.Send(sel("orderOut:"), objc.ID(0))
 		// AppKit can still route hits to a panel while it orders out.

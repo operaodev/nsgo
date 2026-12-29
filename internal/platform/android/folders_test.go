@@ -18,6 +18,7 @@ import (
 	"testing/fstest"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
+	"github.com/nsgo-dev/nsgo/internal/testhost"
 )
 
 type fakeFolderDoc struct {
@@ -240,6 +241,7 @@ func TestFolderHandlesCapabilityBit(t *testing.T) {
 		capFolderHandles&(capExtendedSensors|capAuthSession|capVideoPiP|capCapture) != 0 {
 		t.Fatalf("capFolderHandles %d is not a free single bit of the fourth byte", capFolderHandles)
 	}
+	testhost.RequireSource(t)
 	protocol, err := os.ReadFile("java/dev/oneo/nsgo/Protocol.java")
 	if err != nil {
 		t.Fatal(err)
@@ -439,6 +441,53 @@ func TestAndroidFolderHandles(t *testing.T) {
 	}
 	if end, err := urs.Seek(0, io.SeekEnd); err != nil || end != int64(len(unsized)) {
 		t.Fatalf("SeekEnd after crossing EOF = %d, %v, want %d", end, err, len(unsized))
+	}
+}
+
+// TestAndroidFolderUnknownSize keeps a document whose provider gives no size apart from an empty one, in what the folder lists, what Stat says and what the open file says (#6553).
+func TestAndroidFolderUnknownSize(t *testing.T) {
+	data := []byte("a video from the cloud")
+	b := newFakeFolderBridge(true)
+	b.children["root"] = []fakeFolderDoc{
+		{name: "clips", id: "doc-clips", dir: true},
+		{name: "empty.txt", id: "doc-empty", sized: true},
+		{name: "video.mp4", id: "doc-video", data: data},
+	}
+	b.docs["doc-empty"], b.docs["doc-video"] = nil, data
+	d := parseFolders(b, "Movies\tcontent://tree\troot\n")[0]
+
+	entries, err := d.ReadDir(".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]int64{"clips": 0, "empty.txt": 0, "video.mp4": -1}
+	if len(entries) != len(want) {
+		t.Fatalf("ReadDir = %v", entries)
+	}
+	for _, e := range entries {
+		name := e.Name()
+		if info, err := e.Info(); err != nil || info.Size() != want[name] {
+			t.Errorf("the entry %s has the size %d, %v, want %d", name, info.Size(), err, want[name])
+		}
+		if info, err := d.Stat(name); err != nil || info.Size() != want[name] {
+			t.Errorf("Stat(%s) has the size %d, %v, want %d", name, info.Size(), err, want[name])
+		}
+		f, err := d.Open(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info, err := f.Stat(); err != nil || info.Size() != want[name] {
+			t.Errorf("the open %s has the size %d, %v, want %d", name, info.Size(), err, want[name])
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got, err := fs.ReadFile(d, "video.mp4"); err != nil || !bytes.Equal(got, data) {
+		t.Errorf("ReadFile(video.mp4) = %q, %v", got, err)
+	}
+	if got, err := fs.ReadFile(d, "empty.txt"); err != nil || len(got) != 0 {
+		t.Errorf("ReadFile(empty.txt) = %q, %v", got, err)
 	}
 }
 

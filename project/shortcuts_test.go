@@ -72,6 +72,11 @@ shortcuts:
 			yaml: "name: A\nid: com.example.a\napple:\n  info:\n    UIApplicationShortcutItems: []\nshortcuts:\n  - title: New\n    link: myapp://new\n",
 			want: "UIApplicationShortcutItems",
 		},
+		{
+			name: "conflicts with linux.desktop.Actions",
+			yaml: "name: A\nid: com.example.a\nlinux:\n  desktop:\n    Actions: custom;\nshortcuts:\n  - title: New\n    link: myapp://new\n",
+			want: "linux.desktop.Actions",
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

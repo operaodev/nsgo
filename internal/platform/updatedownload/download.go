@@ -163,6 +163,15 @@ func transient(err error) bool {
 
 // Download streams an update package over HTTPS (rejecting HTTPS-to-HTTP redirects) to a partial file in dir from each of its sources in turn (update.Sources, else update.Download), until one serves it. A source that fails, answers with an error or stalls for SourceStall leaves what it sent for the next to resume with HTTP Range, and a source resumes its own bytes with If-Range too; the final SHA-256 decides, so a mismatch discards the file and starts again from the same source. A round over the sources that failed transiently is retried Retries times, waiting RetryWait and twice as long each time, resuming what the partial file holds, until Quiet passes without a byte. When the installed copy is an earlier version's package (PatchBase) that one of update.Patches makes the new one from, it downloads that patch instead and applies it, falling back to the whole package on any failure. It verifies size, SHA-256 and any platform package metadata directly from the staged file before atomically renaming it to an unpredictable filename in dir. Unverified, rejected, or empty files are removed; non-empty partial files from interrupted transfers are retained in caller-supplied directories so retries resume instead of starting from zero.
 func Download(ctx context.Context, update driver.Update, dir string, progress func(driver.UpdateDownloadProgress)) (string, error) {
+	return download(ctx, update, dir, progress, true)
+}
+
+// DownloadUnregistered checks the signed length and digest of a file that is no update of the running app, such as a standalone executable or another app's installer. It neither reads its package metadata nor registers it for installation.
+func DownloadUnregistered(ctx context.Context, update driver.Update, dir string, progress func(driver.UpdateDownloadProgress)) (string, error) {
+	return download(ctx, update, dir, progress, false)
+}
+
+func download(ctx context.Context, update driver.Update, dir string, progress func(driver.UpdateDownloadProgress), installer bool) (string, error) {
 	if update.Version == "" || update.Download == "" {
 		return "", errors.New("updater: update has no downloadable package")
 	}
@@ -191,6 +200,11 @@ func Download(ctx context.Context, update driver.Update, dir string, progress fu
 	}()
 
 	partBase, partName, metaName := partPaths(dir, update)
+	unlock, err := lockPart(partName)
+	if err != nil {
+		return "", err
+	}
+	defer unlock()
 	keep := []string{partBase}
 	patch, basePath := choosePatch(update)
 	var patchUpdate driver.Update
@@ -199,7 +213,9 @@ func Download(ctx context.Context, update driver.Update, dir string, progress fu
 		pb, _, _ := partPaths(dir, patchUpdate)
 		keep = append(keep, pb)
 	}
-	pruneOtherParts(dir, keep...)
+	if installer {
+		pruneOtherParts(dir, keep...)
+	}
 
 	report := func(loaded, total int64) {
 		if total <= 0 {
@@ -223,14 +239,14 @@ func Download(ctx context.Context, update driver.Update, dir string, progress fu
 		logging.Warnf("nsgo: updates: the patch from the installed copy failed, downloading the whole package: %v", err)
 	}
 
-	verified, err := fetch(ctx, update, urls, dir, partName, metaName, true, report)
+	verified, err := fetch(ctx, update, urls, dir, partName, metaName, installer, report)
 	if err != nil {
 		if createdTempDir || readPartSize(partName) == 0 {
 			removePart(partName, metaName)
 		}
 		return "", err
 	}
-	dst, err := commitVerified(dir, urls[0].Path, partName, metaName, verified)
+	dst, err := commitVerified(dir, urls[0].Path, partName, metaName, verified, installer)
 	if err != nil {
 		removePart(partName, metaName)
 		return "", err
@@ -319,6 +335,9 @@ func fetch(ctx context.Context, update driver.Update, urls []*url.URL, dir, part
 			best, left, wait = n, Retries, RetryWait
 		}
 		if !retry || left <= 0 || quiet()+wait >= Quiet {
+			if gone(errs, len(urls)) {
+				errs = append([]error{driver.ErrUpdateGone}, errs...)
+			}
 			return Verified{}, errors.Join(errs...)
 		}
 		left--
@@ -331,6 +350,19 @@ func fetch(ctx context.Context, update driver.Update, urls []*url.URL, dir, part
 		}
 		wait *= 2
 	}
+}
+
+// gone reports whether errs are an answer of 404 or 410 from each of n sources.
+func gone(errs []error, n int) bool {
+	if len(errs) != n {
+		return false
+	}
+	for _, err := range errs {
+		if s, ok := errors.AsType[statusError](err); !ok || s != 404 && s != 410 {
+			return false
+		}
+	}
+	return true
 }
 
 // choosePatch is the patch of update that makes its package from the installed copy, which PatchBase names, and the copy's path: the one whose base has the copy's size and SHA-256; nil for none.
@@ -429,7 +461,7 @@ func downloadPatched(ctx context.Context, update, patch driver.Update, basePath,
 		_ = os.Remove(outName)
 		return "", err
 	}
-	dst, err := commitVerified(dir, urlPath, outName, "", verified)
+	dst, err := commitVerified(dir, urlPath, outName, "", verified, true)
 	if err != nil {
 		_ = os.Remove(outName)
 		return "", err
@@ -502,7 +534,7 @@ func stallGuard(ctx context.Context, minBytes int64, report imageload.Progress) 
 	return ctx, guarded, func() { timer.Stop(); cancel(nil) }
 }
 
-func commitVerified(dir, urlPath, partName, metaName string, verified Verified) (string, error) {
+func commitVerified(dir, urlPath, partName, metaName string, verified Verified, installer bool) (string, error) {
 	dst, err := unpredictableStagedPath(dir, urlPath)
 	if err != nil {
 		return "", err
@@ -511,7 +543,9 @@ func commitVerified(dir, urlPath, partName, metaName string, verified Verified) 
 		return "", fmt.Errorf("updater: commit download: %w", err)
 	}
 	_ = os.Remove(metaName)
-	recordVerified(dst, verified)
+	if installer {
+		recordVerified(dst, verified)
+	}
 	return dst, nil
 }
 
@@ -532,15 +566,34 @@ func pruneOtherParts(dir string, keepBases ...string) {
 	if err != nil {
 		return
 	}
+	active := map[string]bool{}
 	for _, e := range entries {
 		name := e.Name()
 		if !strings.HasPrefix(name, ".nsgo-update-") {
 			continue
 		}
-		if base, ok := strings.CutSuffix(name, ".part"); ok && slices.Contains(keepBases, base) {
+		if base, ok := strings.CutSuffix(name, ".part.lock"); ok {
+			if slices.Contains(keepBases, base) {
+				continue
+			}
+			if !tryRemoveStaleLock(filepath.Join(dir, name)) {
+				active[base] = true
+			}
+		}
+	}
+	for _, e := range entries {
+		name := e.Name()
+		if !strings.HasPrefix(name, ".nsgo-update-") {
 			continue
 		}
-		if base, ok := strings.CutSuffix(name, ".meta"); ok && slices.Contains(keepBases, base) {
+		if base, ok := strings.CutSuffix(name, ".part.lock"); ok {
+			_ = base
+			continue
+		}
+		if base, ok := strings.CutSuffix(name, ".part"); ok && (slices.Contains(keepBases, base) || active[base]) {
+			continue
+		}
+		if base, ok := strings.CutSuffix(name, ".meta"); ok && (slices.Contains(keepBases, base) || active[base]) {
 			continue
 		}
 		if strings.HasSuffix(name, ".part") || strings.HasSuffix(name, ".meta") || strings.HasSuffix(name, ".tmp") {

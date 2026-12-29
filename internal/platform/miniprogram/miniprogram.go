@@ -39,6 +39,8 @@ type Options struct {
 	Fonts []string
 	// Appearance is the appearance the app starts in.
 	Appearance driver.Appearance
+	// OnError hears the failures the app does not catch (nsgo.OnError).
+	OnError func(error)
 }
 
 // surface is the app's page: the engine's platform.
@@ -465,6 +467,7 @@ func (s *surface) playOffscreen(id driver.NodeID, d *driver.Drawing, ops []drive
 	ctx.Call("scale", ratio, ratio)
 	waiting := false
 	p := s.player(ctx, id, d, ratio, math.Hypot(w, h), &waiting)
+	p.Within(0, 0, c.Get("width").Float(), c.Get("height").Float())
 	for i := range ops {
 		p.Play(&ops[i])
 	}
@@ -505,6 +508,7 @@ func (s *surface) drawOnNode(node js.Value, id driver.NodeID, d *driver.Drawing,
 	ctx.Call("setTransform", ratio, 0, 0, ratio, 0, 0)
 	waiting := false
 	p := s.player(ctx, id, d, ratio, math.Hypot(w, h), &waiting)
+	p.Within(0, 0, float64(pw), float64(ph))
 	for i := range ops {
 		p.Play(&ops[i])
 	}
@@ -663,6 +667,7 @@ func (s *surface) canvasPixelFrame(pixels *image.RGBA) js.Value {
 	}
 	for len(s.pixelFrames) > 0 && (len(s.pixelFrames) >= 8 || s.pixelCount+w*h > 1<<23) {
 		s.pixelCount -= len(s.pixelFrames[0].pixels.Pix) / 4
+		releaseTints(s.pixelFrames[0].canvas)
 		s.pixelFrames = slices.Delete(s.pixelFrames, 0, 1)
 	}
 	s.pixelCount += w * h
@@ -709,6 +714,7 @@ func (im *canvasImage) release() {
 		im.onerror.Release()
 		im.onerror = js.Func{}
 	}
+	releaseTints(im.img)
 	if im.img.Truthy() {
 		im.img.Set("onload", js.Null())
 		im.img.Set("onerror", js.Null())

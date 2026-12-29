@@ -138,9 +138,35 @@ public final class AccessibilityCheck {
                 Protocol.ROLE_TREE_ITEM, false, null, false, false, true, false, true, false, 1, "", zh);
         assertEq("treeItemZh.state", "已按下，第 1 级，已收起", treeItemZh.stateDescription);
 
-        // 5. Empty spoken array (before ItemDirection arrives) stays null-safe.
-        Accessibility.Description beforeDirection = describe(
-                Protocol.ROLE_TREE_ITEM, false, false, false, true, true, true, true, "", new String[0]);
+        // 5. AccessibilityCurrent states individually and combined with other states.
+        int[] currentKinds = {
+            Protocol.CURRENT_TRUE, Protocol.CURRENT_PAGE, Protocol.CURRENT_STEP,
+            Protocol.CURRENT_LOCATION, Protocol.CURRENT_DATE, Protocol.CURRENT_TIME,
+        };
+        String[] wantCurrentEn = {
+            "current", "current page", "current step", "current location", "current date", "current time",
+        };
+        String[] wantCurrentZh = {
+            "当前", "当前页面", "当前步骤", "当前位置", "当前日期", "当前时间",
+        };
+        for (int i = 0; i < currentKinds.length; i++) {
+            Accessibility.Description curEn = Accessibility.describe(
+                    Protocol.ROLE_LINK, false, null, false, false, false, false, false, false, 0, currentKinds[i], "", en);
+            assertEq("curEn[" + i + "].role", "link", curEn.roleDescription);
+            assertEq("curEn[" + i + "].state", wantCurrentEn[i], curEn.stateDescription);
+
+            Accessibility.Description curZh = Accessibility.describe(
+                    Protocol.ROLE_LINK, false, null, false, false, false, false, false, false, 0, currentKinds[i], "", zh);
+            assertEq("curZh[" + i + "].role", "链接", curZh.roleDescription);
+            assertEq("curZh[" + i + "].state", wantCurrentZh[i], curZh.stateDescription);
+        }
+        Accessibility.Description curWithValue = Accessibility.describe(
+                Protocol.ROLE_BUTTON, false, null, false, false, false, true, false, false, 0, Protocol.CURRENT_STEP, "Step 2 of 4", en);
+        assertEq("curWithValue.state", "busy, current step, Step 2 of 4", curWithValue.stateDescription);
+
+        // 6. Empty spoken array (before ItemDirection arrives) stays null-safe.
+        Accessibility.Description beforeDirection = Accessibility.describe(
+                Protocol.ROLE_TREE_ITEM, false, null, false, false, true, true, true, true, 0, Protocol.CURRENT_PAGE, "", new String[0]);
         assertEq("beforeDirection.role", null, beforeDirection.roleDescription);
         assertEq("beforeDirection.state", null, beforeDirection.stateDescription);
     }

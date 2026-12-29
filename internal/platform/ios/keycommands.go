@@ -150,12 +150,56 @@ func (s *surface) keyCommandID(command objc.ID) uint32 {
 func invokeKeyCommand(self objc.ID, _ objc.SEL, command objc.ID) {
 	s := pressSurface(self)
 	if id := s.keyCommandID(command); id != 0 {
+		if s.passFieldKeyCommand(id) {
+			return
+		}
 		s.keyMatcher.Reset()
 		if !apple.Modifiers(objc.Send[uint](command, sel("modifierFlags"))).HoldsShortcut(false) {
 			s.engine.InputModality(driver.ModalityKeyboard)
 		}
 		s.engine.Dispatch(driver.Event{Kind: driver.EventKey, Count: id})
 	}
+}
+
+// passFieldKeyCommand offers a titled UIKeyCommand matching a key that the
+// focused input passes on (driver.InputPassesKey) to surrounding OnKeyDown
+// listeners before firing the keymap binding, reporting whether one consumed it.
+func (s *surface) passFieldKeyCommand(bindingID uint32) bool {
+	if s == nil || s.engine == nil {
+		return false
+	}
+	i := slices.IndexFunc(s.keys, func(b driver.KeyBinding) bool { return b.ID == bindingID })
+	if i < 0 {
+		return false
+	}
+	name, flags := commandParts(s.keys[i].Key)
+	mods := s.heldModifiers(apple.Modifiers(flags))
+	v := s.passingField(name, mods)
+	if v == nil {
+		return false
+	}
+	code := iosHIDUsageByName[name]
+	if held, ok := s.keysHeld[code]; ok {
+		// pressesBegan already offered this press.
+		return held.consumed
+	}
+	if !mods.HoldsShortcut(false) {
+		s.engine.InputModality(driver.ModalityKeyboard)
+	}
+	keyCode := driver.USBKeyCode(uint16(code))
+	consumed, reported, _ := s.engine.DispatchKeyDownTimeout(driver.Event{
+		Kind: driver.EventKeyDown, ID: v.id, Text: name, KeyCode: keyCode, Modifiers: mods,
+	}, apple.KeyDownWait)
+	if reported {
+		s.engine.Dispatch(driver.Event{
+			Kind: driver.EventKeyUp, ID: v.id, Text: name, KeyCode: keyCode, Modifiers: mods,
+		})
+	}
+	if consumed {
+		s.keyMatcher.Reset()
+		return true
+	}
+	return false
 }
 
 func (s *surface) dispatchKeyChord(names []string) bool {

@@ -1,7 +1,10 @@
 package ui
 
 import (
+	"maps"
 	"slices"
+	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -81,6 +84,30 @@ func TestDialogPlacement(t *testing.T) {
 		spare := 760 - d.Frame.Size.Height
 		if got := float32(d.Frame.Origin.Y / spare); got < c.above-0.01 || got > c.above+0.01 {
 			t.Errorf("a %v-point dialog has %v of the spare height above it, want %v", c.height, got, c.above)
+		}
+	}
+}
+
+// TestDialogSettles lays an open dialog out no more once it has its place, whatever its height rounds to on a screen of one pixel to a point.
+func TestDialogSettles(t *testing.T) {
+	for height := core.Points(600); height < 760; height++ {
+		laid := 0
+		app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+			return SettingsDialog{Open: func() bool { return true }, Label: "Settings", Content: func(func() bool) core.Node {
+				return core.View{Style: core.Style{FlexGrow: 1}, OnLayout: func(core.Bounds) { laid++ }}
+			}}
+		}, nsgotest.Size(1008, height), nsgotest.Environment(core.Environment{OS: core.OSWindows, Idiom: core.IdiomDesktop, PixelRatio: 1, ReduceMotion: true}))
+		app.Settle()
+		before := laid
+		for range 3 {
+			app.Post(func() {})
+			app.Settle()
+		}
+		if laid != before {
+			t.Errorf("in a window %v high the dialog was laid out %d times more with nothing changed", height, laid-before)
+		}
+		if before > 4 {
+			t.Errorf("in a window %v high the dialog was laid out %d times to open", height, before)
 		}
 	}
 }
@@ -204,6 +231,53 @@ func TestDialogClosesOnOneEscapeInItsField(t *testing.T) {
 	if r, _ := reason.Load().(base.Reason); r != base.ReasonCancel {
 		t.Fatalf("the dialog closed with %v, want %v", r, base.ReasonCancel)
 	}
+}
+
+// TestDialogOnCancel hears each try to close a dialog in both its forms, before OnOpenChange, and also while it stays open (#5969).
+func TestDialogOnCancel(t *testing.T) {
+	each(t, func(t *testing.T, e core.Environment) {
+		for _, keep := range []bool{false, true} {
+			tries := []struct {
+				name   string
+				try    func(app *nsgotest.App)
+				reason base.Reason
+			}{
+				{"back", func(app *nsgotest.App) { app.Back() }, base.ReasonCancel},
+				{"backdrop", func(app *nsgotest.App) { app.PressAt("id:dialog", core.Point{X: 20, Y: -20}) }, base.ReasonBackdropPress},
+			}
+			if e.Idiom == core.IdiomDesktop {
+				tries[0].name, tries[0].try = "escape", func(app *nsgotest.App) { app.Key("escape") }
+			} else if !keep { // a sheet its backdrop does not close has no swipe either
+				tries = append(tries, struct {
+					name   string
+					try    func(app *nsgotest.App)
+					reason base.Reason
+				}{"swipe", func(app *nsgotest.App) { app.Pan("id:dialog", core.Point{Y: 60}, core.Point{Y: 200}) }, base.ReasonSwipe})
+			}
+			for _, try := range tries {
+				t.Run(try.name+map[bool]string{true: ", kept open"}[keep], func(t *testing.T) {
+					var log []string
+					app, _ := start(t, e, func(cx *core.Scope) core.Node {
+						open := core.NewSignal(cx, true)
+						return Dialog{TestID: "dialog", Title: "Rename file", Open: open.Get, NoCloseOnEscape: keep, NoCloseOnBackdropPress: keep,
+							OnCancel:     func() { log = append(log, "cancel") },
+							OnOpenChange: func(v bool, r base.Reason) { log = append(log, r.String()); open.Set(v) },
+							Children:     []core.Node{core.Text{Content: "A name everyone sees.", Style: core.Style{Height: core.Pt(200)}}}}
+					})
+					app.Advance(time.Second)
+					try.try(app)
+					app.Advance(time.Second)
+					want := []string{"cancel", try.reason.String()}
+					if keep {
+						want = want[:1]
+					}
+					if !slices.Equal(log, want) || app.Exists("id:dialog") != keep {
+						t.Fatalf("log = %q with the dialog there %v, want %q and %v", log, app.Exists("id:dialog"), want, keep)
+					}
+				})
+			}
+		}
+	})
 }
 
 // An alert reports its role and message, focuses its default action, and runs one action however it is answered: Return on the focused default, Return on another action Tab reached, Escape, back or a press. Keys pressed as it goes run nothing more, and it focuses the default again as it opens again.
@@ -349,8 +423,8 @@ func TestDialogTouchOptions(t *testing.T) {
 			Children: []core.Node{core.Text{Content: "Body", TestID: "body"}}}
 	})
 	body = app.Find("body")
-	if body.Parent == nil || body.Frame.Origin.X != 24 || body.Frame.Origin.Y < 24 {
-		t.Fatalf("touch content style = body frame %+v parent=%+v, want 24pt inset", body.Frame, body.Parent)
+	if in := app.Find("dialog").Bounds(); body.Bounds().Origin.X != in.Origin.X+24 || body.Bounds().Origin.Y < in.Origin.Y+24 {
+		t.Fatalf("touch content style = body bounds %+v in %+v, want 24pt inset", body.Bounds(), in)
 	}
 }
 
@@ -766,4 +840,370 @@ func TestDialogSheetRespondsToKeyboardHeight(t *testing.T) {
 			t.Fatal("closing compact dialog with KeyboardHeight == 0 unexpectedly dismissed keyboard focus")
 		}
 	})
+}
+
+// scrollers are the scroll views from v down that the user can scroll.
+func scrollers(v *nsgotest.View) []*nsgotest.View {
+	return slices.DeleteFunc(views(v), func(v *nsgotest.View) bool { return v.Kind != nsgotest.KindScroll || v.Scroll.Behavior.NoScroll })
+}
+
+// inside reports whether v shows whole within box.
+func inside(box core.Bounds, v *nsgotest.View) bool {
+	b := v.Bounds()
+	return b.Origin.X >= box.Origin.X && b.Origin.Y >= box.Origin.Y &&
+		b.Origin.X+b.Size.Width <= box.Origin.X+box.Size.Width && b.Origin.Y+b.Size.Height <= box.Origin.Y+box.Size.Height
+}
+
+// TestDialogTallContentScrolls opens dialogs taller than the window on every presentation: the title and the footer stay inside the panel and what is between them scrolls there, in reach of its last row and of the keyboard's focus (#5958).
+func TestDialogTallContentScrolls(t *testing.T) {
+	each(t, func(t *testing.T, e core.Environment) {
+		e.ReduceMotion = true
+		window := core.Points(760)
+		if e.Idiom != core.IdiomDesktop {
+			window = 844
+		}
+		rows := func(last core.Node) []core.Node {
+			var out []core.Node
+			for i := range 40 {
+				out = append(out, FormRow{Title: "Row " + strconv.Itoa(i)})
+			}
+			return append(out, last)
+		}
+		for _, c := range []struct {
+			name   string
+			dialog Dialog
+		}{
+			{"rows", Dialog{Children: rows(Input{Label: "Last", TestID: "last"})}},
+			{"message", Dialog{Description: strings.Repeat("A long message to read. ", 400), Children: []core.Node{Input{Label: "Last", TestID: "last"}}}},
+			{"growing", Dialog{Children: []core.Node{core.View{Style: core.Style{FlexGrow: 1}, Children: rows(Input{Label: "Last", TestID: "last"})}}}},
+		} {
+			t.Run(c.name, func(t *testing.T) {
+				confirmed := false
+				d := c.dialog
+				d.TestID, d.Title, d.Open = "dialog", "Title", func() bool { return true }
+				d.Footer = []core.Node{Button{Text: "OK", TestID: "ok", OnPress: func() { confirmed = true }}}
+				app, _ := start(t, e, func(*core.Scope) core.Node { return d })
+				panel := app.Find("dialog")
+				box := panel.Bounds()
+				if box.Origin.Y < 0 || box.Origin.Y+box.Size.Height > window {
+					t.Fatalf("the panel %v leaves the window", box)
+				}
+				title, ok := app.Find("role:header"), app.Find("id:ok")
+				if !inside(box, title) || !inside(box, ok) {
+					t.Fatalf("title %v and OK %v are not inside the panel %v", title.Bounds(), ok.Bounds(), box)
+				}
+				all := scrollers(panel)
+				if len(all) != 1 {
+					t.Fatalf("%d scroll views, want 1", len(all))
+				}
+				view := all[0].Bounds()
+				if view.Origin.X != box.Origin.X+panel.Style.BorderWidth || view.Size.Width != box.Size.Width-2*panel.Style.BorderWidth {
+					t.Fatalf("the scroll view %v is not as wide as the panel %v", view, box)
+				}
+				if title := title.Bounds(); view.Origin.Y < title.Origin.Y+title.Size.Height || view.Origin.Y+view.Size.Height > ok.Bounds().Origin.Y {
+					t.Fatalf("the scroll view %v is not between the title %v and OK %v", view, title, ok.Bounds())
+				}
+				if last := app.Find("id:last"); inside(view, last) {
+					t.Fatalf("the last row %v already shows in %v", last.Bounds(), view)
+				}
+				if e.Idiom == core.IdiomDesktop {
+					for range 3 {
+						if app.Key("Tab"); app.Find("id:last").Focused {
+							break
+						}
+					}
+				} else {
+					app.ScrollIntoView("id:last")
+				}
+				app.Settle()
+				if last := app.Find("id:last"); !inside(view, last) {
+					t.Fatalf("the last row %v does not show in %v once reached", last.Bounds(), view)
+				}
+				if app.Find("role:header").Bounds() != title.Bounds() || app.Find("id:ok").Bounds() != ok.Bounds() {
+					t.Fatal("scrolling moved the title or OK")
+				}
+				app.Press("id:ok")
+				if !confirmed {
+					t.Fatal("OK did not take its press")
+				}
+			})
+		}
+	})
+}
+
+// TestAlertDialogLongMessageScrolls keeps an alert's actions in reach under a message taller than the window.
+func TestAlertDialogLongMessageScrolls(t *testing.T) {
+	each(t, func(t *testing.T, e core.Environment) {
+		app, _ := start(t, e, func(*core.Scope) core.Node {
+			return AlertDialog{TestID: "alert", Open: func() bool { return true }, Title: "Failed", Description: strings.Repeat("What went wrong. ", 600),
+				Actions: []AlertAction{{Text: "Close", TestID: "close"}}}
+		})
+		app.FastForward(time.Second)
+		alert := app.Find("alert")
+		if !inside(alert.Bounds(), app.Find("id:close")) || len(scrollers(alert)) != 1 {
+			t.Fatalf("close %v in the alert %v with %d scroll views", app.Find("id:close").Bounds(), alert.Bounds(), len(scrollers(alert)))
+		}
+	})
+}
+
+// TestDialogKeepsOneScroller leaves content that scrolls itself to do so in the room left, however deep it sits, with nothing else to scroll around it.
+func TestDialogKeepsOneScroller(t *testing.T) {
+	text := func(i int) core.Node {
+		return core.View{Style: core.Style{Height: core.Pt(30)}, Children: []core.Node{core.Text{Content: "Row " + strconv.Itoa(i)}}}
+	}
+	var rows []core.Node
+	for i := range 100 {
+		rows = append(rows, text(i))
+	}
+	scroll := core.Scroll{TestID: "own", Children: rows}
+	list := core.List{TestID: "own", Count: func() int { return 100 }, EstimatedSize: 30, Row: func(_ *core.Scope, r core.ListRow) core.Node { return text(0) }}
+	each(t, func(t *testing.T, e core.Environment) {
+		for name, children := range map[string][]core.Node{
+			"scroll":  {scroll},
+			"list":    {list},
+			"growing": {core.Scroll{TestID: "own", Style: FillRest, Children: rows}},
+			"wrapped": {Input{Label: "Search"}, core.View{Style: core.Style{Gap: 8}, Children: []core.Node{core.Text{Content: "Results"}, scroll}}},
+		} {
+			t.Run(name, func(t *testing.T) {
+				app, _ := start(t, e, func(*core.Scope) core.Node {
+					return Dialog{TestID: "dialog", Title: "Title", Open: func() bool { return true }, Children: children, Footer: []core.Node{Button{Text: "OK", TestID: "ok"}}}
+				})
+				app.FastForward(time.Second)
+				panel, own := app.Find("dialog"), app.Find("id:own")
+				all := scrollers(panel)
+				if len(all) != 1 || all[0].ID != own.ID {
+					t.Fatalf("%d scroll views, want the content's own alone", len(all))
+				}
+				if own.Frame.Size.Height >= own.Content.Height || own.Frame.Size.Height < 100 {
+					t.Fatalf("the content's scroll view is %v tall over %v", own.Frame.Size.Height, own.Content.Height)
+				}
+				if ok := app.Find("id:ok"); !inside(panel.Bounds(), own) || !inside(panel.Bounds(), ok) {
+					t.Fatalf("content %v and OK %v are not inside the panel %v", own.Bounds(), ok.Bounds(), panel.Bounds())
+				}
+			})
+		}
+	})
+}
+
+// TestDialogThatFitsKeepsItsLayout lays dialogs that fit out beside Bare ones whose content is arranged as a dialog's is without its scroll view: every part stands at the same place, and nothing scrolls.
+func TestDialogThatFitsKeepsItsLayout(t *testing.T) {
+	box := func(id string, s core.Style) core.Node { return core.View{TestID: id, Style: s} }
+	hidden := core.Show{When: func() bool { return false }, Then: func(*core.Scope) core.Node { return box("hidden", core.Style{Height: core.Pt(50)}) }}
+	field := Input{TestID: "a", Label: "Name"}
+	short, wide := box("b", core.Style{Height: core.Pt(40)}), core.View{Style: core.Style{Direction: core.Row}, Children: []core.Node{box("b", core.Style{Width: core.Pct(50), Height: core.Pt(25)})}}
+	tall := core.Style{Height: core.Pt(500)}
+	footer := []core.Node{Button{Text: "Cancel", TestID: "cancel"}, Button{Text: "OK", TestID: "ok"}}
+	for name, d := range map[string]Dialog{
+		"form":              {Title: "Title", Description: "Description", Children: []core.Node{field, short}, Footer: footer},
+		"no description":    {Title: "Title", Children: []core.Node{field, short}, Footer: footer},
+		"no title":          {Description: "Description", Children: []core.Node{field, wide}, Footer: footer},
+		"children only":     {Children: []core.Node{field, short}},
+		"no footer":         {Title: "Title", Children: []core.Node{field, short}},
+		"no head":           {Children: []core.Node{field, wide}, Footer: footer},
+		"no children":       {Title: "Title", Description: "Description", Footer: footer},
+		"title alone":       {Title: "Title", Footer: footer},
+		"hidden children":   {Title: "Title", Children: []core.Node{hidden}, Footer: footer},
+		"hidden, no footer": {Title: "Title", Children: []core.Node{hidden}},
+		"hidden, described": {Title: "Title", Description: "Description", Children: []core.Node{hidden}, Footer: footer},
+		"tall":              {Title: "Title", Children: []core.Node{field, short}, Footer: footer, Style: tall, ContentStyle: tall},
+		"tall, growing":     {Title: "Title", Children: []core.Node{field, box("b", core.Style{FlexGrow: 1})}, Footer: footer, Style: tall, ContentStyle: tall},
+		"tall, growing two": {Children: []core.Node{box("a", core.Style{FlexGrow: 1}), box("b", core.Style{FlexGrow: 2, FlexBasis: core.Pt(0)})}, Footer: footer, Style: tall, ContentStyle: tall},
+		"tall, spacer":      {Title: "Title", Children: []core.Node{field, core.Spacer(), short}, Footer: footer, Style: tall, ContentStyle: tall},
+		"tall, percentage":  {Children: []core.Node{box("b", core.Style{Height: core.Pct(100)})}, Style: tall, ContentStyle: tall},
+		"at least":          {Title: "Title", Children: []core.Node{short}, Footer: footer, Style: core.Style{MinHeight: core.Pt(300)}, ContentStyle: core.Style{MinHeight: core.Pt(300)}},
+		"padding and gap":   {Title: "Title", Children: []core.Node{field, short}, Style: core.Style{Padding: core.Edges{Top: 5, Right: 7, Bottom: 9, Left: 30}, Gap: 3}, ContentStyle: core.Style{Padding: core.Edges{Top: 5, Right: 7, Bottom: 9, Left: 30}, Gap: 3}},
+		"row gap":           {Title: "Title", Children: []core.Node{field, short}, Footer: footer, Style: core.Style{RowGap: 30}, ContentStyle: core.Style{RowGap: 30}},
+		"centered":          {Title: "Title", Description: "Description", Children: []core.Node{box("b", core.Style{Width: core.Pt(60), Height: core.Pt(20)})}, Footer: footer, Style: core.Style{AlignItems: core.AlignCenter}, ContentStyle: core.Style{AlignItems: core.AlignCenter}},
+		"row":               {Children: []core.Node{box("a", core.Style{Width: core.Pt(80), Height: core.Pt(200)}), box("b", core.Style{FlexGrow: 1})}, Style: core.Style{Direction: core.Row}, ContentStyle: core.Style{Direction: core.Row}},
+		"absolute":          {Children: []core.Node{short, box("a", core.Style{Position: core.Absolute, Top: core.Pt(4), Right: core.Pt(4), Width: core.Pt(20), Height: core.Pt(20)})}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			each(t, func(t *testing.T, e core.Environment) {
+				e.ReduceMotion = true
+				e.SafeArea = core.Edges{Bottom: 34}
+				compact := e.Idiom != core.IdiomDesktop
+				d.Open, d.TestID = func() bool { return true }, "dialog"
+				plain := Dialog{Open: d.Open, TestID: d.TestID, Bare: true, Style: core.Style{Width: core.Pt(440), Padding: core.All(20), Gap: 12}.Merge(d.Style)}
+				var body, head []core.Node
+				if d.Title != "" {
+					head = append(head, core.Text{Content: d.Title, Role: core.RoleHeader, Style: TypeTitle})
+				}
+				if d.Description != "" {
+					head = append(head, core.Text{Content: d.Description, Style: TypeBody})
+				}
+				if len(head) > 0 {
+					body = append(body, core.View{Style: core.Style{Gap: 4}, Children: head})
+				}
+				body = append(body, d.Children...)
+				if len(d.Footer) > 0 {
+					s := core.Style{Direction: core.Row, Wrap: core.Wrap, JustifyContent: core.JustifyEnd, Gap: 8, Margin: core.Edges{Top: 8}}
+					if compact {
+						s = core.Style{Direction: core.ColumnReverse, Gap: 8, Margin: core.Edges{Top: 8}}
+					}
+					body = append(body, core.View{Style: s, Children: d.Footer})
+				}
+				plain.Children = body
+				if compact {
+					d.NoGrabber = true
+					d.Style = core.Style{}
+					plain.Style = core.Style{}
+					plain.Children = []core.Node{core.View{Style: core.Style{Padding: core.All(16), PaddingEnv: core.EnvEdges{Bottom: core.EnvSafeArea}, Gap: 12, FlexShrink: core.Shrink(1)}.Merge(d.ContentStyle), Children: body}}
+				}
+				measure := func(d Dialog) (map[string]core.Bounds, *nsgotest.App) {
+					app, _ := start(t, e, func(*core.Scope) core.Node { return d })
+					at := map[string]core.Bounds{}
+					for _, id := range []string{"id:dialog", "role:header", "text:Description", "id:a", "id:b", "id:cancel", "id:ok"} {
+						if app.Exists(id) {
+							at[id] = app.Find(id).Bounds()
+						}
+					}
+					return at, app
+				}
+				want, _ := measure(plain)
+				got, app := measure(d)
+				if !maps.Equal(got, want) {
+					t.Fatalf("laid out as\n%v, want\n%v", got, want)
+				}
+				if n := len(scrollers(app.Find("dialog"))); n != 0 {
+					t.Fatalf("%d scroll views the user can scroll, want none", n)
+				}
+			})
+		})
+	}
+}
+
+// TestDialogEmptyDescription lays a dialog out as one without a description while its DescriptionFunc gives nothing, and as one with that text while it gives some, though it stays open between the two.
+func TestDialogEmptyDescription(t *testing.T) {
+	short := core.View{TestID: "b", Style: core.Style{Height: core.Pt(40)}}
+	hidden := core.Show{When: func() bool { return false }, Then: func(*core.Scope) core.Node { return short }}
+	footer := []core.Node{Button{Text: "Cancel", TestID: "cancel"}, Button{Text: "OK", TestID: "ok"}}
+	for name, d := range map[string]Dialog{
+		"form":            {Title: "Title", Children: []core.Node{short}, Footer: footer},
+		"no children":     {Title: "Title", Footer: footer},
+		"hidden children": {Title: "Title", Children: []core.Node{hidden}, Footer: footer},
+		"no footer":       {Title: "Title", Children: []core.Node{short}},
+		"no title":        {Children: []core.Node{short}, Footer: footer},
+		"centered":        {Title: "Title", Children: []core.Node{short}, Footer: footer, Style: core.Style{AlignItems: core.AlignCenter}, ContentStyle: core.Style{AlignItems: core.AlignCenter}},
+		"bare":            {Bare: true, Title: "Title", Children: []core.Node{short}, Footer: footer, Style: core.Style{Gap: 12}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			each(t, func(t *testing.T, e core.Environment) {
+				e.ReduceMotion = true
+				d.Open, d.TestID = func() bool { return true }, "dialog"
+				at := func(app *nsgotest.App) map[string]core.Bounds {
+					m := map[string]core.Bounds{}
+					for _, id := range []string{"id:dialog", "role:header", "text:Description", "id:b", "id:cancel", "id:ok"} {
+						if app.Exists(id) {
+							m[id] = app.Find(id).Bounds()
+						}
+					}
+					return m
+				}
+				of := func(text string) map[string]core.Bounds {
+					d := d
+					d.Description = text
+					app, _ := start(t, e, func(*core.Scope) core.Node { return d })
+					return at(app)
+				}
+				var text *core.Signal[string]
+				app, _ := start(t, e, func(cx *core.Scope) core.Node {
+					text = core.NewSignal(cx, "")
+					d := d
+					d.DescriptionFunc = text.Get
+					return d
+				})
+				for _, words := range []string{"", "Description", ""} {
+					app.Post(func() { text.Set(words) })
+					app.Settle()
+					if got, want := at(app), of(words); !maps.Equal(got, want) {
+						t.Fatalf("with %q laid out as\n%v, want\n%v", words, got, want)
+					}
+				}
+			})
+		})
+	}
+}
+
+// TestBareDialogAddsNoScroll leaves the content of a Bare dialog, however tall, to the app.
+func TestBareDialogAddsNoScroll(t *testing.T) {
+	each(t, func(t *testing.T, e core.Environment) {
+		app, _ := start(t, e, func(*core.Scope) core.Node {
+			return Dialog{TestID: "dialog", Bare: true, Title: "Title", Open: func() bool { return true }, Children: []core.Node{core.View{Style: core.Style{Height: core.Pt(2000)}}}}
+		})
+		if slices.ContainsFunc(views(app.Find("dialog")), func(v *nsgotest.View) bool { return v.Kind == nsgotest.KindScroll }) {
+			t.Fatal("a Bare dialog scrolls its content")
+		}
+	})
+}
+
+// TestDialogFollowsItsContent scrolls once the content of an open dialog outgrows the window, and not before or after.
+func TestDialogFollowsItsContent(t *testing.T) {
+	each(t, func(t *testing.T, e core.Environment) {
+		e.ReduceMotion = true
+		var height *core.Signal[core.Points]
+		app, _ := start(t, e, func(cx *core.Scope) core.Node {
+			height = core.NewSignal(cx, core.Points(100))
+			return Dialog{TestID: "dialog", Title: "Title", Open: func() bool { return true },
+				Children: []core.Node{core.View{TestID: "body", StyleFunc: func() core.Style { return core.Style{Height: core.Pt(height.Get())} }}}, Footer: []core.Node{Button{Text: "OK", TestID: "ok"}}}
+		})
+		id, before := app.Find("id:body").ID, app.Find("dialog").Bounds()
+		for _, c := range []struct {
+			height core.Points
+			scroll int
+		}{{2000, 1}, {100, 0}} {
+			app.Post(func() { height.Set(c.height) })
+			app.Settle()
+			panel := app.Find("dialog")
+			if n := len(scrollers(panel)); n != c.scroll || !inside(panel.Bounds(), app.Find("id:ok")) {
+				t.Fatalf("%v points of content: %d scroll views, OK %v in %v", c.height, n, app.Find("id:ok").Bounds(), panel.Bounds())
+			}
+		}
+		if got := app.Find("dialog").Bounds(); got != before || app.Find("id:body").ID != id {
+			t.Fatalf("the dialog is %v again, was %v", got, before)
+		}
+	})
+}
+
+// TestDialogsBusyAndTestIDFunc checks that each dialog passes Busy and TestIDFunc to its surface in both its forms, where they change while it is open.
+func TestDialogsBusyAndTestIDFunc(t *testing.T) {
+	open := func() bool { return true }
+	for name, dialog := range map[string]func(busy func() bool, id func() string) core.Node{
+		"Dialog": func(busy func() bool, id func() string) core.Node {
+			return Dialog{Open: open, Title: "Buy", Busy: busy, TestIDFunc: id}
+		},
+		"AlertDialog": func(busy func() bool, id func() string) core.Node {
+			return AlertDialog{Open: open, Title: "Buy", Busy: busy, TestIDFunc: id}
+		},
+		"CommandDialog": func(busy func() bool, id func() string) core.Node {
+			return CommandDialog{Open: open, Busy: busy, TestIDFunc: id, Command: Command{Items: func() []base.CommandItem { return nil }}}
+		},
+		"SettingsDialog": func(busy func() bool, id func() string) core.Node {
+			return SettingsDialog{Open: open, Label: "Settings", Busy: busy, TestIDFunc: id, Content: func(func() bool) core.Node { return core.Text{Content: "Content"} }}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			each(t, func(t *testing.T, e core.Environment) {
+				var busy *core.Signal[bool]
+				app, _ := start(t, e, func(cx *core.Scope) core.Node {
+					busy = core.NewSignal(cx, false)
+					return dialog(busy.Get, func() string {
+						if busy.Get() {
+							return "busy"
+						}
+						return "ready"
+					})
+				})
+				app.Settle()
+				ready := app.Find("id:ready")
+				if ready.Props.Busy || ready.Props.Role != core.RoleDialog && ready.Props.Role != core.RoleAlertDialog {
+					t.Fatalf("as it opens: busy %v, role %v", ready.Props.Busy, ready.Props.Role)
+				}
+				app.Post(func() { busy.Set(true) })
+				app.Settle()
+				if got := app.Find("id:busy"); got.ID != ready.ID || !got.Props.Busy {
+					t.Fatalf("once busy: view %v (was %v), busy %v", got.ID, ready.ID, got.Props.Busy)
+				}
+			})
+		})
+	}
 }

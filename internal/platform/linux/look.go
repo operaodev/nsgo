@@ -72,10 +72,13 @@ func skipTaskbarHint() bool {
 	return display != 0 && gTypeIsA(display, gdkX11DisplayGetType()) != 0
 }
 
-// applyLook opens the window as opts ask: transparent, without a shadow, off the task list, with its title bar hidden.
+// applyLook opens the window as opts ask: transparent, material, without a shadow, off the task list, with its title bar hidden.
 func (w *window) applyLook(opts Options) {
 	if opts.Transparent {
 		w.setTransparent(true)
+	}
+	if opts.Material != driver.WindowMaterialNone {
+		w.setMaterial(opts.Material)
 	}
 	if opts.NoShadow {
 		w.setShadow(false)
@@ -86,7 +89,7 @@ func (w *window) applyLook(opts Options) {
 	// Keep the requested title bar style (TitleBarSystem included), and hide the bar before GTK first maps the window so the system's never shows; the environment the window first reports has the bar's height.
 	w.chrome.titleBar, w.chrome.height = opts.TitleBar, opts.TitleBarHeight
 	if opts.TitleBar == driver.TitleBarHidden {
-		w.applyDecorations()
+		w.keepContentSize(w.applyDecorations)
 	}
 }
 
@@ -103,32 +106,42 @@ func (w *window) setCSSClass(class string, on bool) {
 
 // setTransparent makes the window undecorated and clear wherever the app draws nothing, or gives it back its theme's background and its decorations (applyDecorations).
 func (w *window) setTransparent(on bool) {
-	if w.win == 0 {
+	if w.win == 0 || on == w.transparent {
 		return
 	}
-	w.transparent = on
-	w.setCSSClass("background", !on)
-	w.setCSSClass("nsgo-transparent", on)
-	w.applyDecorations()
-	w.showMenuBar()
+	w.keepContentSize(func() {
+		w.transparent = on
+		w.setCSSClass("background", !on)
+		w.setCSSClass("nsgo-transparent", on)
+		w.applyDecorations()
+		w.syncMenuBar()
+	})
 	w.applyTitleBarColor()
 	w.updateEnvironment()
 }
 
-// titleBarCSS paints the title bar GTK draws for the window named name, its own or the header bar the window's limits give it (constraints.go), in background, an opaque color, with its title and buttons in the text color that reads on it, unfocused ones dimmer, as the theme's does.
+// titleBarCSS paints the title bar GTK draws for the window named name, its own or the header bar the window's limits give it (constraints.go), in background, an opaque color, with its title and buttons in the text color that reads on it, unfocused ones dimmer, as the theme's does. The menu bar below goes with it, down to its items' labels alone, as the menus open inside the bar and keep the theme's colors.
 func titleBarCSS(name string, background driver.Color) string {
 	fg := "rgba(0, 0, 0, 0.8)"
 	if background.Dark() {
 		fg = "#ffffff"
 	}
 	bg := fmt.Sprintf("#%06x", uint32(background>>8))
-	return fmt.Sprintf(`#%[1]s .titlebar { background: %[2]s; color: %[3]s; box-shadow: none; }
-#%[1]s .titlebar:backdrop { background: %[2]s; color: alpha(%[3]s, 0.6); }
+	return fmt.Sprintf(`#%[1]s .titlebar { background: %[2]s; color: %[3]s; border-color: %[2]s; box-shadow: none; }
+#%[1]s .titlebar:backdrop { background: %[2]s; color: alpha(%[3]s, 0.6); border-color: %[2]s; }
+#%[1]s .titlebar windowcontrols > button { color: inherit; }
+#%[1]s menubar { background: %[2]s; border: none; box-shadow: none; }
+#%[1]s menubar > item { background: none; border-color: transparent; box-shadow: none; }
+#%[1]s menubar > item:hover { background: alpha(%[3]s, 0.1); }
+#%[1]s menubar > item:selected { background: alpha(%[3]s, 0.16); }
+#%[1]s menubar > item > label { color: %[3]s; }
+#%[1]s menubar:backdrop > item > label { color: alpha(%[3]s, 0.6); }
+#%[1]s menubar > item:disabled > label { color: alpha(%[3]s, 0.4); }
 `, name, bg, fg)
 }
 
 // windowCSSName assigns and returns w.win's unique GTK widget name so per-window
-// CSS providers target this window alone.
+// CSS providers (title bar tinting and window materials) target this window alone.
 func (w *window) windowCSSName() string {
 	if w.chrome.titleName == "" {
 		w.chrome.titleName = fmt.Sprintf("nsgo-window-%d", surfaceNames.Add(1))
@@ -137,9 +150,9 @@ func (w *window) windowCSSName() string {
 	return w.chrome.titleName
 }
 
-// applyTitleBarColor paints the default title bar of a decorated window of the app's own in the color along the top of its content (titleBarCSS), or leaves it to the theme without such a color, with TitleBarSystem, a hidden title bar or a transparent window. It is a style under the window's name, above the theme, as embedded views' schemes are (scheme.go).
+// applyTitleBarColor paints the default title bar and the menu bar of a decorated window of the app's own in the color along the top of its content (titleBarCSS), or leaves it to the theme without such a color, with TitleBarSystem, a hidden title bar, a material or a transparent window. It is a style under the window's name, above the theme, as embedded views' schemes are (scheme.go).
 func (w *window) applyTitleBarColor() {
-	blends := w.ownWindow() && w.chrome.titleBar == driver.TitleBarDefault && w.chrome.background&0xff == 0xff && !w.transparent
+	blends := w.ownWindow() && w.chrome.titleBar == driver.TitleBarDefault && w.chrome.background&0xff == 0xff && !w.transparent && w.material == driver.WindowMaterialNone
 	w.removeTitleBarColor()
 	if !blends {
 		return

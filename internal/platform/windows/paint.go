@@ -217,6 +217,23 @@ type painter struct {
 	emojiView       *view
 }
 
+func (p *painter) windowHWND() uintptr {
+	if p != nil && p.w != nil {
+		return p.w.hwnd
+	}
+	return 0
+}
+
+func (p *painter) snapTextMatrix(refX, refY float32) (matrix, bool) {
+	e, f, ok := snapAxisAlignedTranslation(p.m.a, p.m.b, p.m.c, p.m.d, p.m.e, p.m.f, p.scale, refX, refY)
+	if !ok {
+		return p.m, false
+	}
+	m := p.m
+	m.e, m.f = e, f
+	return m, true
+}
+
 // composed is a web view or HDR GPU view a pass reached.
 type composed struct {
 	web *webView
@@ -576,9 +593,10 @@ func (w *window) frame() {
 	if w.baseComposed {
 		w.composition.setBase(w.swap.swap)
 	}
+	w.swap.unsynced = w.gpuPresent != driver.GPUPresentVSync
+	w.damage.threeBuffers = w.swap.unsynced
 	// A new or resized chain's buffers hold nothing drawn.
-	fresh := w.swap.width != uint32(max(client.Right, 1)) || w.swap.height != uint32(max(client.Bottom, 1)) ||
-		!w.swap.drawn
+	fresh := w.swap.resizes(uint32(client.Right), uint32(client.Bottom)) || !w.swap.drawn
 	if err := resizeSwapChainFn(w.swap, uint32(client.Right), uint32(client.Bottom)); err != nil {
 		w.handleFrameFailure(errHR(err), true)
 		return
@@ -600,6 +618,7 @@ func (w *window) frame() {
 	dc := g.dc
 	dc.call(dcSetTarget, target.ptr())
 	dc.callF(rtSetDpi, 0b11, f32(96*scale), f32(96*scale))
+	setTextRenderingParams(dc, w.hwnd, scale)
 	dc.call(rtBeginDraw)
 	p := newPainter(w, g)
 	p.targetWidth, p.targetHeight, p.targetAlpha = w.swap.width, w.swap.height, w.swap.composed
@@ -613,7 +632,8 @@ func (w *window) frame() {
 	if c != nil && layered {
 		p.split = &split{c: c, width: uint32(client.Right), height: uint32(client.Bottom)}
 	}
-	clear := colorF{1, 1, 1, 1}
+	edge := w.edgeColor()
+	clear := colorOf(edge)
 	if w.baseComposed && (w.transparent || w.backdrop != backdropNone) {
 		clear = colorF{}
 	}
@@ -637,6 +657,7 @@ func (w *window) frame() {
 	if all {
 		p.setTransform(identity)
 		dc.call(rtClear, uintptr(unsafe.Pointer(&clear)))
+		p.pushClipRect(rectF{0, 0, float32(size.Width), float32(size.Height)}) // for clipBounds
 		drawScene()
 	} else {
 		p.drawAreas(drawn, clear, drawScene)
@@ -662,8 +683,8 @@ func (w *window) frame() {
 			return
 		}
 	}
-	w.swap.setEdge(w.edgeColor())
-	presentHR := w.swap.present(changed, changedAll)
+	w.swap.setEdge(edge)
+	presentHR := w.swap.present(changed, changedAll, w.gpuPresent)
 	if failed(presentHR) {
 		w.handleFrameFailure(uint32(presentHR), isDeviceLostHR(presentHR))
 		return
@@ -714,6 +735,11 @@ func (w *window) composedPlaced(drawn []composed, layers []int) {
 	for _, wv := range old {
 		if !slices.Contains(w.composed, wv) {
 			wv.composeAt(nil)
+		}
+	}
+	for wv := range w.webs {
+		if !slices.Contains(w.composed, wv) {
+			wv.fitUndrawn()
 		}
 	}
 	visuals := make([]*comObject, 0, len(drawn))
@@ -989,13 +1015,15 @@ func (w *window) cancelDeviceLostTimer(hwnd uintptr) {
 
 // placing is where a view draws in a pass: its style, its opacity and
 // its transform. world is the world transform of its points when flat,
-// else its parent's moved to its origin, under local.
+// else its parent's moved to its origin, under local. filters are what it
+// draws through: its content's shadow, if it casts one, then its style's.
 type placing struct {
-	s             *driver.ViewStyle
-	opacity       float32
-	local         driver.Matrix3D
-	world         matrix
-	flat, filters bool
+	s       *driver.ViewStyle
+	opacity float32
+	local   driver.Matrix3D
+	world   matrix
+	flat    bool
+	filters []driver.Filter
 }
 
 // place returns where v draws; parent is the world transform of v's
@@ -1031,8 +1059,14 @@ func (w *window) place(v *view, parent matrix, x, y, perspective driver.Points, 
 		return placing{}, false
 	}
 	at := translation(float64(x), float64(y)).then(parent)
-	pl := placing{s: s, opacity: opacity, local: local, world: at,
-		filters: s.Effects != nil && len(s.Effects.Filters) > 0}
+	pl := placing{s: s, opacity: opacity, local: local, world: at}
+	if s.Effects != nil {
+		pl.filters = s.Effects.Filters
+	}
+	if castsContentShadow(v, s) {
+		pl.filters = append([]driver.Filter{{Kind: driver.FilterDropShadow,
+			Shadow: driver.BoxShadow{Offset: s.ShadowOffset, Blur: 2 * max(s.ShadowRadius, 0), Color: s.ShadowColor}}}, pl.filters...)
+	}
 	a, b, c, d, e, f, flat := local.Affine()
 	if pl.flat = flat; flat {
 		pl.world = matrix{a, b, c, d, e, f}.then(at)
@@ -1070,29 +1104,32 @@ func (p *painter) draw(v *view, parent matrix, x, y driver.Points) {
 			sh.pictureBackdrop(p, e, v, world)
 		}
 	}
-	if pl.filters || !pl.flat {
+	if len(pl.filters) > 0 || !pl.flat {
 		p.setTransform(world)
 		if opacity < 1 {
 			p.pushLayer(opacity, nil)
 		}
-		// A flat view's clip path cuts what its filters draw, as CSS
-		// clips after filtering; one turned out of its plane clips inside.
+		// A flat view's clip path and mask cut what its filters draw, as CSS
+		// does after filtering; one turned out of its plane is cut inside.
 		inner := s
-		clip := pl.flat && s.ClipPath() != nil
-		if clip {
+		cuts := 0
+		if pl.flat {
 			size := frameOf(v).Size
-			p.pushClipPath(s.ClipPath(), float32(size.Width), float32(size.Height))
-			inner = withoutClipPath(s)
+			w, h := float32(size.Width), float32(size.Height)
+			if c := s.ClipPath(); c != nil {
+				p.pushClipPath(c, w, h)
+				cuts++
+			}
+			if e := s.Effects; e != nil && e.Mask != nil && p.pushMask(e.Mask, w, h) {
+				cuts++
+			}
+			inner = withoutMasks(s)
 		}
 		alpha := p.alpha
 		p.alpha *= opacity
-		var list []driver.Filter
-		if pl.filters {
-			list = s.Effects.Filters
-		}
-		p.drawFiltered(world, pl.local, list, func() { p.drawContent(v, inner, identity) })
+		p.drawFiltered(world, pl.local, pl.filters, func() { p.drawContent(v, inner, identity) })
 		p.alpha = alpha
-		if clip {
+		for range cuts {
 			p.pop()
 		}
 		if opacity < 1 {
@@ -1130,6 +1167,28 @@ func (p *painter) draw(v *view, parent matrix, x, y driver.Points) {
 	}
 }
 
+// castsContentShadow reports whether v's ShadowColor casts the shadow of what
+// v draws, as it has no fill to cast its box's. The shadow draws v into a
+// command list, which cannot hold what other engines draw or what reads what
+// lies behind it: a view over one casts none.
+func castsContentShadow(v *view, s *driver.ViewStyle) bool {
+	return visible(s.ShadowColor) && (s.ShadowRadius > 0 || s.ShadowOffset != driver.Point{}) &&
+		!visible(s.Background) && (s.Effects == nil || len(s.Effects.Gradients) == 0) && recordable(v)
+}
+
+// recordable reports whether a command list holds all v and its subtree draw.
+func recordable(v *view) bool {
+	switch v.kind {
+	case driver.KindWeb, driver.KindVideo, driver.KindGPU, driver.KindNative, driver.KindShader:
+		return false
+	}
+	s := v.shownStyle()
+	if s.Glass != driver.GlassNone || s.BlendMode != driver.BlendNormal || s.Effects != nil && len(s.Effects.BackdropFilters) > 0 {
+		return false
+	}
+	return !slices.ContainsFunc(v.children, func(c *view) bool { return !recordable(c) })
+}
+
 // facingAway reports whether m turns a box's back to the viewer.
 func facingAway(m driver.Matrix3D) bool {
 	x0, y0 := m.Apply(0, 0)
@@ -1142,6 +1201,7 @@ func facingAway(m driver.Matrix3D) bool {
 // and background, gradients and inset shadows, its content and children
 // (clipped to its shape when it clips), then its border and outline.
 func (p *painter) drawContent(v *view, s *driver.ViewStyle, world matrix) {
+	s = s.SnapBorders(float64(p.scale))
 	size := frameOf(v).Size
 	width, height := float32(size.Width), float32(size.Height)
 	b := newBox(s, width, height)
@@ -1162,28 +1222,36 @@ func (p *painter) drawContent(v *view, s *driver.ViewStyle, world matrix) {
 	own := p.paintsOwn(v)
 	if own {
 		filled := visible(s.Background) || len(e.Gradients) > 0
-		if filled && visible(s.ShadowColor) && simple && width > 0 && height > 0 {
+		if filled && visible(s.ShadowColor) && width > 0 && height > 0 {
 			// React Native's shadow, under a fill only, as iOS draws a
-			// shadow of a layer with a background.
-			p.drawShadow(v, s, width, height, radius)
+			// shadow of a layer with a background; a view without one casts
+			// its content's (castsContentShadow).
+			if simple {
+				p.drawShadow(v, s, width, height, radius)
+			} else {
+				p.drawOuterBoxShadow(&b, driver.BoxShadow{Offset: s.ShadowOffset, Blur: 2 * max(s.ShadowRadius, 0), Color: s.ShadowColor})
+			}
 		}
 		p.drawBoxShadows(v, s, &b, e.Shadows, false)
 		if !glass && (p.backdrops == nil || !drawsMaterial(s)) {
 			p.drawBackdrop(e, &b, world)
 		}
 	}
+	clipText := e.BackgroundClipText
 	if rim, inset, ok := s.Rim(); ok {
-		if own {
+		if own && !clipText {
 			p.fillRim(&b, s.Background, inset)
 		}
 		rimmed := *s
 		rimmed.BorderColor = rim
 		s = &rimmed
-	} else if own {
+	} else if own && !clipText {
 		p.fillBox(&b, s.Background, nil)
 	}
 	if own {
-		p.drawGradients(&b, e.Gradients)
+		if !clipText {
+			p.drawGradients(&b, e.Gradients)
+		}
 		if glass && !p.drawGlass(v, s, &b, world) {
 			p.drawBackdrop(e, &b, world)
 		}
@@ -1209,7 +1277,7 @@ func (p *painter) drawContent(v *view, s *driver.ViewStyle, world matrix) {
 	case driver.KindImage:
 		if own {
 			if draw, ok := winImageDraw.Get(); ok {
-				draw(p, v, s.TintColor, p.w.imageBox(s, width, height))
+				draw(p, v, s.TintColor, bounds)
 			}
 		}
 	case driver.KindCanvas:
@@ -1245,6 +1313,7 @@ func (p *painter) drawContent(v *view, s *driver.ViewStyle, world matrix) {
 	}
 	if own && v.text != nil {
 		x, y := float32(v.content.Origin.X), float32(v.content.Origin.Y)
+		p.drawClippedTextBackground(world, s, width, height, v.text, x, y)
 		selected := v.selEnd > v.selStart
 		tinted := v.animated.Has(driver.PropTextColor)
 		if !tinted || selected {
@@ -1372,7 +1441,7 @@ func (p *painter) drawContent(v *view, s *driver.ViewStyle, world matrix) {
 	}
 	if !own || !hasBorder {
 		// Nothing of its own meets the frame's areas, or no border.
-	} else if dashed := s.BorderStyle == driver.BorderDashed || s.BorderStyle == driver.BorderDotted; dashed || !simple {
+	} else if s.BorderStyle.Dashed() || !simple {
 		p.drawShapedBorder(s, &b)
 	} else {
 		p.drawBorder(s, width, height, radius)
@@ -1391,7 +1460,8 @@ func (p *painter) drawContent(v *view, s *driver.ViewStyle, world matrix) {
 // drawShapedBorder draws a dashed or dotted border, or one around corners
 // a rounded rectangle cannot draw: a stroke along the middle of a uniform
 // border, else the ring between the box and its padding box, cut to each
-// side's part where their colors differ. Dashes take the widest side.
+// side's part where their colors differ. Dashed sides that differ are each a
+// stroke cut to its part.
 func (p *painter) drawShapedBorder(s *driver.ViewStyle, b *box) {
 	widths := p.w.borderEdges(s)
 	if widths == ([4]float32{}) || b.w <= 0 || b.h <= 0 {
@@ -1404,9 +1474,14 @@ func (p *painter) drawShapedBorder(s *driver.ViewStyle, b *box) {
 	}
 	uniform := widths[0] == widths[1] && widths[1] == widths[2] && widths[2] == widths[3] &&
 		colors[0] == colors[1] && colors[1] == colors[2] && colors[2] == colors[3]
-	if dashed := s.BorderStyle == driver.BorderDashed || s.BorderStyle == driver.BorderDotted; dashed || uniform {
-		w := max(widths[0], widths[1], widths[2], widths[3])
-		p.strokeBox(b, w/2, w, colors[0], s.BorderStyle)
+	if uniform {
+		p.strokeBox(b, widths[0]/2, widths[0], colors[0], s.BorderStyle)
+		return
+	}
+	if s.BorderStyle.Dashed() {
+		for _, side := range s.DashedSides(driver.Size{Width: driver.Points(b.w), Height: driver.Points(b.h)}) {
+			p.strokeSide(&side, s.BorderStyle)
+		}
 		return
 	}
 	edges := driver.Edges{Top: driver.Points(widths[0]), Right: driver.Points(widths[1]), Bottom: driver.Points(widths[2]),
@@ -1434,6 +1509,33 @@ func (p *painter) drawShapedBorder(s *driver.ViewStyle, b *box) {
 		p.fillGeometry(ring, colors[i])
 		p.pop()
 	}
+}
+
+// strokeSide draws one side of a dashed border, cut to its part of the box.
+func (p *painter) strokeSide(side *driver.BorderSide, style driver.BorderStyle) {
+	if side.Line == nil {
+		return
+	}
+	line := p.pathGeometry(d2dFillWinding, func(sink *comObject) {
+		addSegments(sink, side.Line)
+		sink.call(sinkEndFigure, d2dFigureOpen)
+	})
+	if line == nil {
+		return
+	}
+	defer line.release()
+	var part [4]pointF
+	for i, pt := range side.Part {
+		part[i] = pointF{float32(pt[0]), float32(pt[1])}
+	}
+	clip := p.polygon(part[:])
+	if clip == nil {
+		return
+	}
+	p.pushLayer(1, clip)
+	clip.release()
+	p.dc.callF(rtDrawGeometry, 0b100, line.ptr(), p.solid(side.Color).ptr(), f32(float32(side.Width)), p.dashes(style))
+	p.pop()
 }
 
 // drawIndicator paints a scroll bar's thumb while the scroll view moves,

@@ -4,6 +4,8 @@ package linux
 
 import (
 	"github.com/ebitengine/purego"
+
+	"github.com/nsgo-dev/nsgo/internal/driver"
 )
 
 // hosted is a native widget filling a view, as NSH's natives are: a web
@@ -48,6 +50,7 @@ func (w *window) host(v *view, h *hosted, child uintptr, target bool) {
 	if child != 0 {
 		gtkWidgetSetCanTarget(child, boolInt(target))
 	}
+	w.setNativeTarget(v, child != 0 && target)
 }
 
 // hostUnder makes child v's hosted widget beneath v's app children so HUD overlays render above it.
@@ -64,6 +67,7 @@ func (w *window) hostUnder(v *view, h *hosted, child uintptr, target bool) {
 		gtkWidgetSetCanTarget(child, boolInt(target))
 		w.queueAllocate(v.widget)
 	}
+	w.setNativeTarget(v, child != 0 && target)
 }
 
 // setHostedChild replaces what v shows of its own.
@@ -99,6 +103,7 @@ func (w *window) unhost(v *view, h *hosted) {
 	}
 	h.signals = nil
 	w.setHostedChild(v, h, 0)
+	w.setNativeTarget(v, false)
 }
 
 // nativeOf returns the live view that one of its native objects, p,
@@ -113,6 +118,15 @@ func nativeOf(data, p uintptr) (*window, *view) {
 		return nil, nil
 	}
 	return w, v
+}
+
+// nativeOwner is nativeOf for the signals that free what a view holds. They come for the views of a closing window too, and for a view fading out, whose widget goes with that of a view around it before the view does.
+func nativeOwner(data, p uintptr) (*window, *view) {
+	w := windowOf(data)
+	if w == nil {
+		return nil, nil
+	}
+	return w, w.natives[p]
 }
 
 // controlAt returns the view whose hosted control (a page, a video with
@@ -156,6 +170,23 @@ func (w *window) nativeAt(widget uintptr) bool {
 	return w.controlAt(widget) != nil
 }
 
+// entryCovered reports whether widget, which GTK picks at surface point at, is in a field while the topmost view there is another one that takes presses, as where that view's HitSlop reaches over the field.
+func (w *window) entryCovered(widget uintptr, at driver.Point) bool {
+	for p := widget; p != 0 && p != w.surface; p = gtkWidgetGetParent(p) {
+		field, ok := w.entries[p]
+		if !ok {
+			continue
+		}
+		root := w.view(w.root)
+		if root == nil {
+			return false
+		}
+		v := hit(root, at, func(*view) bool { return true })
+		return v != nil && v != field && v.pressesAt(at)
+	}
+	return false
+}
+
 // GTK's enums for hosted widgets.
 const (
 	gtkJustifyCenter = 2 // GTK_JUSTIFY_CENTER
@@ -177,6 +208,7 @@ var (
 	gtkLabelNew                    func(*byte) uintptr
 	gtkLabelSetMarkup              func(uintptr, *byte)
 	gtkLabelSetWrap                func(uintptr, int32)
+	gtkLabelSetWrapMode            func(uintptr, int32)
 	gtkLabelSetEllipsize           func(uintptr, int32)
 	gtkLabelSetLines               func(uintptr, int32)
 	gtkLabelSetJustify             func(uintptr, int32)
@@ -221,6 +253,7 @@ func bindNative() {
 	gtk(&gtkLabelNew, "gtk_label_new")
 	gtk(&gtkLabelSetMarkup, "gtk_label_set_markup")
 	gtk(&gtkLabelSetWrap, "gtk_label_set_wrap")
+	gtk(&gtkLabelSetWrapMode, "gtk_label_set_wrap_mode")
 	gtk(&gtkLabelSetEllipsize, "gtk_label_set_ellipsize")
 	gtk(&gtkLabelSetLines, "gtk_label_set_lines")
 	gtk(&gtkLabelSetJustify, "gtk_label_set_justify")

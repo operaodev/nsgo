@@ -2,6 +2,7 @@ package core
 
 import (
 	"fmt"
+	"math"
 	"slices"
 	"sync"
 	"time"
@@ -134,6 +135,15 @@ func MustCompileWGSL(src string) *ShaderProgram {
 	return p
 }
 
+// SupportsCanvasShaders reports whether canvas ops that shade with a program, Drawing.SetShader and Drawing.DrawShader, run on this target and device. Where it is false a shaded image draws plain and DrawShader draws nothing even when CompileShader succeeds, so an app or library that has a CPU path for the effect picks it here: false in builds tagged nsgo_noshader, on Android, HarmonyOS, watchOS, mini programs and the terminal, on the web when the browser gives no WebGL 2 context, and on desktops and Apple's phones and TVs without the GPU API the canvases shade with (docs/architecture/canvas.md). It is resolved on first read; nsgotest reports true unless NoCanvasShaders is given.
+func (e *Env) SupportsCanvasShaders() bool {
+	if !shadersCompile {
+		return false
+	}
+	e.resolve(driver.EnvLazyCanvasShaders)
+	return e.canvasShaders.Get()
+}
+
 // crossfade is the transitions' default program, compiled on first use:
 // a package variable's initializer would link the compiler into every
 // app. In nsgo_noshader builds crossfadeSource is empty and crossfade returns nil.
@@ -244,6 +254,14 @@ type Shader struct {
 	// set, says so as the graph changes.
 	Paused     bool
 	PausedFunc func() bool
+	// FrameRate caps how many times a second a WGSL program's nsh.time
+	// moves, and so how often the clock alone redraws the shader, as a
+	// slow background needs; every display frame when 0. Time keeps its
+	// speed, and a change of size, uniforms or images still draws at once.
+	// As AtFrameRate, it moves on display frames, so a rate that does not
+	// divide the display's draws less often: 24 draws 20 times a second at
+	// 60 Hz.
+	FrameRate float64
 	// RenderScale draws its frames at that share of the view's pixels a
 	// side, from above 0 to 1, which the platform stretches over the box:
 	// a soft background, such as a gradient or clouds, looks the same at
@@ -260,7 +278,8 @@ type Shader struct {
 	// Children draw over the shader.
 	Children []Node
 	// OnError receives an error when the platform does not draw shaders,
-	// such as mini programs (matching errors.ErrUnsupported).
+	// such as mini programs (matching errors.ErrUnsupported), or on Linux
+	// when there is no GPU memory to draw this one.
 	OnError  func(err error)
 	OnPress  func(PressEvent)
 	OnLayout func(Bounds)
@@ -363,7 +382,7 @@ func (t *Tree) mountShader(cx *Scope, parent *node, s Shader) {
 	if s.Program == nil {
 		return
 	}
-	clock := t.bindClock(cx, s.Program, s.Paused, s.PausedFunc)
+	clock := t.bindClock(cx, s.Program, s.FrameRate, s.Paused, s.PausedFunc)
 	set := func(u Uniforms, images []ImageSource) {
 		d := s.Program.values(s.Uniforms, u)
 		s.Program.builtins(d, driver.ShaderFill, clock, nil, false, 0)
@@ -476,17 +495,22 @@ type shaderClock struct {
 	elapsed float64 // the seconds run before since
 	since   time.Time
 	running bool
+	rate    float64 // Shader.FrameRate, 0 for every frame
 }
 
 const clockSpan = time.Hour
 
 // bindClock gives a program reading nsh.time its clock, running unless
-// paused, or nil for one that does not.
-func (t *Tree) bindClock(cx *Scope, p *ShaderProgram, paused bool, pausedFunc func() bool) *shaderClock {
+// paused and moving at most rate times a second (every frame unless rate
+// is positive and finite), or nil for one that does not.
+func (t *Tree) bindClock(cx *Scope, p *ShaderProgram, rate float64, paused bool, pausedFunc func() bool) *shaderClock {
 	if p == nil || !p.animated {
 		return nil
 	}
 	c := &shaderClock{v: NewAnimatedValue(cx, 0)}
+	if rate > 0 && !math.IsInf(rate, 1) {
+		c.rate = rate
+	}
 	if pausedFunc == nil {
 		c.set(cx, paused)
 		return c
@@ -518,7 +542,8 @@ func (c *shaderClock) loop(cx *Scope) {
 	from := c.elapsed
 	c.v.Set(from)
 	span := clockSpan.Seconds()
-	c.run = cx.startAnimation(Timing(c.v, from+span, TimingConfig{Duration: clockSpan, Easing: Easing{Bezier: Linear}}), func(finished bool) {
+	run := AtFrameRate(Timing(c.v, from+span, TimingConfig{Duration: clockSpan, Easing: Easing{Bezier: Linear}}), c.rate)
+	c.run = cx.startAnimation(run, func(finished bool) {
 		if finished && c.running {
 			c.elapsed, c.since = from+span, cx.tree().rt.clock.Now()
 			c.loop(cx)

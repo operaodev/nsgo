@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"github.com/nsgo-dev/nsgo/base/internal/syntax"
 	"hash/maphash"
+	"math"
 	"reflect"
 	"regexp"
 	"slices"
@@ -133,8 +134,8 @@ type ed struct {
 	// decorations, matchRev counts search matches, and compRev counts the
 	// completion list. slotRevs invalidates only edited mounted row slots on
 	// row-local edits.
-	textRev, editRev, selRev, hlRev, marksRev, matchRev, compRev, geoRev *core.Signal[int]
-	slotRevs                                                             map[int]*core.Signal[int]
+	textRev, editRev, selRev, hlRev, marksRev, matchRev, compRev, geoRev, imeRev *core.Signal[int]
+	slotRevs                                                                     map[int]*core.Signal[int]
 	// slotRefs are the row slots' texts, which the accessibility document and
 	// non-ASCII row geometry queries read from.
 	slotRefs             map[int]*core.Ref
@@ -145,6 +146,12 @@ type ed struct {
 	viewport             *core.Signal[core.Size]
 	focused              *core.Signal[bool]
 	composing            *core.Signal[string]
+	inComposition        bool
+	imeSel               core.TextRange
+	imeHasSel            bool
+	imeClauses           []core.CompositionClause
+	imeID                uint64
+	compLaidPx           float32
 	resettingComposition bool
 	sink                 *core.Signal[string]
 	typed                string // the sink's text the editor has
@@ -153,14 +160,16 @@ type ed struct {
 	sinkRef, vs, hs, box *core.Ref
 	win                  *window.Rows
 	font                 core.Font
-	charW, wideW, lh     float32
-	preservesSpaces      bool
-	widest               int
-	widestPx             float32
-	widestLine           int
-	widestPxLine         int
-	measuredAll          bool
-	fullMeasureCount     int
+	// charW, wideW and lh are laid out: the font's widths and the line height at metrics.scale, the user's text size. font and what styles say stay as the app wrote them, which core scales as it lays texts out.
+	charW, wideW, lh float32
+	metrics          fontMetrics
+	preservesSpaces  bool
+	widest           int
+	widestPx         float32
+	widestLine       int
+	widestPxLine     int
+	measuredAll      bool
+	fullMeasureCount int
 	// The last text OnChange/Value synced, to know its echo when Value != nil,
 	// plus hashes of earlier reports still awaiting an echo during a burst.
 	reported        string
@@ -170,6 +179,8 @@ type ed struct {
 	echoSeed        maphash.Seed
 	unechoed        echoQueue
 	langName        string
+	// wraps says long lines wrap: SoftWrap, or what SoftWrapFunc returns.
+	wraps *core.Signal[bool]
 	// Search.
 	search         Search
 	re             *regexp.Regexp
@@ -211,6 +222,8 @@ type ed struct {
 	// there is one, for its keys.
 	snip   *snippetWalk
 	snipOn *core.Signal[bool]
+	// listed says whether the list of completions shows.
+	listed *core.Memo[bool]
 	nextID int
 	// nextInline numbers the inline completion requests apart.
 	nextInline int
@@ -223,6 +236,7 @@ type ed struct {
 	unit      int
 	lastTap   time.Time
 	touchSel  *selection
+	touch     touchState
 	hlRunning bool
 	// block is a block drag's press: its row and x in the rows' box.
 	block   bool
@@ -238,6 +252,8 @@ type ed struct {
 	inlineID   int
 	inlineStop func() bool
 	inline     *core.Signal[string]
+	// tabLeaves says Tab and Shift+Tab move the focus rather than indent.
+	tabLeaves *core.Signal[bool]
 	// The drag's pointer in the viewport and the timer scrolling past an
 	// edge.
 	dragAt   core.Point
@@ -255,14 +271,26 @@ func newEd(cx *core.Scope, p Editor) *ed {
 	e := &ed{p: p, cx: cx, st: newState(text), reported: reported, echoSeed: maphash.MakeSeed(), looks: stylesMemo(cx, p.Under, p.Styles, p.StylesFunc),
 		textRev: core.NewSignal(cx, 0), editRev: core.NewSignal(cx, 0), selRev: core.NewSignal(cx, 0), hlRev: core.NewSignal(cx, 0),
 		marksRev: core.NewSignal(cx, 0), matchRev: core.NewSignal(cx, 0), compRev: core.NewSignal(cx, 0), geoRev: core.NewSignal(cx, 0),
+		imeRev:  core.NewSignal(cx, 0),
 		scrollX: core.NewSignal(cx, core.Points(0)), scrollY: core.NewSignal(cx, core.Points(0)),
 		viewport: core.NewSignal(cx, core.Size{}), focused: core.NewSignal(cx, false),
 		composing: core.NewSignal(cx, ""), sink: core.NewSignal(cx, ""),
 		link: core.NewSignalFunc(cx, span{}, func(a, b span) bool { return a == b }), hasLink: core.NewSignal(cx, false),
-		inline: core.NewSignal(cx, ""), snipOn: core.NewSignal(cx, false),
+		inline: core.NewSignal(cx, ""), snipOn: core.NewSignal(cx, false), tabLeaves: core.NewSignal(cx, false),
 		sinkRef: &core.Ref{}, vs: &core.Ref{}, hs: &core.Ref{}, box: &core.Ref{}, win: window.New(4, 16), uniform: true,
 		searchComplete: true}
 	cx.Cleanup(e.cancelSearch)
+	wraps := p.SoftWrap
+	if p.SoftWrapFunc != nil {
+		wraps = core.Untracked(cx, p.SoftWrapFunc)
+	}
+	e.wraps = core.NewSignal(cx, wraps)
+	// An editor built again in another's place takes its field with the focus it has, which no OnFocus says.
+	cx.Post(func() {
+		if e.sinkRef.HoldsFocus() {
+			e.focused.Set(true)
+		}
+	})
 	initialLang := p.Language
 	if p.LanguageFunc != nil {
 		cx.Untrack(func() { initialLang = p.LanguageFunc() })
@@ -275,15 +303,10 @@ func newEd(cx *core.Scope, p Editor) *ed {
 	if e.font.Size == 0 {
 		e.font.Size = 13
 	}
-	e.lh = float32(p.LineHeight)
-	if e.lh == 0 {
-		e.lh = 20
-	}
-	e.charW = max(cx.MeasureText("0000000000", e.font).Width/10, 1)
-	e.wideW = max(cx.MeasureText("中中中中中中中中中中", e.font).Width/10, 1)
-	e.preservesSpaces = cx.MeasureText("a   a", e.font).Width > cx.MeasureText("a a", e.font).Width+e.charW*0.5
-	e.st.wideCols = e.wideW / e.charW
-	e.st.lineInlays = e.inlaysIn
+	var m fontMetrics
+	cx.Untrack(func() { m = e.readMetrics() })
+	e.applyMetrics(m)
+	e.st.lineInlays = e.layoutInlaysIn
 	e.setLanguage(initialLang, false)
 	if p.Ref != nil {
 		p.Ref.e = e
@@ -348,8 +371,76 @@ func (e *ed) readOnly() bool {
 	return e.p.ReadOnly
 }
 
+// fontMetrics is what the editor lays its lines out with: the font's size, the user's text size, the line height and the font's widths at it.
+type fontMetrics struct {
+	scale, charW, wideW  float32
+	preservesSpaces      bool
+	fontSize, lineHeight core.Points
+}
+
+// fontSize is the editor's font size before the user's text size (tracked).
+func (e *ed) fontSize() core.Points {
+	size := e.p.FontSize
+	if e.p.FontSizeFunc != nil {
+		size = e.p.FontSizeFunc()
+	}
+	if size == 0 {
+		size = 13
+	}
+	return size
+}
+
+// lineHeight is the editor's line height before the user's text size (tracked).
+func (e *ed) lineHeight() core.Points {
+	lh := e.p.LineHeight
+	if e.p.LineHeightFunc != nil {
+		lh = e.p.LineHeightFunc()
+	}
+	return cmp.Or(lh, 20)
+}
+
+// readMetrics measures the editor's font at the user's text size (tracked).
+func (e *ed) readMetrics() fontMetrics {
+	scale := e.cx.Env().FontScale()
+	fontSize, lh := e.fontSize(), e.lineHeight()
+	font := e.font
+	font.Size = fontSize
+	m := fontMetrics{scale: scale, fontSize: fontSize, lineHeight: lh}
+	width := func(text string) float32 { return e.cx.MeasureText(text, scaledFont(font, scale)).Width }
+	m.charW = max(width("0000000000")/10, 1)
+	m.wideW = max(width("中中中中中中中中中中")/10, 1)
+	m.preservesSpaces = width("a   a") > width("a a")+m.charW*0.5
+	return m
+}
+
+func (e *ed) applyMetrics(m fontMetrics) {
+	e.metrics = m
+	e.font.Size = m.fontSize
+	e.charW, e.wideW, e.preservesSpaces = m.charW, m.wideW, m.preservesSpaces
+	e.lh = float32(m.lineHeight) * m.scale
+	e.st.wideCols = e.wideW / e.charW
+}
+
+// scaledFont is font as core lays a text in it out at scale.
+func scaledFont(font core.Font, scale float32) core.Font {
+	font.Size *= core.Points(scale)
+	return font
+}
+
+// styleHeight is the line height a style gives a text for core to lay it out h tall.
+func (e *ed) styleHeight(h float32) core.Points { return core.Points(h / e.metrics.scale) }
+
 // follow keeps the editor following its props.
 func (e *ed) follow() {
+	// The lines follow the user's text size and the fonts available.
+	e.cx.Effect(func() {
+		m := e.readMetrics()
+		e.cx.Untrack(func() {
+			if m != e.metrics {
+				e.metricsChanged(m)
+			}
+		})
+	})
 	if e.p.ReadOnlyFunc != nil {
 		e.cx.Effect(func() {
 			ro := e.p.ReadOnlyFunc()
@@ -375,7 +466,7 @@ func (e *ed) follow() {
 			e.cx.Untrack(func() {
 				ev = core.ScrollEvent{Offset: core.Point{X: x, Y: y}, Size: vp, ZoomScale: 1,
 					ContentSize: core.Size{Width: vp.Width, Height: core.Points(e.contentHeight())}}
-				if e.p.SoftWrap {
+				if e.softWrap() {
 					// Wrapped lines do not scroll sideways.
 					ev.Offset.X = 0
 				} else {
@@ -466,8 +557,14 @@ func (e *ed) follow() {
 			}
 		})
 	})
+	if e.p.SoftWrapFunc != nil {
+		e.cx.Effect(func() {
+			on := e.p.SoftWrapFunc()
+			e.cx.Untrack(func() { e.setSoftWrap(on) })
+		})
+	}
 	// Soft wrap follows the width.
-	if e.p.SoftWrap {
+	if e.p.SoftWrap || e.p.SoftWrapFunc != nil {
 		e.cx.Effect(func() {
 			e.viewport.Get()
 			e.cx.Untrack(func() {
@@ -488,10 +585,52 @@ func (e *ed) follow() {
 	}
 }
 
+// softWrap reports whether long lines wrap, without subscribing.
+func (e *ed) softWrap() bool { return e.wraps.GetUntracked() }
+
+// setSoftWrap wraps or unwraps the text in place, the row at the top of the
+// viewport staying there.
+func (e *ed) setSoftWrap(on bool) {
+	if on == e.softWrap() {
+		return
+	}
+	y := float32(e.scrollY.GetUntracked())
+	var top dispRow
+	if n := e.st.disp.count(); n > 0 {
+		row := min(e.rowAtYClamped(y), n-1)
+		top = e.st.disp.row(row, e.st.r())
+		y -= e.rowTop(row)
+	}
+	e.cx.Batch(func() {
+		e.wraps.Set(on)
+		if on {
+			e.wrapToWidth()
+			e.hs.ScrollTo(core.Point{}, false)
+			e.scrollX.Set(0)
+		} else {
+			e.st.wrap, e.st.lineWrap = 0, nil
+			e.st.relayout()
+			e.rebuildGeometry()
+		}
+		row := -1
+		if top.block != nil {
+			row = e.findBlockRow(*top.block)
+		}
+		if row < 0 {
+			row = e.st.disp.rowOf(pos{top.line, top.start})
+		}
+		y = max(min(e.rowTop(row)+y, e.contentHeight()-float32(e.viewport.GetUntracked().Height)), 0)
+		e.vs.ScrollTo(core.Point{Y: core.Points(y)}, false)
+		e.scrollY.Set(core.Points(y))
+		e.textRev.Update(inc)
+		e.selRev.Update(inc)
+	})
+}
+
 // wrapToWidth wraps soft-wrapped text at the columns the viewport holds,
 // and says whether they changed.
 func (e *ed) wrapToWidth() bool {
-	if !e.p.SoftWrap {
+	if !e.softWrap() {
 		return false
 	}
 	w := e.viewport.GetUntracked().Width
@@ -511,6 +650,43 @@ func (e *ed) wrapToWidth() bool {
 	e.st.relayout()
 	e.rebuildGeometry()
 	return true
+}
+
+// metricsChanged lays the lines out with m, keeping the first row on show.
+func (e *ed) metricsChanged(m fontMetrics) {
+	y := float32(e.scrollY.GetUntracked())
+	var top dispRow
+	hasTop := false
+	if n := e.st.disp.count(); n > 0 {
+		row := min(e.rowAtYClamped(y), n-1)
+		top = e.st.disp.row(row, e.st.r())
+		y -= e.rowTop(row)
+		hasTop = true
+	}
+	e.applyMetrics(m)
+	e.fontWidths, e.inlayText, e.inlayFixes = nil, nil, nil
+	e.syncLayout(true)
+	e.wrapToWidth()
+	e.widestPx = 0
+	e.measure()
+	e.measureInlays()
+	e.cx.Batch(func() {
+		if hasTop {
+			row := -1
+			if top.block != nil {
+				row = e.findBlockRow(*top.block)
+			}
+			if row < 0 {
+				row = e.st.disp.rowOf(pos{top.line, top.start})
+			}
+			y = max(min(e.rowTop(row)+y, e.contentHeight()-float32(e.viewport.GetUntracked().Height)), 0)
+			e.vs.ScrollTo(core.Point{Y: core.Points(y)}, false)
+			e.scrollY.Set(core.Points(y))
+		}
+		for _, rev := range []*core.Signal[int]{e.textRev, e.selRev, e.marksRev, e.matchRev, e.compRev, e.imeRev} {
+			rev.Update(inc)
+		}
+	})
 }
 
 func inc(n int) int { return n + 1 }
@@ -541,12 +717,7 @@ func (e *ed) replaceText(text string, recorded, report bool) {
 	}
 	e.endCompletion()
 	e.endSnippet()
-	if e.composing.GetUntracked() != "" {
-		// The platform can still send a pending edit before acknowledging the composition's end. It belongs to the old document.
-		e.resettingComposition = true
-		e.composing.Set("")
-		e.sinkRef.CommitComposition()
-	}
+	e.endCompositionForApp()
 	e.clearSink()
 	if e.hoverStop != nil {
 		e.hoverStop()
@@ -603,7 +774,7 @@ func (e *ed) applyChanged(changes []change, report, bumpMarks bool) {
 		e.indexMarks()
 	}
 	rowEditSnap := e.st.lastRowEdit
-	layoutChanged := e.syncLayoutAfterEdit(changes, e.hasInlays && e.p.SoftWrap)
+	layoutChanged := e.syncLayoutAfterEdit(changes, e.hasInlays && e.softWrap())
 	if len(e.scope) > 0 {
 		for i := range e.scope {
 			e.scope[i] = span{cm.mapPos(e.scope[i].from, true), cm.mapPos(e.scope[i].to, false)}
@@ -615,7 +786,7 @@ func (e *ed) applyChanged(changes []change, report, bumpMarks bool) {
 		changes[0].from.line == changes[0].oldEnd.line &&
 		changes[0].oldEnd.line == changes[0].newEnd.line &&
 		rowEditSnap.empty() && !layoutChanged &&
-		(e.p.SoftWrap || !widestChanged) &&
+		(e.softWrap() || !widestChanged) &&
 		!marksMoved && !e.hasShapes && !e.hasInlays &&
 		!e.p.ShowWhitespaces &&
 		(e.p.Placeholder == "" || e.st.r().lines() > 1) &&
@@ -703,6 +874,7 @@ func (e *ed) selMoved() {
 	e.selRev.Update(inc)
 	e.checkCompletion()
 	e.touchSel = nil
+	e.clearTouchInteraction()
 	e.hideInline()
 	if !e.restoring {
 		e.recordSelections()
@@ -919,7 +1091,7 @@ func (e *ed) sinkChanged(text string) {
 		return
 	}
 	e.sink.Set(text)
-	if e.composing.GetUntracked() == "" {
+	if !e.inComposition && e.composing.GetUntracked() == "" {
 		e.flushSink()
 	}
 }
@@ -958,7 +1130,7 @@ func (e *ed) sinkFits() bool {
 }
 
 func (e *ed) clearSink() {
-	if e.composing.GetUntracked() == "" && (e.sink.GetUntracked() != "" || e.typed != "") {
+	if !e.inComposition && e.composing.GetUntracked() == "" && (e.sink.GetUntracked() != "" || e.typed != "") {
 		e.typed = ""
 		e.sink.Set("")
 	}
@@ -1052,6 +1224,8 @@ func (e *ed) run(c Command) {
 	case AddCaretBelow:
 		s.addCaret(1)
 		e.moved()
+	case ToggleTabMovesFocus:
+		e.tabLeaves.Update(func(on bool) bool { return !on })
 	case SingleSelection:
 		if len(s.sels) > 1 {
 			s.setSels([]selection{s.primary()})
@@ -1212,6 +1386,7 @@ func (e *ed) run(c Command) {
 
 // keys binds the editor's keys while it has the focus: Apple's
 // conventions on Apple platforms, the others' elsewhere, on a common set.
+// Tab and Shift+Tab, which are not always its, are tabKeys'.
 func (e *ed) keys(cx *core.Scope) {
 	apple := core.Untracked(cx, cx.Env().AppleKeys)
 	mod := "ctrl"
@@ -1226,6 +1401,10 @@ func (e *ed) keys(cx *core.Scope) {
 		for _, k := range keys {
 			cx.OnKeyWith(k, core.KeyOptions{When: core.KeyAlways, Repeat: true}, func() { e.run(c) })
 		}
+	}
+	// Held, its key would turn it on and off again.
+	toggle := func(key string) {
+		cx.OnKeyWith(key, core.KeyOptions{When: core.KeyAlways}, func() { e.run(ToggleTabMovesFocus) })
 	}
 	bind(MoveLeft, "left")
 	bind(MoveRight, "right")
@@ -1250,8 +1429,8 @@ func (e *ed) keys(cx *core.Scope) {
 	bind(Newline, "enter", "shift+enter")
 	bind(NewlineBelow, mod+"+enter")
 	bind(NewlineAbove, mod+"+shift+enter")
-	bind(Indent, "tab", mod+"+]")
-	bind(Outdent, "shift+tab", mod+"+[")
+	bind(Indent, mod+"+]")
+	bind(Outdent, mod+"+[")
 	bind(Undo, mod+"+z")
 	bind(Redo, mod+"+shift+z")
 	bind(SelectAll, mod+"+a")
@@ -1260,7 +1439,6 @@ func (e *ed) keys(cx *core.Scope) {
 	bind(SelectAllOccurrences, mod+"+shift+l")
 	bind(AddCaretAbove, mod+"+alt+up")
 	bind(AddCaretBelow, mod+"+alt+down")
-	bind(SingleSelection, "escape")
 	bind(MoveLinesUp, "alt+up")
 	bind(MoveLinesDown, "alt+down")
 	bind(DuplicateLinesUp, "alt+shift+up")
@@ -1299,6 +1477,7 @@ func (e *ed) keys(cx *core.Scope) {
 		bind(Fold, "cmd+alt+[")
 		bind(Unfold, "cmd+alt+]")
 		bind(UndoSelection, "cmd+u")
+		toggle("ctrl+shift+m")
 		bind(RedoSelection, "cmd+shift+u")
 		bind(ExpandSelection, "ctrl+shift+cmd+right")
 		bind(ShrinkSelection, "ctrl+shift+cmd+left")
@@ -1317,10 +1496,26 @@ func (e *ed) keys(cx *core.Scope) {
 		bind(Fold, "ctrl+shift+[")
 		bind(Unfold, "ctrl+shift+]")
 		bind(UndoSelection, "ctrl+u")
+		toggle("ctrl+m")
 		bind(RedoSelection, "ctrl+shift+u")
 		bind(ExpandSelection, "shift+alt+right")
 		bind(ShrinkSelection, "shift+alt+left")
 	}
+}
+
+// tabKeys binds Tab and Shift+Tab to indenting while the editor has the focus, and rests them, so that they move the focus, while the text cannot change or after ToggleTabMovesFocus: what their owner shows is not displayed then. Bound again instead, they would be the newest bindings and win over the app's, a completion's or a snippet's.
+func (e *ed) tabKeys() core.Node {
+	return core.Show{When: func() bool { return e.focused.Get() && e.composing.Get() == "" }, Then: func(cx *core.Scope) core.Node {
+		opts := core.KeyOptions{When: core.KeyAlways, Repeat: true}
+		cx.OnKeyWith("tab", opts, func() { e.run(Indent) })
+		cx.OnKeyWith("shift+tab", opts, func() { e.run(Outdent) })
+		return core.View{Style: core.Style{Position: core.Absolute}, StyleFunc: func() core.Style {
+			if e.isReadOnly() || e.tabLeaves.Get() {
+				return core.Style{Display: core.DisplayNone}
+			}
+			return core.Style{}
+		}}
+	}}
 }
 
 // reveal scrolls p into view, a row's margin around it, to the middle
@@ -1354,9 +1549,13 @@ func (e *ed) reveal(p pos, center bool) {
 		e.vs.ScrollTo(core.Point{Y: core.Points(to)}, false)
 		e.scrollY.Set(core.Points(to))
 	}
-	if !e.p.SoftWrap {
-		x := e.xOf(p)
+	if !e.softWrap() {
 		cw := e.lineCharW(p.line)
+		if !e.measuredAll {
+			_, px := lineMeasure(e.st.line(p.line), e.st.tab, cw, e.lineWideW(p.line))
+			e.widen(px + float32(e.inlaySum(p.line))*cw)
+		}
+		x := e.xOf(p)
 		sx := float32(e.scrollX.GetUntracked())
 		w := float32(vp.Width) - e.gutterWidth()
 		toX := sx
@@ -1420,19 +1619,21 @@ func (e *ed) posAt(pt core.Point) pos {
 	}
 	cw := e.lineCharW(d.line)
 	shapes := e.shapesIn(d.line)
-	if rowIsRenderedASCII(l, start, rowEnd, shapes) {
-		col := e.colAtEdge(d.line, start, edgeStart) + int((float32(pt.X)-pad+cw/2)/cw)
-		return pos{d.line, e.byteAtShownCol(d.line, start, end, col)}
+	rc := e.rowCompOn(row, d, l)
+	if rowIsRenderedASCIIComp(l, start, rowEnd, shapes, rc) {
+		inlays := e.inlaysIn(d.line)
+		col := colOfComp(l, shapes, inlays, rc, 0, e.st.tab, start, edgeStart) + int((float32(pt.X)-pad+cw/2)/cw)
+		return pos{d.line, e.byteAtShownColComp(d.line, start, end, col, rc)}
 	}
 	inlays := e.inlaysIn(d.line)
 	owns := e.ownsEnd(row)
 	if ref := e.mountedRowRef(row, d, l); ref != nil {
 		rh := e.rowHeight(row)
 		if u, _, ok := ref.TextCaretAt(core.Point{X: core.Points(float32(pt.X) - pad), Y: core.Points(rh / 2)}); ok {
-			return pos{d.line, rowByteAtUTF16(l, d, end, shapes, inlays, e.st.tab, owns, u)}
+			return pos{d.line, rowByteAtUTF16Comp(l, d, end, shapes, inlays, rc, e.st.tab, owns, u)}
 		}
 	}
-	return pos{d.line, rowByteAtXFallback(l, d, end, shapes, inlays, e.st.tab, owns, float32(pt.X)-pad, cw, e.lineWideW(d.line))}
+	return pos{d.line, rowByteAtXFallbackComp(l, d, end, shapes, inlays, rc, e.st.tab, owns, float32(pt.X)-pad, cw, e.lineWideW(d.line))}
 }
 
 func (e *ed) gutterWidth() float32 {
@@ -1798,9 +1999,13 @@ func (e *ed) replaceAll(with string) int {
 	if len(e.matches) == 0 || e.readOnly() {
 		return 0
 	}
-	edits := make([]edit, len(e.matches))
+	matches := e.matches
+	if len(matches) >= maxMatches {
+		matches, _ = findUpTo(e.st.r(), e.re, e.scope, math.MaxInt, nil)
+	}
+	edits := make([]edit, len(matches))
 	if !e.search.Regex {
-		for i, m := range e.matches {
+		for i, m := range matches {
 			edits[i] = edit{from: m.from, to: m.to, text: with}
 		}
 	} else {
@@ -1808,7 +2013,7 @@ func (e *ed) replaceAll(with string) int {
 		var line string
 		var submatches [][]int
 		mi := 0
-		for i, m := range e.matches {
+		for i, m := range matches {
 			if m.from.line != cachedLine {
 				cachedLine = m.from.line
 				line = e.st.line(cachedLine)
@@ -1951,13 +2156,11 @@ func (e *ed) setMarks(diags []Diagnostic, decos []Decoration) {
 			if d.LineClass != "" {
 				hasLineBoxes = true
 			}
-			if (!hasLineBoxes || !hasLineMetrics) && !d.LineStyle.IsZero() {
-				if !hasLineBoxes && hasLineBoxStyle(d.LineStyle) {
-					hasLineBoxes = true
-				}
-				if !hasLineMetrics && hasLineTextStyle(d.LineStyle) {
-					hasLineMetrics = true
-				}
+			if !hasLineMetrics && hasLineTextStyle(&d.LineStyle) {
+				hasLineMetrics = true
+			}
+			if !hasLineBoxes && hasLineBoxStyle(&d.LineStyle) {
+				hasLineBoxes = true
 			}
 		}
 		if d.Gutter != nil {
@@ -1979,7 +2182,7 @@ func (e *ed) setMarks(diags []Diagnostic, decos []Decoration) {
 	}
 	inlaysChanged := (hadInlays || hasInlays) && !slices.Equal(oldInlays, newInlays)
 	e.inlayCache = nil
-	layoutChanged := e.syncLayout(inlaysChanged && e.p.SoftWrap)
+	layoutChanged := e.syncLayout(inlaysChanged && e.softWrap())
 	if inlaysChanged {
 		e.measure()
 		e.measureInlays()
@@ -2473,6 +2676,9 @@ func (e *ed) pointerLeft() {
 // three, extending with Shift, adding a caret with Alt.
 func (e *ed) pressDown(pt core.Point, clicks int, mods core.Modifiers) {
 	e.endCompletion()
+	if e.inComposition {
+		e.endCompositionForApp()
+	}
 	e.st.buf.open = false
 	p := e.posAt(pt)
 	sel := caret(p)
@@ -2583,7 +2789,7 @@ func (e *ed) edgeScroll() {
 	vp := e.viewport.GetUntracked()
 	dy := edgeSpeed(float32(e.dragAt.Y), float32(vp.Height))
 	dx := float32(0)
-	if !e.p.SoftWrap {
+	if !e.softWrap() {
 		dx = edgeSpeed(float32(e.dragAt.X), float32(vp.Width)-e.gutterWidth())
 	}
 	if dx == 0 && dy == 0 {

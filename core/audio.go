@@ -19,18 +19,28 @@ type AudioSource struct {
 	Data []byte
 }
 
-// SoundVoice is how a playback of a sound plays: the core's part of audio.Voice, which apps use. Volume runs from 0 to 1 and Rate from 0.25 to 4 (driver.MinSoundRate to driver.MaxSoundRate), with 0 as 1 for both; Pan runs from -1 (full left) to 1 (full right), with 0 centered. Other values are clamped, and NaN takes the default.
+// SoundVoice is how a playback of a sound plays: the core's part of audio.Voice, which apps use. Volume runs from 0 to 4 (driver.MaxSoundVolume), above 1 amplifying the sound where the platform can (Android plays at most 1), and Rate from MinSoundRate to MaxSoundRate, with 0 as 1 for both; Pan runs from -1 (full left) to 1 (full right), with 0 centered. Other values are clamped, and NaN takes the default.
 type SoundVoice struct {
 	Volume, Rate, Pan float32
 	// StartAt schedules this playback on the clock returned by audio.Now. A zero or past time plays as soon as possible.
 	StartAt time.Time
 	// Loop repeats this playback until its Playback or the sound stops, or the sound closes.
 	Loop bool
-	// LoopStart and LoopEnd are the part of the sound a looping playback repeats, such as a looping effect up to the padding an AAC or MP3 encoder added after it: the first pass plays from the start to LoopEnd, and each after it from LoopStart. Zero repeats the whole sound; a LoopStart at or past its end loops from its start, and a LoopEnd at or before LoopStart or at or past its end loops at its end. Android's SoundPool cannot loop a part and repeats the whole sound.
+	// LoopStart and LoopEnd are the part of the sound a looping playback repeats, such as a looping effect up to the padding an AAC or MP3 encoder added after it: the first pass plays from the start to LoopEnd, and each after it from LoopStart. Zero repeats the whole sound; a LoopStart at or past its end loops from its start, and a LoopEnd at or before LoopStart or at or past its end loops at its end.
 	LoopStart, LoopEnd time.Duration
+	// Offset is how far into the sound the playback starts, in the sound's own time whatever its Rate, such as a cue that skips the silence before its attack: a looping playback starts where its loop would be had it played that far from the start, so an Offset past LoopEnd starts inside the loop. Zero or less starts at the start, and a playback that does not loop and would start at or past the sound's end is already ended and plays nothing.
+	Offset time.Duration
 	// Muted starts the playback at zero volume, which its Playback's SetVolume can raise.
 	Muted bool
+	// FadeIn ramps the playback linearly from silence to its volume over this long from its first sample, so a sound that starts on a loud sample does not click. Zero starts it at its volume; a negative time is zero and one longer than driver.MaxSoundFadeIn (5 seconds) is that. Its Playback's SetVolume changes the volume the ramp leads to.
+	FadeIn time.Duration
 }
+
+// MinSoundRate and MaxSoundRate are the rates a sound's playback plays at, 0.25 to 4, which SoundVoice.Rate and Playback.SetRate are clamped to: the core's part of audio.MinSoundRate and audio.MaxSoundRate, which apps use.
+const (
+	MinSoundRate = driver.MinSoundRate
+	MaxSoundRate = driver.MaxSoundRate
+)
 
 // AudioError is why a sound or a player failed, named as NSH's codes, which follow the web's MediaError: the core's part of audio.Error, which apps use. A failure that says more is one wrapped with the platform's words, which errors.Is and errors.As find.
 type AudioError string
@@ -267,10 +277,13 @@ type audioState struct {
 	// outputDevicesRev increments when the output device list changes so reactive readers of AudioOutputDevices re-run.
 	outputDevicesRev *Signal[uint64]
 	// readOutputDevices is installed on first AudioOutputDevices / OnAudioOutputDevicesChange / SetAudioOutputDevice call so apps without output-device queries link no backend device provider.
-	readOutputDevices func(*Tree) []AudioOutputDevice
+	readOutputDevices func(*Tree) ([]AudioOutputDevice, error)
 	// pushedOutputDevices stores the last backend-pushed device snapshot (used on Android and nsgotest).
 	pushedOutputDevices []AudioOutputDevice
 	hasPushedDevices    bool
+	// lastOutputDevices is the list readers last saw; a change event that leaves it equal wakes no one.
+	lastOutputDevices    []AudioOutputDevice
+	hasLastOutputDevices bool
 	// outputDevice is the preferred output device ID for sounds and players; outputDeviceTrees tracks synced surfaces.
 	outputDevice      string
 	outputDeviceTrees map[*Tree]string
@@ -994,14 +1007,17 @@ func (b *soundBuffer) eventReload(e *driver.AudioEvent) {
 	}
 }
 
-// Play starts a playback of the sound, over those playing, within a frame: it is a command in the batch of the turn that calls it. It returns the playback, to change, stop or watch alone; one of a closed sound, or on a backend that cannot address playbacks, is already ended. A playback that cannot be heard, the device muted or one the backend drops at its limit, is no error.
+// Play starts a playback of the sound, over those playing, within a frame: it is a command in the batch of the turn that calls it. It returns the playback, to change, stop or watch alone; one of a closed sound, one that does not loop and starts at or past the sound's end (SoundVoice.Offset), or one on a backend that cannot address playbacks, is already ended. A playback that cannot be heard, the device muted or one the backend drops at its limit, is no error.
 func (s *Sound) Play(v SoundVoice) *Playback {
 	p := &Playback{}
 	if s == nil || s.closed {
 		return p
 	}
 	b := s.buffer
-	volume, rate, pan := audioVolume(v.Volume), soundRate(v.Rate), audioPan(v.Pan)
+	if !v.Loop && v.Offset > 0 && v.Offset >= b.duration {
+		return p
+	}
+	volume, rate, pan := soundVolume(v.Volume), soundRate(v.Rate), audioPan(v.Pan)
 	if v.Muted {
 		volume = 0
 	}
@@ -1013,8 +1029,8 @@ func (s *Sound) Play(v SoundVoice) *Playback {
 		}
 		b.playbacks[p.id] = p
 	}
-	req := driver.AudioRequest{Command: driver.AudioPlay, Playback: p.id, Volume: volume, Rate: rate, Pan: pan, StartAt: v.StartAt, Loop: v.Loop, LoopStart: v.LoopStart, LoopEnd: v.LoopEnd,
-		MaxPlaybacks: b.rt.audioState().limits.MaxPlaybacks, Restricted: b.key.restricted}
+	req := driver.AudioRequest{Command: driver.AudioPlay, Playback: p.id, Volume: volume, Rate: rate, Pan: pan, StartAt: v.StartAt, Loop: v.Loop, LoopStart: v.LoopStart, LoopEnd: v.LoopEnd, Position: max(0, v.Offset),
+		FadeIn: min(max(v.FadeIn, 0), driver.MaxSoundFadeIn), MaxPlaybacks: b.rt.audioState().limits.MaxPlaybacks, Restricted: b.key.restricted}
 	if b.evicted || b.reloading {
 		if b.evicted {
 			st := b.rt.audioState()
@@ -1073,7 +1089,7 @@ func (s *Sound) Close() {
 	}
 }
 
-// audioVolume is v from 0 to 1, 1 for 0.
+// audioVolume is a player's v from 0 to 1, 1 for 0 or NaN.
 func audioVolume(v float32) float32 {
 	if v == 0 || v != v {
 		return 1
@@ -1081,12 +1097,20 @@ func audioVolume(v float32) float32 {
 	return min(max(v, 0), 1)
 }
 
-// soundRate is a sound playback's r from driver.MinSoundRate to driver.MaxSoundRate, 1 for 0 or NaN.
+// soundVolume is a sound playback's v from 0 to driver.MaxSoundVolume, 1 for 0 or NaN.
+func soundVolume(v float32) float32 {
+	if v == 0 || v != v {
+		return 1
+	}
+	return min(max(v, 0), driver.MaxSoundVolume)
+}
+
+// soundRate is a sound playback's r from MinSoundRate to MaxSoundRate, 1 for 0 or NaN.
 func soundRate(r float32) float32 {
 	if r == 0 || r != r {
 		return 1
 	}
-	return min(max(r, driver.MinSoundRate), driver.MaxSoundRate)
+	return min(max(r, MinSoundRate), MaxSoundRate)
 }
 
 // audioRate is a player's r from 0.5 to 2, 1 for 0 or NaN.

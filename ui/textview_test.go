@@ -172,3 +172,127 @@ func TestTextViewRTLListQuoteAndCode(t *testing.T) {
 		})
 	}
 }
+
+// TestTextViewTasksAreCheckboxes draws a document's tasks with Checkbox's box and mark.
+func TestTextViewTasksAreCheckboxes(t *testing.T) {
+	each(t, func(t *testing.T, e core.Environment) {
+		app, _ := start(t, e, func(cx *core.Scope) core.Node {
+			return core.View{Style: core.Style{Gap: 12}, Children: []core.Node{
+				Checkbox{TestID: "on", Checked: func() bool { return true }},
+				Checkbox{TestID: "off", Checked: func() bool { return false }},
+				TextView{TestID: "doc", Markdown: "- [x] done\n- [ ] open\n"},
+				TextView{TestID: "own", Markdown: "- [x] done\n", Styles: textview.Styles{textview.PartTaskMarkerChecked: {Background: core.RGB(0x118833)}}},
+			}}
+		})
+		boxes := app.Query("id:doc >> role:checkbox")
+		for i, id := range []string{"on", "off"} {
+			want, got := app.Find("id:" + id).Children[0], boxes[i]
+			if got.Frame.Size != want.Frame.Size || got.Style.Background != want.Style.Background || got.Style.BorderColor != want.Style.BorderColor || got.Style.CornerRadius != want.Style.CornerRadius {
+				t.Errorf("a task that is %s: %+v, want the checkbox's %+v", id, got.Style, want.Style)
+			}
+			marks := 0
+			for _, v := range views(got) {
+				if v.Kind == nsgotest.KindCanvas {
+					marks++
+				}
+			}
+			if marks != 1-i {
+				t.Errorf("a task that is %s has %d marks", id, marks)
+			}
+		}
+		if got := app.Find("id:own >> role:checkbox").Style.Background; got != core.RGB(0x118833) {
+			t.Errorf("the app's box is %x", got)
+		}
+	})
+}
+
+func TestTextViewStylesCacheImmutability(t *testing.T) {
+	var scope *core.Scope
+	app, _ := start(t, core.Environment{}, func(cx *core.Scope) core.Node {
+		scope = cx
+		return TextView{TestID: "doc", Markdown: "# Heading\n\n```go\nfmt.Println()\n```\n\n- [ ] task\n"}
+	})
+	s1 := TextViewStyles(scope)
+	origRootColor := s1[textview.PartRoot].Color
+	origLinkColor := s1[textview.PartLink].Color
+	origHoverColor := s1[textview.PartCodeBlockAction].Hover.Color
+	origShadowBlur := s1[textview.PartTaskMarker].Shadows[0].Blur
+
+	// Mutate the returned map, nested Hover pointer, and Shadows slice.
+	s1[textview.PartRoot] = core.Style{Color: core.RGB(0x123456)}
+	delete(s1, textview.PartLink)
+	s1[textview.PartCodeBlockAction].Hover.Color = core.RGB(0xabcdef)
+	s1[textview.PartTaskMarker].Shadows[0].Blur = 999
+
+	s2 := TextViewStyles(scope)
+	if s2[textview.PartRoot].Color != origRootColor {
+		t.Fatalf("PartRoot color corrupted: got %x, want %x", s2[textview.PartRoot].Color, origRootColor)
+	}
+	if s2[textview.PartLink].Color != origLinkColor {
+		t.Fatalf("PartLink missing/corrupted: got %x, want %x", s2[textview.PartLink].Color, origLinkColor)
+	}
+	if s2[textview.PartCodeBlockAction].Hover.Color != origHoverColor {
+		t.Fatalf("PartCodeBlockAction.Hover corrupted: got %x, want %x", s2[textview.PartCodeBlockAction].Hover.Color, origHoverColor)
+	}
+	if s2[textview.PartTaskMarker].Shadows[0].Blur != origShadowBlur {
+		t.Fatalf("PartTaskMarker.Shadows corrupted: got %v, want %v", s2[textview.PartTaskMarker].Shadows[0].Blur, origShadowBlur)
+	}
+	if _, ok := s2[textview.PartParagraph]; !ok {
+		t.Fatal("PartParagraph missing from TextViewStyles map")
+	}
+	if got := app.Find("doc >> Heading").TextStyle.Color; got != origRootColor {
+		t.Fatalf("rendered TextView color corrupted: got %x, want %x", got, origRootColor)
+	}
+}
+
+func TestTextViewStylesCacheInvalidatesOnThemeAndCustomPalette(t *testing.T) {
+	var scope *core.Scope
+	app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+		scope = cx
+		return TextView{TestID: "doc", Markdown: "# Hello\n\n[link](https://nsgo.dev)\n"}
+	})
+	app.Settle()
+
+	lightEntry1 := cachedTextViewStyles(scope)
+	lightEntry2 := cachedTextViewStyles(scope)
+	if lightEntry1 != lightEntry2 {
+		t.Fatal("expected cache hit returning same entry pointer for identical light palette")
+	}
+	lightText := app.Find("doc >> Hello").TextStyle.Color
+
+	app.SetEnvironment(core.Environment{Dark: true})
+	app.Settle()
+	darkEntry := cachedTextViewStyles(scope)
+	if darkEntry == lightEntry1 {
+		t.Fatal("expected distinct cached entry after switching to dark appearance")
+	}
+	darkText := app.Find("doc >> Hello").TextStyle.Color
+	if darkText == lightText {
+		t.Fatalf("rendered TextView did not update color on dark switch: still %x", darkText)
+	}
+
+	// Custom theme with overridden text and accent colors must produce its own cached entry.
+	customText := core.RGB(0x114477)
+	customAccent := core.RGB(0xcc3366)
+	customTheme := core.DefaultTheme()
+	customTheme.Light.Text = customText
+	customTheme.Light.Accent = customAccent
+	var customScope *core.Scope
+	app2 := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+		cx.SetTheme(customTheme)
+		customScope = cx
+		return TextView{TestID: "custom-doc", Markdown: "# Custom\n"}
+	})
+	app2.Settle()
+
+	customEntry := cachedTextViewStyles(customScope)
+	if customEntry == lightEntry1 || customEntry == darkEntry {
+		t.Fatal("expected distinct cached entry for custom palette")
+	}
+	if got := app2.Find("custom-doc >> Custom").TextStyle.Color; got != customText {
+		t.Fatalf("custom theme heading color = %x, want %x", got, customText)
+	}
+	if got := TextViewStyles(customScope)[textview.PartLink].Color; got != customAccent {
+		t.Fatalf("custom theme link color = %x, want %x", got, customAccent)
+	}
+}

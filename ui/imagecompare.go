@@ -23,9 +23,11 @@ type ImageCompare struct {
 	Position      func() float32
 	OnChange      func(position float32)
 	// Vertical puts Before on top, the divider across.
-	Vertical                bool
-	BeforeLabel, AfterLabel string
-	Label                   string
+	Vertical                        bool
+	BeforeLabel, AfterLabel         string
+	BeforeLabelFunc, AfterLabelFunc func() string
+	Label                           string
+	LabelFunc                       func() string
 	// AspectRatio is the frame's width over its height: 3:2 when 0.
 	AspectRatio float32
 	TestID      string
@@ -41,13 +43,23 @@ func (p ImageCompare) Render(cx *core.Scope) core.Node {
 	// The captions and the divider are white on black, which read on any
 	// picture.
 	white := core.RGB(0xffffff)
-	caption := func(label string, s core.Style) core.Node {
-		if label == "" {
+	caption := func(label string, labelFunc func() string, s core.Style) core.Node {
+		txt, fn := textPair(label, labelFunc)
+		if txt == "" && fn == nil {
 			return nil
 		}
-		return core.View{PointerEvents: core.PointerEventsNone, Style: TypeCaption.Merge(core.Style{Position: core.Absolute,
+		v := core.View{PointerEvents: core.PointerEventsNone, Style: TypeCaption.Merge(core.Style{Position: core.Absolute,
 			Padding: core.Symmetric(2, 8), CornerRadius: RadiusFull, Background: Black(0.5), Color: white, FontWeight: Medium}).Merge(s),
-			Children: []core.Node{line(label, core.Style{}, 1)}}
+			Children: []core.Node{textLine(txt, fn, core.Style{}, 1)}}
+		if fn != nil {
+			v.StyleFunc = func() core.Style {
+				if fn() == "" {
+					return core.Style{Display: core.DisplayNone}
+				}
+				return core.Style{}
+			}
+		}
+		return v
 	}
 	inset := core.Pt(12)
 	after := core.Style{Top: inset, Right: inset}
@@ -73,7 +85,7 @@ func (p ImageCompare) Render(cx *core.Scope) core.Node {
 		cursor = core.CursorRowResize
 	}
 	var captions []core.Node
-	for _, c := range []core.Node{caption(p.BeforeLabel, core.Style{Top: inset, Left: inset}), caption(p.AfterLabel, after)} {
+	for _, c := range []core.Node{caption(p.BeforeLabel, p.BeforeLabelFunc, core.Style{Top: inset, Left: inset}), caption(p.AfterLabel, p.AfterLabelFunc, after)} {
 		if c != nil {
 			captions = append(captions, c)
 		}
@@ -138,7 +150,8 @@ func (p ImageCompare) Render(cx *core.Scope) core.Node {
 	if p.Vertical {
 		orientation = core.AccessibilityVertical
 	}
-	return core.View{TestID: p.TestID, Role: core.RoleAdjustable, Label: p.Label, Accessible: true, AccessibilityOrientation: orientation,
+	label, labelFunc := textPair(p.Label, p.LabelFunc)
+	return core.View{TestID: p.TestID, Role: core.RoleAdjustable, Label: label, LabelFunc: labelFunc, Accessible: true, AccessibilityOrientation: orientation,
 		Style: core.Style{AspectRatio: ratio, Overflow: core.Hidden, CornerRadius: RadiusCard, Cursor: cursor,
 			MinWidth: core.Pt(80), MinHeight: core.Pt(80),
 			Background: ColorInset,

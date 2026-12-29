@@ -3,6 +3,7 @@ package textview
 import (
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/nsgo-dev/nsgo/core"
 )
@@ -44,15 +45,20 @@ func selectionAligns(align []ColumnAlign) []core.SelectionAlign {
 }
 
 func utf16StringLen(s string) int {
-	n := 0
-	for _, r := range s {
-		if r > 0xFFFF {
-			n += 2
-		} else {
-			n++
+	for i := range len(s) {
+		if s[i] >= utf8.RuneSelf {
+			n := i
+			for _, r := range s[i:] {
+				if r > 0xFFFF {
+					n += 2
+				} else {
+					n++
+				}
+			}
+			return n
 		}
 	}
-	return n
+	return len(s)
 }
 
 // selectionInlines converts content into core.SelectionInlines aligned with the UTF-16 offsets of the spans r.spans emits for content (and the trailing StreamingCaret attachment when caret is true).
@@ -158,7 +164,10 @@ func documentSelectionBlocks(d Document) []core.SelectionBlock {
 }
 
 func blocksToSelection(blocks []Block) []core.SelectionBlock {
-	var out []core.SelectionBlock
+	if len(blocks) == 0 {
+		return nil
+	}
+	out := make([]core.SelectionBlock, 0, len(blocks))
 	for _, bl := range blocks {
 		switch bl := bl.(type) {
 		case Paragraph:
@@ -205,21 +214,25 @@ func blocksToSelection(blocks []Block) []core.SelectionBlock {
 				Inlines:  []core.SelectionInline{{Kind: core.SelectionInlineText, Text: bl.Code}},
 			})
 		case Table:
-			var cells []core.SelectionBlock
-			rows := append([][]TableCell{bl.Head}, bl.Rows...)
-			for ri, row := range rows {
+			cells := make([]core.SelectionBlock, 0, len(bl.Head)+len(bl.Rows)*max(len(bl.Head), 1))
+			appendRow := func(ri int, row []TableCell) {
 				col := 0
 				for _, c := range row {
+					span := c.span()
 					cells = append(cells, core.SelectionBlock{
 						Kind:    core.SelectionBlockTableCell,
 						Header:  ri == 0,
 						Row:     ri,
 						Col:     col,
-						ColSpan: c.span(),
+						ColSpan: span,
 						Inlines: inlinesToSelection(c.Content),
 					})
-					col += c.span()
+					col += span
 				}
+			}
+			appendRow(0, bl.Head)
+			for ri, row := range bl.Rows {
+				appendRow(ri+1, row)
 			}
 			out = append(out, core.SelectionBlock{
 				Kind:     core.SelectionBlockTable,

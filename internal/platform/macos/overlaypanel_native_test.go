@@ -3,12 +3,16 @@
 package macos
 
 import (
+	"bytes"
+	"image"
+	"image/png"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/ebitengine/purego/objc"
 
+	"github.com/nsgo-dev/nsgo/base"
 	"github.com/nsgo-dev/nsgo/core"
 	"github.com/nsgo-dev/nsgo/internal/driver"
 	"github.com/nsgo-dev/nsgo/internal/platform/apple"
@@ -231,6 +235,105 @@ func overlayPanelCloseFocusedInput(t *testing.T) {
 	}
 	// Closing again must be a no-op.
 	p.close()
+}
+
+// A step's Command shortcut edits the field of an overlay's panel while the app is in the background, where neither the panel nor its window is key: selecting all and deleting, as nsgotest's Clear does, empties it.
+func TestOverlayPanelInputTakesEditShortcuts(t *testing.T) {
+	onMain(func() { overlayPanelInputTakesEditShortcuts(t) })
+}
+
+func overlayPanelInputTakesEditShortcuts(t *testing.T) {
+	loadAppKit()
+	pool := objc.ID(apple.Class("NSAutoreleasePool")).Send(selNew)
+	defer pool.Send(sel("drain"))
+	window := objc.ID(classWindow).Send(selAlloc).Send(sel("initWithContentRect:styleMask:backing:defer:"),
+		apple.Rect(200, 400, 300, 200), uint(0), uint(2), false)
+	window.Send(sel("setReleasedWhenClosed:"), false)
+	defer func() {
+		window.Send(sel("close"))
+		window.Send(selRelease)
+	}()
+
+	var (
+		scope    *core.Scope
+		inputRef core.Ref
+	)
+	ev := NewView(func(cx *core.Scope) core.Node {
+		scope = cx
+		var trigger core.Ref
+		return core.View{Style: core.Style{Width: core.Pt(300), Height: core.Pt(200)}, Children: []core.Node{
+			core.View{Ref: &trigger, Style: core.Style{Position: core.Absolute, Left: core.Pt(20), Top: core.Pt(150),
+				Width: core.Pt(80), Height: core.Pt(30)}},
+			core.Overlay{Anchor: &trigger, Placement: core.PlaceBottom, Align: core.AlignStart, TestID: "menu",
+				Style: core.Style{Width: core.Pt(160), Height: core.Pt(150), Background: core.RGB(0xeeeeee)},
+				Children: []core.Node{
+					core.Input{Ref: &inputRef, DefaultValue: "Beta", TestID: "search",
+						Style: core.Style{Width: core.Pt(140), Height: core.Pt(30)}},
+				}},
+		}}
+	}, Options{Width: 300, Height: 200})
+	defer ev.Close()
+	window.Send(sel("setContentView:"), objc.ID(ev.Handle()))
+	window.Send(sel("orderFrontRegardless"))
+
+	pump := func(cond func() bool) bool {
+		app := nsApp()
+		mode := apple.NSString("kCFRunLoopDefaultMode")
+		for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); {
+			if cond() {
+				return true
+			}
+			until := objc.ID(apple.Class("NSDate")).Send(sel("dateWithTimeIntervalSinceNow:"), 0.01)
+			if e := app.Send(sel("nextEventMatchingMask:untilDate:inMode:dequeue:"), ^uint64(0), until, mode, true); e != 0 {
+				app.Send(sel("sendEvent:"), e)
+			}
+		}
+		return cond()
+	}
+	find := func(id string) *view {
+		for _, v := range ev.s.views {
+			if v != nil && v.viewProps().TestID == id {
+				return v
+			}
+		}
+		return nil
+	}
+	if !pump(func() bool { return find("menu") != nil && overlayPanelOf(find("menu")) != nil }) {
+		t.Fatal("the overlay panel did not open")
+	}
+	p := overlayPanelOf(find("menu"))
+	scope.Post(inputRef.Focus)
+	if !pump(func() bool { return p.focused && windowEditingIn(p.panel) }) {
+		t.Fatal("the panel's field did not take the focus")
+	}
+	text := func() string { return apple.GoString(p.panel.Send(sel("firstResponder")).Send(selString)) }
+	if got := text(); got != "Beta" {
+		t.Fatalf("the field holds %q, want its text", got)
+	}
+
+	ts := &testSurface{s: ev.s, fixed: true}
+	done := make(chan error, 1)
+	go func() {
+		err := ts.Key("mod+a")
+		if err == nil {
+			err = ts.Key("Backspace")
+		}
+		done <- err
+	}()
+	var err error
+	if !pump(func() bool {
+		select {
+		case err = <-done:
+			return true
+		default:
+			return false
+		}
+	}) || err != nil {
+		t.Fatalf("the keys were not sent: %v", err)
+	}
+	if !pump(func() bool { return text() == "" }) {
+		t.Errorf("the field holds %q after selecting all and deleting, want nothing", text())
+	}
 }
 
 // An anchored overlay with a menu backdrop material in an overlay panel uses
@@ -686,4 +789,319 @@ func overlayPanelTopNearMenuBarPress(t *testing.T) {
 	if !pump(func() bool { return len(overlayPanels) == 0 }) {
 		t.Fatal("the panel stayed after its overlay closed")
 	}
+}
+
+// Closing an overlay panel whose focused input made the panel key returns key
+// status to the owner window (which has autorecalculatesKeyViewLoop enabled)
+// without spontaneously focusing an off-screen NSTextField near the top of an
+// enclosing Scroll view or jumping its scroll offset back to the top. Explicit
+// focus on that top text field still reveals it into view.
+func TestOverlayPanelCloseDoesNotFocusTopInputOrScrollToTop(t *testing.T) {
+	onMain(func() { overlayPanelCloseDoesNotFocusTopInputOrScrollToTop(t) })
+}
+
+func overlayPanelCloseDoesNotFocusTopInputOrScrollToTop(t *testing.T) {
+	loadAppKit()
+	pool := objc.ID(apple.Class("NSAutoreleasePool")).Send(selNew)
+	defer pool.Send(sel("drain"))
+	window := objc.ID(classWindow).Send(selAlloc).Send(sel("initWithContentRect:styleMask:backing:defer:"),
+		apple.Rect(200, 400, 320, 220), uint(0), uint(2), false)
+	window.Send(sel("setReleasedWhenClosed:"), false)
+	window.Send(sel("setAutorecalculatesKeyViewLoop:"), true)
+	defer func() {
+		window.Send(sel("close"))
+		window.Send(selRelease)
+	}()
+
+	var (
+		scope           *core.Scope
+		open            *core.Signal[bool]
+		scrollRef       core.Ref
+		topFieldRef     core.Ref
+		triggerRef      core.Ref
+		topFieldFocused atomic.Int32
+		panelFocused    atomic.Int32
+	)
+	ev := NewView(func(cx *core.Scope) core.Node {
+		scope = cx
+		open = core.NewSignal(cx, false)
+		return core.Scroll{
+			Ref: &scrollRef, TestID: "scroll",
+			Style: core.Style{Width: core.Pt(320), Height: core.Pt(220)},
+			Children: []core.Node{
+				core.Input{
+					Ref: &topFieldRef, TestID: "top-field", DefaultValue: "Top",
+					OnFocus: func() { topFieldFocused.Add(1) },
+					Style:   core.Style{Width: core.Pt(260), Height: core.Pt(30), Margin: core.Edges{Top: 10, Left: 20}},
+				},
+				core.View{Style: core.Style{Height: core.Pt(460)}},
+				core.View{
+					Ref: &triggerRef, TestID: "trigger", Role: core.RoleButton,
+					OnPress: func(core.PressEvent) { open.Set(true) },
+					Style:   core.Style{Width: core.Pt(100), Height: core.Pt(30), Margin: core.Edges{Left: 20}},
+				},
+				core.Show{When: open.Get, Then: func(*core.Scope) core.Node {
+					return core.Overlay{
+						Anchor: &triggerRef, Placement: core.PlaceBottom, Align: core.AlignStart, TestID: "dropdown",
+						Style: core.Style{Width: core.Pt(180), Height: core.Pt(160), Background: core.RGB(0xeeeeee)},
+						Children: []core.Node{
+							core.Input{
+								AutoFocus: true, TestID: "panel-search",
+								OnFocus: func() { panelFocused.Add(1) },
+								Style:   core.Style{Width: core.Pt(160), Height: core.Pt(30)},
+							},
+						},
+					}
+				}},
+				core.View{Style: core.Style{Height: core.Pt(400)}},
+			},
+		}
+	}, Options{Width: 320, Height: 220})
+	defer ev.Close()
+	window.Send(sel("setContentView:"), objc.ID(ev.Handle()))
+	window.Send(sel("makeKeyAndOrderFront:"), objc.ID(0))
+
+	pump := func(cond func() bool) bool {
+		app := nsApp()
+		mode := apple.NSString("kCFRunLoopDefaultMode")
+		for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); {
+			if cond() {
+				return true
+			}
+			until := objc.ID(apple.Class("NSDate")).Send(sel("dateWithTimeIntervalSinceNow:"), 0.01)
+			if e := app.Send(sel("nextEventMatchingMask:untilDate:inMode:dequeue:"), ^uint64(0), until, mode, true); e != 0 {
+				app.Send(sel("sendEvent:"), e)
+			}
+		}
+		return cond()
+	}
+	drain := func(d time.Duration) {
+		app := nsApp()
+		mode := apple.NSString("kCFRunLoopDefaultMode")
+		for deadline := time.Now().Add(d); time.Now().Before(deadline); {
+			until := objc.ID(apple.Class("NSDate")).Send(sel("dateWithTimeIntervalSinceNow:"), 0.01)
+			if e := app.Send(sel("nextEventMatchingMask:untilDate:inMode:dequeue:"), ^uint64(0), until, mode, true); e != 0 {
+				app.Send(sel("sendEvent:"), e)
+			}
+		}
+	}
+	find := func(id string) *view {
+		for _, v := range ev.s.views {
+			if v != nil && v.viewProps().TestID == id {
+				return v
+			}
+		}
+		return nil
+	}
+
+	if !pump(func() bool { return find("scroll") != nil && find("top-field") != nil }) {
+		t.Fatal("scroll or top-field did not mount")
+	}
+	window.Send(sel("recalculateKeyViewLoop"))
+	window.Send(sel("setInitialFirstResponder:"), find("top-field").input.field)
+
+	// Scroll down so top-field is off-screen above the viewport and trigger enters sight.
+	scope.Post(func() { scrollRef.ScrollTo(core.Point{Y: 380}, false) })
+	if !pump(func() bool { return find("scroll").pos() >= 379 && find("trigger") != nil }) {
+		t.Fatalf("scroll did not move to 380 or trigger did not mount (at %v, trigger=%v)", find("scroll").pos(), find("trigger") != nil)
+	}
+	// Ensure no spontaneous focus happened on window show.
+	if topFieldFocused.Load() != 0 {
+		t.Fatalf("top-field spontaneously focused %d times before opening overlay", topFieldFocused.Load())
+	}
+
+	// Open the dropdown overlay panel and focus its search input.
+	scope.Post(func() { open.Set(true) })
+	if !pump(func() bool {
+		return find("dropdown") != nil && overlayPanelOf(find("dropdown")) != nil && panelFocused.Load() >= 1
+	}) {
+		t.Fatalf("dropdown panel did not open/focus (panelFocused=%d)", panelFocused.Load())
+	}
+	p := overlayPanelOf(find("dropdown"))
+	if !objc.Send[bool](p.panel, sel("isKeyWindow")) {
+		p.focused = true
+		p.panel.Send(sel("makeKeyWindow"))
+	}
+	// Owner window has no first responder while panel is key.
+	window.Send(selMakeFirstResponer, objc.ID(0))
+
+	// Close the overlay panel and restore focus to the trigger.
+	scope.Post(func() {
+		open.Set(false)
+		triggerRef.Focus()
+	})
+	if !pump(func() bool { return len(overlayPanels) == 0 }) {
+		t.Fatal("dropdown overlay panel did not close")
+	}
+	drain(100 * time.Millisecond)
+
+	if topFieldFocused.Load() != 0 {
+		t.Errorf("closing overlay panel spontaneously focused top-field %d times, want 0", topFieldFocused.Load())
+	}
+	sc := find("scroll")
+	if sc.sc.phase.kind == easing {
+		t.Errorf("closing overlay panel started unexpected scroll animation to %v", sc.sc.phase.to)
+	}
+	if got := sc.pos(); got < 375 || got > 385 {
+		t.Errorf("closing overlay panel jumped scroll offset to %v, want ~380", got)
+	}
+
+	// Explicit focus on top-field must still work and reveal it back into view.
+	scope.Post(topFieldRef.Focus)
+	if !pump(func() bool { return topFieldFocused.Load() == 1 }) {
+		t.Fatal("explicit Focus on top-field did not focus it")
+	}
+	if !pump(func() bool { return sc.pos() < 50 || (sc.sc.phase.kind == easing && sc.sc.phase.to < 50) }) {
+		t.Errorf("explicit Focus on top-field did not reveal it (pos=%v, phase=%+v)", sc.pos(), sc.sc.phase)
+	}
+}
+
+// A test's capture shows the overlays that have a panel of their own, as the user sees them over the window.
+func TestScreenshotShowsOverlayPanels(t *testing.T) {
+	onMain(func() { screenshotShowsOverlayPanels(t) })
+}
+
+func screenshotShowsOverlayPanels(t *testing.T) {
+	loadAppKit()
+	pool := objc.ID(apple.Class("NSAutoreleasePool")).Send(selNew)
+	defer pool.Send(sel("drain"))
+	window := objc.ID(classWindow).Send(selAlloc).Send(sel("initWithContentRect:styleMask:backing:defer:"),
+		apple.Rect(200, 400, 300, 200), uint(0), uint(2), false)
+	window.Send(sel("setReleasedWhenClosed:"), false)
+	defer func() {
+		window.Send(sel("close"))
+		window.Send(selRelease)
+	}()
+	ev := NewView(func(cx *core.Scope) core.Node {
+		var trigger core.Ref
+		return core.View{Style: core.Style{Width: core.Pt(300), Height: core.Pt(200), Background: core.RGB(0x0000ff)}, Children: []core.Node{
+			core.View{Ref: &trigger, Style: core.Style{Position: core.Absolute, Left: core.Pt(20), Top: core.Pt(20), Width: core.Pt(80), Height: core.Pt(30)}},
+			core.Overlay{Anchor: &trigger, Placement: core.PlaceBottom, Align: core.AlignStart, TestID: "menu",
+				Style: core.Style{Width: core.Pt(160), Height: core.Pt(80), Background: core.RGB(0xff0000)}},
+		}}
+	}, Options{Width: 300, Height: 200})
+	defer ev.Close()
+	window.Send(sel("setContentView:"), objc.ID(ev.Handle()))
+	window.Send(sel("orderFrontRegardless"))
+
+	app, mode := nsApp(), apple.NSString("kCFRunLoopDefaultMode")
+	at := func(img image.Image, x, y int) (r, b uint32) {
+		scale := img.Bounds().Dx() / 300
+		r, _, b, _ = img.At(x*scale, y*scale).RGBA()
+		return r >> 8, b >> 8
+	}
+	opened := false
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); {
+		until := objc.ID(apple.Class("NSDate")).Send(sel("dateWithTimeIntervalSinceNow:"), 0.02)
+		if e := app.Send(sel("nextEventMatchingMask:untilDate:inMode:dequeue:"), ^uint64(0), until, mode, true); e != 0 {
+			app.Send(sel("sendEvent:"), e)
+		}
+		if len(overlayPanels) == 0 {
+			continue
+		}
+		opened = true
+		data, _ := ev.s.compositedAttempt(objc.Send[apple.CGRect](ev.s.native, selBounds))
+		if data == nil {
+			continue
+		}
+		img, err := png.Decode(bytes.NewReader(data))
+		if err != nil {
+			t.Fatal(err)
+		}
+		menuR, menuB := at(img, 100, 90)
+		winR, winB := at(img, 280, 180)
+		if menuR > 200 && menuB < 60 && winB > 200 && winR < 60 {
+			return
+		}
+	}
+	if !opened {
+		t.Skip("the overlay panel did not open: the test app is not active")
+	}
+	if cgWindowListCreateImageFromArray == nil {
+		t.Skip("this macOS has no CGWindowListCreateImageFromArray")
+	}
+	t.Fatal("the capture does not show the overlay's panel over the window")
+}
+
+// A hover over an exposed part of a background window must not bring
+// that window in front of a dialog, even if the popup takes presses.
+func TestOverlayPanelKeepsOwnerBehindDialog(t *testing.T) {
+	onMain(func() {
+		loadAppKit()
+		pool := objc.ID(apple.Class("NSAutoreleasePool")).Send(selNew)
+		defer pool.Send(sel("drain"))
+		owner, dialog := newTestNSWindow(), newTestNSWindow()
+		defer func() {
+			for _, w := range []objc.ID{dialog, owner} {
+				w.Send(sel("close"))
+				w.Send(selRelease)
+			}
+		}()
+		const (
+			tooltip = "tooltip"
+			card    = "hover card"
+		)
+		var scope *core.Scope
+		var show *core.Signal[string]
+		ev := NewView(func(cx *core.Scope) core.Node {
+			scope = cx
+			show = core.NewSignal(cx, "")
+			trigger := core.Text{Content: "Details"}
+			content := []core.Node{core.Text{Content: "More information"}}
+			return core.View{Children: []core.Node{
+				base.Tooltip{Open: func() bool { return show.Get() == tooltip }, Trigger: trigger, Children: content},
+				base.HoverCard{Open: func() bool { return show.Get() == card }, Trigger: trigger, Children: content},
+			}}
+		}, Options{Width: 200, Height: 100})
+		defer ev.Close()
+		owner.Send(sel("setContentView:"), objc.ID(ev.Handle()))
+		owner.Send(sel("center"))
+		owner.Send(sel("orderFrontRegardless"))
+		if !pumpAppUntil(func() bool { return ev.s.rootView() != nil }, 3*time.Second) {
+			t.Fatal("owner did not mount")
+		}
+		frame := objc.Send[apple.CGRect](owner, selFrame)
+		dialog.Send(sel("setFrameOrigin:"), apple.CGPoint{X: frame.Origin.X + 100, Y: frame.Origin.Y})
+		app := nsApp()
+		policy := objc.Send[int](app, sel("activationPolicy"))
+		app.Send(sel("setActivationPolicy:"), policyRegular)
+		defer app.Send(sel("setActivationPolicy:"), policy)
+		app.Send(sel("activateIgnoringOtherApps:"), true)
+		dialog.Send(sel("makeKeyAndOrderFront:"), objc.ID(0))
+		if !pumpAppUntil(func() bool {
+			return objc.Send[bool](app, sel("isActive")) && objc.Send[bool](dialog, sel("isKeyWindow"))
+		}, 2*time.Second) {
+			t.Skip("a live session is needed to make the dialog key")
+		}
+		checkDialog := func(phase string) {
+			t.Helper()
+			if !objc.Send[bool](dialog, sel("isKeyWindow")) {
+				t.Fatalf("%s: dialog lost keyboard focus", phase)
+			}
+			if objc.Send[int](dialog, sel("orderedIndex")) >= objc.Send[int](owner, sel("orderedIndex")) {
+				t.Fatalf("%s: the owner is in front of the dialog", phase)
+			}
+		}
+		checkDialog("before opening a popup")
+		visible := func() bool {
+			for _, p := range overlayPanels {
+				if p.s == ev.s && objc.Send[bool](p.panel, sel("isVisible")) {
+					return true
+				}
+			}
+			return false
+		}
+		for _, popup := range []string{tooltip, card} {
+			scope.Post(func() { show.Set(popup) })
+			if !pumpAppUntil(visible, 3*time.Second) {
+				t.Fatalf("%s did not appear", popup)
+			}
+			checkDialog("showing the " + popup)
+			scope.Post(func() { show.Set("") })
+			if !pumpAppUntil(func() bool { return !visible() }, 3*time.Second) {
+				t.Fatalf("%s did not close", popup)
+			}
+			checkDialog("after closing the " + popup)
+		}
+	})
 }

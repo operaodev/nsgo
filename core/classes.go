@@ -80,8 +80,10 @@ type nodeClasses struct {
 func (t *Tree) resolveSharedClasses(l *classList, env *classEnv) *nodeClasses {
 	key := resolvedClassKeyOf(l, env)
 	if cached, ok := t.rt.resolvedClasses.Get(key); ok {
+		t.work.StyleCacheHits++
 		return cached
 	}
+	t.work.StyleCacheMisses++
 	e := *env
 	e.position = 0
 	e.peer = nil
@@ -93,11 +95,15 @@ func (t *Tree) resolveSharedClasses(l *classList, env *classEnv) *nodeClasses {
 			t.cnormal.Group = "group"
 		}
 	}
+	imp := &zeroStyle
+	if l.hasImportant {
+		imp = t.internStyle(&t.cimportant)
+	}
 	c := &nodeClasses{
 		list:      l,
 		env:       e,
 		normal:    t.internStyle(&t.cnormal),
-		important: t.internStyle(&t.cimportant),
+		important: imp,
 		spacing:   spacingOf(props),
 	}
 	t.rt.resolvedClasses.Put(key, c)
@@ -142,6 +148,9 @@ func (t *Tree) setClasses(n *node, class string) {
 		class = " "
 	}
 	env := t.classEnvUntracked(n)
+	if n.cls != nil && n.cls.list.class == class && n.cls.list.parsedFor(&env) {
+		return
+	}
 	l := t.rt.parseClasses(&env, class)
 	if n.cls != nil && n.cls.list == l {
 		return
@@ -178,6 +187,9 @@ func (t *Tree) setClasses(n *node, class string) {
 	}
 	n.cls = c
 	n.flags &^= flagClassShared
+	if l.spacing {
+		t.queueClassKids(n)
+	}
 	inFlow := n.inFlow()
 	deferPositional := false
 	if l.positional && (old == nil || !old.list.positional) {
@@ -221,8 +233,35 @@ func (t *Tree) bindClasses(cx *Scope, n *node, class string, fn func() string) {
 		return
 	}
 	first := true
+	var (
+		has0, has1    bool
+		dyn0, joined0 string
+		dyn1, joined1 string
+	)
 	cx.renderEffect(func() {
-		t.setClasses(n, joinClasses(class, fn()))
+		dyn := fn()
+		var combined string
+		switch {
+		case class == "":
+			combined = dyn
+		case dyn == "":
+			combined = class
+		case has0 && dyn == dyn0:
+			combined = joined0
+		case has1 && dyn == dyn1:
+			combined = joined1
+		default:
+			combined = class + " " + dyn
+			if !has0 {
+				dyn0, joined0, has0 = dyn, combined, true
+			} else if !has1 {
+				dyn1, joined1, has1 = dyn, combined, true
+			} else {
+				dyn0, joined0 = dyn1, joined1
+				dyn1, joined1 = dyn, combined
+			}
+		}
+		t.setClasses(n, combined)
 		if first {
 			first = false
 			return
@@ -386,19 +425,23 @@ func (t *Tree) resolveClassesAt(n *node, position uint8) {
 		return
 	}
 	c := n.ownClasses()
+	if c.list != nil && len(c.list.rules) > 0 {
+		t.work.StyleCacheMisses++
+	}
 	c.position = position
+	prevSpacing := c.spacing
 	env := c.env
 	if c.list.peerDependent {
 		env.peer = func(p classPeer) bool { return t.matchesPeer(n, p) }
-	}
-	if c.list.spacing {
-		t.queueClassKids(n)
 	}
 	if c.list.container {
 		env.container = func(name string) (Points, bool) { return t.containerWidth(n, name) }
 	}
 	if c.related {
 		t.resolveRelationClasses(n)
+		if c.spacing != prevSpacing {
+			t.queueClassKids(n)
+		}
 		return
 	}
 	if len(c.list.rules) > 0 && c.list.relational {
@@ -417,6 +460,9 @@ func (t *Tree) resolveClassesAt(n *node, position uint8) {
 	c.normal = t.internStyle(&t.cnormal)
 	c.important = t.internStyle(&t.cimportant)
 	c.spacing = spacingOf(props)
+	if c.spacing != prevSpacing {
+		t.queueClassKids(n)
+	}
 }
 
 // position returns n's place among the native children of its parent, searched now. Relational selectors read it of the views they match; a node's own positional classes take theirs from its parent's child walk instead.
@@ -552,14 +598,10 @@ func (n *node) withClasses(style Style) Style {
 func mergeStyles(a, b Style) Style {
 	out := a.Merge(b)
 	out.Margin, out.Padding, out.Borders = sides(a.Margin, b.Margin), sides(a.Padding, b.Padding), sides(a.Borders, b.Borders)
-	for _, c := range []struct{ dst, x, y *Color }{
-		{&out.BorderColors.Top, &a.BorderColors.Top, &b.BorderColors.Top},
-		{&out.BorderColors.Right, &a.BorderColors.Right, &b.BorderColors.Right},
-		{&out.BorderColors.Bottom, &a.BorderColors.Bottom, &b.BorderColors.Bottom},
-		{&out.BorderColors.Left, &a.BorderColors.Left, &b.BorderColors.Left},
-	} {
-		*c.dst = cmpOr(*c.y, *c.x)
-	}
+	out.BorderColors.Top = cmpOr(b.BorderColors.Top, a.BorderColors.Top)
+	out.BorderColors.Right = cmpOr(b.BorderColors.Right, a.BorderColors.Right)
+	out.BorderColors.Bottom = cmpOr(b.BorderColors.Bottom, a.BorderColors.Bottom)
+	out.BorderColors.Left = cmpOr(b.BorderColors.Left, a.BorderColors.Left)
 	if b.CornerRadii != (Corners{}) && a.CornerRadii != (Corners{}) {
 		out.CornerRadii = Corners{TopLeft: cmpOr(b.CornerRadii.TopLeft, a.CornerRadii.TopLeft),
 			TopRight:    cmpOr(b.CornerRadii.TopRight, a.CornerRadii.TopRight),

@@ -43,6 +43,7 @@ var (
 	gskPathBuilderClose        func(uintptr)
 	gskPathBuilderFreeToPath   func(uintptr) uintptr
 	gskPathUnref               func(uintptr)
+	gskPathToCairo             func(path, cr uintptr)
 	gskStrokeNew               func(float32) uintptr
 	gskStrokeSetDash           func(uintptr, *float32, uintptr)
 	gskStrokeSetLineCap        func(uintptr, int32)
@@ -79,6 +80,7 @@ func bindDecor() {
 	bindSyscall(&gskPathBuilderClose, gtkLib, "gsk_path_builder_close")
 	bindSyscall(&gskPathBuilderFreeToPath, gtkLib, "gsk_path_builder_free_to_path")
 	bindSyscall(&gskPathUnref, gtkLib, "gsk_path_unref")
+	bindSyscall(&gskPathToCairo, gtkLib, "gsk_path_to_cairo")
 	gtk(&gskStrokeNew, "gsk_stroke_new")
 	gtk(&gskStrokeSetDash, "gsk_stroke_set_dash")
 	bindSyscall(&gskStrokeSetLineCap, gtkLib, "gsk_stroke_set_line_cap")
@@ -178,6 +180,9 @@ type shape struct {
 	rect       gskRoundedRect
 	// padding is the style whose padding box pushClip clips to, nil for the box itself.
 	padding *driver.ViewStyle
+	// scale is the device pixels per point the box draws at, 0 where it is
+	// unknown, which keeps every path to GSK.
+	scale float32
 }
 
 // continuousPaths caches GskPath handles for continuous rounded rectangles on
@@ -207,6 +212,12 @@ func cornersRect(x, y, w, h float32, c driver.Corners) gskRoundedRect {
 // cachedPath returns the box inset by d (outset when negative) as a cached
 // GskPath owned by continuousPaths; callers must not unref it.
 func (sh *shape) cachedPath(d float32) uintptr {
+	p, _ := sh.insetPath(d)
+	return p
+}
+
+// insetPath is cachedPath with the key continuousPaths holds it under.
+func (sh *shape) insetPath(d float32) (uintptr, pathCacheKey) {
 	inset := sh.radii.Inset(driver.Points(d))
 	r := inset.Array()
 	key := pathCacheKey{
@@ -215,13 +226,147 @@ func (sh *shape) cachedPath(d float32) uintptr {
 		continuous: sh.continuous,
 	}
 	if p, ok := continuousPaths.get(key); ok {
-		return p
+		return p, key
 	}
 	dd := float64(d)
 	p := gskPath(driver.RoundedRect(nil, dd, dd, float64(sh.w)-2*dd, float64(sh.h)-2*dd,
 		inset, sh.continuous, false))
 	continuousPaths.put(key, p, gskPathUnref)
-	return p
+	return p, key
+}
+
+// gskPathCacheEdge is the longest side, in device pixels, of a path GSK
+// keeps rastered between frames (MAX_ATLAS_ITEM_SIZE in gskgpucache.c,
+// GTK 4.14 to 4.24). It rasters a larger fill, stroke or fill clip with
+// Cairo on the CPU every frame that draws it, which a dialog over a
+// playing video pays at the video's frame rate.
+const gskPathCacheEdge = 256
+
+// gskCaches reports whether GSK keeps the box's paths rastered between
+// frames; when it does not, the box draws through masks of its own.
+func (sh *shape) gskCaches() bool {
+	return sh.scale <= 0 || max(sh.w, sh.h)*sh.scale <= gskPathCacheEdge
+}
+
+// shapeMasks keeps the masks of boxes GSK does not cache the paths of, as
+// GdkTextures GSK uploads once. A box drawn scaled up by a transform shows
+// its mask a little soft until the transform ends.
+var shapeMasks = boundedHandleCache[maskKey]{limit: 32}
+
+// maskKey identifies a mask in shapeMasks.
+type maskKey struct {
+	path   pathCacheKey
+	scale  float32
+	stroke maskStroke
+	side   maskSide
+}
+
+// maskStroke is the line a mask strokes along its path, zero for a mask
+// that fills it. off is 0 for a solid line; on is 0 for dots, which are
+// round caps alone.
+type maskStroke struct {
+	width, on, off float32
+	round          bool
+}
+
+const (
+	cairoFormatA8 = 2  // CAIRO_FORMAT_A8
+	gdkMemoryA8   = 24 // GDK_MEMORY_A8
+)
+
+// maskSide is the side of a border a mask is cut to, zero for a mask of the
+// whole box.
+type maskSide struct {
+	// n counts the sides clockwise from the top's 1.
+	n      int8
+	widths driver.Edges
+}
+
+// mask returns path, keyed key and bounded by bounds, filled or stroked as
+// st says at the box's scale, as an alpha texture owned by shapeMasks, and
+// the box in points the texture covers.
+func (sh *shape) mask(path uintptr, key pathCacheKey, bounds grapheneRect, st maskStroke) (uintptr, grapheneRect) {
+	return sh.rasterMask(maskKey{path: key, stroke: st}, bounds, func(cr uintptr) {
+		gskPathToCairo(path, cr)
+		st.paint(cr)
+	})
+}
+
+// paint fills or strokes cr's path as st says.
+func (st maskStroke) paint(cr uintptr) {
+	if st.width == 0 {
+		cairoFill(cr)
+		return
+	}
+	cairoSetLineWidth(cr, float64(st.width))
+	if st.off > 0 {
+		dash := []float64{float64(st.on), float64(st.off)}
+		cairoSetDash(cr, &dash[0], 2, 0)
+	}
+	if st.round {
+		cairoSetLineCap(cr, lineCapRound)
+	}
+	cairoStroke(cr)
+}
+
+// rasterMask returns the mask mk names at the box's scale, which draw
+// paints within bounds and half mk's stroke around them when shapeMasks
+// holds none, and the box in points it covers.
+func (sh *shape) rasterMask(mk maskKey, bounds grapheneRect, draw func(cr uintptr)) (uintptr, grapheneRect) {
+	// Room for the stroke and the antialiased edge.
+	out := mk.stroke.width/2 + 1
+	scale := sh.scale
+	mk.scale = scale
+	pw := int32(math.Ceil(float64((bounds.w + 2*out) * scale)))
+	ph := int32(math.Ceil(float64((bounds.h + 2*out) * scale)))
+	box := grapheneRect{bounds.x - out, bounds.y - out, float32(pw) / scale, float32(ph) / scale}
+	if tex, ok := shapeMasks.get(mk); ok {
+		return tex, box
+	}
+	surf := cairoImageSurfaceCreate(cairoFormatA8, pw, ph)
+	defer cairoSurfaceDestroy(surf)
+	cr := cairoCreate(surf)
+	cairoScale(cr, float64(scale), float64(scale))
+	cairoTranslate(cr, -float64(box.x), -float64(box.y))
+	draw(cr)
+	cairoDestroy(cr)
+	cairoSurfaceFlush(surf)
+	data, stride := cairoImageSurfaceGetData(surf), uintptr(cairoImageSurfaceGetStride(surf))
+	if data == 0 {
+		return 0, box
+	}
+	bytes := gBytesNew(cPointer(data), stride*uintptr(ph))
+	tex := gdkMemoryTextureNew(pw, ph, gdkMemoryA8, bytes, stride)
+	gBytesUnref(bytes)
+	if tex != 0 {
+		shapeMasks.put(mk, tex, gObjectUnref)
+	}
+	return tex, box
+}
+
+// paintMask paints c through mask, which covers box.
+func paintMask(snap, mask uintptr, box *grapheneRect, c driver.Color) {
+	color := rgba(c)
+	gtkSnapshotPushMask(snap, maskAlpha)
+	gtkSnapshotAppendTexture(snap, mask, box)
+	gtkSnapshotPop(snap)
+	gtkSnapshotAppendColor(snap, &color, box)
+	gtkSnapshotPop(snap)
+}
+
+// pushMaskClip clips what follows to mask, which covers box, until a pop.
+// It needs no clear node over the box as pushFillClip does: GSK diffs a
+// mask node's children without cutting their damage to its bounds, and a
+// clear node in a mask's source makes GSK draw the source offscreen.
+func pushMaskClip(snap, mask uintptr, box *grapheneRect) {
+	gtkSnapshotPushMask(snap, maskAlpha)
+	gtkSnapshotAppendTexture(snap, mask, box)
+	gtkSnapshotPop(snap)
+}
+
+// insetBounds is the box inset by d, as insetPath draws it.
+func (sh *shape) insetBounds(d float32) grapheneRect {
+	return grapheneRect{d, d, sh.w - 2*d, sh.h - 2*d}
 }
 
 // pushClip clips what follows to the box, or its padding box when padding is set, until a pop.
@@ -238,7 +383,14 @@ func (sh *shape) pushClip(snap uintptr) {
 		gtkSnapshotPushRoundedClip(snap, &sh.rect)
 		return
 	}
-	pushFillClip(snap, sh.cachedPath(0), &sh.rect.bounds)
+	p, key := sh.insetPath(0)
+	if !sh.gskCaches() {
+		if mask, box := sh.mask(p, key, sh.rect.bounds, maskStroke{}); mask != 0 {
+			pushMaskClip(snap, mask, &box)
+			return
+		}
+	}
+	pushFillClip(snap, p, &sh.rect.bounds)
 }
 
 // pushClipPadding clips what follows to the box's padding box, inside the border of s, with its inner corners (driver.ViewStyle.ClipBox), until a pop.
@@ -267,7 +419,14 @@ func (sh *shape) pushClipPadding(snap uintptr, s *driver.ViewStyle) {
 		p = gskPath(driver.EllipticRect(nil, x, y, w, h, inner, true, false))
 		continuousPaths.put(key, p, gskPathUnref)
 	}
-	pushFillClip(snap, p, &grapheneRect{float32(x), float32(y), float32(w), float32(h)})
+	bounds := grapheneRect{float32(x), float32(y), float32(w), float32(h)}
+	if !sh.gskCaches() {
+		if mask, box := sh.mask(p, key, bounds, maskStroke{}); mask != 0 {
+			pushMaskClip(snap, mask, &box)
+			return
+		}
+	}
+	pushFillClip(snap, p, &bounds)
 }
 
 // fill paints c inside the box.
@@ -276,31 +435,106 @@ func (sh *shape) fill(snap uintptr, c driver.Color) {
 		fillRounded(snap, &sh.rect, c)
 		return
 	}
-	color := rgba(c)
-	gtkSnapshotAppendFill(snap, sh.cachedPath(0), fillWinding, &color)
+	sh.fillInset(snap, c, 0)
 }
 
 // fillRim paints c inside the box inset by d, under its border.
 func (sh *shape) fillRim(snap uintptr, c driver.Color, d driver.Points) {
+	sh.fillInset(snap, c, float32(d))
+}
+
+// fillInset paints c inside the box inset by d.
+func (sh *shape) fillInset(snap uintptr, c driver.Color, d float32) {
+	p, key := sh.insetPath(d)
+	if !sh.gskCaches() {
+		if mask, box := sh.mask(p, key, sh.insetBounds(d), maskStroke{}); mask != 0 {
+			paintMask(snap, mask, &box, c)
+			return
+		}
+	}
 	color := rgba(c)
-	gtkSnapshotAppendFill(snap, sh.cachedPath(float32(d)), fillWinding, &color)
+	gtkSnapshotAppendFill(snap, p, fillWinding, &color)
+}
+
+// strokeOf is a line of width dashed as style says.
+func strokeOf(width driver.Points, style driver.BorderStyle) maskStroke {
+	st := maskStroke{width: float32(width)}
+	if on, off, round, dashed := style.Dashes(width); dashed {
+		st.on, st.off, st.round = float32(on), float32(off), round
+	}
+	return st
 }
 
 // stroke draws a line of width in c along the box inset by inset, dashed
 // as style says.
 func (sh *shape) stroke(snap uintptr, inset, width driver.Points, c driver.Color, style driver.BorderStyle) {
-	p := sh.cachedPath(float32(inset))
-	stroke := gskStrokeNew(float32(width))
-	if on, off, round, ok := style.Dashes(width); ok {
-		dash := []float32{float32(on), float32(off)}
+	p, key := sh.insetPath(float32(inset))
+	st := strokeOf(width, style)
+	if !sh.gskCaches() {
+		if mask, box := sh.mask(p, key, sh.insetBounds(float32(inset)), st); mask != 0 {
+			paintMask(snap, mask, &box, c)
+			return
+		}
+	}
+	strokePath(snap, p, st, c)
+}
+
+// strokePath draws the line st in c along path p.
+func strokePath(snap, p uintptr, st maskStroke, c driver.Color) {
+	stroke := gskStrokeNew(st.width)
+	if st.off > 0 {
+		dash := []float32{st.on, st.off}
 		gskStrokeSetDash(stroke, &dash[0], 2)
-		if round {
+		if st.round {
 			gskStrokeSetLineCap(stroke, lineCapRound)
 		}
 	}
 	color := rgba(c)
 	gtkSnapshotAppendStroke(snap, p, stroke, &color)
 	gskStrokeFree(stroke)
+}
+
+// paintSide paints c within part, the share of the box that side i of a
+// border of widths has, clockwise from the top: path stroked as st says,
+// or filled even-odd without a stroke.
+func (sh *shape) paintSide(snap uintptr, i int, widths driver.Edges, part [4][2]float64, path []driver.Segment, st maskStroke, c driver.Color) {
+	cut := make([]driver.Segment, 0, 5)
+	for j, p := range part {
+		s := driver.Segment{Kind: driver.SegmentLine, P: [3][2]float64{p}}
+		if j == 0 {
+			s.Kind = driver.SegmentMove
+		}
+		cut = append(cut, s)
+	}
+	cut = append(cut, driver.Segment{Kind: driver.SegmentClose})
+	if !sh.gskCaches() {
+		_, key := sh.insetPath(0)
+		mask, box := sh.rasterMask(maskKey{path: key, stroke: st, side: maskSide{int8(i + 1), widths}}, sh.insetBounds(0), func(cr uintptr) {
+			clip, p := gskPath(cut), gskPath(path)
+			gskPathToCairo(clip, cr)
+			cairoClip(cr)
+			cairoSetFillRule(cr, fillEvenOdd)
+			gskPathToCairo(p, cr)
+			st.paint(cr)
+			gskPathUnref(p)
+			gskPathUnref(clip)
+		})
+		if mask != 0 {
+			paintMask(snap, mask, &box, c)
+			return
+		}
+	}
+	clip, p := gskPath(cut), gskPath(path)
+	pushFillClip(snap, clip, &sh.rect.bounds)
+	if st.width > 0 {
+		strokePath(snap, p, st, c)
+	} else {
+		color := rgba(c)
+		gtkSnapshotAppendFill(snap, p, fillEvenOdd, &color)
+	}
+	gtkSnapshotPop(snap)
+	gskPathUnref(p)
+	gskPathUnref(clip)
 }
 
 // colorStops returns GSK's stops of p.
@@ -364,8 +598,15 @@ func pushFilters(snap uintptr, filters []driver.Filter) int {
 // one runs.
 func (v *view) keyframe() (driver.Keyframe, bool) {
 	a := v.viewStyle().Animation
-	if !a.Active() || (v.win != nil && v.win.motionReduced()) {
+	w := v.win
+	if !a.Active() || (w != nil && w.motionReduced()) {
 		return driver.Keyframe{Opacity: 1, Scale: 1}, false
+	}
+	if w != nil {
+		if p := w.keyframePacers[v]; p != nil {
+			k, _ := p.At(a, v.keyframeStart)
+			return k, true
+		}
 	}
 	k, _ := a.At(time.Since(v.keyframeStart))
 	return k, true
@@ -387,9 +628,10 @@ func (v *view) drawKeyframe() bool {
 	}
 	// The predicate is what keyframe() (and so placement()) applies: a style
 	// naming keyframes, not reduced motion. Animation.Active() stays true
-	// after a finite animation's last iteration: At then returns its last
-	// frame with running false, and the matrix still applies. So a resting
-	// keyframe still draws in the snapshot until a style change drops it.
+	// after a finite animation's last iteration: At then returns what its
+	// fill holds with running false, and the matrix still applies. So a
+	// resting keyframe still draws in the snapshot until a style change
+	// drops it.
 	if !v.viewStyle().Animation.Active() || (v.win != nil && v.win.motionReduced()) {
 		return false
 	}
@@ -452,9 +694,19 @@ func (v *view) placedMatrix(ox, oy float32) driver.Matrix3D {
 	return v.placementFor(ox, oy, !v.drawKeyframe())
 }
 
+// placementAt returns v's placement matrix using origin in place of
+// shownFrame().Origin, matching a render node captured at origin.
+func (v *view) placementAt(origin driver.Point, ox, oy float32) driver.Matrix3D {
+	return v.placementAtFor(origin, ox, oy, true)
+}
+
 func (v *view) placementFor(ox, oy float32, keyframe bool) driver.Matrix3D {
+	return v.placementAtFor(v.shownFrame().Origin, ox, oy, keyframe)
+}
+
+func (v *view) placementAtFor(origin driver.Point, ox, oy float32, keyframe bool) driver.Matrix3D {
 	f := v.shownFrame()
-	at := driver.Point{X: f.Origin.X - driver.Points(ox), Y: f.Origin.Y - driver.Points(oy)}
+	at := driver.Point{X: origin.X - driver.Points(ox), Y: origin.Y - driver.Points(oy)}
 	m := driver.Translate3D(float64(at.X), float64(at.Y), 0)
 	if p := v.parent; p != nil {
 		if d := p.shownStyle().ChildPerspective; d > 0 {

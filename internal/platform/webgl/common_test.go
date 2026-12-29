@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"go/constant"
 	"math"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -34,6 +35,12 @@ func TestDescriptorMappingsAndPixelHelpers(t *testing.T) {
 		{driver.GPUFormatBC3RGBAUnormSRGB, glCompressedSRGBADXT5},
 		{driver.GPUFormatBC7RGBAUnorm, glCompressedRGBABPTC},
 		{driver.GPUFormatBC7RGBAUnormSRGB, glCompressedSRGBABPTC},
+		{driver.GPUFormatBC6HRGBUfloat, glCompressedRGBBPTCUF},
+		{driver.GPUFormatBC6HRGBFloat, glCompressedRGBBPTCSF},
+		{driver.GPUFormatBC4RUnorm, glCompressedRedRGTC1},
+		{driver.GPUFormatBC5RGUnorm, glCompressedRGRGTC2},
+		{driver.GPUFormatEACR11Unorm, glCompressedR11EAC},
+		{driver.GPUFormatEACRG11Unorm, glCompressedRG11EAC},
 		{driver.GPUFormatETC2RGB8Unorm, glCompressedRGB8ETC2},
 		{driver.GPUFormatETC2RGB8UnormSRGB, glCompressedSRGB8ETC2},
 		{driver.GPUFormatETC2RGBA8Unorm, glCompressedRGBA8ETC2},
@@ -89,6 +96,16 @@ func TestDescriptorMappingsAndPixelHelpers(t *testing.T) {
 	}
 	if y := glScissorY(0, 100, 100); y != 0 {
 		t.Errorf("glScissorY(0, 100, 100) = %d, want 0", y)
+	}
+	// A pass that draws into a texture mirrors y in the vertex stage, so its rects stay as they are and its winding turns over.
+	if y := glViewportY(10, 30, glRowsDown); y != 10 {
+		t.Errorf("glViewportY(10, 30, glRowsDown) = %d, want 10", y)
+	}
+	if y := glScissorY(7, 20, glRowsDown); y != 7 {
+		t.Errorf("glScissorY(7, 20, glRowsDown) = %d, want 7", y)
+	}
+	if ccw, cw := glFrontFace(driver.GPUFrontCCW, 100), glFrontFace(driver.GPUFrontCCW, glRowsDown); ccw != glCCW || cw != glCW {
+		t.Errorf("glFrontFace(CCW) = %#x on the canvas and %#x in a texture, want %#x and %#x", ccw, cw, glCCW, glCW)
 	}
 
 	// Row flip helper (2x2 RGBA).
@@ -213,7 +230,7 @@ func TestCompileShaders(t *testing.T) {
 	if !strings.Contains(glSrc.VertexSource, "#version 300 es") {
 		t.Errorf("GLSL vertex missing #version 300 es:\n%s", glSrc.VertexSource)
 	}
-	if !strings.Contains(glSrc.VertexSource, "gl_Position.z = gl_Position.z * 2.0 - gl_Position.w;") {
+	if !strings.Contains(glSrc.VertexSource, "gl_Position = vec4(gl_Position.x, nsgo_rows < 0 ? -gl_Position.y : gl_Position.y, gl_Position.z * 2.0 - gl_Position.w, gl_Position.w);") {
 		t.Errorf("GLSL vertex missing [0,1]->[-1,1] depth remap:\n%s", glSrc.VertexSource)
 	}
 	if len(glSrc.UniformBlocks) != 1 || glSrc.UniformBlocks[0].BlockName != "UB0" || glSrc.UniformBlocks[0].Group != 0 || glSrc.UniformBlocks[0].Binding != 0 {
@@ -397,6 +414,78 @@ func TestPassClassificationAndMipDim(t *testing.T) {
 	if !isSwapchainPass(driver.GPUPass{DepthStencil: &driver.GPUDepthStencilAttachment{Texture: 0}}) {
 		t.Error("depth-only pass with depth texture 0 should target swapchain")
 	}
+	if !isSwapchainPass(driver.GPUPass{
+		ColorAttachments: []driver.GPUColorAttachment{{Texture: 0}},
+		DepthStencil:     &driver.GPUDepthStencilAttachment{Texture: 7},
+	}) {
+		t.Error("surface color pass with explicit depth texture should count as swapchain pass")
+	}
+	if !isSwapchainPass(driver.GPUPass{
+		ColorAttachments: []driver.GPUColorAttachment{{Texture: 5}, {Texture: 0}},
+	}) {
+		t.Error("MRT pass including surface color attachment at index > 0 should count as swapchain pass")
+	}
+	if !passNeedsSurfaceScratch(driver.GPUPass{
+		ColorAttachments: []driver.GPUColorAttachment{{Texture: 0}},
+		DepthStencil:     &driver.GPUDepthStencilAttachment{Texture: 7},
+	}) {
+		t.Error("surface color pass with an explicit depth texture should need a scratch color target")
+	}
+	if !passNeedsSurfaceScratch(driver.GPUPass{
+		ColorAttachments: []driver.GPUColorAttachment{{Texture: 5}, {Texture: 0}},
+	}) {
+		t.Error("MRT pass mixing offscreen and surface color attachments should need a scratch color target")
+	}
+	if passNeedsSurfaceScratch(driver.GPUPass{ColorAttachments: []driver.GPUColorAttachment{{Texture: 0}}}) {
+		t.Error("plain surface pass should not need a scratch color target")
+	}
+	if passNeedsSurfaceScratch(driver.GPUPass{
+		ColorAttachments: []driver.GPUColorAttachment{{Texture: 0}},
+		DepthStencil:     &driver.GPUDepthStencilAttachment{Texture: 0},
+	}) {
+		t.Error("surface pass with implicit depth attachment should not need a scratch color target")
+	}
+	if passNeedsSurfaceScratch(driver.GPUPass{DepthStencil: &driver.GPUDepthStencilAttachment{Texture: 7}}) {
+		t.Error("depth-only pass should not need a scratch color target")
+	}
+	if passNeedsSurfaceScratch(driver.GPUPass{
+		ColorAttachments: []driver.GPUColorAttachment{{Texture: 5}},
+		DepthStencil:     &driver.GPUDepthStencilAttachment{Texture: 7},
+	}) {
+		t.Error("pure offscreen pass should not need a scratch color target")
+	}
+
+	// Scratch sample count follows attached offscreen textures rather than the canvas.
+	sampleMap := map[driver.GPUID]int{2: 1, 3: 4, 8: 4}
+	sampleOf := func(id driver.GPUID) int { return sampleMap[id] }
+	if got := surfaceScratchSamples(driver.GPUPass{
+		ColorAttachments: []driver.GPUColorAttachment{{Texture: 0}},
+		DepthStencil:     &driver.GPUDepthStencilAttachment{Texture: 2},
+	}, sampleOf); got != 1 {
+		t.Errorf("surfaceScratchSamples(1x depth) = %d, want 1", got)
+	}
+	if got := surfaceScratchSamples(driver.GPUPass{
+		ColorAttachments: []driver.GPUColorAttachment{{Texture: 0}},
+		DepthStencil:     &driver.GPUDepthStencilAttachment{Texture: 3},
+	}, sampleOf); got != 4 {
+		t.Errorf("surfaceScratchSamples(4x depth) = %d, want 4", got)
+	}
+	if got := surfaceScratchSamples(driver.GPUPass{
+		ColorAttachments: []driver.GPUColorAttachment{{Texture: 0}, {Texture: 8}},
+	}, sampleOf); got != 4 {
+		t.Errorf("surfaceScratchSamples(4x MRT color) = %d, want 4", got)
+	}
+
+	// DrawBuffers array for single non-zero attachment index satisfies WebGL 2 ordering.
+	if got := glViewportY(2, 4, glRowsDown); got != 2 {
+		t.Errorf("glViewportY(rows=glRowsDown) = %d, want 2", got)
+	}
+	if got := glScissorY(2, 4, glRowsDown); got != 2 {
+		t.Errorf("glScissorY(rows=glRowsDown) = %d, want 2", got)
+	}
+	if got := glFrontFace(driver.GPUFrontCCW, glRowsDown); got != glCW {
+		t.Errorf("glFrontFace(CCW, glRowsDown) = %#x, want %#x", got, glCW)
+	}
 
 	// Mip dimensions clamp at 1.
 	if got := MipDim(128, 0); got != 128 {
@@ -542,5 +631,54 @@ func TestCompileWebGL2ShadersCachedArtifactsFastPath(t *testing.T) {
 	}
 	if compileCalls != 0 || warmDepth.FragmentSource != webgl2EmptyFragSource || warmDepth.VertexSource != cold.VertexSource {
 		t.Fatalf("warm depth unexpected result: calls=%d got=%+v", compileCalls, warmDepth)
+	}
+
+	// ES 3.10 / storage-buffer artifacts must not be accepted as WebGL 2 ES 3.00 shaders.
+	compileCalls = 0
+	es31Art := &driver.GPUPipelineArtifacts{
+		GLESVertexSource:   strings.Replace(cold.VertexSource, "#version 300 es", "#version 310 es", 1),
+		GLESFragmentSource: strings.Replace(cold.FragmentSource, "#version 300 es", "#version 310 es", 1),
+		GLESStorageBuffers: []driver.GPUPipelineStorageBuffer{{Group: 0, Binding: 0, BlockName: "SB0", Slot: 0, ReadOnly: true}},
+	}
+	gotES30, err := compileWebGL2ShadersWithCache(
+		driver.GPUShaderStage{IR: ir, EntryPoint: "vs_main"},
+		driver.GPUShaderStage{IR: ir, EntryPoint: "fs_main"},
+		es31Art,
+	)
+	if err != nil {
+		t.Fatalf("es31 fallback compileWebGL2ShadersWithCache: %v", err)
+	}
+	if compileCalls != 1 || !strings.HasPrefix(gotES30.VertexSource, "#version 300 es") {
+		t.Fatalf("expected ES 3.10 artifact rejection and ES 3.00 recompile, got calls=%d vs=%q", compileCalls, gotES30.VertexSource)
+	}
+}
+
+// nsgotest.NoGPUCompute shows an app what this backend reports on a context without extensions, but for what OpenGL ES 3.0 lacks.
+func TestFeaturesWithoutExtensionsAreTheTestedBaseline(t *testing.T) {
+	want := driver.BaselineGLES3GPUFeatures()
+	want.IndirectFirstInstance = true // The backend reads the arguments, where OpenGL ES 3.0 cannot.
+	if got := (gl2Extensions{}).features(false, false); !reflect.DeepEqual(got, want) {
+		t.Errorf("a context without extensions has %+v\nwant %+v; change driver.BaselineGLES3GPUFeatures with the backend", got, want)
+	}
+	// What the WebGL 2 specification requires.
+	got := ClampLimits(driver.GPULimits{MaxTextureDimension2D: 2048, MaxTextureDimension3D: 256, MaxUniformBufferSize: 16384, MaxVertexAttributes: 16, MinUniformBufferAlignment: 256})
+	// Package gpu reads the limits the backend leaves zero as the default ones.
+	def := reflect.ValueOf(driver.DefaultGPULimits())
+	for i, v := 0, reflect.ValueOf(&got).Elem(); i < v.NumField(); i++ {
+		if v.Field(i).IsZero() {
+			v.Field(i).Set(def.Field(i))
+		}
+	}
+	if want := driver.BaselineGLES3GPULimits(); got != want {
+		t.Errorf("limits = %+v\nwant %+v; change driver.BaselineGLES3GPULimits with the backend", got, want)
+	}
+}
+
+func TestNorm16FormatsNeedTheExtension(t *testing.T) {
+	for _, f := range []driver.GPUTextureFormat{driver.GPUFormatR16Unorm, driver.GPUFormatRG16Unorm, driver.GPUFormatRGBA16Unorm} {
+		without, with := (gl2Extensions{}).formatUsages(), (gl2Extensions{norm16: true}).formatUsages()
+		if want := driver.GPUFormatSampled | driver.GPUFormatFilterable | driver.GPUFormatRenderable | driver.GPUFormatBlendable; without[f] != 0 || with[f] != want {
+			t.Errorf("%s = %b without EXT_texture_norm16 and %b with it, want 0 and %b", f, without[f], with[f], want)
+		}
 	}
 }

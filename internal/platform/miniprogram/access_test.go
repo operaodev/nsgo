@@ -136,6 +136,33 @@ func TestAccessibilityHiddenAndNonAccessibleNodes(t *testing.T) {
 	}
 }
 
+// A text marked not accessible hides its drawn text without hiding its attachment children.
+func TestAccessibilityNonAccessibleText(t *testing.T) {
+	h := &fakeHost{}
+	m := newMounter(h)
+	m.mount(&driver.MountBatch{Root: 1, Items: []driver.MountItem{
+		{Kind: driver.ItemCreate, ID: 1, View: driver.KindView},
+		{Kind: driver.ItemCreate, ID: 2, View: driver.KindText},
+		{Kind: driver.ItemInsert, ID: 2, Parent: 1},
+		{Kind: driver.ItemViewProps, ID: 2, ViewProps: &driver.ViewProps{
+			Role:       driver.RoleText,
+			Accessible: driver.AccessibleNo,
+		}},
+	}})
+	axOps := h.ops("ax")
+	if len(axOps) != 1 {
+		t.Fatalf("ax ops = %v, want 1", axOps)
+	}
+	var op []any
+	if err := json.Unmarshal([]byte(axOps[0]), &op); err != nil {
+		t.Fatal(err)
+	}
+	props := op[1].(map[string]any)
+	if props["nt"] != true || props["hd"] != nil || props["r"] != nil {
+		t.Fatalf("non-accessible text ax = %v", props)
+	}
+}
+
 // TestAccessibilityOrientation sends a view's orientation for its
 // aria-orientation, and nothing without one.
 func TestAccessibilityOrientation(t *testing.T) {
@@ -157,6 +184,45 @@ func TestAccessibilityOrientation(t *testing.T) {
 		}
 		if got := op[1].(map[string]any)["or"]; got != want {
 			t.Errorf("op %d: or = %v, want %v", i, got, want)
+		}
+	}
+}
+
+func TestAccessibilityCurrent(t *testing.T) {
+	h := &fakeHost{}
+	m := newMounter(h)
+	steps := []struct {
+		cur  driver.AccessibilityCurrent
+		want any
+	}{
+		{driver.AccessibilityCurrentTrue, "true"},
+		{driver.AccessibilityCurrentPage, "page"},
+		{driver.AccessibilityCurrentStep, "step"},
+		{driver.AccessibilityCurrentLocation, "location"},
+		{driver.AccessibilityCurrentDate, "date"},
+		{driver.AccessibilityCurrentTime, "time"},
+		{driver.AccessibilityCurrentNone, nil},
+	}
+	items := []driver.MountItem{{Kind: driver.ItemCreate, ID: 1, View: driver.KindView}}
+	for _, s := range steps {
+		items = append(items, driver.MountItem{
+			Kind:      driver.ItemViewProps,
+			ID:        1,
+			ViewProps: &driver.ViewProps{Role: driver.RoleLink, Current: s.cur},
+		})
+	}
+	m.mount(&driver.MountBatch{Root: 1, Items: items})
+	axOps := h.ops("ax")
+	if len(axOps) != len(steps) {
+		t.Fatalf("ax ops = %v, want %d", axOps, len(steps))
+	}
+	for i, s := range steps {
+		var op []any
+		if err := json.Unmarshal([]byte(axOps[i]), &op); err != nil {
+			t.Fatal(err)
+		}
+		if got := op[1].(map[string]any)["cur"]; got != s.want {
+			t.Errorf("step %d (%v): cur = %v, want %v", i, s.cur, got, s.want)
 		}
 	}
 }

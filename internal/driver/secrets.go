@@ -35,6 +35,34 @@ type SecretItem struct {
 	Accessible SecretAccessible
 }
 
+// SecretBackendKind identifies the platform mechanism backing a SecretStore.
+type SecretBackendKind string
+
+const (
+	SecretBackendUnavailable              SecretBackendKind = ""
+	SecretBackendAppleKeychain            SecretBackendKind = "apple_keychain"
+	SecretBackendWindowsCredentialManager SecretBackendKind = "windows_credential_manager"
+	SecretBackendFreedesktopSecretService SecretBackendKind = "freedesktop_secret_service"
+	SecretBackendFreedesktopSecretPortal  SecretBackendKind = "freedesktop_secret_portal"
+	SecretBackendAndroidKeystore          SecretBackendKind = "android_keystore"
+	SecretBackendMiniprogramStorage       SecretBackendKind = "miniprogram_storage"
+	SecretBackendMemory                   SecretBackendKind = "memory"
+)
+
+// SecretBackend describes the platform secure store backing core.Secrets.
+type SecretBackend struct {
+	Kind      SecretBackendKind
+	Name      string
+	Detail    string
+	Available bool
+}
+
+// SecretBackendDescriber is optionally implemented by a SecretStore to report
+// which platform backend stores its secrets without triggering user prompts.
+type SecretBackendDescriber interface {
+	DescribeSecretBackend(item SecretItem) SecretBackend
+}
+
 // SecretStore is where a platform keeps an app's secrets (core.Secrets). Its methods may be called on any goroutine and may wait for the system, as a keychain asking the user or Android's runtime does.
 type SecretStore interface {
 	// ReadSecret returns the value of item, ok false without one.
@@ -49,6 +77,7 @@ type SecretStore interface {
 type MemorySecrets struct {
 	mu    sync.Mutex
 	items map[SecretItem]memorySecret
+	err   error
 }
 
 type memorySecret struct {
@@ -62,9 +91,19 @@ func (item SecretItem) key() SecretItem {
 	return item
 }
 
+// Fail makes every read, write and removal fail with err, as a locked keychain does, or a system without a store for core.ErrSecretsUnavailable, until Fail(nil). What the store holds stays.
+func (m *MemorySecrets) Fail(err error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.err = err
+}
+
 func (m *MemorySecrets) ReadSecret(item SecretItem) (string, bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.err != nil {
+		return "", false, m.err
+	}
 	s, ok := m.items[item.key()]
 	return s.value, ok, nil
 }
@@ -72,6 +111,9 @@ func (m *MemorySecrets) ReadSecret(item SecretItem) (string, bool, error) {
 func (m *MemorySecrets) WriteSecret(item SecretItem, value string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.err != nil {
+		return m.err
+	}
 	if m.items == nil {
 		m.items = map[SecretItem]memorySecret{}
 	}
@@ -82,8 +124,29 @@ func (m *MemorySecrets) WriteSecret(item SecretItem, value string) error {
 func (m *MemorySecrets) DeleteSecret(item SecretItem) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.err != nil {
+		return m.err
+	}
 	delete(m.items, item.key())
 	return nil
+}
+
+func (m *MemorySecrets) DescribeSecretBackend(SecretItem) SecretBackend {
+	m.mu.Lock()
+	err := m.err
+	m.mu.Unlock()
+	if errors.Is(err, ErrNoSecretStore) || errors.Is(err, errors.ErrUnsupported) {
+		return SecretBackend{
+			Kind:      SecretBackendMemory,
+			Name:      "Memory",
+			Available: false,
+		}
+	}
+	return SecretBackend{
+		Kind:      SecretBackendMemory,
+		Name:      "Memory",
+		Available: true,
+	}
 }
 
 // Items returns a copy of what the store holds, each item with the Accessible it was last written with.

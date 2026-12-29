@@ -55,9 +55,17 @@ type TextSpan struct {
 	Copy string
 	// CopyItem holds extra clipboard representations offered alongside Copy when a selection copies this single attachment, such as a formula's MathML and text/x-tex source.
 	CopyItem *ClipboardItem
+	// menu is the span's iOS context menu (core.IOSSpanProps.ContextMenu), read with SpanMenu: MenuEntry is no part of the public API, which TextSpan is.
+	menu []MenuEntry
 	// TestID is the span's (core.Span.TestID), for tests; backends ignore it.
 	TestID string
 }
+
+// SpanMenu is sp's context menu on iOS, which a UIContextMenuInteraction opens; other backends ignore it.
+func SpanMenu(sp *TextSpan) []MenuEntry { return sp.menu }
+
+// SetSpanMenu gives sp the menu SpanMenu returns.
+func SetSpanMenu(sp *TextSpan, entries []MenuEntry) { sp.menu = entries }
 
 // SpanCursor returns the cursor a span names over byte offset i (-1 off the text's glyphs), and false where none does.
 func SpanCursor(spans []TextSpan, i int) (Cursor, bool) {
@@ -262,6 +270,16 @@ func eachShown(text string, spans []TextSpan, from, to int, f func(s string, sta
 
 // ShownText is text as screen readers read it: its hidden spans left out, and its attachments, in order, read as labels say, separated from the text around them by a space; one past the labels is left out. A span's Copy is never read: a formula reads as its spoken label, not its TeX.
 func ShownText(text string, spans []TextSpan, labels []string) string {
+	hasSpecialSpan := false
+	for _, sp := range spans {
+		if sp.Hidden || sp.Padded {
+			hasSpecialSpan = true
+			break
+		}
+	}
+	if !hasSpecialSpan && !strings.Contains(text, string(AttachmentRune)) {
+		return text
+	}
 	var b strings.Builder
 	// write writes a label, apart from what comes before it.
 	write := func(label string) {
@@ -394,6 +412,44 @@ func (a TextSpan) Equal(b TextSpan) bool {
 		a.Cursor == b.Cursor && a.Link == b.Link && a.ContextMenu == b.ContextMenu && a.Hidden == b.Hidden && a.Padded == b.Padded &&
 		a.Background == b.Background && a.Copy == b.Copy &&
 		ClipboardItemEqual(a.CopyItem, b.CopyItem)
+}
+
+// SameButColors reports whether a and b lay out and draw the same except for
+// foreground, decoration, span-background and shadow colors. Decorations
+// themselves (line kind, style, thickness, offset) are still compared because
+// engines bake them into layouts.
+func (a *AttributedText) SameButColors(b *AttributedText) bool {
+	if a.Text != b.Text || !a.Style.SameButColors(b.Style) || a.MaxLines != b.MaxLines ||
+		a.Ellipsize != b.Ellipsize || a.Shadow.Offset != b.Shadow.Offset || a.Shadow.Radius != b.Shadow.Radius ||
+		len(a.Spans) != len(b.Spans) || len(a.Attachments) != len(b.Attachments) {
+		return false
+	}
+	for i := range a.Spans {
+		if !a.Spans[i].SameButColors(b.Spans[i]) {
+			return false
+		}
+	}
+	for i := range a.Attachments {
+		if a.Attachments[i] != b.Attachments[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// SameButColors reports whether a and b describe the same span ignoring colors.
+func (a TextSpan) SameButColors(b TextSpan) bool {
+	return a.Start == b.Start && a.End == b.End && a.Style.SameButColors(b.Style) &&
+		a.Cursor == b.Cursor && a.Link == b.Link && a.ContextMenu == b.ContextMenu && a.Hidden == b.Hidden && a.Padded == b.Padded &&
+		a.Background.Radius == b.Background.Radius && a.Background.Top == b.Background.Top && a.Background.Bottom == b.Background.Bottom &&
+		a.Copy == b.Copy && ClipboardItemEqual(a.CopyItem, b.CopyItem)
+}
+
+// SameButColors reports whether a and b are equal ignoring Color and DecorationColor.
+func (a TextStyle) SameButColors(b TextStyle) bool {
+	a.Color, a.DecorationColor = 0, 0
+	b.Color, b.DecorationColor = 0, 0
+	return a.Equal(b)
 }
 
 // UnderlineTop returns the top edge below the baseline in the same units as the font metrics. An explicit offset always wins. Otherwise leave a stroke of space below descending glyphs, including the upper stroke of double lines and the peaks of waves and zigzags.
@@ -562,6 +618,9 @@ type TextStyle struct {
 	// Align places lines; TextAlignStart is the left, or the right when
 	// RTL.
 	Align TextAlign
+	// LineBreak is where lines may break, 0 for LineBreakAuto. It is the
+	// paragraph's: engines read the text's own Style's, not its spans'.
+	LineBreak LineBreak
 	// RTL makes the paragraphs' base direction right to left, for the
 	// order of mixed-direction runs and where lines start.
 	RTL        bool

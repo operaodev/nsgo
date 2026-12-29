@@ -11,9 +11,11 @@ import (
 	"path/filepath"
 	"runtime"
 	"testing"
+	"time"
 	"unicode/utf16"
 	"unsafe"
 
+	"github.com/nsgo-dev/nsgo/core"
 	"github.com/nsgo-dev/nsgo/internal/driver"
 )
 
@@ -236,7 +238,7 @@ func TestNativeSensitiveClipboard(t *testing.T) {
 	w := &window{hwnd: privateClipboardWindow(t)}
 	defer destroyWindow.Call(w.hwnd)
 
-	if err := w.writeClipboardText("s3cret", true); err != nil {
+	if err := w.writeClipboardText("s3cret", "", true); err != nil {
 		t.Fatalf("the sensitive write failed: %v", err)
 	}
 	if got := w.clipboard(); got != "s3cret" {
@@ -263,7 +265,7 @@ func TestNativeSensitiveClipboard(t *testing.T) {
 		t.Errorf("the expired secret stayed as %q", got)
 	}
 
-	if err := w.writeClipboardText("s3cret", true); err != nil {
+	if err := w.writeClipboardText("s3cret", "", true); err != nil {
 		t.Fatalf("the second sensitive write failed: %v", err)
 	}
 	w.setClipboard("the user's copy")
@@ -289,7 +291,7 @@ func TestNativeSensitiveClipboard(t *testing.T) {
 		close(release)
 		t.Fatal("another thread cannot open the clipboard")
 	}
-	if err := w.writeClipboardText("s3cret", false); err == nil {
+	if err := w.writeClipboardText("s3cret", "", false); err == nil {
 		t.Error("a write the clipboard refused reported it written")
 	}
 	close(release)
@@ -298,4 +300,62 @@ func TestNativeSensitiveClipboard(t *testing.T) {
 	if got := w.clipboard(); got != "the user's copy" {
 		t.Errorf("the expiry of a failed write cleared another app's copy: %q", got)
 	}
+
+	if err := w.writeClipboardText("bold é", "<b>bold é</b>", false); err != nil {
+		t.Fatalf("the write with HTML failed: %v", err)
+	}
+	if got := w.clipboard(); got != "bold é" {
+		t.Errorf("text beside HTML = %q", got)
+	}
+	if ok, _, err := openClipboard.Call(w.hwnd); ok == 0 {
+		t.Fatalf("open clipboard: %v", err)
+	}
+	if got := clipboardHTML(); got != "<b>bold é</b>" {
+		t.Errorf("HTML = %q", got)
+	}
+	closeClipboard.Call()
+}
+
+// TestClipboardWaitsForAnotherHolder writes and reads the clipboard while another window holds it for a moment, as clipboard managers and remote desktops do after each change.
+func TestClipboardWaitsForAnotherHolder(t *testing.T) {
+	if testing.Short() {
+		t.Skip("opens a window")
+	}
+	hwnd := startApp(t, "nsgo-clipboard-wait", func(*core.Scope) core.Node { return core.View{} }, 200, 120)
+	// whileHeld runs f on the app's thread as another thread has the clipboard open for 30 ms.
+	whileHeld := func(f func(w *window)) {
+		t.Helper()
+		held, freed := make(chan bool), make(chan struct{})
+		go func() {
+			defer close(freed)
+			runtime.LockOSThread()
+			defer runtime.UnlockOSThread()
+			ok, _, _ := openClipboard.Call(0)
+			held <- ok != 0
+			if ok != 0 {
+				time.Sleep(30 * time.Millisecond)
+				closeClipboard.Call()
+			}
+		}()
+		if !<-held {
+			t.Skip("the clipboard is busy")
+		}
+		onMain(t, hwnd, f)
+		<-freed
+	}
+	whileHeld(func(w *window) {
+		if err := w.writeClipboardText("waited", "", false); err != nil {
+			t.Errorf("writing text: %v", err)
+		}
+	})
+	whileHeld(func(w *window) {
+		if got := w.clipboard(); got != "waited" {
+			t.Errorf("read %q, want the text written", got)
+		}
+	})
+	whileHeld(func(w *window) {
+		if items, err := w.readClipboardItems(); err != nil || len(items) == 0 {
+			t.Errorf("read items %v: %v", items, err)
+		}
+	})
 }

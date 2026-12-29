@@ -3,11 +3,45 @@ package ui
 import (
 	"fmt"
 	"slices"
+	"strconv"
 
 	"github.com/nsgo-dev/nsgo/base"
 	"github.com/nsgo-dev/nsgo/core"
 	"github.com/nsgo-dev/nsgo/icons/lucide"
 )
+
+func treeKeyID(key any) string {
+	switch k := key.(type) {
+	case string:
+		return "string:" + k
+	case int:
+		var buf [32]byte
+		b := append(buf[:0], "int:"...)
+		return string(strconv.AppendInt(b, int64(k), 10))
+	case int64:
+		var buf [32]byte
+		b := append(buf[:0], "int64:"...)
+		return string(strconv.AppendInt(b, k, 10))
+	case int32:
+		var buf [32]byte
+		b := append(buf[:0], "int32:"...)
+		return string(strconv.AppendInt(b, int64(k), 10))
+	case uint:
+		var buf [32]byte
+		b := append(buf[:0], "uint:"...)
+		return string(strconv.AppendUint(b, uint64(k), 10))
+	case uint64:
+		var buf [32]byte
+		b := append(buf[:0], "uint64:"...)
+		return string(strconv.AppendUint(b, k, 10))
+	case uint32:
+		var buf [32]byte
+		b := append(buf[:0], "uint32:"...)
+		return string(strconv.AppendUint(b, uint64(k), 10))
+	default:
+		return fmt.Sprintf("%T:%v", key, key)
+	}
+}
 
 // Tree is base.Tree in ui's look: the app's nested items in rows
 // indented by depth, each branch with a chevron that expands it, as a
@@ -33,14 +67,16 @@ type Tree struct {
 	RowLabel func(key any) string
 	// ToggleLabel names the chevron for assistive technology, such as
 	// "Expand".
-	ToggleLabel   string
-	EstimatedSize core.Points
-	Empty         core.Node
-	Label         string
-	Ref           *core.Ref
-	TestID        string
-	Style         core.Style
-	RowStyle      core.Style
+	ToggleLabel     string
+	ToggleLabelFunc func() string
+	EstimatedSize   core.Points
+	Empty           core.Node
+	Label           string
+	LabelFunc       func() string
+	Ref             *core.Ref
+	TestID          string
+	Style           core.Style
+	RowStyle        core.Style
 	// RowStyleFunc is List's.
 	RowStyleFunc func() core.Style
 }
@@ -64,7 +100,7 @@ func (tr Tree) Render(cx *core.Scope) core.Node {
 		}
 		return tr.Children(key)
 	}
-	id := func(key any) string { return fmt.Sprintf("%T:%v", key, key) }
+	id := treeKeyID
 	byID := map[string]any{}
 	var ids []string
 	// standIn is a child no row shows: it makes a collapsed branch a
@@ -143,8 +179,9 @@ func (tr Tree) Render(cx *core.Scope) core.Node {
 		}
 	}
 	const indent = iconSize + 4
-	surface := core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 8, MinHeight: core.Pt(RowHeight - 8), Padding: core.Symmetric(0, 4),
-		CornerRadius: RadiusControl, MinWidth: core.Pt(0), Cursor: core.CursorDefault}.Merge(rowLook(true)).Merge(tr.RowStyle)
+	surface := mergeStyle(core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 8, MinHeight: core.Pt(RowHeight - 8), Padding: core.Symmetric(0, 4),
+		CornerRadius: RadiusControl, MinWidth: core.Pt(0), Cursor: core.CursorDefault, Color: core.ColorText,
+		Selected: &listSelectedStyle, Focus: &listRowFocusStyle}, tr.RowStyle)
 	row := func(cx *core.Scope, r base.TreeRow) core.Node {
 		key := func() any { return byID[r.Entry().ID] }
 		item := TreeItem{Row: r.Row, Key: key, Depth: func() int { return r.Entry().Depth },
@@ -152,7 +189,8 @@ func (tr Tree) Render(cx *core.Scope) core.Node {
 		turn := !ReduceMotion(cx)
 		var shown string
 		var wasExpanded bool
-		chevron := base.Button{Label: tr.ToggleLabel, NoFocus: true, Expanded: item.Expanded,
+		toggleLabel, toggleLabelFunc := textPair(tr.ToggleLabel, tr.ToggleLabelFunc)
+		chevron := base.Button{Label: toggleLabel, LabelFunc: toggleLabelFunc, NoFocus: true, Expanded: item.Expanded,
 			AccessibilityElementsHidden: func() bool { return !item.Branch() },
 			OnPress:                     func(core.PressEvent) { r.Toggle() },
 			Style: core.Style{Width: core.Pt(iconSize), Height: core.Pt(iconSize), FlexShrink: core.NoShrink, CornerRadius: RadiusSmall,
@@ -210,6 +248,7 @@ func (tr Tree) Render(cx *core.Scope) core.Node {
 	if size == 0 {
 		size = RowHeight
 	}
+	label, labelFunc := textPair(tr.Label, tr.LabelFunc)
 	return base.Tree{Items: walked.Get,
 		Expanded: func() []string {
 			walked.Get()
@@ -226,8 +265,8 @@ func (tr Tree) Render(cx *core.Scope) core.Node {
 		OnCollapse:       func(id string) { onExpand(id, false) },
 		OnAction:         action,
 		Row:              row,
-		EstimatedSize:    size, Empty: tr.Empty, Label: tr.Label, ListRef: tr.Ref, TestID: tr.TestID,
-		Style:     core.Style{MinHeight: core.Pt(0), CornerRadius: RadiusControl, FocusVisible: FocusRing(2)}.Merge(tr.Style),
+		EstimatedSize:    size, Empty: tr.Empty, Label: label, LabelFunc: labelFunc, ListRef: tr.Ref, TestID: tr.TestID,
+		Style:     mergeStyle(core.Style{MinHeight: core.Pt(0), CornerRadius: RadiusControl, FocusVisible: FocusRing(2)}, tr.Style),
 		ListStyle: core.Style{Padding: core.All(4)},
 		ItemStyle: core.Style{CornerRadius: RadiusControl, MinWidth: core.Pt(0), FocusVisible: FocusRing(-2)}}
 }

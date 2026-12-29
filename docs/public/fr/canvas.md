@@ -33,6 +33,28 @@ d.SetFillGradient(core.CanvasLinear(0, 0, float32(size.Width), 0,
 - `FillFromView` et `StrokeFromView` prennent les couleurs du thème.
 - `Em` dimensionne un canevas en em de la police, pour qu'il suive le texte.
 
+### Ombres et dégradés doux
+
+Une ombre ou un dégradé large et pâle peut laisser voir des paliers, car les couleurs d'un écran ont 256 niveaux par canal. `SetDither(true)` les masque avec un motif fixe de moins d'un niveau :
+
+```go
+d.Save().SetDither(true).SetShadow(core.RGBA(0x1e1b4b, 0.1), 0, 20, 60).
+	SetFillColor(core.RGB(0xffffff)).FillRect(40, 40, 240, 140).Restore()
+```
+
+Il est désactivé par défaut. Ce qu'il trame dépend de la plateforme ; le reste est dessiné comme sans lui :
+
+| Plateforme | Ombres | Dégradés | Remplissages par shader |
+| --- | --- | --- | --- |
+| Linux | Oui | Oui | Oui |
+| Plateformes Apple | Oui | Le système le fait déjà | Oui |
+| Windows | Non | Non | Oui |
+| Web | Non | Selon le navigateur | Oui |
+| Android, HarmonyOS, mini-programmes | Non | Non | Non |
+
+- Les couleurs unies restent exactes. Une couleur translucide qu'un dégradé ou un shader garde constante peut alterner entre ses deux niveaux les plus proches.
+- Sur les plateformes Apple, une ombre n'est tramée qu'avec l'opération de composition par défaut, source-over.
+
 ## Texte et images
 
 - `FillTextBox` passe le texte à la ligne à une largeur ; `MeasureText` le mesure avec les polices de l'application.
@@ -57,16 +79,17 @@ d.DrawSVGIn(badge, 12, 12, 180, 60)
 
 ```go
 d.Node(core.CanvasNode{
-	ID:        "volume",
-	Bounds:    core.Bounds{Origin: core.Point{X: x, Y: y}, Size: core.Size{Width: w, Height: h}},
-	Role:      core.RoleAdjustable,
-	Label:     "Volume",
-	Hint:      "Swipe up or down to adjust",
-	Value:     level,
-	Min:       0,
-	Max:       100,
-	Step:      10,
-	ValueText: fmt.Sprintf("%.0f%%", level),
+	ID:          "volume",
+	Bounds:      core.Bounds{Origin: core.Point{X: x, Y: y}, Size: core.Size{Width: w, Height: h}},
+	Role:        core.RoleAdjustable,
+	Label:       "Volume",
+	Hint:        "Swipe up or down to adjust",
+	Value:       level,
+	Min:         0,
+	Max:         100,
+	Step:        10,
+	ValueText:   fmt.Sprintf("%.0f%%", level),
+	Orientation: core.AccessibilityVertical,
 })
 ```
 
@@ -140,6 +163,7 @@ core.Shader{
 ```
 
 - `RenderScale` dessine les images à une part des pixels de la vue par côté, de plus de 0 à 1, étirées sur la boîte : un fond doux, comme un dégradé ou des nuages, a le même aspect avec deux fois moins de pixels par côté pour un quart du travail du GPU.
+- `FrameRate` limite le nombre de fois par seconde où le `nsh.time` d'un programme WGSL avance, pour qu'un fond lent soit redessiné moins souvent : l'animation garde sa vitesse, et un changement de taille, d'uniforms ou d'images est toujours dessiné aussitôt. Il avance avec les images de l'écran, donc 24 dessine 20 fois par seconde sur un écran à 60 Hz.
 - Un canevas peut aussi ombrer : `d.DrawShader` ombre un rectangle, et `d.SetShader` ombre les images dessinées ensuite, comme les glyphes d'un atlas en champ de distance :
 
 ```go
@@ -166,4 +190,14 @@ d.ClearShader()
 
 ## Exporter un dessin
 
-`cx.RenderDrawing(d, size, scale, done)` transforme un dessin en `image.Image` sans fenêtre, prête à enregistrer en PNG. `cx.Env().CanRenderDrawings()` dit si la plateforme le prend en charge.
+`cx.RenderDrawing(d, size, scale, done)` transforme un dessin en `image.Image` sans fenêtre, prête à enregistrer en PNG. `cx.Env().CanRenderDrawings()` dit si la plateforme le prend en charge. Enregistrez le dessin avec `cx.NewDrawing()`, qui mesure le texte avec les polices de la plateforme comme un canevas, pour que le texte centré ou renvoyé à la ligne tombe là où il serait à l'écran.
+
+```go
+d := cx.NewDrawing()
+d.SetTextAlign(core.TextAlignCenter).FillText("Score 1200", 300, 50, core.Font{Size: 32})
+cx.RenderDrawing(d, core.Size{Width: 600, Height: 100}, 2, func(img image.Image, err error) {
+	if err == nil {
+		saveCard(img)
+	}
+})
+```

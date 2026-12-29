@@ -29,9 +29,16 @@ type screenNode struct {
 	// under keeps the screen shown under one pushed over it until that
 	// one's slide or fade ends (pageMotion.under).
 	under bool
+	// leaving keeps a popped screen shown over the stack without input
+	// until its exit motion ends (pageMotion.leaving), and discarded says
+	// the app already removed it so endPageMotion deletes its nodes.
+	leaving, discarded bool
 	// A successful interactive pop already moved the pages.
 	gesturePopped     bool
 	transitionRequest uint32
+
+	// focus is what had the keyboard focus as another page covered this one (turnPageFocus), or what the app asked to focus here since.
+	focus *node
 
 	// native is set where the platform draws the header.
 	native                      bool
@@ -39,7 +46,8 @@ type screenNode struct {
 	headerStyle                 Style
 	headerClass                 Style                 // HeaderClass's, under headerStyle
 	symbols                     []driver.HeaderSymbol // HeaderRightSymbols's, as ScreenConfig has them
-	left, right, view           *node                 // the header views
+	left, right, view           *node                 // the header views, right the first of items
+	items                       []headerItem          // HeaderRight's views where the platform puts them in the bar one by one
 	bar                         *node                 // Header, unused under a native header
 	titleStyle, largeTitleStyle Style
 	// HeaderSearch state, tracked reactively from Screen.Search.
@@ -65,6 +73,12 @@ type screenNode struct {
 	titleFills     bool
 	sent           driver.ScreenConfig
 	sentOK         bool
+}
+
+// headerItem is one of HeaderRight's views, and whether it paints a background of its own.
+type headerItem struct {
+	view *node
+	fill bool
 }
 
 type navHooks struct {
@@ -228,7 +242,7 @@ func (t *Tree) mountScreen(cx *Scope, parent *node, s Screen) {
 	header := false
 	if sn.native {
 		sn.left = t.mountHeaderView(cx, n, s.HeaderLeft)
-		sn.right = t.mountHeaderView(cx, n, s.HeaderRight)
+		t.mountHeaderRight(cx, n)
 		sn.view = t.mountHeaderView(cx, n, s.HeaderTitle)
 		// The header a platform without a native one shows, made as NSH
 		// makes it, which the system header leaves unused.
@@ -263,6 +277,95 @@ func (t *Tree) mountScreen(cx *Scope, parent *node, s Screen) {
 			t.mount(inner, n, c)
 		}
 	})
+}
+
+// mountHeaderRight mounts screen n's HeaderRight: as one header view, and on an iPhone or iPad, whose bar has a button for each of its own, as one for each view of a row that gives them (ui.NavPage's Trailing). HeaderRightSystemItem and HeaderRightSymbols stand for the views of one.
+func (t *Tree) mountHeaderRight(cx *Scope, n *node) {
+	sn := n.screen
+	s := sn.screen
+	env := t.root.Env()
+	if s.HeaderRight == nil || env.hostUntracked() != OSIOS || Untracked(cx, env.Idiom) == IdiomTV || s.IOS.HeaderRightSystemItem != 0 || s.IOS.HeaderRightSymbols != nil {
+		sn.right = t.mountHeaderView(cx, n, s.HeaderRight)
+		return
+	}
+	views := []Node{s.HeaderRight}
+	if row, ok := s.HeaderRight.(interface{ HeaderItems() []Node }); ok {
+		views = row.HeaderItems()
+	}
+	for _, el := range views {
+		if v := t.mountHeaderView(cx, n, el); v != nil {
+			sn.items = append(sn.items, headerItem{view: v})
+		}
+	}
+	if len(sn.items) > 0 {
+		sn.right = sn.items[0].view
+	}
+}
+
+// fillHeaderItems follows which header items paint a background of their own, for the platform to leave its glass out from under them.
+func (t *Tree) fillHeaderItems() {
+	for _, n := range t.headerViews {
+		if n.deleted || n.parent == nil || n.parent.screen == nil {
+			continue
+		}
+		items := n.parent.screen.items
+		for i := range items {
+			if items[i].view != n {
+				continue
+			}
+			if fill := t.paintsFill(n); fill != items[i].fill {
+				items[i].fill = fill
+				t.mark(n.parent)
+			}
+		}
+	}
+}
+
+// paintsFill reports whether what n shows is one view with a background, or glass, of its own, such as a filled button. A row of several is not, whatever is in it, nor is one that only a state such as a press fills.
+func (t *Tree) paintsFill(n *node) bool {
+	for n != nil {
+		if n.restingFill() {
+			return true
+		}
+		var only *node
+		for _, c := range n.flatChildren() {
+			if c.hidden || c.style.Display == DisplayNone || c.frame.Size.Width <= 0 || c.frame.Size.Height <= 0 {
+				continue
+			}
+			if only != nil {
+				return false
+			}
+			only = c
+		}
+		n = only
+	}
+	return false
+}
+
+// restingFill reports whether n's style without its states' paints a background or glass.
+func (n *node) restingFill() bool {
+	var background Color
+	var gradients, clipped, glass bool
+	add := func(s *Style) {
+		if s.Background != 0 || s.Gradients != nil {
+			// A style's Background without Gradients replaces those under it.
+			gradients = len(s.Gradients) > 0
+		}
+		background = cmpOr(s.Background, background)
+		clipped = clipped || s.BackgroundClip == BackgroundClipText
+		glass = glass || s.GlassEffect != GlassNone
+	}
+	if n.cls != nil {
+		add(n.cls.normal)
+	}
+	add(n.base)
+	if n.dyn != nil {
+		add(n.dyn)
+	}
+	if n.cls != nil {
+		add(n.cls.important)
+	}
+	return glass || !clipped && (gradients || driver.ResolveColor(background, n.color, n.palette())&0xff != 0)
 }
 
 // mountHeaderView builds a header view where it is written, under screen
@@ -340,6 +443,9 @@ func (t *Tree) titleRoom(screen *node, fills bool) Points {
 	}
 	if sn.right != nil && !sn.right.deleted {
 		w -= sn.right.frame.Size.Width
+	}
+	for i := 1; i < len(sn.items); i++ {
+		w -= sn.items[i].view.frame.Size.Width
 	}
 	return max(w, 0)
 }
@@ -426,6 +532,7 @@ func gridFillsWidth(n *node) bool {
 // emitHeaderViews sends the header views before the tree's, so the
 // screens naming them find them.
 func (t *Tree) emitHeaderViews() {
+	t.fillHeaderItems()
 	for _, n := range t.headerViews {
 		if !n.deleted {
 			t.emit(n)
@@ -442,7 +549,7 @@ func (t *Tree) sizeHeaders() bool {
 	for _, s := range t.stacks {
 		for _, n := range s.flatChildren() {
 			sn := n.screen
-			if sn == nil || !sn.native {
+			if sn == nil || !sn.native || sn.discarded {
 				continue
 			}
 			sc := sn.screen
@@ -561,30 +668,34 @@ func (t *Tree) screenConfig(n *node) driver.ScreenConfig {
 	titleColor := driver.ResolveColor(header.Color, n.color, pal)
 	ink := cmpOr(titleColor, n.color)
 	c := driver.ScreenConfig{
-		Title:             sn.title,
-		HeaderHidden:      s.HeaderHidden,
-		HeaderTransparent: s.HeaderTransparent,
-		LargeTitle:        s.HeaderLargeTitle,
-		BackHidden:        s.HeaderBackHidden,
-		OwnBackTitle:      s.HeaderBackTitle,
-		NoPopOnSwipe:      s.NoPopOnSwipe,
-		NoPopOnBack:       s.NoPopOnBack,
-		Background:        driver.ResolveColor(header.Background, ink, pal),
-		TitleColor:        titleColor,
-		TintColor:         driver.ResolveColor(header.TintColor, ink, pal),
-		Animation:         s.Animation,
-		Left:              headerID(sn.left),
-		Right:             headerID(sn.right),
-		TitleView:         headerID(sn.view),
-		TitleFills:        sn.titleFills,
-		Header:            headerID(sn.bar),
-		HeaderHeight:      sn.header,
+		Title:                    sn.title,
+		HeaderHidden:             s.HeaderHidden,
+		HeaderTransparent:        s.HeaderTransparent,
+		HeaderBackgroundOnScroll: s.HeaderBackgroundOnScroll,
+		LargeTitle:               s.HeaderLargeTitle,
+		BackHidden:               s.HeaderBackHidden,
+		OwnBackTitle:             s.HeaderBackTitle,
+		NoPopOnSwipe:             s.NoPopOnSwipe,
+		NoPopOnBack:              s.NoPopOnBack,
+		Background:               driver.ResolveColor(header.Background, ink, pal),
+		TitleColor:               titleColor,
+		TintColor:                driver.ResolveColor(header.TintColor, ink, pal),
+		Animation:                s.Animation,
+		Left:                     headerID(sn.left),
+		Right:                    headerID(sn.right),
+		TitleView:                headerID(sn.view),
+		TitleFills:               sn.titleFills,
+		Header:                   headerID(sn.bar),
+		HeaderHeight:             sn.header,
 
 		TitleFont:           headerFont(sn.titleStyle),
 		LargeTitleFont:      headerFont(sn.largeTitleStyle),
 		RightWithLargeTitle: s.Android.HeaderRightWithLargeTitle,
 	}
-	if sn.searchActive && s.Search != nil {
+	for _, it := range sn.items {
+		c.RightItems = append(c.RightItems, driver.HeaderItem{View: headerID(it.view), Fill: it.fill})
+	}
+	if sn.searchActive && !sn.popped && !sn.leaving && s.Search != nil {
 		c.Search = &driver.ScreenSearchConfig{
 			Text:              sn.searchText,
 			Placeholder:       sn.searchPlaceholder,
@@ -619,7 +730,13 @@ func (t *Tree) screenConfig(n *node) driver.ScreenConfig {
 
 // emitScreen sends screen n's header config when it changed.
 func (t *Tree) emitScreen(n *node) {
-	sn, c := n.screen, t.screenConfig(n)
+	sn := n.screen
+	c := sn.sent
+	if !sn.discarded || !sn.sentOK {
+		c = t.screenConfig(n)
+	} else {
+		c.Search = nil
+	}
 	if sn.sentOK && c.Equal(sn.sent) && sn.transitionRequest == 0 {
 		return
 	}
@@ -658,7 +775,7 @@ func (t *Tree) showTop(n *node) {
 		if c.screen == nil {
 			continue
 		}
-		if hidden := c != top && !c.screen.peek && !c.screen.under; hidden != c.screen.hidden {
+		if hidden := c != top && !c.screen.peek && !c.screen.under && !c.screen.leaving; hidden != c.screen.hidden {
 			c.screen.hidden = hidden
 			if t.restyle(c) {
 				t.markLayout(c)
@@ -688,24 +805,42 @@ func (t *Tree) historyDepth() int {
 	return depth
 }
 
+// invalidateBackPlacesFor drops the back handlers' places when n, coming,
+// going or moving, may be what shows one of them, including through a
+// region whose visibility follows its children (keyPlacesOf).
+func (t *Tree) invalidateBackPlacesFor(n *node) {
+	if t.backPlaces == nil {
+		return
+	}
+	if n == nil || n.hoist != nil || (n.owner != nil && n.owner.keyMark == t.backPlacesRound) {
+		t.backPlaces = nil
+		return
+	}
+	for p := n.parent; p != nil && p.kind == 0; p = p.parent {
+		if p.owner != nil && p.owner.keyMark == t.backPlacesRound {
+			t.backPlaces = nil
+			return
+		}
+	}
+}
+
 // backTaken reports whether something besides the stacks' screens and the
 // modals takes back now: an overlay hearing cancel, or a back handler shown
 // whose BackOptions.Takes does not say no. It runs on every commit at the
-// root, so it finds what the user can see only for a handler that would
-// take back.
+// root, so it caches the back handlers' keyPlaces until a relevant scope,
+// modal, hoist, Holder, or DisplayNone changes.
 func (t *Tree) backTaken() bool {
 	if t.topmostCancel(t.view) != nil || t.topOverlay(t.view) != nil || t.framedCancel(t.view) != nil {
 		return true
 	}
-	// Read only the places of the handlers that may take back, and of the
-	// scopes around them that shows looks through: on every commit, the
-	// tree's other owners need no entry.
-	var places *keyPlaces
+	if t.keysChanged {
+		t.backPlaces = nil
+	}
 	for _, b := range t.backs {
 		if b.owner.Disposed() || !t.focusWithin(b.within) || !t.backTakes(b) {
 			continue
 		}
-		if places == nil {
+		if t.backPlaces == nil {
 			round, mark := t.markKeyPlaces()
 			for _, h := range t.backs {
 				if h.owner.Disposed() {
@@ -715,9 +850,10 @@ func (t *Tree) backTaken() bool {
 					mark(s)
 				}
 			}
-			places = t.keyPlacesOf(round)
+			t.backPlaces = t.keyPlacesOf(round)
+			t.backPlacesRound = round
 		}
-		if places.shows(b.owner, true) {
+		if t.backPlaces.shows(b.owner, true) {
 			return true
 		}
 	}
@@ -774,7 +910,7 @@ func (t *Tree) markScreens(n *node) {
 // screenSearch handles an EventScreenSearch for screen n's native header search field.
 func (t *Tree) screenSearch(n *node, ev driver.Event) {
 	sn := n.screen
-	if sn == nil || !sn.searchActive || sn.screen.Search == nil {
+	if sn == nil || sn.popped || sn.leaving || !sn.searchActive || sn.screen.Search == nil {
 		return
 	}
 	hs := sn.screen.Search
@@ -851,7 +987,7 @@ func (t *Tree) markHeaderScrolls() {
 	}
 	for _, s := range t.stacks {
 		for _, c := range s.flatChildren() {
-			if sn := c.screen; sn != nil && sn.native && sn.pad == 0 {
+			if sn := c.screen; sn != nil && sn.native && !sn.discarded && sn.pad == 0 {
 				if limit = max(sn.header, sn.sent.HeaderHeight); limit > 0 {
 					walk(c, 0)
 				}
@@ -879,10 +1015,12 @@ func (t *Tree) pop(n *node) bool {
 	}
 	top := screens[len(screens)-1]
 	s := top.screen.screen
+	// Decide with the value at the press: OnBackPress may close the level that NoPopOnBackFunc reports.
+	noPop := s.NoPopOnBack
 	if s.OnBackPress != nil {
 		t.within(top.owner, s.OnBackPress)
 	}
-	if s.NoPopOnBack {
+	if noPop {
 		return true
 	}
 	top.screen.popped = true

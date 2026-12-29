@@ -53,4 +53,4 @@ ui.List{
 
 ## Laden und Scrollen
 
-`OnLoadMore` läuft nahe dem Ende. `Ref` scrollt mit `ScrollToIndex` und `ScrollToEnd`. Mehr unter [Listen und Scrollen](../lists.md).
+`OnLoadMore` läuft nahe dem Ende. `OnRefresh` und `Refreshing` fügen Ziehen zum Aktualisieren hinzu. `Ref` scrollt mit `ScrollToIndex` und `ScrollToEnd`. Mehr unter [Listen und Scrollen](../lists.md).

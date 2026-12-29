@@ -238,21 +238,13 @@ func (f *fakeJavaTextRuntime) execOp(kind byte, body []byte) ([]byte, string) {
 
 func newTestAndroidSurface(rt *fakeJavaTextRuntime, batchCap bool) *surface {
 	var s *surface
-	s = &surface{
-		out: folderTestPipe{write: func(p []byte) (int, error) {
-			if err := rt.handleFrame(s, p); err != nil {
-				return 0, err
-			}
-			return len(p), nil
-		}},
-		started:       make(chan struct{}),
-		env:           driver.Environment{OS: driver.OSAndroid, PixelRatio: 2},
-		main:          treeView{images: map[driver.NodeID]*imageView{}},
-		overlays:      map[uint32]*overlay{},
-		pendingScenes: map[uint32]*overlay{},
-		fence:         newSurfaceFence(),
-		textCache:     newTextCache(defaultTextCacheMaxEntries),
-	}
+	s = newSurface(nil, folderTestPipe{write: func(p []byte) (int, error) {
+		if err := rt.handleFrame(s, p); err != nil {
+			return 0, err
+		}
+		return len(p), nil
+	}})
+	s.env = driver.Environment{OS: driver.OSAndroid, PixelRatio: 2}
 	s.textBatchCap.Store(batchCap)
 	s.textRPC = newTextRPC(func(payload []byte, deadline time.Time) error {
 		return s.sendRawBefore(msgTextRequest, deadline, payload)
@@ -569,15 +561,39 @@ func TestAndroidTextPageBatches(t *testing.T) {
 	rt := newFakeJavaTextRuntime()
 	s := newTestAndroidSurface(rt, true)
 	defer s.textRPC.close()
-	measures := make([]driver.TextMeasureRequest, 33)
-	layouts := make([]driver.TextLayoutRequest, len(measures))
+
+	// 120 distinct uncached texts (120 prepares + 120 measures = 240 <= maxTextBatchOps)
+	// must complete in a single TEXT_BATCH pipe round-trip (DataTable fast path),
+	// and 129 distinct texts (258 sub-ops > 256) split across two batches while
+	// 129 subsequent layouts (all already prepared, 129 <= 256) complete in one!
+	const count = maxTextBatchOps/2 + 1 // 129
+	measures := make([]driver.TextMeasureRequest, count)
+	layouts := make([]driver.TextLayoutRequest, count)
 	for i := range measures {
 		p := s.prepare(0, &driver.AttributedText{Text: fmt.Sprint(i), Style: driver.TextStyle{Font: driver.Font{Size: 16}}})
 		defer p.Release()
 		measures[i] = driver.TextMeasureRequest{Prepared: p, MaxWidth: driver.Auto}
 		layouts[i] = driver.TextLayoutRequest{Prepared: p, Size: driver.Size{Width: 100, Height: 24}}
 	}
-	sizes, done := s.MeasureBatch(measures)
+	sizes120, done120 := s.MeasureBatch(measures[:120])
+	if done120 != 120 || len(sizes120) != 120 {
+		t.Fatalf("120-cell table MeasureBatch measured %d of 120", done120)
+	}
+	if w, batches, _ := rt.counts(); w != 1 || batches != 1 {
+		t.Fatalf("120-cell table MeasureBatch used %d writes, %d batches, want 1", w, batches)
+	}
+
+	// Reset and exercise multi-page split across maxTextBatchOps (129 * 2 = 258 > 256 -> 2 batches).
+	rt2 := newFakeJavaTextRuntime()
+	s2 := newTestAndroidSurface(rt2, true)
+	defer s2.textRPC.close()
+	for i := range count {
+		p := s2.prepare(0, &driver.AttributedText{Text: fmt.Sprint(i), Style: driver.TextStyle{Font: driver.Font{Size: 16}}})
+		defer p.Release()
+		measures[i] = driver.TextMeasureRequest{Prepared: p, MaxWidth: driver.Auto}
+		layouts[i] = driver.TextLayoutRequest{Prepared: p, Size: driver.Size{Width: 100, Height: 24}}
+	}
+	sizes, done := s2.MeasureBatch(measures)
 	if done != len(measures) {
 		t.Fatalf("measured %d of %d texts", done, len(measures))
 	}
@@ -586,20 +602,21 @@ func TestAndroidTextPageBatches(t *testing.T) {
 			t.Fatalf("text %d measured %v", i, size)
 		}
 	}
-	if _, done = s.MeasureBatch(measures); done != len(measures) {
+	if _, done = s2.MeasureBatch(measures); done != len(measures) {
 		t.Fatal("cached measurements incomplete")
 	}
-	if w, batches, _ := rt.counts(); w != 2 || batches != 2 {
+	if w, batches, _ := rt2.counts(); w != 2 || batches != 2 {
 		t.Fatalf("got %d writes, %d batches, want two batches including a cached repeat", w, batches)
 	}
-	for i, layout := range s.LayoutBatch(layouts) {
+	// All 129 entries are now prepared on Java, so 129 layout ops (<= 256) fit in 1 single batch!
+	for i, layout := range s2.LayoutBatch(layouts) {
 		if layout == nil || !layout.(*textLayout).native {
 			t.Fatalf("missing native layout %d", i)
 		}
 		layout.Release()
 	}
-	if _, batches, _ := rt.counts(); batches != 4 {
-		t.Fatalf("got %d batches after layout, want four", batches)
+	if _, batches, _ := rt2.counts(); batches != 3 {
+		t.Fatalf("got %d batches after already-prepared layout, want 3 (2 measure + 1 layout)", batches)
 	}
 }
 

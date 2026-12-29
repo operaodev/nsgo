@@ -18,11 +18,11 @@ import (
 // of a Section are listed under its title.
 type SettingsCategory struct {
 	ID, Title, Section, Description string
-	// TitleFunc replaces Title and may change while Settings shows, in the
-	// navigation, heading and search.
-	TitleFunc func() string
-	Icon      func() *core.SVG
-	Groups    []SettingsGroup
+	// TitleFunc and DescriptionFunc replace Title and Description and may
+	// change while Settings shows, in the navigation, heading and search.
+	TitleFunc, DescriptionFunc func() string
+	Icon                       func() *core.SVG
+	Groups                     []SettingsGroup
 	// Placeholder, set on a category with no page, stands for it in the
 	// sidebar: a note that it is empty, not a destination.
 	Placeholder core.Node
@@ -33,6 +33,10 @@ type SettingsCategory struct {
 
 func (c SettingsCategory) title() string {
 	return textValue(c.Title, c.TitleFunc)
+}
+
+func (c SettingsCategory) description() string {
+	return textValue(c.Description, c.DescriptionFunc)
 }
 
 // SettingsGroup is related rows under an optional Title (or TitleFunc,
@@ -55,11 +59,20 @@ func (g SettingsGroup) title() string {
 // with the app's own; Title, Description and Keywords are what search
 // matches either way.
 type SettingsItem struct {
-	ID, Title, Description string
-	Keywords               []string
-	Leading, Control       core.Node
-	Stacked                bool
-	Content                core.Node
+	ID, Title, Description     string
+	TitleFunc, DescriptionFunc func() string
+	Keywords                   []string
+	Leading, Control           core.Node
+	Stacked                    bool
+	Content                    core.Node
+}
+
+func (i SettingsItem) title() string {
+	return textValue(i.Title, i.TitleFunc)
+}
+
+func (i SettingsItem) description() string {
+	return textValue(i.Description, i.DescriptionFunc)
 }
 
 // SettingsResult is an item by its indices in the categories searched.
@@ -80,12 +93,12 @@ func SearchSettings(categories []SettingsCategory, query string) []SettingsResul
 			}
 			continue
 		}
-		categoryTitle := category.title()
+		categoryTitle, categoryDesc := category.title(), category.description()
 		for gi, group := range category.Groups {
 			groupTitle := group.title()
 			for ii, item := range group.Items {
-				haystack := strings.ToLower(strings.Join([]string{categoryTitle, category.Section, category.Description,
-					groupTitle, item.Title, item.Description, strings.Join(item.Keywords, " ")}, " "))
+				haystack := strings.ToLower(strings.Join([]string{categoryTitle, category.Section, categoryDesc,
+					groupTitle, item.title(), item.description(), strings.Join(item.Keywords, " ")}, " "))
 				match := true
 				for _, term := range terms {
 					if !strings.Contains(haystack, term) {
@@ -115,21 +128,33 @@ func SearchSettings(categories []SettingsCategory, query string) []SettingsResul
 // field; HideSidebar the navigation, showing every category on one page;
 // HideHeading the page's heading, for a host whose header says it.
 type Settings struct {
-	Categories              []SettingsCategory
-	Category, Query         *core.Signal[string]
-	Narrow                  func() bool
-	Title, SearchLabel      string
-	SearchPlaceholder       string
-	ResultsTitle, EmptyText string
-	OnClose                 func()
-	CloseLabel              string
-	HideSearch, HideSidebar bool
-	HideHeading             bool
+	Categories                      []SettingsCategory
+	Category, Query                 *core.Signal[string]
+	Narrow                          func() bool
+	Title, SearchLabel              string
+	TitleFunc, SearchLabelFunc      func() string
+	SearchPlaceholder               string
+	SearchPlaceholderFunc           func() string
+	ResultsTitle, EmptyText         string
+	ResultsTitleFunc, EmptyTextFunc func() string
+	OnClose                         func()
+	CloseLabel                      string
+	CloseLabelFunc                  func() string
+	HideSearch, HideSidebar         bool
+	HideHeading                     bool
 	// HeaderActions end the shown page's title; SectionActions the heading
 	// of a section of the sidebar, given its title.
 	HeaderActions  func(cx *core.Scope) core.Node
 	SectionActions func(cx *core.Scope, section string) core.Node
 	TestID         string
+}
+
+func (s Settings) title() string {
+	return textValue(s.Title, s.TitleFunc)
+}
+
+func (s Settings) resultsTitle() string {
+	return textValue(s.ResultsTitle, s.ResultsTitleFunc)
 }
 
 // Render implements core.Node.
@@ -183,14 +208,14 @@ func (s Settings) layout(cx *core.Scope, narrow bool) core.Node {
 		page = append(page, s.heading(cx, func() string {
 			switch {
 			case s.query() != "":
-				return s.ResultsTitle
+				return s.resultsTitle()
 			case narrow || s.HideSidebar:
-				return s.Title
+				return s.title()
 			}
 			if i := s.selected(); i >= 0 {
 				return s.Categories[i].title()
 			}
-			return s.Title
+			return s.title()
 		}, true))
 	}
 	if narrow {
@@ -207,14 +232,23 @@ func (s Settings) layout(cx *core.Scope, narrow bool) core.Node {
 	} else if s.HideSidebar && !s.HideSearch {
 		page = append(page, core.View{Style: core.Style{Padding: core.Edges{Right: 12, Bottom: 12, Left: 12}}, Children: []core.Node{s.search(cx)}})
 	}
-	page = append(page, core.Scroll{Style: FillRest, Children: []core.Node{core.Dynamic(func(cx *core.Scope) core.Node {
+	// Another category or query is another page, which shows from its top.
+	scroll := &core.Ref{}
+	type shown struct {
+		category int
+		query    string
+	}
+	core.Watch(cx, func() shown { return shown{s.selected(), s.query()} }, func(shown) {
+		scroll.ScrollTo(core.Point{}, false)
+	})
+	page = append(page, core.Scroll{Ref: scroll, Style: FillRest, Children: []core.Node{core.Dynamic(func(cx *core.Scope) core.Node {
 		results, selected, query := SearchSettings(s.Categories, s.query()), s.selected(), s.query()
 		return core.Func(func(cx *core.Scope) core.Node { return s.rows(cx, narrow, results, selected, query != "") })
 	})}})
 
 	children := []core.Node{core.View{Style: FillRest, Children: page}}
 	if !narrow && !s.HideSidebar {
-		side := []core.Node{s.heading(cx, func() string { return s.Title }, false)}
+		side := []core.Node{s.heading(cx, s.title, false)}
 		if !s.HideSearch {
 			side = append(side, core.View{Style: core.Style{Padding: core.Edges{Right: 12, Bottom: 16, Left: 12}}, Children: []core.Node{s.search(cx)}})
 		}
@@ -240,7 +274,8 @@ func (s Settings) heading(cx *core.Scope, title func() string, close bool) core.
 		children = append(children, s.HeaderActions(cx))
 	}
 	if close && s.OnClose != nil {
-		children = append(children, IconButton{Icon: lucide.X, Label: s.CloseLabel, OnPress: s.OnClose, TestID: "settings-close"})
+		closeLabel, closeLabelFunc := textPair(s.CloseLabel, s.CloseLabelFunc)
+		children = append(children, IconButton{Icon: lucide.X, Label: closeLabel, LabelFunc: closeLabelFunc, OnPress: s.OnClose, TestID: "settings-close"})
 	}
 	return core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 8, MinHeight: core.Pt(56), FlexShrink: core.NoShrink,
 		Padding: core.Symmetric(12, 16)}, Children: children}
@@ -248,6 +283,8 @@ func (s Settings) heading(cx *core.Scope, title func() string, close bool) core.
 
 // search is the search field, with a magnifier at its start.
 func (s Settings) search(cx *core.Scope) core.Node {
+	placeholder, placeholderFunc := textPair(s.SearchPlaceholder, s.SearchPlaceholderFunc)
+	label, labelFunc := textPair(s.SearchLabel, s.SearchLabelFunc)
 	return core.View{
 		Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 6, Height: core.Pt(32),
 			Padding: core.Symmetric(0, 10), CornerRadius: 8, BorderCurve: core.BorderCurveContinuous,
@@ -255,7 +292,7 @@ func (s Settings) search(cx *core.Scope) core.Node {
 		StyleFunc: func() core.Style { return FinOf(cx).Field().Style() },
 		Children: []core.Node{
 			core.Icon{SVGFunc: lucide.Search, Style: core.Style{Width: core.Pt(14), Height: core.Pt(14), Color: ColorFaint}},
-			base.Input{Value: s.Query.Get, OnChange: s.Query.Set, Placeholder: s.SearchPlaceholder, Label: s.SearchLabel, TestID: "settings-search",
+			base.Input{Value: s.Query.Get, OnChange: s.Query.Set, Placeholder: placeholder, PlaceholderFunc: placeholderFunc, Label: label, LabelFunc: labelFunc, TestID: "settings-search",
 				Style: core.Style{FlexGrow: 1, FlexShrink: core.Shrink(1), MinWidth: core.Pt(0), FontSize: 13,
 					Color: core.ColorText, PlaceholderColor: ColorFaint, SelectionColor: core.ColorAccent}},
 		}}
@@ -341,7 +378,14 @@ func (s Settings) rows(cx *core.Scope, narrow bool, results []SettingsResult, se
 				title.Role = core.RoleHeader
 				nodes = append(nodes, title)
 			}
-			if category.Description != "" {
+			switch {
+			case category.DescriptionFunc != nil:
+				fn := category.DescriptionFunc
+				nodes = append(nodes, core.Show{When: func() bool { return fn() != "" },
+					Then: func(*core.Scope) core.Node {
+						return core.Text{ContentFunc: fn, Style: core.Style{FontSize: 13, Color: core.ColorTextMuted}}
+					}})
+			case category.Description != "":
 				nodes = append(nodes, core.Text{Content: category.Description, Style: core.Style{FontSize: 13, Color: core.ColorTextMuted}})
 			}
 		}
@@ -387,7 +431,8 @@ func (s Settings) rows(cx *core.Scope, narrow bool, results []SettingsResult, se
 	}
 	flush()
 	if len(nodes) == 0 {
-		nodes = append(nodes, core.Text{Content: s.EmptyText, Style: core.Style{FontSize: 13, Color: core.ColorTextMuted}})
+		emptyText, emptyTextFunc := textPair(s.EmptyText, s.EmptyTextFunc)
+		nodes = append(nodes, core.Text{Content: emptyText, ContentFunc: emptyTextFunc, Style: core.Style{FontSize: 13, Color: core.ColorTextMuted}})
 	}
 	return core.View{Style: core.Style{Padding: core.All(20), Gap: 20}, Children: nodes}
 }
@@ -396,10 +441,24 @@ func (s Settings) rows(cx *core.Scope, narrow bool, results []SettingsResult, se
 // its Control after them, or below them when stacked.
 func (s Settings) row(_ *core.Scope, item SettingsItem, stacked bool, testID string) core.Node {
 	var texts []core.Node
-	if item.Title != "" {
+	switch {
+	case item.TitleFunc != nil:
+		fn := item.TitleFunc
+		texts = append(texts, core.Show{When: func() bool { return fn() != "" },
+			Then: func(*core.Scope) core.Node {
+				return core.Text{ContentFunc: fn, Style: core.Style{FontSize: 13, Color: core.ColorText}}
+			}})
+	case item.Title != "":
 		texts = append(texts, core.Text{Content: item.Title, Style: core.Style{FontSize: 13, Color: core.ColorText}})
 	}
-	if item.Description != "" {
+	switch {
+	case item.DescriptionFunc != nil:
+		fn := item.DescriptionFunc
+		texts = append(texts, core.Show{When: func() bool { return fn() != "" },
+			Then: func(*core.Scope) core.Node {
+				return core.Text{ContentFunc: fn, Style: core.Style{FontSize: 11.375, LineHeight: 16, Color: core.ColorTextMuted}}
+			}})
+	case item.Description != "":
 		texts = append(texts, core.Text{Content: item.Description, Style: core.Style{FontSize: 11.375, LineHeight: 16, Color: core.ColorTextMuted}})
 	}
 	var text core.Node = core.View{Style: core.Style{FlexGrow: 1, FlexShrink: core.Shrink(1), MinWidth: core.Pt(0), Gap: 4}, Children: texts}
@@ -422,7 +481,9 @@ func (s Settings) row(_ *core.Scope, item SettingsItem, stacked bool, testID str
 // or a Stacked control the row padded as one.
 func (s Settings) formRow(cx *core.Scope, item SettingsItem, testID string) core.Node {
 	if item.Leading == nil && !item.Stacked {
-		return FormRow{Title: item.Title, Detail: item.Description, Control: item.Control, TestID: testID}
+		title, titleFunc := textPair(item.Title, item.TitleFunc)
+		detail, detailFunc := textPair(item.Description, item.DescriptionFunc)
+		return FormRow{Title: title, TitleFunc: titleFunc, Detail: detail, DetailFunc: detailFunc, Control: item.Control, TestID: testID}
 	}
 	row := s.row(cx, item, item.Stacked, testID).(core.View)
 	row.Style.MinHeight, row.Style.Padding = core.Pt(formRowHeightFor(cx)), core.Symmetric(8, formRowPad)
@@ -441,8 +502,12 @@ type SettingsDialog struct {
 	// Inset is Dialog's.
 	Inset core.Points
 	// Label names the dialog for assistive technology.
-	Label  string
-	TestID string
+	Label     string
+	LabelFunc func() string
+	// Busy and TestIDFunc are the Dialog's.
+	Busy       func() bool
+	TestID     string
+	TestIDFunc func() string
 }
 
 // Render implements core.Node.
@@ -452,7 +517,8 @@ func (d SettingsDialog) Render(cx *core.Scope) core.Node {
 		w := env.Window().Width
 		return min(800, w*.88, max(0, w-2*dialogInset(cx, d.Inset)))
 	}
-	return Dialog{Open: d.Open, OnOpenChange: d.OnOpenChange, OnClose: d.OnClose, Inset: d.Inset, Bare: true, Label: d.Label, TestID: d.TestID,
+	label, labelFunc := textPair(d.Label, d.LabelFunc)
+	return Dialog{Open: d.Open, OnOpenChange: d.OnOpenChange, OnClose: d.OnClose, Inset: d.Inset, Bare: true, Label: label, LabelFunc: labelFunc, Busy: d.Busy, TestID: d.TestID, TestIDFunc: d.TestIDFunc,
 		Children: []core.Node{core.View{StyleFunc: func() core.Style {
 			return core.Style{Width: core.Pt(width()), Height: core.Pt(min(720, env.Window().Height*.85)), MinHeight: core.Pt(0), FlexShrink: core.Shrink(1)}
 		}, Children: []core.Node{d.Content(func() bool { return width() < 680 })}}}}

@@ -8,8 +8,9 @@ import (
 
 // DatePreset is a labelled value a DatePicker offers beside its calendar.
 type DatePreset struct {
-	Label string
-	Value DateValue
+	Label     string
+	LabelFunc func() string
+	Value     DateValue
 }
 
 // DatePicker is a date, a range, or with TimePrecision a date and time
@@ -79,19 +80,21 @@ type DatePicker struct {
 	TimeFieldStyle  core.Style
 	// TimeFieldStyleFunc is the time field's style following what it
 	// reads, and SegmentStyleFunc each segment's.
-	TimeFieldStyleFunc func() core.Style
-	SegmentStyleFunc   func() core.Style
-	TimeFieldLabel     string
-	SegmentClass       string
-	SegmentStyle       core.Style
-	SeparatorClass     string
-	SeparatorStyle     core.Style
-	RenderSegment      func(TimeFieldSegmentEntry) core.Node
-	ClearButtonClass   string
-	ClearButtonStyle   core.Style
-	ClearButton        core.Node
-	ClearButtonLabel   string
-	Trigger            core.Node
+	TimeFieldStyleFunc   func() core.Style
+	SegmentStyleFunc     func() core.Style
+	TimeFieldLabel       string
+	TimeFieldLabelFunc   func() string
+	SegmentClass         string
+	SegmentStyle         core.Style
+	SeparatorClass       string
+	SeparatorStyle       core.Style
+	RenderSegment        func(TimeFieldSegmentEntry) core.Node
+	ClearButtonClass     string
+	ClearButtonStyle     core.Style
+	ClearButton          core.Node
+	ClearButtonLabel     string
+	ClearButtonLabelFunc func() string
+	Trigger              core.Node
 
 	OnChange     func(value DateValue)
 	OnOpenChange func(open bool, reason Reason)
@@ -99,10 +102,12 @@ type DatePicker struct {
 	OnClose      func()
 	OnCancel     func()
 	Label        string
+	LabelFunc    func() string
 	TestID       string
-	// OnLayout and Tooltip are its view's, as a core.View's.
-	OnLayout func(core.Bounds)
-	Tooltip  core.Node
+	// OnLayout, OnFocusIn, OnFocusOut and Tooltip are its view's, as a core.View's.
+	OnLayout              func(core.Bounds)
+	OnFocusIn, OnFocusOut func()
+	Tooltip               core.Node
 }
 
 // displayFormat is what assistive technology hears without a DateFormat.
@@ -249,7 +254,7 @@ func (d DatePicker) Render(cx *core.Scope) core.Node {
 				d.OnClose()
 			}
 		}}
-	trigger := core.View{Ref: anchor, Class: d.Class, Style: d.Style, StyleFunc: d.StyleFunc, Label: d.Label, TestID: d.TestID, Role: core.RoleCombobox, Invalid: d.Invalid,
+	trigger := core.View{Ref: anchor, Class: d.Class, Style: d.Style, StyleFunc: d.StyleFunc, Label: d.Label, LabelFunc: d.LabelFunc, TestID: d.TestID, Role: core.RoleCombobox, Invalid: d.Invalid,
 		Disabled: d.Disabled, Focusable: func() bool { return !disabled() }, Expanded: shown, ShowsExpanded: true,
 		AccessibilityValue: func() core.AccessibilityValue {
 			format := d.DateFormat
@@ -275,12 +280,12 @@ func (d DatePicker) Render(cx *core.Scope) core.Node {
 		OnPress:  func(core.PressEvent) { toggle() },
 		Children: []core.Node{d.Trigger}}
 	clearButton := core.Show{When: func() bool { return d.Cleanable && date.Get().IsSet() }, Then: func(*core.Scope) core.Node {
-		return core.View{Role: core.RoleButton, Label: d.ClearButtonLabel, NoFocus: true, Disabled: d.Disabled,
+		return core.View{Role: core.RoleButton, Label: d.ClearButtonLabel, LabelFunc: d.ClearButtonLabelFunc, NoFocus: true, Disabled: d.Disabled,
 			Class: d.ClearButtonClass, Style: d.ClearButtonStyle,
 			OnPress:  func(core.PressEvent) { clear() },
 			Children: []core.Node{d.ClearButton}}
 	}}
-	return core.View{Class: d.RootClass, Style: d.RootStyle, Disabled: d.Disabled, Invalid: d.Invalid, OnLayout: d.OnLayout, Tooltip: d.Tooltip,
+	return core.View{Class: d.RootClass, Style: d.RootStyle, Disabled: d.Disabled, Invalid: d.Invalid, OnLayout: d.OnLayout, OnFocusIn: d.OnFocusIn, OnFocusOut: d.OnFocusOut, Tooltip: d.Tooltip,
 		Children: []core.Node{trigger, clearButton, keys, popup.node(cx)}}
 }
 
@@ -328,7 +333,7 @@ func (d DatePicker) content(cx *core.Scope, onSheet bool, s contentState) core.N
 		group.toolbar, group.axis, group.hasAxis = true, Vertical, true
 		buttons := make([]core.Node, len(d.Presets)+1)
 		for i, p := range d.Presets {
-			buttons[i] = rovingJoin(cx, group, core.View{Role: core.RoleButton, Label: p.Label, Disabled: d.Disabled, Class: d.PresetClass, Style: d.PresetStyle, StyleFunc: d.PresetStyleFunc,
+			buttons[i] = rovingJoin(cx, group, core.View{Role: core.RoleButton, Label: p.Label, LabelFunc: p.LabelFunc, Disabled: d.Disabled, Class: d.PresetClass, Style: d.PresetStyle, StyleFunc: d.PresetStyleFunc,
 				OnPress: func(core.PressEvent) {
 					if core.Untracked(cx, s.disabled) {
 						return
@@ -344,7 +349,7 @@ func (d DatePicker) content(cx *core.Scope, onSheet bool, s contentState) core.N
 					s.report(p.Value)
 					s.change(false, ReasonSelect)
 				},
-				Children: []core.Node{core.Text{Content: p.Label}}}, nil, nil)
+				Children: []core.Node{core.Text{Content: p.Label, ContentFunc: p.LabelFunc}}}, nil, nil)
 		}
 		buttons[len(d.Presets)] = group.keys()
 		children = append(children, core.View{Class: d.PresetsClass, Style: d.PresetsStyle, Children: buttons})
@@ -360,7 +365,7 @@ func (d DatePicker) content(cx *core.Scope, onSheet bool, s contentState) core.N
 				s.report(s.withTimes(v))
 			}
 		}
-		c := timeConfig{precision: d.TimePrecision, cycle: d.HourCycle.of(cx), periods: dayPeriodsOf(i18n.Language(cx)), disabled: d.Disabled, invalid: d.Invalid, label: d.TimeFieldLabel,
+		c := timeConfig{precision: d.TimePrecision, cycle: d.HourCycle.of(cx), periods: dayPeriodsOf(i18n.Language(cx)), disabled: d.Disabled, invalid: d.Invalid, label: d.TimeFieldLabel, labelFunc: d.TimeFieldLabelFunc,
 			segment:   parts.Of(d.SegmentClass, d.SegmentStyle, d.SegmentStyleFunc),
 			separator: part{Class: d.SeparatorClass, Style: d.SeparatorStyle}, renderSegment: d.RenderSegment}
 		var row []core.Node

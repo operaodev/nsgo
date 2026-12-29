@@ -4,6 +4,7 @@ package linux
 
 import (
 	"fmt"
+	"strings"
 	"unicode"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
@@ -33,7 +34,7 @@ func (w *window) popupApplicationMenu(entries []driver.MenuEntry) {
 	if w.dir == 2 { // GTK_TEXT_DIR_RTL
 		at.X = driver.Points(gtkWidgetGetWidth(w.surface))
 	}
-	w.showPopupMenu(entries, at, 0, true)
+	w.showPopupMenu(entries, at, driver.Bounds{}, 0, true)
 }
 
 // restoreMenuFocus gives native menus' actions and dismissal back the editor or view that owned the keyboard before opening. A retained widget may have left the tree while the menu was open; only one still in this window returns.
@@ -57,9 +58,15 @@ func (w *window) restoreMenuFocus() {
 			break
 		}
 	}
-	if top != 0 {
-		gtkWindowSetFocus(top, target)
+	if top == 0 {
+		return
 	}
+	// A one-line entry keeps its caret and selection, which GTK would change to all of its text.
+	if v := w.editorWith(target); v != nil && v.textView == 0 {
+		gtkEntryGrabFocusWithoutSelecting(v.entry)
+		return
+	}
+	gtkWindowSetFocus(top, target)
 }
 
 // menuPopupKey follows Alt alone, F10 and top-level mnemonics in a window with no bar. Other Alt chords, including the window manager's, keep their keys.
@@ -87,30 +94,49 @@ func (w *window) menuPopupKey(keyval, state uint32, pressed, repeat bool) bool {
 			}
 			return true
 		}
-		if state&gdkAlt == 0 || state&(gdkControl|gdkSuper|gdkMeta) != 0 {
+		var edits *menutext.EditState
+		e := mnemonicEntry(c.menu, w.language, altChar(keyval, state), func(e *driver.MenuEntry) bool {
+			return !shown(e) || len(e.Items) == 0 && menutext.IsEditingRole(e.Role) && !w.validEditingRole(&edits, e.Role, e.ID != 0)
+		})
+		if e == nil {
 			return false
 		}
-		key := unicode.ToLower(rune(keyLayoutAPI().unicode(keyval)))
-		for i := range c.menu {
-			e := &c.menu[i]
-			if e.Separator || e.Disabled || !shown(e) || menutext.Mnemonic(menutext.Label(w.language, e, "")) != key || key == 0 {
-				continue
+		if !repeat {
+			if len(e.Items) != 0 {
+				w.popupApplicationMenu(e.Items)
+			} else {
+				w.menuChosen(menuRef{id: e.ID, role: e.Role, notInText: e.NotInText})
 			}
-			if !repeat {
-				if len(e.Items) != 0 {
-					w.popupApplicationMenu(e.Items)
-				} else {
-					w.menuChosen(menuRef{id: e.ID, role: e.Role, notInText: e.NotInText})
-				}
-			}
-			return true
 		}
+		return true
 	}
 	return false
 }
 
-// showMenuBar shows the application menu as a GTK menu bar over the surface, unless the title bar is hidden, the window is full screen or transparent, or an auto-hiding bar is not revealed. A bar already shown is updated in place: its GMenu models and GSimpleActionGroup stay, and only the items that changed are replaced, so setting the menu again (such as checking an item) neither flashes the bar nor closes a menu the user has open.
+// altChar is the character, lowercased, that Alt with a key types on the keyboard's layout, or 0 for another chord, AltGr's among them, whose modifier is not Alt.
+func altChar(keyval, state uint32) rune {
+	if state&gdkAlt == 0 || state&(gdkControl|gdkSuper|gdkMeta) != 0 {
+		return 0
+	}
+	return unicode.ToLower(rune(gdkKeyvalToUnicode(keyval)))
+}
+
+// showMenuBar shows the application menu as a GTK menu bar over the surface, unless the title bar is hidden, the window is full screen or transparent, or an auto-hiding bar is not revealed. Adding or removing the bar keeps the content's size.
 func (w *window) showMenuBar() {
+	if !w.ownWindow() || w.closing.Load() || (!w.started && !w.limits.holdContent && !w.fixedContent()) {
+		w.syncMenuBar()
+		return
+	}
+	hadBar := w.menuBar != 0
+	size := w.restoredContent()
+	w.syncMenuBar()
+	if (w.menuBar != 0) != hadBar && size.Width > 0 && size.Height > 0 {
+		w.setContentSize(size)
+	}
+}
+
+// syncMenuBar updates the GTK menu bar widget in place: its GMenu models and GSimpleActionGroup stay, and only the items that changed are replaced, so setting the menu again (such as checking an item) neither flashes the bar nor closes a menu the user has open.
+func (w *window) syncMenuBar() {
 	if w.popover != 0 && w.popoverID == 0 {
 		gtkPopoverPopdown(w.popover)
 	}
@@ -126,6 +152,10 @@ func (w *window) showMenuBar() {
 		w.menuTree = next
 		// GTK makes rows for inserted items as the model changes; their icons need showing as the first ones did.
 		showMenuIcons(w.menuBar)
+		w.watchBarMenus()
+		if w.barMenuOpen() {
+			w.validateMenuBar()
+		}
 		return
 	}
 	w.clearMenuBar()
@@ -148,10 +178,11 @@ func (w *window) showMenuBar() {
 		return
 	}
 	showMenuIcons(bar)
-	gtkWidgetSetHalign(bar, 1) // start
 	gtkBoxPrepend(w.box, bar)
 	gtkWidgetSetVisible(bar, 1)
 	w.menuBar = bar
+	w.watchBarMenus()
+	w.setBarFocus(false)
 }
 
 // menuIconLook names what a menu icon's pixels depend on besides the icon: their size in pixels and, for a template icon, the appearance it is tinted for.
@@ -162,12 +193,15 @@ func (w *window) menuIconLook() gtkMenuIconLook {
 // clearMenuBar removes the application menu bar and releases its GMenu models, actions and action group.
 func (w *window) clearMenuBar() {
 	if w.menuBar != 0 {
+		if w.popover == 0 {
+			w.restoreMenuFocus()
+		}
 		// Unparenting drops the bar's only reference.
 		gtkWidgetSetVisible(w.menuBar, 0)
 		if w.box != 0 {
 			gtkBoxRemove(w.box, w.menuBar)
 		}
-		w.menuBar = 0
+		w.menuBar, w.pointerTitle, w.titlesHeld = 0, 0, false
 	}
 	if len(w.menuTree) > 0 {
 		releaseGTKMenuTree(gtkMenuBarOps{w}, w.menuTree)
@@ -205,12 +239,12 @@ func (o gtkMenuBarOps) insertSubmenu(parent uintptr, pos int32, n *gtkMenuNode) 
 		return
 	}
 	if n.icon.Empty() {
-		gMenuInsertSubmenu(parent, pos, cstr(n.label), n.menu)
+		gMenuInsertSubmenu(parent, pos, cstr(n.gtkLabel()), n.menu)
 		return
 	}
-	item := gMenuItemNewSubmenu(cstr(n.label), n.menu)
+	item := gMenuItemNewSubmenu(cstr(n.gtkLabel()), n.menu)
 	if item == 0 {
-		gMenuInsertSubmenu(parent, pos, cstr(n.label), n.menu)
+		gMenuInsertSubmenu(parent, pos, cstr(n.gtkLabel()), n.menu)
 		return
 	}
 	o.w.attachMenuIcon(item, n.icon)
@@ -230,15 +264,16 @@ func (o gtkMenuBarOps) insertItem(parent uintptr, pos int32, n *gtkMenuNode) {
 	}
 	var item uintptr
 	if n.actionName == "" {
-		item = gMenuItemNew(cstr(n.label), nil)
+		item = gMenuItemNew(cstr(menuLabel(n.label)), nil)
 	} else {
-		item = gMenuItemNew(cstr(n.label), cstr("win."+n.actionName))
+		item = gMenuItemNew(cstr(menuLabel(n.label)), cstr("win."+n.actionName))
 		if item != 0 && n.actionKind == gtkMenuActionRadio {
 			// A target its action's state may equal makes GTK draw a radio, checked while it does.
 			gMenuItemSetAttributeValue(item, cstr("target"), gVariantNewString(cstr(radioTarget)))
 		}
 	}
 	if item != 0 {
+		setMenuAccel(item, n.shortcut)
 		o.w.attachMenuIcon(item, n.icon)
 		gMenuInsertItem(parent, pos, item)
 		gObjectUnref(item)
@@ -331,6 +366,7 @@ func shown(e *driver.MenuEntry) bool {
 
 // appendSubmenuItem appends a submenu item with an optional icon to menu.
 func (w *window) appendSubmenuItem(menu uintptr, label string, icon driver.MenuIcon, sub uintptr) {
+	label = menuLabel(label)
 	if icon.Empty() {
 		gMenuAppendSubmenu(menu, cstr(label), sub)
 		return
@@ -347,12 +383,13 @@ func (w *window) appendSubmenuItem(menu uintptr, label string, icon driver.MenuI
 
 // buildItem returns a GMenuItem of e with an action when it has one.
 func (w *window) buildItem(e *driver.MenuEntry) uintptr {
-	label := menutext.Label(w.language, e, "")
+	label := menuLabel(menutext.Label(w.language, e, ""))
+	disabled := e.Disabled || menutext.IsEditingRole(e.Role) && !w.validEditingRole(&w.building.edits, e.Role, e.ID != 0)
 	action := ""
 	if e.ID != 0 {
-		action = w.addAction(e.ID, e.Role, e.Disabled, e.Checkable, e.Checked, e.Radio)
+		action = w.addAction(e.ID, e.Role, disabled, e.Checkable, e.Checked, e.Radio)
 	} else if e.Role != driver.MenuRoleNone {
-		action = w.addAction(0, e.Role, e.Disabled, false, false, false)
+		action = w.addAction(0, e.Role, disabled, false, false, false)
 	}
 	var item uintptr
 	if action == "" {
@@ -368,8 +405,49 @@ func (w *window) buildItem(e *driver.MenuEntry) uintptr {
 			gMenuItemSetAttributeValue(item, cstr("target"), gVariantNewString(cstr(radioTarget)))
 		}
 	}
+	if item != 0 {
+		setMenuAccel(item, shortcutOf(e))
+	}
 	w.attachMenuIcon(item, e.Icon)
 	return item
+}
+
+// setMenuAccel has GTK show shortcut beside a GMenuItem's label. The window's key path runs an application menu's item (menuShortcut); GTK runs one itself only while its menu is open.
+func setMenuAccel(item uintptr, shortcut string) {
+	if accel := menuAccel(shortcut); accel != "" {
+		gMenuItemSetAttributeValue(item, cstr("accel"), gVariantNewString(cstr(accel)))
+	}
+}
+
+// menuAccel writes a normalized shortcut as GTK's accelerators are, such as "<Control><Shift>n", or "" for a key GTK has no name for.
+func menuAccel(shortcut string) string {
+	mods, key := driver.SplitKeyStroke(shortcut)
+	if key == "" {
+		return ""
+	}
+	name, ok := portalKeyName(key)
+	if !ok {
+		if r := []rune(key); len(r) == 1 {
+			name = goString(gdkKeyvalName(gdkUnicodeToKeyval(uint32(r[0]))))
+		}
+	}
+	if name == "" {
+		return ""
+	}
+	var accel strings.Builder
+	for _, mod := range mods {
+		switch mod {
+		case "mod", "ctrl":
+			accel.WriteString("<Control>")
+		case "alt":
+			accel.WriteString("<Alt>")
+		case "shift":
+			accel.WriteString("<Shift>")
+		case "meta":
+			accel.WriteString("<Super>")
+		}
+	}
+	return accel.String() + name
 }
 
 // radioTarget is the target of a radio item, and its action's state while it is checked.
@@ -434,6 +512,7 @@ func menuActivateCallback(action, parameter, data uintptr) {
 		return
 	}
 	if ref, ok := w.actionRefs[action]; ok {
+		w.restoreMenuFocus()
 		w.menuChosen(ref)
 	} else if ref, ok := w.popupRefs[action]; ok {
 		w.restoreMenuFocus()

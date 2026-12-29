@@ -8,6 +8,9 @@ func (t *Tree) Remount() {
 	if t.closed || t.remounting {
 		return
 	}
+	for stack, m := range t.pageMotions {
+		t.endPageMotion(stack, m, true)
+	}
 	for _, n := range t.nodes {
 		if n == nil {
 			continue
@@ -42,9 +45,11 @@ func (t *Tree) Remount() {
 	t.waiting = t.waiting[:0]
 	t.directionSent = false
 	if t.focus != nil && !t.focus.deleted {
+		t.focusNoReveal = t.focus
 		t.commands = append(t.commands, driver.MountItem{Kind: driver.ItemFocus, ID: t.focus.id})
 	}
 	t.remounting = true
+	t.focusStartSent = [2]NodeID{}
 	t.full, t.changed = true, true
 	t.cull.dirty = true
 	clear(t.cull.cols)

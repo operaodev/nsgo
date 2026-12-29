@@ -87,7 +87,7 @@ func (w *window) canPassUnpainted() bool {
 		return false
 	}
 	if w.kind == driver.SurfacePanel && w.opts.test != nil {
-		return w.held&(mkLButton|mkRButton|mkMButton|mkXButton1|mkXButton2) == 0
+		return w.held&anyMouseButton == 0
 	}
 	return !mouseButtonDown()
 }
@@ -99,7 +99,7 @@ func (w *window) paintedAt(p driver.Point) bool {
 		return false
 	}
 	for v := pick(root, p); v != nil; v = v.parent {
-		if driver.Painted(v.kind, v.viewStyle(), v.events, v.viewProps().WindowDrag) {
+		if driver.Painted(v.kind, v.shownStyle(), v.events, v.viewProps().WindowDrag) {
 			return true
 		}
 	}

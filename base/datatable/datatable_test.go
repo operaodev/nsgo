@@ -761,10 +761,35 @@ func TestDataTableSortControlTakesATapOnPhones(t *testing.T) {
 		t.Fatalf("tapping non-sortable resize handle touch slop selected %v", sel[selBefore:])
 	}
 
+	// It is named by its column's title.
+	if got := app.Find("id:resize:symbol").Props.Label; got != "Resize Symbol" {
+		t.Fatalf("the resize handle is named %q, want Resize Symbol", got)
+	}
+
 	// The resize handle itself still accepts drags on sortable columns.
 	app.Drag("id:resize:symbol", core.Point{X: 20})
 	if len(resized) == 0 || resized[len(resized)-1] != "symbol 116" {
 		t.Fatalf("dragging sortable column resize handle: resized = %v, want symbol 116", resized)
+	}
+
+	// The title cell has the actions of the controls inside it, which VoiceOver on iOS cannot reach.
+	header := func(title string) *nsgotest.View { return app.Find("text:" + title + " >> nth=0").Parent.Parent }
+	if got := header("Symbol").Props.ActionList(); len(got) != 3 || got[0].Label != app.Find("id:sort:symbol").Props.Label || got[1].Name != core.ActionIncrement || got[2].Name != core.ActionDecrement {
+		t.Fatalf("the title cell of a sortable column has the actions %+v", got)
+	}
+	if got := header("Plain").Props.ActionList(); len(got) != 2 || got[0].Name != core.ActionIncrement {
+		t.Fatalf("the title cell of a column that does not sort has the actions %+v", got)
+	}
+	n := len(sorts)
+	app.AccessibilityAction("role:columnheader Symbol", "sort")
+	if len(sorts) != n+1 || sorts[n].Key != "symbol" {
+		t.Fatalf("the sort action asked for %v", sorts[n:])
+	}
+	for _, c := range []struct{ action, want string }{{core.ActionIncrement, "symbol 126"}, {core.ActionDecrement, "symbol 116"}} {
+		app.AccessibilityAction("role:columnheader Symbol", c.action)
+		if got := resized[len(resized)-1]; got != c.want {
+			t.Fatalf("%s: the column is %q, want %q", c.action, got, c.want)
+		}
 	}
 }
 
@@ -1411,5 +1436,163 @@ func TestDataTableTabEdgesRecomputeWhenRowsOrColumnsChange(t *testing.T) {
 	app.Key("tab")
 	if next != 5 {
 		t.Fatalf("after disabling CellSelect and Tab: next=%d, want 5", next)
+	}
+}
+
+func TestDataTableHeaderDragCancelsEnclosingPress(t *testing.T) {
+	outerPresses := 0
+	sorts := 0
+	app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+		return core.View{
+			TestID:  "wrap",
+			Style:   core.Style{Width: core.Pt(400), Height: core.Pt(200)},
+			OnPress: func(core.PressEvent) { outerPresses++ },
+			Children: []core.Node{
+				datatable.DataTable{
+					TestID: "table",
+					Columns: func() []datatable.Column {
+						return []datatable.Column{
+							{Key: "a", Title: "ColA", Width: 100, Sortable: true},
+							{Key: "b", Title: "ColB", Width: 100, Sortable: true},
+							{Key: "c", Title: "ColC", Width: 100, Sortable: true},
+						}
+					},
+					RowCount:     func() int { return 3 },
+					Text:         func(row, col int) string { return fmt.Sprintf("R%dC%d", row, col) },
+					OnSortChange: func(datatable.Sort) { sorts++ },
+					Style:        core.Style{Width: core.Pt(350), Height: core.Pt(160)},
+				},
+			},
+		}
+	}, nsgotest.Size(400, 200), nsgotest.Environment(core.Environment{OS: core.OSMacOS, Idiom: core.IdiomDesktop}))
+
+	// Dragging a movable column header out past moveSlop and back must not fire OnSort or enclosing OnPress.
+	hdr := app.Find("text:ColA")
+	mid := core.Point{X: hdr.Frame.Size.Width / 2, Y: hdr.Frame.Size.Height / 2}
+	f := app.Touch("text:ColA", mid)
+	f.Move(core.Point{X: mid.X + 20, Y: mid.Y})
+	f.Move(mid)
+	f.Lift()
+	if outerPresses != 0 || sorts != 0 {
+		t.Fatalf("header drag leaked presses: outerPresses=%d sorts=%d, want 0/0", outerPresses, sorts)
+	}
+}
+
+// TestFitColumnAtFontScale gives a fitted column and the row numbers the width their text takes at the user's text size.
+func TestFitColumnAtFontScale(t *testing.T) {
+	const text = "a cell with quite some text in it"
+	for _, scale := range []float32{0.8, 1, 2} {
+		ref := &datatable.Ref{}
+		var measured float32
+		nsgotest.Start(t, func(cx *core.Scope) core.Node {
+			measured = cx.MeasureText(text, core.Font{Size: 14 * core.Points(scale)}).Width
+			return datatable.DataTable{Ref: ref, Columns: func() []datatable.Column { return tableColumns(3) }, RowCount: func() int { return 10 },
+				Text: func(row, col int) string { return text }, Style: core.Style{Width: core.Pt(900), Height: core.Pt(400)}}
+		}, nsgotest.Environment(core.Environment{OS: core.OSMacOS, Idiom: core.IdiomDesktop, FontScale: scale}))
+		if got, ok := ref.FitColumn("c2"); !ok || float32(got) < measured || float32(got) > measured+20 {
+			t.Errorf("at %v the column is %v wide, want room for %v", scale, got, measured)
+		}
+	}
+}
+
+// The title of an end-aligned column lines up with its cells whatever the
+// resizable header adds to keep clear of the resize handle: the cell's own
+// padding counts first, and only what it lacks of the handle's band is a margin.
+func TestDataTableResizableTitleAlignsWithCells(t *testing.T) {
+	left := func(app *nsgotest.App, selector string) float32 {
+		return pageX(app.Find(selector))
+	}
+	right := func(app *nsgotest.App, selector string) float32 {
+		v := app.Find(selector)
+		return pageX(v) + float32(v.Frame.Size.Width)
+	}
+	table := func(dir core.LayoutDirection, cellStyle core.Style) core.Node {
+		return core.View{
+			Style: core.Style{LayoutDirection: dir},
+			Children: []core.Node{datatable.DataTable{
+				TestID: "table", NoRowHeader: true,
+				Columns: func() []datatable.Column {
+					return []datatable.Column{
+						{Key: "price", Title: "Price", Width: 120, Align: datatable.AlignEndColumn},
+						{Key: "fixed", Title: "Fixed", Width: 120, Align: datatable.AlignEndColumn, NoResize: true},
+					}
+				},
+				RowCount: func() int { return 1 },
+				Text:     func(row, col int) string { return []string{"99.99", "42"}[col] },
+				Styles:   datatable.Styles{HeaderCell: cellStyle, Cell: cellStyle},
+				Style:    core.Style{Width: core.Pt(240), Height: core.Pt(120)},
+			}},
+		}
+	}
+
+	app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+		return table(core.DirectionLTR, core.Style{Padding: core.Symmetric(0, 10)})
+	}, nsgotest.Size(320, 200))
+	for col, text := range []string{"Price", "Fixed"} {
+		t.Run(text, func(t *testing.T) {
+			if title, cell := right(app, "text:"+text), right(app, "text:"+[]string{"99.99", "42"}[col]); title != cell {
+				t.Errorf("title ends at %v, cells at %v; want the same edge", title, cell)
+			}
+		})
+	}
+
+	app = nsgotest.Start(t, func(cx *core.Scope) core.Node {
+		return table(core.DirectionLTR, core.Style{Padding: core.Symmetric(0, 1)})
+	}, nsgotest.Size(320, 200))
+	header := app.Find("text:Price").Parent.Parent
+	if gap := pageX(header) + float32(header.Frame.Size.Width) - right(app, "text:Price"); gap < 3 {
+		t.Errorf("with 1pt of padding the title ends %v before the header's edge, want at least the handle band (3)", gap)
+	}
+
+	for _, tc := range []struct {
+		name  string
+		style core.Style
+	}{
+		{"rtl logical", core.Style{Padding: core.Symmetric(0, 10)}},
+		{"rtl physical", core.Style{Padding: core.Edges{Left: 10, Right: 10}, PhysicalEdges: core.PhysicalEdges{Padding: core.SideLeft | core.SideRight}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rtlApp := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+				return table(core.DirectionRTL, tc.style)
+			}, nsgotest.Size(320, 200))
+			for col, text := range []string{"Price", "Fixed"} {
+				if title, cell := left(rtlApp, "text:"+text), left(rtlApp, "text:"+[]string{"99.99", "42"}[col]); title != cell {
+					t.Errorf("%s: title ends at %v, cells at %v; want the same edge", text, title, cell)
+				}
+			}
+		})
+	}
+
+	rtlTight := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+		return table(core.DirectionRTL, core.Style{Padding: core.Symmetric(0, 1)})
+	}, nsgotest.Size(320, 200))
+	rtlHeader := rtlTight.Find("text:Price").Parent.Parent
+	if gap := left(rtlTight, "text:Price") - pageX(rtlHeader); gap < 3 {
+		t.Errorf("RTL with 1pt of padding the title ends %v after the header's trailing edge, want at least the handle band (3)", gap)
+	}
+}
+
+// The key that opens context menus opens the selected row's or cell's, at it (#5752).
+func TestContextMenuKeyNamesTheSelection(t *testing.T) {
+	for _, cells := range []bool{false, true} {
+		var menus []datatable.ContextMenu
+		app := nsgotest.Start(t, func(*core.Scope) core.Node {
+			return datatable.DataTable{TestID: "table", Style: core.Style{Height: core.Pt(200)}, CellSelect: func() bool { return cells },
+				Columns:       func() []datatable.Column { return []datatable.Column{{Key: "a", Title: "A"}, {Key: "b", Title: "B"}} },
+				RowCount:      func() int { return 5 },
+				Text:          func(row, col int) string { return fmt.Sprintf("%c%d", 'a'+col, row) },
+				OnContextMenu: func(m datatable.ContextMenu) { menus = append(menus, m) },
+			}
+		}, nsgotest.Size(400, 300), nsgotest.Environment(core.Environment{OS: core.OSWindows, Idiom: core.IdiomDesktop}))
+		app.Press("text:b2")
+		app.Key("shift+f10")
+		want := -1
+		if cells {
+			want = 1
+		}
+		cell := app.Find("text:b2").Bounds()
+		if len(menus) != 1 || menus[0].Row != 2 || menus[0].Column != want || menus[0].At.Y < cell.Origin.Y {
+			t.Errorf("cells %v: the key asked %+v, want row 2 and column %d", cells, menus, want)
+		}
 	}
 }

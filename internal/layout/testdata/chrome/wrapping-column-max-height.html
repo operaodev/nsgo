@@ -1,0 +1,57 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>A wrapping column with a max height sized by its content</title>
+<style>
+  div { box-sizing: border-box; }
+</style>
+<body>
+<script>
+// Prints each case as a fixture of ../README.md: a 300px wide wrapping column with a max height, holding non-shrinking boxes, sized under max-content constraints.
+function box(style, ...nodes) {
+  const div = document.createElement("div");
+  div.style.cssText = style;
+  div.append(...nodes);
+  return div;
+}
+
+// Each longhand of the inline style is an attribute of the same name.
+function input(e, indent) {
+  let attrs = ` position="${getComputedStyle(e).position}"`;
+  for (const name of e.style) {
+    attrs += ` ${name}="${e.style.getPropertyValue(name)}"`;
+  }
+  const inner = [...e.children].map(c => input(c, indent + "  ")).join("");
+  return `${indent}<div${attrs}` + (inner ? `>\n${inner}${indent}</div>\n` : "/>\n");
+}
+
+function output(e, parent, indent) {
+  const r = e.getBoundingClientRect();
+  const attrs = ` x="${r.x - parent.x}" y="${r.y - parent.y}" width="${r.width}" height="${r.height}"`;
+  const inner = [...e.children].map(c => output(c, r, indent + "  ")).join("");
+  return `${indent}<node${attrs}` + (inner ? `>\n${inner}${indent}</node>\n` : "/>\n");
+}
+
+let xml = "";
+for (const [name, style, n, h] of [
+  ["wrapping_column_max_height_uneven", "max-height: 65px;", 14, 10],
+  ["wrapping_column_max_height_padding", "max-height: 60px; padding: 12px;", 14, 10],
+  ["wrapping_column_max_height_even", "max-height: 60px;", 14, 10],
+  ["wrapping_column_max_height_gap", "max-height: 65px; row-gap: 4px;", 14, 10],
+  ["wrapping_column_max_height_tall", "max-height: 100px;", 3, 40],
+]) {
+  const col = box(`display: flex; flex-flow: column wrap; align-content: flex-start; align-items: flex-start; width: 300px; ${style}`,
+    ...Array.from({length: n}, () => box(`width: 30px; height: ${h}px; flex-shrink: 0`)));
+  const probe = box("width: max-content", col);
+  document.body.append(probe);
+  xml += `<test name="${name}" use-rounding="false">
+  <viewport width="max-content" height="max-content"/>
+  <input>
+${input(col, "    ")}  </input>
+  <expectations>
+${output(col, col.getBoundingClientRect(), "    ")}  </expectations>
+</test>
+`;
+  probe.remove();
+}
+document.body.textContent = xml;
+</script>

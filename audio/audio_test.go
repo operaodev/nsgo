@@ -338,8 +338,11 @@ func TestASoundPlaysWithStereoPan(t *testing.T) {
 	}
 }
 
-// TestSoundRatesRunFromAQuarterToFour plays and changes sound playbacks at rates past the players' 0.5 to 2: 2.52, a cue 16 semitones up, plays as asked, and the rest clamp to 0.25 and 4.
+// TestSoundRatesRunFromAQuarterToFour plays and changes sound playbacks at rates past the players' 0.5 to 2: 2.52, a cue 16 semitones up, plays as asked, and the rest clamp to MinSoundRate and MaxSoundRate, 0.25 and 4.
 func TestSoundRatesRunFromAQuarterToFour(t *testing.T) {
+	if audio.MinSoundRate != 0.25 || audio.MaxSoundRate != 4 {
+		t.Fatalf("sound rates run from %v to %v, want 0.25 to 4", audio.MinSoundRate, audio.MaxSoundRate)
+	}
 	const uri = "asset:cue.wav"
 	var sound *audio.Sound
 	app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
@@ -360,15 +363,116 @@ func TestSoundRatesRunFromAQuarterToFour(t *testing.T) {
 	for _, play := range p {
 		rates = append(rates, play.Rate)
 	}
-	if !slices.Equal(rates, []float32{2.52, 0.25, 4}) {
-		t.Fatalf("plays at rates %v, want [2.52 0.25 4]", rates)
+	if !slices.Equal(rates, []float32{2.52, audio.MinSoundRate, audio.MaxSoundRate}) {
+		t.Fatalf("plays at rates %v, want [2.52 %v %v]", rates, audio.MinSoundRate, audio.MaxSoundRate)
 	}
-	for _, c := range []struct{ set, want float32 }{{3.5, 3.5}, {0.3, 0.3}, {0.2, 0.25}, {100, 4}, {0, 1}} {
+	for _, c := range []struct{ set, want float32 }{{3.5, 3.5}, {0.3, 0.3}, {0.2, audio.MinSoundRate}, {100, audio.MaxSoundRate}, {0, 1}} {
 		up.SetRate(c.set)
 		app.Settle()
 		if p[0].Rate != c.want {
 			t.Fatalf("SetRate(%v) plays at %v, want %v", c.set, p[0].Rate, c.want)
 		}
+	}
+}
+
+// TestSoundVolumesRunToFour plays and changes sound playbacks at volumes past 1: 1.3, a cue boosted over the others, plays as asked, and the rest clamp to 0 and 4, while zero stays silence for SetVolume.
+func TestSoundVolumesRunToFour(t *testing.T) {
+	const uri = "asset:cue.wav"
+	var sound *audio.Sound
+	app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+		audio.LoadSound(cx, audio.Source{URI: uri}, func(s *audio.Sound, err error) {
+			if err != nil {
+				t.Error(err)
+			}
+			sound = s
+		})
+		return core.View{}
+	}, playsAudio, func(a *nsgotest.App) { a.AudioDurations = map[string]time.Duration{uri: time.Second} })
+	up := sound.Play(audio.Voice{Volume: 1.3})
+	sound.Play(audio.Voice{Volume: 9})
+	sound.Play(audio.Voice{Volume: -1})
+	app.Settle()
+	p := app.Sounds[0].Playbacks
+	var volumes []float32
+	for _, play := range p {
+		volumes = append(volumes, play.Volume)
+	}
+	if !slices.Equal(volumes, []float32{1.3, 4, 0}) {
+		t.Fatalf("plays at volumes %v, want [1.3 4 0]", volumes)
+	}
+	for _, c := range []struct{ set, want float32 }{{2.5, 2.5}, {100, 4}, {0, 0}, {float32(math.NaN()), 1}} {
+		up.SetVolume(c.set)
+		app.Settle()
+		if p[0].Volume != c.want {
+			t.Fatalf("SetVolume(%v) plays at %v, want %v", c.set, p[0].Volume, c.want)
+		}
+	}
+}
+
+func TestSoundPlayRecordsItsFadeIn(t *testing.T) {
+	const uri = "asset:loop.wav"
+	var sound *audio.Sound
+	app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+		audio.LoadSound(cx, audio.Source{URI: uri}, func(s *audio.Sound, err error) {
+			if err != nil {
+				t.Error(err)
+			}
+			sound = s
+		})
+		return core.View{}
+	}, playsAudio, func(a *nsgotest.App) { a.AudioDurations = map[string]time.Duration{uri: time.Second} })
+	for _, fade := range []time.Duration{10 * time.Millisecond, 0, -time.Second, time.Minute} {
+		sound.Play(audio.Voice{Loop: true, FadeIn: fade})
+	}
+	app.Settle()
+	var got []time.Duration
+	for _, play := range app.Sounds[0].Plays {
+		got = append(got, play.FadeIn)
+	}
+	if want := []time.Duration{10 * time.Millisecond, 0, 0, 5 * time.Second}; !slices.Equal(got, want) {
+		t.Fatalf("plays faded in over %v, want %v", got, want)
+	}
+}
+
+// TestASoundStartsAtItsOffset starts playbacks of a 1 s sound inside it: one 400 ms in ends 600 ms later, one at or past the end that does not loop is already ended and never reaches the platform, a negative offset starts at the start, and a looping one 3 s in plays on.
+func TestASoundStartsAtItsOffset(t *testing.T) {
+	const uri = "asset:cue.wav"
+	var sound *audio.Sound
+	app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+		audio.LoadSound(cx, audio.Source{URI: uri}, func(s *audio.Sound, err error) {
+			if err != nil {
+				t.Error(err)
+			}
+			sound = s
+		})
+		return core.View{}
+	}, playsAudio, func(a *nsgotest.App) { a.AudioDurations = map[string]time.Duration{uri: time.Second} })
+	cue := sound.Play(audio.Voice{Offset: 400 * time.Millisecond})
+	past := sound.Play(audio.Voice{Offset: time.Second})
+	early := sound.Play(audio.Voice{Offset: -time.Second})
+	loop := sound.Play(audio.Voice{Offset: 3 * time.Second, Loop: true})
+	app.Settle()
+	if !past.Ended() || cue.Ended() || early.Ended() || loop.Ended() {
+		t.Fatalf("ended: 400 ms in %v, at the end %v, before the start %v, looping 3 s in %v", cue.Ended(), past.Ended(), early.Ended(), loop.Ended())
+	}
+	want := []audio.Voice{{Volume: 1, Rate: 1, Offset: 400 * time.Millisecond}, {Volume: 1, Rate: 1}, {Volume: 1, Rate: 1, Offset: 3 * time.Second, Loop: true}}
+	if plays := app.Sounds[0].Plays; !slices.Equal(plays, want) {
+		t.Fatalf("plays %+v, want %+v", plays, want)
+	}
+	if p := app.Sounds[0].Playbacks; len(p) != 3 || p[0].Offset != 400*time.Millisecond || p[2].Offset != 3*time.Second {
+		t.Fatalf("playbacks %+v", p)
+	}
+	app.Advance(599 * time.Millisecond)
+	if cue.Ended() {
+		t.Fatal("the playback 400 ms into a 1 s sound ended before 600 ms")
+	}
+	app.Advance(time.Millisecond)
+	if !cue.Ended() || early.Ended() {
+		t.Fatalf("after 600 ms, the playback 400 ms in ended %v and the one from the start %v, want true and false", cue.Ended(), early.Ended())
+	}
+	app.Advance(5 * time.Second)
+	if loop.Ended() {
+		t.Fatal("the looping playback ended")
 	}
 }
 

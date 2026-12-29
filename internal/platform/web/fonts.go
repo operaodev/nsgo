@@ -121,6 +121,7 @@ func (s *surface) RegisterFont(data []byte) error {
 		g.Get("document").Get("fonts").Call("add", face)
 		done()
 		s.widths.forget()
+		s.fontExtents = nil
 		s.canvasRasters.Clear()
 		s.engine.FontsChanged()
 		return nil

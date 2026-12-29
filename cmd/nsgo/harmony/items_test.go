@@ -31,9 +31,9 @@ var unsupportedItems = map[string]string{
 	"platform limits": `ItemPickScreenColor
 		ItemSpeech ItemCanInstallPackages ItemInstallSettings
 		ItemInputSource
-		ItemNativeCommand ItemBlockNative ItemShader ItemShaderInput
+		ItemNativeCommand ItemShader ItemShaderInput
 		ItemShaderTransition ItemGPU`,
-	"accessibility":            `ItemAccessibilityFocus ItemTreeOrder`,
+	"accessibility":            `ItemAccessibilityFocus ItemTreeOrder ItemFocusStart`,
 	"notifications and badges": `ItemBadge ItemCloseNotification ItemHaptic`,
 	"desktop only": `ItemAppIcon ItemDock ItemMenu ItemLaunchAtLogin
 		ItemSetLaunchAtLogin ItemOpenSurface ItemQuit ItemTray ItemTrayMenu
@@ -41,7 +41,7 @@ var unsupportedItems = map[string]string{
 		ItemQuickLook ItemCursorPoint ItemIdleTime ItemPointerLock ItemWatchPointer
 		ItemStartDrag ItemCancelDrag`,
 	"Apple only":         `ItemAppleCredentialState ItemSignInWithApple ItemAppClipOverlay ItemViewMenu`,
-	"Android wire only":  `ItemSaveFilePreflight ItemSavePhoto`,
+	"Android wire only":  `ItemSaveFilePreflight ItemSavePhoto ItemSaveVideo`,
 	"mini programs only": `ItemMiniProgramSignIn`,
 	"web only":           `ItemPageHead`,
 	// Services no HarmonyOS kit answers here yet, which the core never sends while the Env gate envGates names is false, as it is here. A request with no such gate must be answered in mount.go instead, as ItemSensor and ItemAuthSession are, or the app waits for an answer that never comes.
@@ -49,8 +49,8 @@ var unsupportedItems = map[string]string{
 		ItemRequestReview ItemDiscovery ItemAgeRange`,
 	// Commands and settings that expect no answer, which no HarmonyOS kit carries out here yet.
 	"no answer expected": `ItemPictureInPicture ItemPictureInPictureCommand
-		ItemReleaseOffscreen ItemSavePreflightAnswer ItemSystemGestures
-		ItemHapticPattern ItemEditMenu ItemInsertText ItemEditCommand ItemCommitComposition`,
+		ItemReleaseOffscreen ItemHoldBackgroundTime ItemReleaseBackgroundTime ItemSavePreflightAnswer ItemSystemGestures
+		ItemHapticPattern ItemEditMenu ItemTextLoupe ItemInsertText ItemEditCommand ItemCommitComposition`,
 	// The core answers these before the platform sees them: it resolves a
 	// path with os.Stat, which js/wasm does not implement, answers the
 	// install family itself off Android, and sends no audio or clipboard
@@ -61,7 +61,7 @@ var unsupportedItems = map[string]string{
 // unsupportedEvents are the events no HarmonyOS code reads or dispatches.
 var unsupportedEvents = map[string]string{
 	"pointers, gestures and drops": `EventMouseDown EventMouseEnter EventMouseLeave EventMouseMove EventMouseUp
-		EventPan EventPinch EventRotation EventWheel EventVirtualScroll EventPressOutside
+		EventPan EventPinch EventRotation EventWheel EventVirtualScroll
 		EventContextMenu EventFileDragEnter EventFileDragLeave EventFileDrop EventDragFilesEnd
 		EventViewDrag EventValueDragEnter EventValueDragMove EventValueDragLeave EventValueDrop EventDragSessionEnd
 		EventPointerDelta EventPointerUnlocked EventAuxClick`,
@@ -73,7 +73,7 @@ var unsupportedEvents = map[string]string{
 	"overlays, navigation and windows": `EventRequestClose EventModalSize
 		EventScreenHeader EventScreenSearch EventOverlayArea EventOverlayPlaced
 		EventMenu
-		EventBackStarted EventBackProgress EventBackCancelled EventWindowClose
+		EventBackStarted EventBackProgress EventBackCancelled EventForward EventSwipeNav EventWindowClose
 		EventWindowHidden EventReopen EventOpenFiles
 		EventFullScreenError EventOrientationError`,
 	"notifications and input modality": `EventNotificationPress EventInputModality
@@ -84,7 +84,7 @@ var unsupportedEvents = map[string]string{
 	"mini programs only": `EventMiniProgramSignIn`,
 	// Services main added after this target, which no HarmonyOS kit answers here yet.
 	"services added since": `EventOpenLinks EventShared EventPurchase
-		EventPurchaseUpdate EventSpeak EventGPU EventSavePreflight EventDiscovery EventEditAction EventAgeRange`,
+		EventPurchaseUpdate EventSpeak EventGPU EventSavePreflight EventDiscovery EventEditAction EventAgeRange EventWebDownloadStart EventBackgroundTimeExpired EventWebFullScreen`,
 	// The app hears neither: the core sends no audio where the environment
 	// says none, and asks about a quit only where the platform ends apps
 	// itself.

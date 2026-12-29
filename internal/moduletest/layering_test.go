@@ -30,13 +30,14 @@ var layers = []struct {
 }{
 	{"internal/layout", nil},
 	// Recording reaches Android's runtime, and nsgotest's fake, through the driver's channel outside any surface, asks for its permission as the backends do, and holds iOS's audio session with the backends' videos and speech.
-	{"microphone", []string{"internal/audiosession", "internal/driver", "internal/platform/objcblock", "internal/platform/privacy"}},
+	{"microphone", []string{"internal/audiosession", "internal/driver", "internal/platform/objcblock", "internal/platform/privacy", "internal/syswait"}},
 	// Screen capture reaches ScreenCaptureKit and AVFoundation on macOS through purego and objcblock, checks Screen Recording access through privacy, and binds nsgotest's per-app fake through internal/driver.
 	{"screencapture", []string{"core", "internal/driver", "internal/platform/objcblock", "internal/platform/privacy"}},
 	{"ble", []string{"core", "internal/driver"}},
 	// Camera frame streaming reaches AVFoundation on macOS/iOS through purego, objcblock and privacy, Media Foundation on Windows through syscall/COM, XDG Camera Portal and GStreamer on Linux through purego, Android's Camera2 runtime through internal/driver, navigator.mediaDevices on the web, and nsgotest's per-app fake through internal/driver.
 	{"camera", []string{"core", "internal/driver", "internal/platform/objcblock", "internal/platform/privacy"}},
 	{"internal/audiosession", nil},
+	{"internal/syswait", nil},
 	{"internal/crashreport", nil},
 	// The automation's protocol, which the nsgo tool and the agent in a running app speak, is the standard library's JSON alone.
 	{"internal/automation", nil},
@@ -48,6 +49,8 @@ var layers = []struct {
 	{"gameservices/verify", nil},
 	// Platform game services reach GameKit through purego and objcblock on Apple platforms, Android's runtime through the driver's game services channel, and nsgotest's per-app fake through core.
 	{"gameservices", []string{"core", "internal/driver", "internal/platform/objcblock"}},
+	// The system's proxies come from CFNetwork and GIO through purego and WinHTTP through syscall, and from Android's runtime and nsgotest through internal/driver.
+	{"systemproxy", []string{"internal/driver"}},
 	// Device attestation reaches DeviceCheck (App Attest / DCDevice) through purego and objcblock on Apple platforms, Android's Play Integrity runtime bridge through internal/driver, and nsgotest's per-app fake through core.
 	{"attest", []string{"core", "internal/driver", "internal/platform/objcblock"}},
 	// The App Attest server-side verifier is pure Go standard library alone so servers import it without the UI engine or platform bindings.
@@ -70,8 +73,14 @@ var layers = []struct {
 	{"internal/fullmatrix", nil},
 	// Color space conversions are arithmetic on the standard library alone.
 	{"internal/colorspace", nil},
+	// How a line break goes on with a Markdown list, which core's fields and base's token editor share, is the standard library's alone.
+	{"internal/mdlist", nil},
+	// The value types, points, sizes and colors, need only color math, so headless code names them through the public geometry package without linking the runtime (#5190).
+	{"internal/geometry", []string{"internal/colorspace"}},
+	{"geometry", []string{"internal/geometry"}},
 	// Static Tailwind class validation shared by core and the nsgo tool without linking core.
 	{"internal/tailwind", nil},
+	{"internal/appdirs", nil},
 	{"internal/appstartup", nil},
 	{"internal/appcast", nil},
 	{"internal/processstart", nil},
@@ -82,7 +91,7 @@ var layers = []struct {
 	{"internal/cldr", nil},
 	// The ICU MessageFormat parser and placeholder validator shared by the nsgo tool and i18n is the standard library's alone.
 	{"internal/icumsg", nil},
-	{"internal/driver", []string{"internal/brotli", "internal/colorspace", "internal/keystroke", "internal/mimeinfo", "internal/shaderir"}},
+	{"internal/driver", []string{"internal/brotli", "internal/colorspace", "internal/exif", "internal/geometry", "internal/keystroke", "internal/mimeinfo", "internal/shaderir"}},
 	{"internal/dev/locales", []string{"core", "i18n"}},
 	// DevTools hand the automation's agent each surface's batches and events.
 	{"internal/devtools", []string{"internal/driver"}},
@@ -95,12 +104,12 @@ var layers = []struct {
 	{"core/internal/scheduler", nil},
 	{"core/internal/scroll", []string{"internal/driver"}},
 	{"core/internal/text", []string{"internal/driver"}},
-	{"core", []string{"core/internal/parse", "core/internal/scheduler", "core/internal/scroll", "core/internal/text", "internal/colorspace", "internal/crashreport", "internal/devtools", "internal/driver", "internal/layout", "internal/logging", "internal/platform/svgdecode", "internal/processstart", "internal/shader", "internal/shader/wgsl", "internal/shaderir"}},
+	{"core", []string{"core/internal/parse", "core/internal/scheduler", "core/internal/scroll", "core/internal/text", "internal/appdirs", "internal/colorspace", "internal/crashreport", "internal/devtools", "internal/driver", "internal/exif", "internal/imageframes", "internal/layout", "internal/logging", "internal/mdlist", "internal/platform/svgdecode", "internal/processstart", "internal/shader", "internal/shader/wgsl", "internal/shaderir"}},
 	{"automation", []string{"core"}},
 	{"devtools/locales", []string{"core", "i18n"}},
 	// The in-app DevTools debug panel reads registered surfaces, commit records and diagnostics directly without depending on a dev server or ui components.
 	{"devtools", []string{"core", "devtools/locales", "internal/devtools", "internal/driver", "internal/logging"}},
-	{"internal/engine", []string{"core", "internal/driver", "internal/filelock", "internal/logging", "internal/testhost"}},
+	{"internal/engine", []string{"core", "internal/appdirs", "internal/driver", "internal/filelock", "internal/logging", "internal/syswait", "internal/testhost"}},
 	{"internal/testhost", []string{"core", "internal/driver"}},
 	{"internal/platform/android/runtime", nil},
 	{"internal/platform/applelog", nil},
@@ -108,30 +117,37 @@ var layers = []struct {
 	{"internal/platform/apple", append([]string{"internal/driver"}, platformShared...)},
 	{"internal/platform/caption", []string{"internal/driver"}},
 	{"internal/platform/canvas2d", []string{"internal/driver", "internal/platform/canvaslang", "internal/platform/canvasmesh", "internal/platform/wasmhost", "internal/platform/webstyle"}},
+	{"internal/platform/canvasdither", []string{"internal/driver"}},
 	{"internal/platform/canvaslang", nil},
 	{"internal/platform/canvasmesh", []string{"internal/driver"}},
-	{"internal/platform/canvasshade", []string{"internal/driver"}},
+	{"internal/platform/canvasshade", []string{"internal/driver", "internal/platform/canvasdither"}},
 	{"internal/platform/canvastest", []string{"internal/driver"}},
 	{"internal/platform/codescan", []string{"internal/driver"}},
+	{"internal/platform/qrpayload", nil},
 	{"internal/platform/field", []string{"internal/driver"}},
 	{"internal/platform/finger", []string{"internal/driver"}},
 	{"internal/platform/fontfile", []string{"internal/driver"}},
+	{"internal/platform/gputest", []string{"core", "gpu", "internal/colorspace"}},
 	{"internal/platform/hover", []string{"internal/driver"}},
 	{"internal/platform/icu", []string{"internal/driver"}},
-	{"internal/platform/imagedecode", []string{"internal/driver", "internal/platform/svgdecode"}},
+	// Animated images decode a frame at a time for core and, sharing the compositing, for imagedecode's players. It has no init, so an app that decodes no frames links none of it.
+	{"internal/exif", nil},
+	{"internal/imageframes", []string{"internal/colorspace", "internal/driver", "internal/exif"}},
+	{"internal/platform/imagedecode", []string{"internal/colorspace", "internal/driver", "internal/exif", "internal/imageframes", "internal/platform/svgdecode"}},
 	{"internal/platform/svgdecode", []string{"internal/driver"}},
-	{"internal/platform/imageload", []string{"internal/driver"}},
+	{"internal/platform/imageload", []string{"internal/driver", "internal/exif"}},
 	{"internal/platform/raster", []string{"internal/driver", "internal/platform/imageload", "internal/platform/svgdecode"}},
-	{"internal/platform/raster/gofallback", []string{"internal/driver", "internal/platform/imageload", "internal/platform/imagedecode", "internal/platform/picked", "internal/platform/raster"}},
+	{"internal/platform/raster/gofallback", []string{"internal/driver", "internal/exif", "internal/platform/imageload", "internal/platform/imagedecode", "internal/platform/raster"}},
 	{"internal/platform/knownfolder", nil},
 	{"internal/platform/loopback", []string{"internal/driver"}},
 	{"internal/platform/menuspeech", nil},
 	{"internal/platform/menutext", []string{"internal/driver", "desktop/locales"}},
+	{"internal/platform/mp3tag", nil},
 	{"internal/platform/objcblock", nil},
-	{"internal/platform/pcmoutput", []string{"internal/driver"}},
+	{"internal/platform/pcmoutput", []string{"internal/driver", "internal/syswait"}},
 	{"internal/platform/webpcm", nil},
 	{"internal/platform/perfhud", []string{"internal/driver", "internal/engine", "internal/platform/apple"}},
-	{"internal/platform/picked", []string{"internal/driver"}},
+	{"internal/platform/picked", []string{"internal/driver", "internal/exif", "internal/platform/imagedecode"}},
 	{"internal/platform/privacy", []string{"internal/driver", "internal/platform/objcblock"}},
 	{"internal/platform/queue", []string{"internal/driver"}},
 	{"internal/platform/scrollbar", []string{"internal/driver"}},
@@ -140,7 +156,7 @@ var layers = []struct {
 	{"internal/platform/textselect", []string{"internal/driver", "internal/platform/icu"}},
 	{"internal/platform/unixinstance", []string{"internal/driver", "internal/engine"}},
 	{"internal/platform/updates", []string{"internal/appcast", "internal/driver", "internal/platform/imageload"}},
-	{"internal/platform/updatedownload", []string{"internal/driver", "internal/platform/imageload", "internal/updatepatch"}},
+	{"internal/platform/updatedownload", []string{"internal/driver", "internal/filelock", "internal/platform/imageload", "internal/updatepatch"}},
 	// Linux's and Android's reader of the release manifest, a package of its own so other targets link neither the manifest's parser nor its keys.
 	{"internal/platform/updatefeed", []string{"internal/driver", "internal/platform/imageload", "internal/platform/updatedownload", "internal/platform/updates", "internal/updatemanifest", "updater/updatekey"}},
 	{"internal/platform/appimage", nil},
@@ -152,12 +168,14 @@ var layers = []struct {
 	{"internal/platform/webstorage", []string{"internal/driver"}},
 	{"internal/platform/webstyle", []string{"internal/driver"}},
 	// The OpenGL 3.3/4.3 and OpenGL ES 3.0/3.1 GPU backend shared by Linux and Windows.
-	{"internal/platform/glgpu", []string{"internal/driver", "internal/shaderir/"}},
+	{"internal/platform/glgpu", []string{"internal/driver", "internal/platform/cuda", "internal/shaderir/"}},
+	// CUDA's graphics interop, which Linux's and Windows' backends copy CUDA device memory into textures with.
+	{"internal/platform/cuda", nil},
 	// The headless Vulkan 1.2 compute and VK_KHR_ray_query backend shared by Windows, Linux, and Android.
 	{"internal/platform/vkgpu", []string{"internal/driver", "internal/purego", "internal/shaderir/"}},
 	// The WebGL 2 GPU backend the web's GPU views fall back to and mini games draw with.
 	{"internal/platform/webgl", []string{"internal/driver", "internal/shaderir/"}},
-	{"internal/platform/", append([]string{"internal/driver", "internal/engine", "internal/filelock", "internal/testhost", "desktop/locales", "mobile/locales"}, platformShared...)},
+	{"internal/platform/", append([]string{"internal/driver", "internal/engine", "internal/filelock", "internal/syswait", "internal/testhost", "desktop/locales", "mobile/locales"}, platformShared...)},
 	// System keyboard extension types, session proxy and options; nsgo.RunKeyboard runs them on macOS, iOS and Linux.
 	{"keyboard", []string{"core", "internal/driver"}},
 	// Headless browser tests reuse the browser asset reader. Windowless rendering and text measurement reuse the host's native canvas and text player without starting a platform host; core still imports no backend.
@@ -175,31 +193,32 @@ var layers = []struct {
 	// NSGo's Android arm64 cgo-free purego subset imports only its own internal packages.
 	{"internal/purego/", []string{"internal/purego/"}},
 	// Android arm64's terminal binding reaches bionic through internal/purego until upstream purego ships cgo-free Android support.
-	{"base/terminal/internal/vt", []string{"base/", "internal/purego"}},
+	{"base/terminal/internal/vt", []string{"base/", "internal/exif", "internal/purego"}},
 	// The terminal reads core's shortcut names with the runtime's stroke splitter.
 	{"base/terminal", []string{"core", "base/", "i18n", "internal/colorspace", "internal/keystroke"}},
-	{"base/", []string{"core", "base/", "i18n", "internal/colorspace"}},
+	{"base/", []string{"core", "base/", "i18n", "internal/colorspace", "internal/mdlist"}},
 	{"mobile/locales", []string{"core", "i18n"}},
 	{"mobile", []string{"core"}},
 	{"web", []string{"core", "internal/webload"}},
 	// Audio holds iOS's audio session for a library's own output beside the backends' players.
 	{"audio", []string{"core", "internal/audiosession"}},
-	{"audio/stream", []string{"audio"}},
+	{"audio/stream", []string{"audio", "systemproxy"}},
 	{"audio/sequence", nil},
 	// Full-duplex voice I/O reaches Apple VoiceProcessingIO/CoreAudio, Windows WASAPI, Linux GStreamer/PulseAudio, Web AudioWorklet, Android's VoiceSession over internal/driver, iOS's audio session, Apple privacy checks, and nsgotest's per-app fake.
-	{"audio/voice", []string{"core", "internal/audiosession", "internal/driver", "internal/platform/objcblock", "internal/platform/privacy"}},
+	{"audio/voice", []string{"core", "internal/audiosession", "internal/driver", "internal/platform/objcblock", "internal/platform/privacy", "internal/syswait"}},
 	// Gamepads reach GameController on Apple (with objcblock), XInput on Windows, evdev on Linux, navigator.getGamepads on the web, and the driver's bridge on Android and nsgotest.
 	{"gamepad", []string{"core", "internal/driver", "internal/platform/objcblock"}},
 	// Apps calling Apple frameworks NSGo does not wrap get the backends' own block bridge, main-thread queue and autorelease pools, forwarded rather than copied.
 	{"apple", []string{"internal/platform/apple", "internal/platform/objcblock"}},
 	// The headless GPU link imports the host's backend for its init alone, which sets driver.GPUHeadlessHost and starts nothing.
 	{"gpu/headless", []string{"internal/platform/android", "internal/platform/apple", "internal/platform/linux", "internal/platform/windows"}},
-	{"gpu", []string{"core", "internal/driver", "internal/logging", "internal/shader", "internal/shader/wgsl", "internal/shaderir/"}},
+	{"gpu", []string{"core", "internal/colorspace", "internal/driver", "internal/logging", "internal/shader", "internal/shader/wgsl", "internal/shaderir/"}},
 	{"desktop/locales", []string{"core", "i18n"}},
 	{"desktop", []string{"core"}},
 	{"updater/locales", []string{"core", "i18n"}},
 	// Update keys' text is the standard library's alone, so the nsgo tool links it.
 	{"updater/updatekey", nil},
+	{"updater/component", []string{"internal/appcast", "internal/driver", "internal/platform/updatedownload", "internal/updatemanifest", "updater/updatekey"}},
 	// The update manifest's reader and writer, which the nsgo tool and the apps that verify a manifest share, is the standard library's and the update keys' alone: it links no YAML library.
 	{"internal/updatemanifest", []string{"internal/appcast", "updater/updatekey"}},
 	// Update patches are the standard library's alone, as every app that updates links them.
@@ -218,7 +237,7 @@ var layers = []struct {
 	{"targets", nil},
 	// The nsgo tool links no component or runtime, so changing them does not build it again; its plugins, such as nsgo-tsx's, do what needs them.
 	{"cmd/nsgo/shareextension", []string{"internal/platform/objcblock", "internal/platform/shareinbox"}},
-	{"cmd/", []string{"cmd/", "internal/cldr", "internal/icumsg", "project", "targets", "toolplugin", "internal/automation", "internal/appcast", "internal/appstartup", "internal/colorspace", "internal/filelock", "internal/fullmatrix", "internal/keystroke", "internal/mimeinfo", "internal/platform/android/runtime", "internal/shader", "internal/shader/wgsl", "internal/shaderir", "internal/tailwind", "internal/updatemanifest", "internal/updatepatch", "updater/updatekey"}},
+	{"cmd/", []string{"cmd/", "image/svg", "internal/brotli", "internal/cldr", "internal/icumsg", "project", "targets", "toolplugin", "internal/automation", "internal/appcast", "internal/appstartup", "internal/colorspace", "internal/filelock", "internal/fullmatrix", "internal/keystroke", "internal/mimeinfo", "internal/platform/android/runtime", "internal/shader", "internal/shader/wgsl", "internal/shaderir", "internal/tailwind", "internal/updatemanifest", "internal/updatepatch", "updater/updatekey"}},
 	{"tools/", []string{"core"}},
 }
 
@@ -229,10 +248,12 @@ var diagnostics = "internal/logging"
 // writers but not the compiler, which only the core links.
 var platformShared = []string{
 	"internal/appstartup",
+	"internal/exif",
+	"internal/imageframes",
 	"internal/platform/authscheme",
-	"internal/audiosession", "internal/platform/apple", "internal/platform/canvas2d", "internal/platform/canvaslang", "internal/platform/canvasmesh", "internal/platform/canvasshade", "internal/platform/canvastest", "internal/platform/caption", "internal/platform/codescan", "internal/platform/field", "internal/platform/finger",
+	"internal/audiosession", "internal/platform/apple", "internal/platform/canvas2d", "internal/platform/canvasdither", "internal/platform/canvaslang", "internal/platform/canvasmesh", "internal/platform/canvasshade", "internal/platform/canvastest", "internal/platform/caption", "internal/platform/codescan", "internal/platform/cuda", "internal/platform/qrpayload", "internal/platform/field", "internal/platform/finger",
 	"internal/platform/appimage", "internal/platform/fontfile", "internal/platform/hover", "internal/platform/icu", "internal/platform/imagedecode", "internal/platform/svgdecode", "internal/platform/imageload", "internal/platform/knownfolder", "internal/platform/loopback", "internal/platform/menuspeech", "internal/platform/menutext", "internal/platform/objcblock", "internal/platform/perfhud", "internal/platform/picked", "internal/platform/privacy", "internal/platform/queue", "internal/platform/raster", "internal/platform/raster/gofallback", "internal/platform/scrollbar", "internal/platform/shareinbox", "internal/platform/speechd",
-	"internal/platform/ops", "internal/platform/pcmoutput", "internal/platform/textruns", "internal/platform/textselect", "internal/platform/unixinstance", "internal/platform/updatedownload", "internal/platform/updatefeed", "internal/platform/updates", "internal/platform/videoalpha", "internal/platform/videoplay", "internal/platform/viewtree", "internal/platform/vkgpu", "internal/platform/wasmhost", "internal/platform/glgpu", "internal/platform/webgl", "internal/platform/webpcm", "internal/platform/webstorage", "internal/platform/webstyle", "internal/shaderir/",
+	"internal/platform/mp3tag", "internal/platform/ops", "internal/platform/pcmoutput", "internal/platform/textruns", "internal/platform/textselect", "internal/platform/unixinstance", "internal/platform/updatedownload", "internal/platform/updatefeed", "internal/platform/updates", "internal/platform/videoalpha", "internal/platform/videoplay", "internal/platform/viewtree", "internal/platform/vkgpu", "internal/platform/wasmhost", "internal/platform/glgpu", "internal/platform/webgl", "internal/platform/webpcm", "internal/platform/webstorage", "internal/platform/webstyle", "internal/shaderir/",
 }
 
 // owned lists modules outside NSGo that only some packages may import, by module path: what is large enough that an app links it only by asking for what needs it (docs/architecture/layers.md, What an app links).
@@ -243,7 +264,7 @@ var owned = map[string][]string{
 
 // portable lists the packages that build unchanged for every target: no
 // purego, syscall or unsafe.
-var portable = []string{"core", "core/internal/", "attest/appattest", "internal/automation", "internal/appcast", "internal/appstartup", "internal/brotli", "internal/colorspace", "internal/dev/locales", "internal/driver", "internal/keystroke", "internal/mimeinfo", "internal/layout", "internal/shader", "internal/shader/wgsl", "internal/shaderir/", "internal/tailwind", "internal/engine",
+var portable = []string{"core", "core/internal/", "attest/appattest", "geometry", "internal/geometry", "internal/automation", "internal/appcast", "internal/appdirs", "internal/appstartup", "internal/brotli", "internal/colorspace", "internal/dev/locales", "internal/driver", "internal/exif", "internal/imageframes", "internal/keystroke", "internal/mimeinfo", "internal/layout", "internal/shader", "internal/shader/wgsl", "internal/shaderir/", "internal/tailwind", "internal/engine",
 	"internal/testhost", "internal/cldr", "internal/icumsg", "project", "targets", "base/", "ui/", "i18n", "keyboard", "mobile", "web", "audio", "devtools", "devtools/locales", "gameservices/verify", "gpu", "desktop", "desktop/locales", "icons/", "image/svg", "nsgotest", "updater", "updater/locales", "updater/updatekey", "internal/updatemanifest", "internal/updatepatch"}
 
 // unportable are the packages among portable's that reach the system: the

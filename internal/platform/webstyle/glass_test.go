@@ -166,3 +166,61 @@ func TestGlassUnsafeAncestor(t *testing.T) {
 		t.Error("nested glass should be unsafe")
 	}
 }
+
+func TestComputeGlassBackdropClip(t *testing.T) {
+	t.Run("unclipped includes blur padding within stage", func(t *testing.T) {
+		sx, sy, ex, ey, ok := ComputeGlassBackdropClip(100, 80, 500, 320, 16, 0, 0, 600, 400, 600, 400)
+		if !ok || sx != 84 || sy != 64 || ex != 516 || ey != 336 {
+			t.Fatalf("got (%v,%v,%v,%v,%v), want (84,64,516,336,true)", sx, sy, ex, ey, ok)
+		}
+	})
+
+	t.Run("scroll top clip clamps snapshot top and keeps interior bottom pad", func(t *testing.T) {
+		// Card at y=-90..150 inside scroll clip [40, 120, 560, 360] -> visible y=120..150.
+		sx, sy, ex, ey, ok := ComputeGlassBackdropClip(100, -90, 500, 150, 16, 40, 120, 560, 360, 600, 400)
+		if !ok || sx != 84 || sy != 120 || ex != 516 || ey != 166 {
+			t.Fatalf("got (%v,%v,%v,%v,%v), want (84,120,516,166,true)", sx, sy, ex, ey, ok)
+		}
+	})
+
+	t.Run("scroll bottom clip clamps snapshot bottom and keeps interior top pad", func(t *testing.T) {
+		// Card at y=330..570 inside scroll clip [40, 120, 560, 360] -> visible y=330..360.
+		sx, sy, ex, ey, ok := ComputeGlassBackdropClip(100, 330, 500, 570, 16, 40, 120, 560, 360, 600, 400)
+		if !ok || sx != 84 || sy != 314 || ex != 516 || ey != 360 {
+			t.Fatalf("got (%v,%v,%v,%v,%v), want (84,314,516,360,true)", sx, sy, ex, ey, ok)
+		}
+	})
+
+	t.Run("blur padding near ancestor clip edge stays inside clip", func(t *testing.T) {
+		sx, sy, ex, ey, ok := ComputeGlassBackdropClip(44, 124, 200, 220, 16, 40, 120, 560, 360, 600, 400)
+		if !ok || sx != 40 || sy != 120 || ex != 216 || ey != 236 {
+			t.Fatalf("got (%v,%v,%v,%v,%v), want (40,120,216,236,true)", sx, sy, ex, ey, ok)
+		}
+	})
+
+	t.Run("fractional clip edge rounds inward", func(t *testing.T) {
+		sx, sy, ex, ey, ok := ComputeGlassBackdropClip(100, -90, 500, 150, 16, 40.2, 120.4, 559.7, 359.8, 600, 400)
+		if !ok || sx != 84 || sy != 121 || ex != 516 || ey != 166 {
+			t.Fatalf("got (%v,%v,%v,%v,%v), want (84,121,516,166,true)", sx, sy, ex, ey, ok)
+		}
+	})
+
+	t.Run("sub-pixel visible sliver copies at least one pixel", func(t *testing.T) {
+		sx, sy, ex, ey, ok := ComputeGlassBackdropClip(-199.4, 40, 0.6, 200, 0, 0.3, 0, 320, 260, 320, 260)
+		if !ok || sx != 0 || ex != 1 || sy != 40 || ey != 200 {
+			t.Fatalf("got (%v,%v,%v,%v,%v), want (0,40,1,200,true)", sx, sy, ex, ey, ok)
+		}
+	})
+
+	t.Run("completely outside clip or stage reports false", func(t *testing.T) {
+		if _, _, _, _, ok := ComputeGlassBackdropClip(100, -250, 500, 120, 16, 40, 120, 560, 360, 600, 400); ok {
+			t.Fatal("expected invisible above scroll clip")
+		}
+		if _, _, _, _, ok := ComputeGlassBackdropClip(100, 360, 500, 520, 16, 40, 120, 560, 360, 600, 400); ok {
+			t.Fatal("expected invisible below scroll clip")
+		}
+		if _, _, _, _, ok := ComputeGlassBackdropClip(-200, 40, 0, 200, 16, 0, 0, 320, 260, 320, 260); ok {
+			t.Fatal("expected invisible left of stage")
+		}
+	})
+}

@@ -33,6 +33,28 @@ d.SetFillGradient(core.CanvasLinear(0, 0, float32(size.Width), 0,
 - `FillFromView` と `StrokeFromView` はテーマから色を取ります。
 - `Em` はフォントの em でキャンバスのサイズを決め、文字と一緒に拡大縮小させます。
 
+### なめらかな影とグラデーション
+
+画面の色は 1 チャンネル 256 段階なので、広く淡い影やグラデーションには段差が見えることがあります。`SetDither(true)` は 1 段階未満の固定パターンで段差を隠します。
+
+```go
+d.Save().SetDither(true).SetShadow(core.RGBA(0x1e1b4b, 0.1), 0, 20, 60).
+	SetFillColor(core.RGB(0xffffff)).FillRect(40, 40, 240, 140).Restore()
+```
+
+既定ではオフです。ディザリングの対象はプラットフォームによって異なり、それ以外はこの設定がないときと同じように描かれます。
+
+| プラットフォーム | 影 | グラデーション | シェーダー塗り |
+| --- | --- | --- | --- |
+| Linux | はい | はい | はい |
+| Apple プラットフォーム | はい | システムがすでに行います | はい |
+| Windows | いいえ | いいえ | はい |
+| Web | いいえ | ブラウザーによります | はい |
+| Android、HarmonyOS、ミニプログラム | いいえ | いいえ | いいえ |
+
+- 単色は正確なままです。グラデーションやシェーダーが一定に保つ半透明の色は、最も近い 2 つの段階を交互にとることがあります。
+- Apple プラットフォームでは、既定の合成操作 source-over のときだけ影をディザリングします。
+
 ## テキストと画像
 
 - `FillTextBox` は幅でテキストを折り返し、`MeasureText` はアプリのフォントで測ります。
@@ -57,16 +79,17 @@ d.DrawSVGIn(badge, 12, 12, 180, 60)
 
 ```go
 d.Node(core.CanvasNode{
-	ID:        "volume",
-	Bounds:    core.Bounds{Origin: core.Point{X: x, Y: y}, Size: core.Size{Width: w, Height: h}},
-	Role:      core.RoleAdjustable,
-	Label:     "Volume",
-	Hint:      "Swipe up or down to adjust",
-	Value:     level,
-	Min:       0,
-	Max:       100,
-	Step:      10,
-	ValueText: fmt.Sprintf("%.0f%%", level),
+	ID:          "volume",
+	Bounds:      core.Bounds{Origin: core.Point{X: x, Y: y}, Size: core.Size{Width: w, Height: h}},
+	Role:        core.RoleAdjustable,
+	Label:       "Volume",
+	Hint:        "Swipe up or down to adjust",
+	Value:       level,
+	Min:         0,
+	Max:         100,
+	Step:        10,
+	ValueText:   fmt.Sprintf("%.0f%%", level),
+	Orientation: core.AccessibilityVertical,
 })
 ```
 
@@ -140,6 +163,7 @@ core.Shader{
 ```
 
 - `RenderScale` はビューのピクセルの一辺あたりの割合（0 より大きく 1 以下）でフレームを描き、ボックスに引き伸ばします。グラデーションや雲のような柔らかい背景なら、半分のピクセルでも見た目は同じで、GPU の仕事は 4 分の 1 になります。
+- `FrameRate` は WGSL プログラムの `nsh.time` が 1 秒間に進む回数の上限を決め、ゆっくり動く背景の再描画を減らします。アニメーションの速さは変わらず、サイズ、uniform、画像の変更はすぐに描画されます。時間はディスプレイのフレームに合わせて進むため、60 Hz の画面で 24 を指定すると毎秒 20 回の描画になります。
 - キャンバスでもシェーダーを使えます。`d.DrawShader` は矩形を塗り、`d.SetShader` はそのあとに描く画像（距離場アトラスのグリフなど）を塗ります。
 
 ```go
@@ -166,4 +190,14 @@ d.ClearShader()
 
 ## 描画の書き出し
 
-`cx.RenderDrawing(d, size, scale, done)` はウィンドウなしで描画を `image.Image` にし、PNG で保存できます。`cx.Env().CanRenderDrawings()` で対応状況がわかります。
+`cx.RenderDrawing(d, size, scale, done)` はウィンドウなしで描画を `image.Image` にし、PNG で保存できます。`cx.Env().CanRenderDrawings()` で対応状況がわかります。描画は `cx.NewDrawing()` で記録します。キャンバスと同じくプラットフォームのフォントでテキストを測るので、中央揃えや折り返したテキストが画面上と同じ位置に来ます。
+
+```go
+d := cx.NewDrawing()
+d.SetTextAlign(core.TextAlignCenter).FillText("Score 1200", 300, 50, core.Font{Size: 32})
+cx.RenderDrawing(d, core.Size{Width: 600, Height: 100}, 2, func(img image.Image, err error) {
+	if err == nil {
+		saveCard(img)
+	}
+})
+```

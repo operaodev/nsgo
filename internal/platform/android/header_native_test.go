@@ -185,3 +185,77 @@ func TestNativeAndroidHeaderTitleStyles(t *testing.T) {
 		t.Fatalf("regular title/action placement: title %+v, action %+v", title, a)
 	}
 }
+
+// TestNativeAndroidHeaderPress presses a header view over content that takes presses across the whole screen.
+func TestNativeAndroidHeaderPress(t *testing.T) {
+	var presses, under atomic.Int32
+	live, err := testhost.Current().Open(func(*core.Scope) core.Node {
+		return core.Stack{Style: core.Style{FlexGrow: 1}, Children: []core.Node{core.Screen{Title: "Inbox", HeaderTransparent: true,
+			HeaderRight: core.View{TestID: "action", Style: core.Style{Width: core.Pt(44), Height: core.Pt(44)}, OnPress: func(core.PressEvent) { presses.Add(1) }},
+			Children:    []core.Node{core.View{Style: core.Style{FlexGrow: 1}, OnPress: func(core.PressEvent) { under.Add(1) }}}}}}
+	}, testhost.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	live.Sync()
+	time.Sleep(150 * time.Millisecond)
+	target := live.(*testSurface)
+	data, err := target.ask(map[string]any{"op": "view-metrics", "testID": "action"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var at []struct{ X, Y, Width, Height float64 }
+	if err := json.Unmarshal([]byte(data), &at); err != nil || len(at) != 1 {
+		t.Fatalf("action metrics: %s, %v", data, err)
+	}
+	if err := target.do(map[string]any{"op": "press", "x": at[0].X + at[0].Width/2, "y": at[0].Y + at[0].Height/2}); err != nil {
+		t.Fatal(err)
+	}
+	live.Sync()
+	time.Sleep(150 * time.Millisecond)
+	if presses.Load() != 1 || under.Load() != 0 {
+		t.Fatalf("the header's view took %d presses, the content under it %d", presses.Load(), under.Load())
+	}
+}
+
+// TestNativeAndroidHeaderLeft puts HeaderLeft before the title, which Toolbar lays out first.
+func TestNativeAndroidHeaderLeft(t *testing.T) {
+	var cx *core.Scope
+	live, err := testhost.Current().Open(func(scope *core.Scope) core.Node {
+		cx = scope
+		return core.Stack{Style: core.Style{FlexGrow: 1}, Children: []core.Node{core.Screen{Title: "Inbox", TestID: "page",
+			HeaderLeft: core.View{TestID: "left", Style: core.Style{Width: core.Pt(32), Height: core.Pt(32)}}}}}
+	}, testhost.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	live.Sync()
+	target := live.(*testSurface)
+	type metric struct{ X, Width float64 }
+	find := func(query map[string]any) metric {
+		t.Helper()
+		query["op"] = "view-metrics"
+		data, err := target.ask(query)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out []metric
+		if err := json.Unmarshal([]byte(data), &out); err != nil || len(out) == 0 {
+			t.Fatalf("%v: %s, %v", query, data, err)
+		}
+		return out[0]
+	}
+	for _, locale := range []string{"en", "ar", "en"} {
+		cx.Post(func() { cx.SetLocale(locale) })
+		live.Sync()
+		time.Sleep(150 * time.Millisecond)
+		left, title, page := find(map[string]any{"testID": "left"}), find(map[string]any{"text": "Inbox"}), find(map[string]any{"testID": "page"})
+		before := left.X+left.Width <= title.X && left.X < 40
+		if locale == "ar" {
+			before = title.X+title.Width <= left.X && page.Width-left.X-left.Width < 40
+		}
+		if !before {
+			t.Errorf("%s: left view %+v does not start the bar before the title %+v", locale, left, title)
+		}
+	}
+}

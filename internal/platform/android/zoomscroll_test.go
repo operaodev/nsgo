@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/nsgo-dev/nsgo/internal/testhost"
 )
 
 func TestZoomScrollBrakingTouch(t *testing.T) {
@@ -25,14 +27,23 @@ func TestNestedScrollBeforePan(t *testing.T) {
 	runScrollCheck(t, "NestedScrollCheck")
 }
 
-func TestFlingPacingAndHandleInvalidation(t *testing.T) {
+func TestFlingPacingAndScrollBars(t *testing.T) {
 	runScrollCheck(t, "FlingPacingCheck")
+}
+
+func TestScrollReversesPullPastTop(t *testing.T) {
+	runScrollCheck(t, "PullReversalCheck")
+}
+
+func TestRefreshSpinnerFollowsTopInset(t *testing.T) {
+	runScrollCheck(t, "RefreshSpinnerCheck")
 }
 
 // TestNsgoViewScrollPerfAndContentLayoutFastPaths verifies that NsgoView.java
 // avoids redundant setLayoutParams allocations on unchanged ITEM_SCROLL_CONTENT
 // dimensions and records scroll-driven frame work in perfWork/perfDirty.
 func TestNsgoViewScrollPerfAndContentLayoutFastPaths(t *testing.T) {
+	testhost.RequireSource(t)
 	src, err := os.ReadFile(filepath.Join("java", "dev", "oneo", "nsgo", "NsgoView.java"))
 	if err != nil {
 		t.Fatal(err)
@@ -81,6 +92,7 @@ func TestNsgoViewScrollPerfAndContentLayoutFastPaths(t *testing.T) {
 // in NsgoView.java uses the matrix-aware fromView + touchHit helpers and
 // delegates to Scrolling.canScrollUnder rather than a raw coordinate walk.
 func TestNsgoViewInnerScrollsUsesMatrixHitTest(t *testing.T) {
+	testhost.RequireSource(t)
 	src, err := os.ReadFile(filepath.Join("java", "dev", "oneo", "nsgo", "NsgoView.java"))
 	if err != nil {
 		t.Fatal(err)
@@ -121,7 +133,7 @@ func runScrollCheck(t *testing.T, name string) {
 	t.Helper()
 	javac, java := androidJDK(t)
 	classes := t.TempDir()
-	// Stubs sit in nested packages too, such as android.content.res.
+	// Each android package holds its own stubs.
 	var stubs []string
 	err := filepath.WalkDir(filepath.Join("testdata", "zoomscroll", "android"), func(path string, d fs.DirEntry, err error) error {
 		if err == nil && !d.IsDir() && filepath.Ext(path) == ".java" {

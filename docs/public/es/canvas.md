@@ -33,6 +33,28 @@ d.SetFillGradient(core.CanvasLinear(0, 0, float32(size.Width), 0,
 - `FillFromView` y `StrokeFromView` toman los colores del tema.
 - `Em` dimensiona un lienzo en ems de la fuente, para que escale con el texto.
 
+### Sombras y degradados suaves
+
+Una sombra o un degradado ancho y tenue puede mostrar escalones, ya que los colores de una pantalla tienen 256 niveles por canal. `SetDither(true)` los oculta con un patrón fijo de menos de un nivel:
+
+```go
+d.Save().SetDither(true).SetShadow(core.RGBA(0x1e1b4b, 0.1), 0, 20, 60).
+	SetFillColor(core.RGB(0xffffff)).FillRect(40, 40, 240, 140).Restore()
+```
+
+Está desactivado por defecto. Lo que trama depende de la plataforma; el resto se dibuja como sin él:
+
+| Plataforma | Sombras | Degradados | Rellenos con shader |
+| --- | --- | --- | --- |
+| Linux | Sí | Sí | Sí |
+| Plataformas de Apple | Sí | Ya lo hace el sistema | Sí |
+| Windows | No | No | Sí |
+| Web | No | Depende del navegador | Sí |
+| Android, HarmonyOS, miniprogramas | No | No | No |
+
+- Los colores sólidos quedan exactos. Un color translúcido que un degradado o shader mantiene constante puede alternar entre sus dos niveles más cercanos.
+- En las plataformas de Apple, una sombra solo se trama con la operación de composición predeterminada, source-over.
+
 ## Texto e imágenes
 
 - `FillTextBox` ajusta el texto a un ancho; `MeasureText` lo mide con las fuentes de la app.
@@ -57,16 +79,17 @@ d.DrawSVGIn(badge, 12, 12, 180, 60)
 
 ```go
 d.Node(core.CanvasNode{
-	ID:        "volume",
-	Bounds:    core.Bounds{Origin: core.Point{X: x, Y: y}, Size: core.Size{Width: w, Height: h}},
-	Role:      core.RoleAdjustable,
-	Label:     "Volume",
-	Hint:      "Swipe up or down to adjust",
-	Value:     level,
-	Min:       0,
-	Max:       100,
-	Step:      10,
-	ValueText: fmt.Sprintf("%.0f%%", level),
+	ID:          "volume",
+	Bounds:      core.Bounds{Origin: core.Point{X: x, Y: y}, Size: core.Size{Width: w, Height: h}},
+	Role:        core.RoleAdjustable,
+	Label:       "Volume",
+	Hint:        "Swipe up or down to adjust",
+	Value:       level,
+	Min:         0,
+	Max:         100,
+	Step:        10,
+	ValueText:   fmt.Sprintf("%.0f%%", level),
+	Orientation: core.AccessibilityVertical,
 })
 ```
 
@@ -140,6 +163,7 @@ core.Shader{
 ```
 
 - `RenderScale` dibuja los fotogramas con una fracción de los píxeles de la vista por lado, de más de 0 a 1, estirados sobre la caja: un fondo suave, como un degradado o nubes, se ve igual con la mitad de píxeles por una cuarta parte del trabajo de la GPU.
+- `FrameRate` limita cuántas veces por segundo avanza el `nsh.time` de un programa WGSL, para que un fondo lento se redibuje menos: la animación mantiene su velocidad y un cambio de tamaño, uniforms o imágenes se sigue dibujando al momento. Avanza con los fotogramas de la pantalla, así que 24 dibuja 20 veces por segundo en una pantalla de 60 Hz.
 - Un lienzo también puede sombrear: `d.DrawShader` sombrea un rectángulo, y `d.SetShader` sombrea las imágenes dibujadas después, como glifos de un atlas de campo de distancia:
 
 ```go
@@ -166,4 +190,14 @@ d.ClearShader()
 
 ## Exportar un dibujo
 
-`cx.RenderDrawing(d, size, scale, done)` convierte un dibujo en un `image.Image` sin ventana, listo para guardar como PNG. `cx.Env().CanRenderDrawings()` indica si la plataforma lo admite.
+`cx.RenderDrawing(d, size, scale, done)` convierte un dibujo en un `image.Image` sin ventana, listo para guardar como PNG. `cx.Env().CanRenderDrawings()` indica si la plataforma lo admite. Graba el dibujo con `cx.NewDrawing()`, que mide el texto con las fuentes de la plataforma como lo hace un lienzo, para que el texto centrado o ajustado quede donde estaría en pantalla.
+
+```go
+d := cx.NewDrawing()
+d.SetTextAlign(core.TextAlignCenter).FillText("Score 1200", 300, 50, core.Font{Size: 32})
+cx.RenderDrawing(d, core.Size{Width: 600, Height: 100}, 2, func(img image.Image, err error) {
+	if err == nil {
+		saveCard(img)
+	}
+})
+```

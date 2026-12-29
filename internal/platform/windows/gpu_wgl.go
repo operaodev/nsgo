@@ -12,6 +12,7 @@ import (
 	"unsafe"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
+	"github.com/nsgo-dev/nsgo/internal/platform/cuda"
 	"github.com/nsgo-dev/nsgo/internal/platform/glgpu"
 	"github.com/nsgo-dev/nsgo/internal/platform/imagedecode"
 )
@@ -197,6 +198,7 @@ type wglGL struct {
 	compressedTexSubImage2D        uintptr
 	compressedTexImage3D           uintptr
 	compressedTexSubImage3D        uintptr
+	copyImageSubData               uintptr
 	texParameteri                  uintptr
 	genSamplers                    uintptr
 	deleteSamplers                 uintptr
@@ -231,6 +233,12 @@ type wglGL struct {
 	colorMask                      uintptr
 	blendFuncSeparate              uintptr
 	blendEquationSeparate          uintptr
+	clearBufferfv                  uintptr
+	enablei                        uintptr
+	disablei                       uintptr
+	colorMaski                     uintptr
+	blendFuncSeparatei             uintptr
+	blendEquationSeparatei         uintptr
 	blendColor                     uintptr
 	clearColor                     uintptr
 	clearDepthf                    uintptr
@@ -270,6 +278,7 @@ type wglGL struct {
 	memoryBarrier           uintptr
 	bindImageTexture        uintptr
 	texStorage2D            uintptr
+	texStorage3D            uintptr
 	mapBufferRange          uintptr
 	unmapBuffer             uintptr
 	getIntegeri_v           uintptr
@@ -346,6 +355,7 @@ func loadWGLProcs() (*wglGL, error) {
 	opt(&g.compressedTexSubImage2D, "glCompressedTexSubImage2D")
 	opt(&g.compressedTexImage3D, "glCompressedTexImage3D")
 	opt(&g.compressedTexSubImage3D, "glCompressedTexSubImage3D")
+	opt(&g.copyImageSubData, "glCopyImageSubData")
 	req(&g.texParameteri, "glTexParameteri")
 
 	req(&g.genSamplers, "glGenSamplers")
@@ -383,6 +393,12 @@ func loadWGLProcs() (*wglGL, error) {
 	req(&g.colorMask, "glColorMask")
 	req(&g.blendFuncSeparate, "glBlendFuncSeparate")
 	req(&g.blendEquationSeparate, "glBlendEquationSeparate")
+	req(&g.clearBufferfv, "glClearBufferfv")
+	req(&g.enablei, "glEnablei")
+	req(&g.disablei, "glDisablei")
+	req(&g.colorMaski, "glColorMaski")
+	req(&g.blendFuncSeparatei, "glBlendFuncSeparatei")
+	req(&g.blendEquationSeparatei, "glBlendEquationSeparatei")
 	req(&g.blendColor, "glBlendColor")
 	req(&g.clearColor, "glClearColor")
 	req(&g.clearDepthf, "glClearDepthf")
@@ -421,6 +437,7 @@ func loadWGLProcs() (*wglGL, error) {
 	req(&g.memoryBarrier, "glMemoryBarrier")
 	req(&g.bindImageTexture, "glBindImageTexture")
 	req(&g.texStorage2D, "glTexStorage2D")
+	req(&g.texStorage3D, "glTexStorage3D")
 	req(&g.mapBufferRange, "glMapBufferRange")
 	req(&g.unmapBuffer, "glUnmapBuffer")
 	req(&g.getIntegeri_v, "glGetIntegeri_v")
@@ -631,6 +648,12 @@ func (g *wglGL) CompressedTexSubImage3D(target uint32, level, x, y, z, width, he
 		runtime.KeepAlive(data)
 	}
 }
+
+// SupportsCopyImage reports whether the function is there, as it is in every OpenGL 4.3 context, the least a wglGL runs on.
+func (g *wglGL) SupportsCopyImage() bool { return g.copyImageSubData != 0 }
+func (g *wglGL) CopyImageSubData(src, srcTarget uint32, srcLevel, srcX, srcY, srcZ int32, dst, dstTarget uint32, dstLevel, dstX, dstY, dstZ, width, height, depth int32) {
+	syscall.SyscallN(g.copyImageSubData, uintptr(src), uintptr(srcTarget), uintptr(srcLevel), uintptr(srcX), uintptr(srcY), uintptr(srcZ), uintptr(dst), uintptr(dstTarget), uintptr(dstLevel), uintptr(dstX), uintptr(dstY), uintptr(dstZ), uintptr(width), uintptr(height), uintptr(depth))
+}
 func (g *wglGL) TexParameteri(target, pname uint32, param int32) {
 	syscall.SyscallN(g.texParameteri, uintptr(target), uintptr(pname), uintptr(param))
 }
@@ -738,6 +761,27 @@ func (g *wglGL) BlendFuncSeparate(srcRGB, dstRGB, srcAlpha, dstAlpha uint32) {
 }
 func (g *wglGL) BlendEquationSeparate(modeRGB, modeAlpha uint32) {
 	syscall.SyscallN(g.blendEquationSeparate, uintptr(modeRGB), uintptr(modeAlpha))
+}
+func (g *wglGL) ClearBufferfv(buffer uint32, drawBuffer int32, value *[4]float32) {
+	syscall.SyscallN(g.clearBufferfv, uintptr(buffer), uintptr(drawBuffer), uintptr(unsafe.Pointer(value)))
+}
+
+// SupportsIndexedBlend is always true: these are OpenGL 4.0, and this backend requires 4.3.
+func (g *wglGL) SupportsIndexedBlend() bool { return true }
+func (g *wglGL) Enablei(cap, index uint32) {
+	syscall.SyscallN(g.enablei, uintptr(cap), uintptr(index))
+}
+func (g *wglGL) Disablei(cap, index uint32) {
+	syscall.SyscallN(g.disablei, uintptr(cap), uintptr(index))
+}
+func (g *wglGL) ColorMaski(index uint32, r, gr, b, a bool) {
+	syscall.SyscallN(g.colorMaski, uintptr(index), wglBool(r), wglBool(gr), wglBool(b), wglBool(a))
+}
+func (g *wglGL) BlendFuncSeparatei(index, srcRGB, dstRGB, srcAlpha, dstAlpha uint32) {
+	syscall.SyscallN(g.blendFuncSeparatei, uintptr(index), uintptr(srcRGB), uintptr(dstRGB), uintptr(srcAlpha), uintptr(dstAlpha))
+}
+func (g *wglGL) BlendEquationSeparatei(index, modeRGB, modeAlpha uint32) {
+	syscall.SyscallN(g.blendEquationSeparatei, uintptr(index), uintptr(modeRGB), uintptr(modeAlpha))
 }
 func (g *wglGL) BlendColor(r, gr, b, a float32) {
 	callProcF(g.blendColor, 0b1111, f32(r), f32(gr), f32(b), f32(a))
@@ -884,7 +928,7 @@ func (g *wglGL) GetProgramBinary(prog uint32) (uint32, []byte, bool) {
 
 func (g *wglGL) SupportsCompute() bool {
 	if g.dispatchCompute == 0 || g.dispatchComputeIndirect == 0 || g.memoryBarrier == 0 ||
-		g.bindImageTexture == 0 || g.texStorage2D == 0 || g.mapBufferRange == 0 ||
+		g.bindImageTexture == 0 || g.texStorage2D == 0 || g.texStorage3D == 0 || g.mapBufferRange == 0 ||
 		g.unmapBuffer == 0 || g.getIntegeri_v == 0 || g.getInteger64v == 0 {
 		return false
 	}
@@ -907,6 +951,9 @@ func (g *wglGL) BindImageTexture(unit, texture uint32, level int32, layered bool
 }
 func (g *wglGL) TexStorage2D(target uint32, levels int32, internalFormat uint32, width, height int32) {
 	syscall.SyscallN(g.texStorage2D, uintptr(target), uintptr(levels), uintptr(internalFormat), uintptr(width), uintptr(height))
+}
+func (g *wglGL) TexStorage3D(target uint32, levels int32, internalFormat uint32, width, height, depth int32) {
+	syscall.SyscallN(g.texStorage3D, uintptr(target), uintptr(levels), uintptr(internalFormat), uintptr(width), uintptr(height), uintptr(depth))
 }
 func (g *wglGL) MapBufferRangeRead(target uint32, offset, length int) ([]byte, bool) {
 	if g.mapBufferRange == 0 || g.unmapBuffer == 0 || length <= 0 {
@@ -957,8 +1004,10 @@ type wglRunner struct {
 	gl                *glgpu.Context
 	fbo, color, depth uint32
 	msaa              glgpu.SwapchainMSAA
+	single            bool // whether the device's surface has 1 sample a pixel, whatever cfg asks for
 	cfg               driver.GPUViewConfig
 	width, height     int32
+	lost              bool // whether it reported GPUEventDeviceLost
 }
 
 var _ driver.GPUHeadless = (*wglRunner)(nil)
@@ -1079,7 +1128,7 @@ func (r *wglRunner) start() error {
 	}
 	r.api = api
 	renderer := api.glString(glgpu.GLRenderer)
-	if renderer == "" || glgpu.IsSoftwareRenderer(renderer) {
+	if renderer == "" || driver.IsSoftwareGPU(renderer) {
 		return fmt.Errorf("only %q, a software rasterizer, draws OpenGL", renderer)
 	}
 	if !api.SupportsCompute() {
@@ -1099,15 +1148,23 @@ func (r *wglRunner) start() error {
 	minor := api.GetIntegerv(glgpu.GLMinorVersion)
 	bc, etc2, astc, compFormats := glgpu.ProbeCompressionFeatures(api.extensions(), major, minor, false)
 	feat := driver.GPUFeatures{
+		IndirectFirstInstance:  glgpu.IndirectFirstInstance(api.extensions(), major, minor, false),
 		MSAA4x:                 glgpu.SupportsMSAA4x(api),
 		Depth32Float:           true,
 		Texture3D:              true,
+		InstanceStepRate:       true,
 		TextureCompressionBC:   bc,
 		TextureCompressionETC2: etc2,
 		TextureCompressionASTC: astc,
 		CompressedFormats:      compFormats,
+		FormatUsages:           glgpu.FormatUsages(api.extensions(), major, minor, false),
 	}
+	cu := cuda.ForCurrentGL()
+	feat.ImportCUDA = cu != nil
 	r.gl = glgpu.NewContext(api, false, 1, lim, feat)
+	if cu != nil {
+		r.gl.SetCUDA(cu)
+	}
 	vendor := api.glString(glgpu.GLVendor)
 	version := api.glString(glgpu.GLVersion)
 	if dc := glgpu.NewDefaultDiskProgramCache(vendor, renderer, version); dc != nil {
@@ -1121,6 +1178,10 @@ func (r *wglRunner) start() error {
 	if err := r.rebuildSurface(r.width, r.height); err != nil {
 		return err
 	}
+	samples := 4
+	if r.msaa.FBO() == 0 {
+		r.single, samples = true, 1
+	}
 	r.ready = &driver.GPUEvent{
 		Kind:              driver.GPUEventDeviceReady,
 		Generation:        1,
@@ -1128,6 +1189,7 @@ func (r *wglRunner) start() error {
 		Height:            int(r.height),
 		SurfaceFormat:     driver.GPUFormatRGBA8Unorm,
 		SurfaceColorSpace: driver.GPUColorSpaceSRGB,
+		SurfaceSamples:    samples,
 		Limits:            lim,
 		Features:          feat,
 		Adapter: driver.GPUAdapterInfo{
@@ -1173,12 +1235,27 @@ func (r *wglRunner) rebuildSurface(w, h int32) error {
 		gl.BindTexture(glgpu.GLTexture2D, 0)
 		return t
 	}
+	outOfMemory := func() error {
+		if r.gl.RanOutOfMemory() {
+			return fmt.Errorf("OpenGL ran out of memory making the %dx%d surface", r.width, r.height)
+		}
+		return nil
+	}
+	if !r.gl.HasMemory() {
+		return outOfMemory()
+	}
 	r.color = makeTex(driver.GPUFormatRGBA8Unorm)
+	if err := outOfMemory(); err != nil {
+		return err
+	}
 	r.fbo = gl.GenFramebuffer()
 	gl.BindFramebuffer(glgpu.GLFramebuffer, r.fbo)
 	gl.FramebufferTexture2D(glgpu.GLFramebuffer, glgpu.GLColorAttachment0, glgpu.GLTexture2D, r.color, 0)
 	if depth := r.cfg.DepthFormat; depth.IsDepth() {
 		r.depth = makeTex(depth)
+		if err := outOfMemory(); err != nil {
+			return err
+		}
 		attach := uint32(glgpu.GLDepthAttachment)
 		if depth == driver.GPUFormatDepth24PlusStencil8 {
 			attach = glgpu.GLDepthStencilAttach
@@ -1188,11 +1265,11 @@ func (r *wglRunner) rebuildSurface(w, h int32) error {
 	if status := gl.CheckFramebufferStatus(glgpu.GLFramebuffer); status != glgpu.GLFramebufferComplete {
 		return fmt.Errorf("OpenGL could not make the %dx%d surface (framebuffer status %#x)", r.width, r.height, status)
 	}
-	if r.cfg.SampleCount == 4 && r.gl.Features().MSAA4x {
-		_ = r.msaa.Ensure(gl, r.width, r.height, 4, driver.GPUFormatRGBA8Unorm, r.cfg.DepthFormat)
+	if r.cfg.SampleCount == 4 && r.gl.Features().MSAA4x && !r.single {
+		r.msaa.Ensure(r.gl, r.width, r.height, 4, driver.GPUFormatRGBA8Unorm, r.cfg.DepthFormat)
 		gl.BindFramebuffer(glgpu.GLFramebuffer, r.fbo)
 	}
-	return nil
+	return outOfMemory()
 }
 
 func (r *wglRunner) stop() {
@@ -1224,6 +1301,7 @@ func (r *wglRunner) Resize(width, height uint32) {
 		if w == r.width && h == r.height {
 			return
 		}
+		had := r.msaa.FBO() != 0
 		if err := r.rebuildSurface(w, h); err != nil {
 			r.emit(&driver.GPUEvent{
 				Kind:       driver.GPUEventError,
@@ -1231,6 +1309,7 @@ func (r *wglRunner) Resize(width, height uint32) {
 				ErrorCode:  driver.GPUErrorFailed,
 				Message:    err.Error(),
 			})
+			r.checkMemory()
 			return
 		}
 		r.emit(&driver.GPUEvent{
@@ -1239,6 +1318,9 @@ func (r *wglRunner) Resize(width, height uint32) {
 			Width:      int(r.width),
 			Height:     int(r.height),
 		})
+		if had && r.msaa.FBO() == 0 {
+			r.emit(&driver.GPUEvent{Kind: driver.GPUEventError, Generation: r.gl.Generation(), ErrorCode: driver.GPUErrorOutOfMemory, Message: driver.GPUSamplesLost(int(r.width), int(r.height))})
+		}
 	}
 }
 
@@ -1265,11 +1347,7 @@ func (r *wglRunner) run(frame driver.GPUFrame) {
 	if frame.Generation != 0 && frame.Generation != r.gl.Generation() {
 		return
 	}
-	drawFBO := r.fbo
-	if r.msaa.FBO() != 0 {
-		drawFBO = r.msaa.FBO()
-	}
-	readbacks, errs := r.gl.ExecuteFrameResolved(frame, drawFBO, r.fbo, r.width, r.height)
+	readbacks, errs := r.gl.ExecuteFrameResolved(frame, &r.msaa, r.fbo, r.width, r.height)
 	for _, e := range errs {
 		r.emit(&driver.GPUEvent{Kind: driver.GPUEventError, Generation: r.gl.Generation(), ErrorCode: e.Code, Message: e.Message})
 	}
@@ -1279,8 +1357,23 @@ func (r *wglRunner) run(frame driver.GPUFrame) {
 	for _, batch := range r.gl.DrainTimings(false) {
 		r.emit(&driver.GPUEvent{Kind: driver.GPUEventPassTimings, Generation: r.gl.Generation(), PassTimings: batch})
 	}
-	if r.onPresent != nil && glgpu.FrameHasSwapchainPass(frame) {
+	if r.checkMemory(); r.lost || r.onPresent == nil {
+		return
+	}
+	if glgpu.FrameHasSwapchainPass(frame) {
+		// Reading the surface back waits for the GPU.
 		r.presentSwapchain()
+	} else if frame.Present && frame.PresentMode != driver.GPUPresentVSync {
+		// A frame of compute and offscreen passes alone reads nothing back, and nothing else waits for it: no buffer swap, and no display frame paces the loop. Its fence must not complete before the GPU has finished, as that is what bounds an unsynchronized OnFrame loop (#6018).
+		r.api.Finish()
+	}
+}
+
+// checkMemory reports the device lost once OpenGL ran out of memory.
+func (r *wglRunner) checkMemory() {
+	if !r.lost && r.gl.RanOutOfMemory() {
+		r.lost = true
+		r.emit(&driver.GPUEvent{Kind: driver.GPUEventDeviceLost, Generation: r.gl.Generation(), LostReason: driver.GPULostOutOfMemory, Message: "OpenGL ran out of memory"})
 	}
 }
 

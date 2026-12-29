@@ -97,6 +97,8 @@ type gpuRender struct {
 	// inflight counts the command buffers committed whose completion handlers have not run.
 	inflight      sync.WaitGroup
 	width, height int // the surface's pixel size, which the main thread sets
+	// unsyncable says the layer can present without waiting for a refresh (CAMetalLayer.displaySyncEnabled, which macOS has and iOS does not), set once as the layer is made.
+	unsyncable bool
 
 	// The rest belongs to the render goroutine.
 	buffers     map[driver.GPUID]objc.ID
@@ -129,6 +131,9 @@ type gpuRender struct {
 	stagingPoolClosed    bool
 	stagingAllocs        atomic.Int64
 
+	// presentMode is the mode the layer presents with, GPUPresentVSync until a frame asks for another.
+	presentMode driver.GPUPresentMode
+
 	sourceCtx    context.Context
 	sourceCancel context.CancelFunc
 	sourceWG     sync.WaitGroup
@@ -146,6 +151,42 @@ type gpuTexture struct {
 	desc   driver.GPUTextureDesc
 	// external marks a texture GPUOpImportTexture opened, which is only sampled.
 	external bool
+	// storageViews holds the single-level, single-layer views storage bindings made, keyed by mip level << 32 | array layer.
+	storageViews map[uint64]objc.ID
+}
+
+// release releases the texture and the views made of it.
+func (t *gpuTexture) release() {
+	for k, v := range t.storageViews {
+		v.Send(selRelease)
+		delete(t.storageViews, k)
+	}
+	t.object.Send(selRelease)
+}
+
+// storageObject returns the texture a storage binding of mip level mip and array layer layer reads and writes: t itself for a single-level 2D or 3D texture, else a 2D (or, for a volume, 3D) view of that one level and layer, which lives as long as t.
+func (t *gpuTexture) storageObject(mip, layer uint32) objc.ID {
+	is3D := t.desc.Dimension == driver.GPUDim3D
+	if max(t.desc.MipLevels, 1) == 1 && (is3D || t.desc.Dimension == driver.GPUDim2D) {
+		return t.object
+	}
+	key := uint64(mip)<<32 | uint64(layer)
+	if v, ok := t.storageViews[key]; ok {
+		return v
+	}
+	kind := uint(mtlTextureType2D)
+	if is3D {
+		kind = mtlTextureType3D
+	}
+	v := t.object.Send(sel("newTextureViewWithPixelFormat:textureType:levels:slices:"), gpuPixelFormat(t.desc.Format), kind, nsRange{Location: uint(mip), Length: 1}, nsRange{Location: uint(layer), Length: 1})
+	if v == 0 {
+		return 0
+	}
+	if t.storageViews == nil {
+		t.storageViews = map[uint64]objc.ID{}
+	}
+	t.storageViews[key] = v
+	return v
 }
 
 // gpuBindingSlot mirrors msl.BindingSlot without naming its package, so an
@@ -317,6 +358,7 @@ func NewGPULayer(cfg driver.GPUViewConfig, emit func(*driver.GPUEvent)) *GPULaye
 		layer.Send(sel("setWantsExtendedDynamicRangeContent:"), true)
 	}
 	r := newGPURender(dev, devGen, layer, queue, cfg, format, colorSpace, emit)
+	r.unsyncable = objc.Send[bool](layer, sel("respondsToSelector:"), sel("setDisplaySyncEnabled:"))
 	go r.loop()
 	return &GPULayer{Layer: layer, render: r}
 }
@@ -456,6 +498,41 @@ func appleSupportsCompressedFormat(f driver.GPUTextureFormat) bool {
 	}).SupportsCompressedFormat(f)
 }
 
+// metalFormatUsages is what dev does with the extended formats, by Apple's Metal feature set tables. Stencil8 is left out, because no attachment here is stencil alone.
+func metalFormatUsages(dev objc.ID) map[driver.GPUTextureFormat]driver.GPUFormatUsage {
+	const all = driver.GPUFormatSampled | driver.GPUFormatFilterable | driver.GPUFormatRenderable | driver.GPUFormatBlendable | driver.GPUFormatMultisampled
+	r32 := driver.GPUFormatSampled | driver.GPUFormatRenderable | driver.GPUFormatBlendable
+	rgba32 := driver.GPUFormatSampled | driver.GPUFormatRenderable
+	unorm16 := all &^ driver.GPUFormatMultisampled
+	reports := func(name string) bool {
+		return dev != 0 && objc.Send[bool](dev, sel("respondsToSelector:"), sel(name)) && objc.Send[bool](dev, sel(name))
+	}
+	if reports("supports32BitFloatFiltering") {
+		r32 |= driver.GPUFormatFilterable
+		rgba32 |= driver.GPUFormatFilterable
+	}
+	if reports("supports32BitMSAA") {
+		r32 |= driver.GPUFormatMultisampled
+		rgba32 |= driver.GPUFormatMultisampled
+	}
+	// Apple GPUs do not blend into RGBA32Float, or resolve the 16-bit normalized formats, unless they are also in the Mac 2 family.
+	if dev != 0 && objc.Send[bool](dev, sel("respondsToSelector:"), sel("supportsFamily:")) && objc.Send[bool](dev, sel("supportsFamily:"), int(mtlGPUFamilyMac2)) {
+		rgba32 |= driver.GPUFormatBlendable
+		unorm16 |= driver.GPUFormatMultisampled
+	}
+	return map[driver.GPUTextureFormat]driver.GPUFormatUsage{
+		driver.GPUFormatBGRA8UnormSRGB: all,
+		driver.GPUFormatRG11B10Float:   all,
+		driver.GPUFormatR32Float:       r32,
+		driver.GPUFormatRGBA32Float:    rgba32,
+		driver.GPUFormatR16Unorm:       unorm16,
+		driver.GPUFormatRG16Unorm:      unorm16,
+		driver.GPUFormatRGBA16Unorm:    unorm16,
+		driver.GPUFormatR16Float:       all,
+		driver.GPUFormatRG16Float:      all,
+	}
+}
+
 // readyEvent is the device's GPUEventDeviceReady for a surface of width by height pixels.
 func (r *gpuRender) readyEvent(width, height int) *driver.GPUEvent {
 	r.mu.Lock()
@@ -473,6 +550,8 @@ func (r *gpuRender) readyEvent(width, height int) *driver.GPUEvent {
 	ev.Limits = driver.DefaultGPULimits()
 	ev.Limits.MaxTextureDimension2D = 8192
 	ev.Limits.MaxTextureDimension3D = 2048
+	// Every Mac GPU and Apple GPU family 2 and later draw to eight color attachments.
+	ev.Limits.MaxColorAttachments = 8
 	if dev != 0 {
 		// Metal binds a buffer of any length it can allocate, so one storage binding may span a whole buffer.
 		if n := uint64(dev.Send(sel("maxBufferLength"))); n > ev.Limits.MaxBufferSize {
@@ -482,8 +561,10 @@ func (r *gpuRender) readyEvent(width, height int) *driver.GPUEvent {
 	}
 	bc, etc2, astc := metalCompressionFeaturesFor(dev)
 	ev.Features = driver.GPUFeatures{
+		IndirectFirstInstance:  true,
 		StorageBuffers:         true,
 		StorageTextures:        true,
+		StorageSubresources:    true,
 		Compute:                true,
 		MSAA4x:                 true,
 		Depth32Float:           true,
@@ -491,11 +572,14 @@ func (r *gpuRender) readyEvent(width, height int) *driver.GPUEvent {
 		TimestampQueries:       hasTimestamps,
 		Texture3D:              true,
 		ImportIOSurface:        true,
+		InstanceStepRate:       true,
 		TextureCompressionBC:   bc,
 		TextureCompressionETC2: etc2,
 		TextureCompressionASTC: astc,
+		FormatUsages:           metalFormatUsages(dev),
 		RayQuery:               metalSupportsRayQuery(dev),
 		RayQueryHardware:       metalSupportsHardwareRayQuery(dev),
+		PresentImmediate:       r.unsyncable,
 	}
 	if ev.Features.RayQuery {
 		ev.Limits.MaxBLASGeometries = 1 << 16
@@ -722,7 +806,7 @@ func (r *gpuRender) releaseResources(closing bool) {
 		b.Send(selRelease)
 	}
 	for _, t := range r.textures {
-		t.object.Send(selRelease)
+		t.release()
 	}
 	for _, s := range r.samplers {
 		s.Send(selRelease)
@@ -980,13 +1064,25 @@ const (
 	mtlPixelFormatRGB10A2Unorm        = 90
 	mtlPixelFormatRG8Unorm            = 30
 	mtlPixelFormatR8Unorm             = 10
+	mtlPixelFormatR32Float            = 55
+	mtlPixelFormatRG11B10Float        = 92
+	mtlPixelFormatR16Float            = 25
+	mtlPixelFormatRG16Float           = 65
+	mtlPixelFormatRGBA16Unorm         = 110
 	mtlPixelFormatRGBA16Float         = 115
+	mtlPixelFormatRGBA32Float         = 125
 	mtlPixelFormatBC1RGBA             = 130
 	mtlPixelFormatBC1RGBASRGB         = 131
 	mtlPixelFormatBC3RGBA             = 134
 	mtlPixelFormatBC3RGBASRGB         = 135
+	mtlPixelFormatBC4RUnorm           = 140
+	mtlPixelFormatBC5RGUnorm          = 142
+	mtlPixelFormatBC6HRGBFloat        = 150
+	mtlPixelFormatBC6HRGBUfloat       = 151
 	mtlPixelFormatBC7RGBAUnorm        = 152
 	mtlPixelFormatBC7RGBAUnormSRGB    = 153
+	mtlPixelFormatEACR11Unorm         = 170
+	mtlPixelFormatEACRG11Unorm        = 174
 	mtlPixelFormatEACRGBA8            = 178
 	mtlPixelFormatEACRGBA8SRGB        = 179
 	mtlPixelFormatETC2RGB8            = 180
@@ -1045,10 +1141,22 @@ func gpuPixelFormat(f driver.GPUTextureFormat) uint {
 		return mtlPixelFormatR16Unorm
 	case driver.GPUFormatRG16Unorm:
 		return mtlPixelFormatRG16Unorm
+	case driver.GPUFormatRGBA16Unorm:
+		return mtlPixelFormatRGBA16Unorm
+	case driver.GPUFormatR16Float:
+		return mtlPixelFormatR16Float
+	case driver.GPUFormatRG16Float:
+		return mtlPixelFormatRG16Float
 	case driver.GPUFormatRGBA16Float:
 		return mtlPixelFormatRGBA16Float
 	case driver.GPUFormatRGB10A2Unorm:
 		return mtlPixelFormatRGB10A2Unorm
+	case driver.GPUFormatRG11B10Float:
+		return mtlPixelFormatRG11B10Float
+	case driver.GPUFormatR32Float:
+		return mtlPixelFormatR32Float
+	case driver.GPUFormatRGBA32Float:
+		return mtlPixelFormatRGBA32Float
 	case driver.GPUFormatBC1RGBAUnorm:
 		return mtlPixelFormatBC1RGBA
 	case driver.GPUFormatBC1RGBAUnormSRGB:
@@ -1057,6 +1165,14 @@ func gpuPixelFormat(f driver.GPUTextureFormat) uint {
 		return mtlPixelFormatBC3RGBA
 	case driver.GPUFormatBC3RGBAUnormSRGB:
 		return mtlPixelFormatBC3RGBASRGB
+	case driver.GPUFormatBC4RUnorm:
+		return mtlPixelFormatBC4RUnorm
+	case driver.GPUFormatBC5RGUnorm:
+		return mtlPixelFormatBC5RGUnorm
+	case driver.GPUFormatBC6HRGBUfloat:
+		return mtlPixelFormatBC6HRGBUfloat
+	case driver.GPUFormatBC6HRGBFloat:
+		return mtlPixelFormatBC6HRGBFloat
 	case driver.GPUFormatBC7RGBAUnorm:
 		return mtlPixelFormatBC7RGBAUnorm
 	case driver.GPUFormatBC7RGBAUnormSRGB:
@@ -1069,6 +1185,10 @@ func gpuPixelFormat(f driver.GPUTextureFormat) uint {
 		return mtlPixelFormatEACRGBA8
 	case driver.GPUFormatETC2RGBA8UnormSRGB:
 		return mtlPixelFormatEACRGBA8SRGB
+	case driver.GPUFormatEACR11Unorm:
+		return mtlPixelFormatEACR11Unorm
+	case driver.GPUFormatEACRG11Unorm:
+		return mtlPixelFormatEACRG11Unorm
 	case driver.GPUFormatASTC4x4Unorm:
 		return mtlPixelFormatASTC4x4LDR
 	case driver.GPUFormatASTC4x4UnormSRGB:
@@ -1376,7 +1496,9 @@ var (
 	mtlLibCacheGen   uint64
 	mtlLibCache      = map[mtlLibCacheKey]objc.ID{}
 	mtlLibCacheOrder []mtlLibCacheKey
-	selRetain        = sel("retain")
+	// mtlLibBusy holds the libraries being compiled, so that pipelines made at the same time from one source compile it once.
+	mtlLibBusy = map[mtlLibCacheKey]chan struct{}{}
+	selRetain  = sel("retain")
 )
 
 const mtlLibCacheMaxEntries = 256
@@ -1448,12 +1570,29 @@ func gpuGetMetalLibrary(dev objc.ID, devGen uint64, source string, preciseMath b
 		mtlLibCacheDev = dev
 		mtlLibCacheGen = devGen
 	}
-	if cached, ok := mtlLibCache[key]; ok && cached != 0 {
-		cached.Send(selRetain)
+	for {
+		if cached, ok := mtlLibCache[key]; ok && cached != 0 {
+			cached.Send(selRetain)
+			mtlLibCacheMu.Unlock()
+			return cached, nil
+		}
+		busy := mtlLibBusy[key]
+		if busy == nil {
+			break
+		}
 		mtlLibCacheMu.Unlock()
-		return cached, nil
+		<-busy
+		mtlLibCacheMu.Lock()
 	}
+	busy := make(chan struct{})
+	mtlLibBusy[key] = busy
 	mtlLibCacheMu.Unlock()
+	defer func() {
+		mtlLibCacheMu.Lock()
+		delete(mtlLibBusy, key)
+		mtlLibCacheMu.Unlock()
+		close(busy)
+	}()
 
 	compileSource := source
 	opts := gpuMetalCompileOptions(preciseMath)
@@ -1629,6 +1768,15 @@ func (p *gpuPipeline) state(depth uint) (objc.ID, error) {
 	if s, ok := p.states[depth]; ok {
 		return s, nil
 	}
+	s, err := p.makeState(depth)
+	if err == nil {
+		p.states[depth] = s
+	}
+	return s, err
+}
+
+// makeState compiles p's Metal state for a depth attachment of pixel format depth. It changes nothing of p, so several may be made at once.
+func (p *gpuPipeline) makeState(depth uint) (objc.ID, error) {
 	d := objc.ID(Class("MTLRenderPipelineDescriptor")).Send(selNew)
 	defer d.Send(selRelease)
 	d.Send(sel("setVertexFunction:"), p.vertex)
@@ -1714,7 +1862,6 @@ func (p *gpuPipeline) state(depth uint) (objc.ID, error) {
 			_ = p.desc.BlobCache.PutBackendBlob(blobKey, "metal", data)
 		}
 	}
-	p.states[depth] = s
 	return s, nil
 }
 
@@ -1727,6 +1874,46 @@ func gpuBlendFactor(f driver.GPUBlendFactor) uint {
 	default:
 		return uint(f)
 	}
+}
+
+// mtlResourceStorageModeShared is MTLResourceStorageModeShared, the resource options of memory the CPU and the GPU both reach.
+const mtlResourceStorageModeShared = 0
+
+// gpuBufferStorage is the resource options of dev's buffers. A discrete GPU keeps them private, in its own memory: a shared buffer sits in system memory there, so once a working set outgrows the GPU's cache every access crosses PCIe, about 50 times slower on an AMD Radeon RX 6900 XT (#5675). Unified memory keeps them shared, which costs nothing there and lets a new buffer's contents go in without a blit.
+func gpuBufferStorage(dev objc.ID) uint {
+	if objc.Send[bool](dev, sel("hasUnifiedMemory")) {
+		return mtlResourceStorageModeShared
+	}
+	return mtlResourceStorageModePriv
+}
+
+// uploadPrivateBuffer gives a new private buffer of length bytes, which the CPU cannot write, its first contents: data, through staging and a blit, then zeros to its end, as buffers start zeroed. It reports false when there was no staging memory for data.
+func (f *frameRun) uploadPrivateBuffer(b objc.ID, data []byte, length uint) bool {
+	copyFrom := sel("copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:")
+	// A blit copies whole 4-byte words on macOS, so the last partial word goes through a padded one of its own.
+	words := uint(len(data)) &^ 3
+	if words > 0 {
+		s, off := f.staging(data[:words], mtlBufferStagingAlign)
+		if s == 0 {
+			return false
+		}
+		f.blitter().Send(copyFrom, s, off, b, uint(0), words)
+	}
+	end := words
+	if tail := data[words:]; len(tail) > 0 {
+		var word [4]byte
+		copy(word[:], tail)
+		s, off := f.staging(word[:], 4)
+		if s == 0 {
+			return false
+		}
+		f.blitter().Send(copyFrom, s, off, b, words, uint(4))
+		end += 4
+	}
+	if end < length {
+		f.blitter().Send(sel("fillBuffer:range:value:"), b, nsRange{Location: end, Length: length - end}, uint8(0))
+	}
+	return true
 }
 
 func gpuBytes(buffer objc.ID, length int) []byte {
@@ -1765,6 +1952,7 @@ type gpuReadback struct {
 // frameRun is one frame's command buffer and the blit encoder its uploads and copies share.
 type frameRun struct {
 	r             *gpuRender
+	compiled      map[*driver.GPUResourceOp]compiledPipeline // the pipelines of the frame's operations, compiled ahead of them
 	cb, blit      objc.ID
 	accel         objc.ID // the MTLAccelerationStructureCommandEncoder open, if any
 	readbacks     []gpuReadback
@@ -1852,9 +2040,11 @@ func (r *gpuRender) run(frame driver.GPUFrame) {
 			f.sampleBuf = r.acquireSampleBuffer(timedCount * mtlTimestampSamplesPerPass)
 		}
 	}
+	f.compilePipelines(frame.Ops)
 	for i := range frame.Ops {
 		r.op(f, &frame.Ops[i])
 	}
+	r.compileStates(frame.Passes)
 	copyIdx, accelIdx := 0, 0
 	// before encodes the copies and acceleration structure builds recorded before pass passIdx, or all that are left for -1, in the order the encoder recorded them.
 	before := func(passIdx int) {
@@ -1885,6 +2075,7 @@ func (r *gpuRender) run(frame driver.GPUFrame) {
 	}
 	before(-1)
 	if frame.Present && len(frame.Passes) > 0 && r.surface != nil && r.layer != 0 {
+		r.presentWith(frame.PresentMode)
 		r.present(f)
 	}
 	ok := true
@@ -1921,7 +2112,7 @@ func (r *gpuRender) run(frame driver.GPUFrame) {
 			for y := range rb.rows {
 				copy(ev.Pixels[y*rb.row:(y+1)*rb.row], raw[y*rb.stride:y*rb.stride+rb.row])
 			}
-			if rb.format == driver.GPUFormatBGRA8Unorm || rb.format == driver.GPUFormatBGRA8UnormSRGB {
+			if rb.format.IsBGRA() {
 				for i := 0; i < len(ev.Pixels); i += 4 {
 					ev.Pixels[i], ev.Pixels[i+2] = ev.Pixels[i+2], ev.Pixels[i]
 				}
@@ -1972,13 +2163,21 @@ func (r *gpuRender) op(f *frameRun, op *driver.GPUResourceOp) {
 		}
 		size := max(op.Buffer.Size, uint64(len(op.Buffer.Data)), 4)
 		// Whole 4-byte words let a blit copy any range of it on macOS (readBuffer).
-		b := r.device.Send(sel("newBufferWithLength:options:"), alignUpUint(uint(size), 4), uint(0))
+		length := alignUpUint(uint(size), 4)
+		storage := gpuBufferStorage(r.device)
+		b := r.device.Send(sel("newBufferWithLength:options:"), length, storage)
 		if b == 0 {
 			r.fail(driver.GPUErrorOutOfMemory, "Metal could not allocate a %d-byte buffer", size)
 			return
 		}
-		// Nothing has used the buffer yet, so its first contents go in directly.
-		copy(gpuBytes(b, int(size)), op.Buffer.Data)
+		if storage == mtlResourceStorageModeShared {
+			// Nothing has used the buffer yet, so its first contents go in directly.
+			copy(gpuBytes(b, int(size)), op.Buffer.Data)
+		} else if !f.uploadPrivateBuffer(b, op.Buffer.Data, length) {
+			b.Send(selRelease)
+			r.fail(driver.GPUErrorOutOfMemory, "Metal could not stage the %d-byte contents of a buffer", len(op.Buffer.Data))
+			return
+		}
 		r.replace(r.buffers, op.ID, b)
 		if r.bufferSizes == nil {
 			r.bufferSizes = map[driver.GPUID]uint64{}
@@ -2011,7 +2210,7 @@ func (r *gpuRender) op(f *frameRun, op *driver.GPUResourceOp) {
 			return
 		}
 		if old := r.textures[op.ID]; old != nil {
-			old.object.Send(selRelease)
+			old.release()
 		}
 		r.textures[op.ID] = &gpuTexture{object: o, desc: *op.Texture}
 	case driver.GPUOpImportTexture:
@@ -2024,7 +2223,7 @@ func (r *gpuRender) op(f *frameRun, op *driver.GPUResourceOp) {
 			return
 		}
 		if old := r.textures[op.ID]; old != nil {
-			old.object.Send(selRelease)
+			old.release()
 		}
 		ext := op.External
 		r.textures[op.ID] = &gpuTexture{object: o, desc: driver.GPUTextureDesc{
@@ -2040,7 +2239,7 @@ func (r *gpuRender) op(f *frameRun, op *driver.GPUResourceOp) {
 		r.writeTexture(f, op)
 	case driver.GPUOpDestroyTexture:
 		if t := r.textures[op.ID]; t != nil {
-			t.object.Send(selRelease)
+			t.release()
 		}
 		delete(r.textures, op.ID)
 	case driver.GPUOpCreateSampler:
@@ -2071,7 +2270,7 @@ func (r *gpuRender) op(f *frameRun, op *driver.GPUResourceOp) {
 		if op.Pipeline == nil {
 			return
 		}
-		p, err := gpuNewPipeline(r.device, r.deviceGen, op.Pipeline)
+		p, err := f.newPipeline(op)
 		if err != nil {
 			r.fail(driver.GPUErrorShaderCompile, "Metal could not compile pipeline %q: %v", op.Pipeline.Label, err)
 			return
@@ -2262,7 +2461,8 @@ func (r *gpuRender) readTexture(f *frameRun, op *driver.GPUResourceOp) {
 	// Metal stores these as the software GPU reads them back, a pixel at a time, little-endian, so they copy as they are; BGRA swaps to RGBA once read.
 	switch t.desc.Format {
 	case driver.GPUFormatRGBA8Unorm, driver.GPUFormatRGBA8UnormSRGB, driver.GPUFormatBGRA8Unorm, driver.GPUFormatBGRA8UnormSRGB,
-		driver.GPUFormatRGBA16Float, driver.GPUFormatRGBA32Float, driver.GPUFormatR32Float, driver.GPUFormatRG11B10Float, driver.GPUFormatRGB10A2Unorm:
+		driver.GPUFormatRGBA16Float, driver.GPUFormatRGBA32Float, driver.GPUFormatR32Float, driver.GPUFormatRG11B10Float, driver.GPUFormatRGB10A2Unorm,
+		driver.GPUFormatR16Unorm, driver.GPUFormatRG16Unorm, driver.GPUFormatRGBA16Unorm, driver.GPUFormatR16Float, driver.GPUFormatRG16Float:
 	default:
 		rb.failure = fmt.Sprintf("Metal cannot read back a %s texture", t.desc.Format)
 		return
@@ -2882,11 +3082,15 @@ func (r *gpuRender) bindGroup(ps *passState, group uint32, set driver.GPUCommand
 				}
 			case shaderir.BindingTexture, shaderir.BindingStorageTexture:
 				if t := r.textures[ge.entry.Texture]; t != nil {
+					obj := t.object
+					if s.Kind == shaderir.BindingStorageTexture {
+						obj = t.storageObject(ge.entry.MipLevel, ge.entry.ArrayLayer)
+					}
 					if bindV {
-						r.encBind(e, gpuBindOp{kind: gpuBindVertexTexture, obj: t.object, slot: uint(s.Slot)})
+						r.encBind(e, gpuBindOp{kind: gpuBindVertexTexture, obj: obj, slot: uint(s.Slot)})
 					}
 					if bindF {
-						r.encBind(e, gpuBindOp{kind: gpuBindFragmentTexture, obj: t.object, slot: uint(s.Slot)})
+						r.encBind(e, gpuBindOp{kind: gpuBindFragmentTexture, obj: obj, slot: uint(s.Slot)})
 					}
 				}
 			case shaderir.BindingSampler:
@@ -2950,6 +3154,15 @@ func (r *gpuRender) encBind(e objc.ID, op gpuBindOp) {
 	case gpuBindUseResource:
 		Msg(e, selUseResourceUsageStages, uintptr(op.obj), uintptr(mtlResourceUsageRead), uintptr(op.stages))
 	}
+}
+
+// presentWith has the layer present with mode, on the render goroutine: PresentImmediate turns display sync off, so nextDrawable and presentDrawable no longer wait for a refresh. Where the layer cannot (iOS), it keeps VSync, which the device's features already report.
+func (r *gpuRender) presentWith(mode driver.GPUPresentMode) {
+	if mode == r.presentMode || !r.unsyncable {
+		return
+	}
+	r.presentMode = mode
+	r.layer.Send(sel("setDisplaySyncEnabled:"), mode != driver.GPUPresentImmediate)
 }
 
 // present copies the surface into the layer's next drawable and presents it.

@@ -26,6 +26,21 @@
   margin: 0;
   background: transparent;
 }
+/* Takes the presses in a view's hit slop, under its content. */
+.slop {
+  position: absolute;
+}
+/* Holds a view's content while its own clip would cut its hit slop. */
+.clip {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 100%;
+  height: 100%;
+  box-sizing: border-box;
+  border: 0 solid transparent;
+  border-radius: inherit;
+}
 /* A canvas's picture and an image fill their view, under its children. */
 .fill {
   position: absolute;

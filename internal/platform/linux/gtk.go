@@ -180,6 +180,7 @@ var (
 	gtkWidgetGrabFocus                     func(uintptr) int32
 	gtkWidgetGetRoot                       func(uintptr) uintptr
 	gtkWidgetSetFocusable                  func(uintptr, int32)
+	gtkWidgetSetCanFocus                   func(uintptr, int32)
 	gtkWidgetGetFocusable                  func(uintptr) int32
 	gtkWidgetGetWidth                      func(uintptr) int32
 	gtkWidgetGetHeight                     func(uintptr) int32
@@ -200,8 +201,10 @@ var (
 	gtkWidgetSetHalign                     func(uintptr, int32)
 	gtkWidgetSetValign                     func(uintptr, int32)
 	gtkWidgetSetOverflow                   func(uintptr, int32)
+	gtkWidgetGetOverflow                   func(uintptr) int32
 	gtkWidgetSetSensitive                  func(uintptr, int32)
 	gtkWidgetSetCursor                     func(uintptr, uintptr)
+	gtkWidgetGetCursor                     func(uintptr) uintptr
 	gtkWidgetSetCursorFromName             func(uintptr, *byte)
 	gdkCursorNewFromTexture                func(uintptr, int32, int32, uintptr) uintptr
 	gdkCursorNewFromName                   func(*byte, uintptr) uintptr
@@ -237,11 +240,13 @@ var (
 	gtkEventControllerSetPropagationPhase  func(uintptr, int32)
 	gtkEventControllerGetCurrentEventState func(uintptr) uint32
 	gtkEventControllerGetCurrentEvent      func(uintptr) uintptr
+	gtkEventControllerKeyForward           func(uintptr, uintptr) int32
 	gtkCssProviderNew                      func() uintptr
 	gtkCssProviderLoadFromString           func(uintptr, *byte)
 	gtkStyleContextAddProvider             func(uintptr, uintptr, uint32)
 	gtkSettingsGetDefault                  func() uintptr
 	gtkSettingsResetProperty               func(uintptr, *byte)
+	gtkWindowSetStartupID                  func(win uintptr, id *byte)
 	gtkAlertDialogNew                      func(format *byte) uintptr
 	gtkAlertDialogSetMessage               func(uintptr, *byte)
 	gtkAlertDialogSetDetail                func(uintptr, *byte)
@@ -256,8 +261,10 @@ var (
 	// GDK, in libgtk-4.
 	gdkFrameClockGetFrameTime     func(clock uintptr) int64
 	gdkDisplayGetDefault          func() uintptr
+	gdkKeyvalToUnicode            func(uint32) uint32
 	gdkDisplayGetMonitors         func(uintptr) uintptr
 	gdkDisplayGetClipboard        func(uintptr) uintptr
+	gdkDisplayGetPrimaryClipboard func(uintptr) uintptr
 	gdkClipboardSetText           func(uintptr, *byte)
 	gdkClipboardSetContent        func(uintptr, uintptr) int32
 	gdkContentProviderNewForBytes func(*byte, uintptr) uintptr
@@ -297,6 +304,8 @@ var (
 	gMenuItemNewSubmenu        func(*byte, uintptr) uintptr
 	gMenuItemSetIcon           func(uintptr, uintptr)
 	gMenuItemSetAttributeValue func(uintptr, *byte, uintptr)
+	gdkUnicodeToKeyval         func(uint32) uint32
+	gdkKeyvalName              func(uint32) uintptr
 	gBytesIconNew              func(uintptr) uintptr
 	gBytesIconGetType          func() uintptr
 	gtkImageGetType            func() uintptr
@@ -337,6 +346,10 @@ var (
 	pangoLayoutSetSpacing              func(uintptr, int32)
 	pangoLayoutSetFontDescription      func(uintptr, uintptr)
 	pangoLayoutSetAttributes           func(uintptr, uintptr)
+	pangoLayoutSetTabs                 func(layout, tabs uintptr)
+	pangoTabArrayNew                   func(size, inPixels int32) uintptr
+	pangoTabArraySetTab                func(tabs uintptr, i, align, location int32)
+	pangoTabArrayFree                  func(uintptr)
 	pangoLayoutContextChanged          func(uintptr)
 	pangoLayoutGetSize                 func(uintptr, *int32, *int32)
 	pangoLayoutGetLineCount            func(uintptr) int32
@@ -362,6 +375,7 @@ var (
 	pangoLanguageFromString            func(*byte) uintptr
 	pangoAttrLanguageNew               func(uintptr) uintptr
 	pangoAttrAllowBreaksNew            func(int32) uintptr
+	pangoAttrInsertHyphensNew          func(int32) uintptr
 	pangoAttrWeightNew                 func(int32) uintptr
 	pangoAttrStyleNew                  func(int32) uintptr
 	pangoAttrForegroundNew             func(uint16, uint16, uint16) uintptr
@@ -385,6 +399,9 @@ var (
 	pangoFontMetricsStrikeThick        func(uintptr) int32
 	pangoLayoutGetExtents              func(uintptr, *pangoRectangle, *pangoRectangle)
 	pangoLayoutGetIter                 func(uintptr) uintptr
+	pangoLayoutGetLines                func(uintptr) uintptr
+	pangoLayoutGetLinesReadonly        func(uintptr) uintptr
+	pangoLayoutGetLogAttrsReadonly     func(uintptr, *int32) uintptr
 	pangoLayoutIterFree                func(uintptr)
 	pangoLayoutIterNextLine            func(uintptr) int32
 	pangoLayoutIterNextRun             func(uintptr) int32
@@ -397,6 +414,7 @@ var (
 	pangoLayoutLineGetXRanges          func(uintptr, int32, int32, *uintptr, *int32)
 	pangoCairoCreateLayout             func(uintptr) uintptr
 	pangoCairoShowLayout               func(uintptr, uintptr)
+	pangoCairoShowLayoutLine           func(uintptr, uintptr)
 	pangoCairoShowGlyphItem            func(uintptr, uintptr, uintptr)
 	pangoCairoUpdateLayout             func(uintptr, uintptr)
 	pangoCairoUpdateContext            func(uintptr, uintptr)
@@ -600,6 +618,7 @@ func bind() {
 	purego.RegisterLibFunc(&gtkWidgetGrabFocus, gtkLib, "gtk_widget_grab_focus")
 	bindSyscall(&gtkWidgetGetRoot, gtkLib, "gtk_widget_get_root")
 	bindSyscall(&gtkWidgetSetFocusable, gtkLib, "gtk_widget_set_focusable")
+	bindSyscall(&gtkWidgetSetCanFocus, gtkLib, "gtk_widget_set_can_focus")
 	bindSyscall(&gtkWidgetGetFocusable, gtkLib, "gtk_widget_get_focusable")
 	bindSyscall(&gtkWidgetGetWidth, gtkLib, "gtk_widget_get_width")
 	bindSyscall(&gtkWidgetGetHeight, gtkLib, "gtk_widget_get_height")
@@ -620,8 +639,10 @@ func bind() {
 	purego.RegisterLibFunc(&gtkWidgetSetHalign, gtkLib, "gtk_widget_set_halign")
 	purego.RegisterLibFunc(&gtkWidgetSetValign, gtkLib, "gtk_widget_set_valign")
 	purego.RegisterLibFunc(&gtkWidgetSetOverflow, gtkLib, "gtk_widget_set_overflow")
+	purego.RegisterLibFunc(&gtkWidgetGetOverflow, gtkLib, "gtk_widget_get_overflow")
 	purego.RegisterLibFunc(&gtkWidgetSetSensitive, gtkLib, "gtk_widget_set_sensitive")
 	purego.RegisterLibFunc(&gtkWidgetSetCursor, gtkLib, "gtk_widget_set_cursor")
+	purego.RegisterLibFunc(&gtkWidgetGetCursor, gtkLib, "gtk_widget_get_cursor")
 	purego.RegisterLibFunc(&gtkWidgetSetCursorFromName, gtkLib, "gtk_widget_set_cursor_from_name")
 	purego.RegisterLibFunc(&gdkCursorNewFromTexture, gtkLib, "gdk_cursor_new_from_texture")
 	purego.RegisterLibFunc(&gdkCursorNewFromName, gtkLib, "gdk_cursor_new_from_name")
@@ -659,11 +680,13 @@ func bind() {
 	purego.RegisterLibFunc(&gtkEventControllerSetPropagationPhase, gtkLib, "gtk_event_controller_set_propagation_phase")
 	purego.RegisterLibFunc(&gtkEventControllerGetCurrentEventState, gtkLib, "gtk_event_controller_get_current_event_state")
 	purego.RegisterLibFunc(&gtkEventControllerGetCurrentEvent, gtkLib, "gtk_event_controller_get_current_event")
+	purego.RegisterLibFunc(&gtkEventControllerKeyForward, gtkLib, "gtk_event_controller_key_forward")
 	purego.RegisterLibFunc(&gtkCssProviderNew, gtkLib, "gtk_css_provider_new")
 	purego.RegisterLibFunc(&gtkCssProviderLoadFromString, gtkLib, "gtk_css_provider_load_from_string")
 	purego.RegisterLibFunc(&gtkStyleContextAddProvider, gtkLib, "gtk_style_context_add_provider")
 	purego.RegisterLibFunc(&gtkSettingsGetDefault, gtkLib, "gtk_settings_get_default")
 	purego.RegisterLibFunc(&gtkSettingsResetProperty, gtkLib, "gtk_settings_reset_property")
+	purego.RegisterLibFunc(&gtkWindowSetStartupID, gtkLib, "gtk_window_set_startup_id")
 	purego.RegisterLibFunc(&gtkAlertDialogNew, gtkLib, "gtk_alert_dialog_new")
 	purego.RegisterLibFunc(&gtkAlertDialogSetMessage, gtkLib, "gtk_alert_dialog_set_message")
 	purego.RegisterLibFunc(&gtkAlertDialogSetDetail, gtkLib, "gtk_alert_dialog_set_detail")
@@ -678,10 +701,12 @@ func bind() {
 	// GDK.
 	bindSyscall(&gdkFrameClockGetFrameTime, gtkLib, "gdk_frame_clock_get_frame_time")
 	purego.RegisterLibFunc(&gdkDisplayGetDefault, gtkLib, "gdk_display_get_default")
+	purego.RegisterLibFunc(&gdkKeyvalToUnicode, gtkLib, "gdk_keyval_to_unicode")
 	purego.RegisterLibFunc(&gdkDisplayGetMonitors, gtkLib, "gdk_display_get_monitors")
 	purego.RegisterLibFunc(&gdkDisplayGetMonitorAtSurface, gtkLib, "gdk_display_get_monitor_at_surface")
 	purego.RegisterLibFunc(&gdkMonitorGetRefreshRate, gtkLib, "gdk_monitor_get_refresh_rate")
 	purego.RegisterLibFunc(&gdkDisplayGetClipboard, gtkLib, "gdk_display_get_clipboard")
+	purego.RegisterLibFunc(&gdkDisplayGetPrimaryClipboard, gtkLib, "gdk_display_get_primary_clipboard")
 	purego.RegisterLibFunc(&gdkClipboardSetText, gtkLib, "gdk_clipboard_set_text")
 	purego.RegisterLibFunc(&gdkClipboardSetContent, gtkLib, "gdk_clipboard_set_content")
 	purego.RegisterLibFunc(&gdkContentProviderNewForBytes, gtkLib, "gdk_content_provider_new_for_bytes")
@@ -726,6 +751,8 @@ func bind() {
 	purego.RegisterLibFunc(&gMenuItemNewSubmenu, gioLib, "g_menu_item_new_submenu")
 	purego.RegisterLibFunc(&gMenuItemSetIcon, gioLib, "g_menu_item_set_icon")
 	purego.RegisterLibFunc(&gMenuItemSetAttributeValue, gioLib, "g_menu_item_set_attribute_value")
+	purego.RegisterLibFunc(&gdkUnicodeToKeyval, gtkLib, "gdk_unicode_to_keyval")
+	purego.RegisterLibFunc(&gdkKeyvalName, gtkLib, "gdk_keyval_name")
 	purego.RegisterLibFunc(&gBytesIconNew, gioLib, "g_bytes_icon_new")
 	purego.RegisterLibFunc(&gBytesIconGetType, gioLib, "g_bytes_icon_get_type")
 	purego.RegisterLibFunc(&gtkImageGetType, gtkLib, "gtk_image_get_type")
@@ -756,6 +783,22 @@ func bind() {
 	bindTouchScroll()
 	bindTouches()
 	bindWindowPointer()
+}
+
+// bindPango150 binds the symbols Pango 1.50 added, leaving each nil where lib lacks it: RHEL 9 and its rebuilds ship Pango 1.48, on which windowless canvases still render, with line heights ignored and every run on its line's baseline.
+func bindPango150(lib uintptr) {
+	pangoAttrLineHeightNew, pangoAttrLineHeightAbsoluteNew, pangoLayoutIterGetRunBaseline = nil, nil, nil
+	tryBindSyscall(&pangoAttrLineHeightNew, lib, "pango_attr_line_height_new")
+	tryBindSyscall(&pangoAttrLineHeightAbsoluteNew, lib, "pango_attr_line_height_new_absolute")
+	tryBindSyscall(&pangoLayoutIterGetRunBaseline, lib, "pango_layout_iter_get_run_baseline")
+}
+
+// runBaseline returns the baseline of iter's run, which Pango 1.50 moves off the line's for baseline shifts and rises, or the line's own before 1.50.
+func runBaseline(iter uintptr) int32 {
+	if pangoLayoutIterGetRunBaseline == nil {
+		return pangoLayoutIterGetBaseline(iter)
+	}
+	return pangoLayoutIterGetRunBaseline(iter)
 }
 
 // bindCanvasLibs binds the GLib, GObject, Pango and Cairo symbols needed by
@@ -797,6 +840,10 @@ func bindCanvasLibs() {
 	bindSyscall(&pangoLayoutSetSpacing, pangoLib, "pango_layout_set_spacing")
 	bindSyscall(&pangoLayoutSetFontDescription, pangoLib, "pango_layout_set_font_description")
 	bindSyscall(&pangoLayoutSetAttributes, pangoLib, "pango_layout_set_attributes")
+	bindSyscall(&pangoLayoutSetTabs, pangoLib, "pango_layout_set_tabs")
+	bindSyscall(&pangoTabArrayNew, pangoLib, "pango_tab_array_new")
+	bindSyscall(&pangoTabArraySetTab, pangoLib, "pango_tab_array_set_tab")
+	bindSyscall(&pangoTabArrayFree, pangoLib, "pango_tab_array_free")
 	bindSyscall(&pangoLayoutContextChanged, pangoLib, "pango_layout_context_changed")
 	bindSyscall(&pangoLayoutGetSize, pangoLib, "pango_layout_get_size")
 	bindSyscall(&pangoLayoutGetLineCount, pangoLib, "pango_layout_get_line_count")
@@ -823,14 +870,13 @@ func bindCanvasLibs() {
 	bindSyscall(&pangoLanguageFromString, pangoLib, "pango_language_from_string")
 	bindSyscall(&pangoAttrLanguageNew, pangoLib, "pango_attr_language_new")
 	bindSyscall(&pangoAttrAllowBreaksNew, pangoLib, "pango_attr_allow_breaks_new")
+	bindSyscall(&pangoAttrInsertHyphensNew, pangoLib, "pango_attr_insert_hyphens_new")
 	bindSyscall(&pangoAttrSizeNewAbsolute, pangoLib, "pango_attr_size_new_absolute")
 	bindSyscall(&pangoAttrWeightNew, pangoLib, "pango_attr_weight_new")
 	bindSyscall(&pangoAttrStyleNew, pangoLib, "pango_attr_style_new")
 	bindSyscall(&pangoAttrForegroundNew, pangoLib, "pango_attr_foreground_new")
 	purego.RegisterLibFunc(&pangoAttrForegroundAlphaNew, pangoLib, "pango_attr_foreground_alpha_new")
 	bindSyscall(&pangoAttrLetterSpacingNew, pangoLib, "pango_attr_letter_spacing_new")
-	bindSyscall(&pangoAttrLineHeightNew, pangoLib, "pango_attr_line_height_new")
-	bindSyscall(&pangoAttrLineHeightAbsoluteNew, pangoLib, "pango_attr_line_height_new_absolute")
 	bindSyscall(&pangoAttrUnderlineNew, pangoLib, "pango_attr_underline_new")
 	bindSyscall(&pangoAttrStrikethroughNew, pangoLib, "pango_attr_strikethrough_new")
 	bindSyscall(&pangoAttrRiseNew, pangoLib, "pango_attr_rise_new")
@@ -847,18 +893,22 @@ func bindCanvasLibs() {
 	bindSyscall(&pangoFontMetricsStrikeThick, pangoLib, "pango_font_metrics_get_strikethrough_thickness")
 	bindSyscall(&pangoLayoutGetExtents, pangoLib, "pango_layout_get_extents")
 	bindSyscall(&pangoLayoutGetIter, pangoLib, "pango_layout_get_iter")
+	bindSyscall(&pangoLayoutGetLines, pangoLib, "pango_layout_get_lines")
+	bindSyscall(&pangoLayoutGetLinesReadonly, pangoLib, "pango_layout_get_lines_readonly")
+	purego.RegisterLibFunc(&pangoLayoutGetLogAttrsReadonly, pangoLib, "pango_layout_get_log_attrs_readonly")
 	bindSyscall(&pangoLayoutIterFree, pangoLib, "pango_layout_iter_free")
 	bindSyscall(&pangoLayoutIterNextLine, pangoLib, "pango_layout_iter_next_line")
 	bindSyscall(&pangoLayoutIterNextRun, pangoLib, "pango_layout_iter_next_run")
 	bindSyscall(&pangoLayoutIterGetLine, pangoLib, "pango_layout_iter_get_line_readonly")
 	bindSyscall(&pangoLayoutIterGetRun, pangoLib, "pango_layout_iter_get_run_readonly")
 	bindSyscall(&pangoLayoutIterGetBaseline, pangoLib, "pango_layout_iter_get_baseline")
-	bindSyscall(&pangoLayoutIterGetRunBaseline, pangoLib, "pango_layout_iter_get_run_baseline")
 	bindSyscall(&pangoLayoutIterGetRunExtents, pangoLib, "pango_layout_iter_get_run_extents")
 	bindSyscall(&pangoLayoutIterGetLineExtents, pangoLib, "pango_layout_iter_get_line_extents")
 	purego.RegisterLibFunc(&pangoLayoutLineGetXRanges, pangoLib, "pango_layout_line_get_x_ranges")
+	bindPango150(pangoLib)
 	bindSyscall(&pangoCairoCreateLayout, pangocairoLib, "pango_cairo_create_layout")
 	bindSyscall(&pangoCairoShowLayout, pangocairoLib, "pango_cairo_show_layout")
+	bindSyscall(&pangoCairoShowLayoutLine, pangocairoLib, "pango_cairo_show_layout_line")
 	bindSyscall(&pangoCairoShowGlyphItem, pangocairoLib, "pango_cairo_show_glyph_item")
 	bindSyscall(&pangoCairoUpdateLayout, pangocairoLib, "pango_cairo_update_layout")
 	bindSyscall(&pangoCairoUpdateContext, pangocairoLib, "pango_cairo_update_context")

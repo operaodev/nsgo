@@ -21,12 +21,20 @@ func init() { driver.GPUHeadlessHost = headlessHost{} }
 
 type headlessHost struct{}
 
-func (headlessHost) NewGPUHeadless(cfg driver.GPUViewConfig, width, height int, emit func(*driver.GPUEvent)) (driver.GPUHeadless, error) {
+func (headlessHost) NewGPUHeadless(cfg driver.GPUViewConfig, width, height int, software bool, emit func(*driver.GPUEvent)) (driver.GPUHeadless, error) {
+	if software {
+		return nil, errors.New("Metal has no software device")
+	}
 	h, err := newGPUHeadless(cfg, width, height, emit)
 	if err != nil {
 		return nil, err
 	}
 	return h, nil
+}
+
+// NewGPUHeadlessCompute makes the same device as NewGPUHeadless: Metal computes and draws alike.
+func (h headlessHost) NewGPUHeadlessCompute(cfg driver.GPUViewConfig, software bool, emit func(*driver.GPUEvent)) (driver.GPUHeadless, error) {
+	return h.NewGPUHeadless(cfg, 1, 1, software, emit)
 }
 
 // newGPUHeadless makes a Metal device of no view whose surface is width by height pixels of cfg's depth and sample count, from any goroutine. emit reports its events from any goroutine. It fails where the machine has no Metal device.

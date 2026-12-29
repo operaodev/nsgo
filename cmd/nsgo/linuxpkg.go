@@ -26,7 +26,8 @@ import (
 // version from inside it. Both install the package's
 // directory in /opt/<slug>, a link to the app in /usr/bin and one to each
 // of its commands, its desktop entry, its AppStream metadata, its icon in
-// the hicolor theme and the files of linux.share under /usr/share.
+// the hicolor theme, the polkit policy of an app that authenticates its
+// user and the files of linux.share under /usr/share.
 
 // linuxPackageEntry is a file, directory or link a Linux package
 // installs, by its path from the root.
@@ -45,7 +46,7 @@ func validateLinuxDeps(field string, depends, recommends linuxDeps) error {
 
 // linuxRequirements are the entries of the Debian and Arch packages' dependency fields for arch: NSGo's own, GTK 4 and, recommended as only web views load it, WebKitGTK; then the app's linux.depends and linux.recommends; then those that the packages its build links declare for the target in nsgo-natives.yaml (addPackageNatives), leaving out any entry the field holds already and any recommended one that a depend names, since a package one linked package needs is no longer optional because another only recommends it.
 func (p *project) linuxRequirements(arch string) (depends, recommends linuxDeps) {
-	depends = linuxDeps{Deb: append([]string{"libgtk-4-1"}, p.Linux.Depends.Deb...), Arch: append([]string{"gtk4"}, p.Linux.Depends.Arch...)}
+	depends = linuxDeps{Deb: append([]string{"libgtk-4-1 (>= 4.14)"}, p.Linux.Depends.Deb...), Arch: append([]string{"gtk4"}, p.Linux.Depends.Arch...)}
 	recommends = linuxDeps{}
 	// WebKitGTK is recommended only when the build uses web views; an
 	// unscanned build recommends it, as it cannot know.
@@ -67,10 +68,13 @@ func (p *project) linuxRequirements(arch string) (depends, recommends linuxDeps)
 	return depends, recommends
 }
 
-// addLinuxDeps appends each entry of extra that neither deps nor skip holds yet. An Arch entry is compared without the ": description" an optdepend carries, so libpulse in skip leaves out "libpulse: sound".
+// addLinuxDeps appends each entry of extra that neither deps nor skip holds yet. A Debian entry that names a package alone is held by one that also asks for a version of it. An Arch entry is compared without the ": description" an optdepend carries, so libpulse in skip leaves out "libpulse: sound".
 func addLinuxDeps(deps *linuxDeps, extra, skip linuxDeps) {
 	for _, entry := range extra.Deb {
-		if !slices.Contains(deps.Deb, entry) && !slices.Contains(skip.Deb, entry) {
+		held := func(have string) bool {
+			return have == entry || strings.HasPrefix(have, entry+" (") && !strings.Contains(have, "|")
+		}
+		if !slices.ContainsFunc(deps.Deb, held) && !slices.ContainsFunc(skip.Deb, held) {
 			deps.Deb = append(deps.Deb, entry)
 		}
 	}
@@ -189,7 +193,7 @@ func linuxPackageFiles(p *project, dir string) ([]linuxPackageEntry, error) {
 			return err
 		}
 		mode := int64(0o644)
-		if rel == p.Name || info.Mode()&0o111 != 0 {
+		if rel == p.outputStem() || info.Mode()&0o111 != 0 {
 			mode = 0o755
 		}
 		add(name, data, mode)
@@ -199,10 +203,13 @@ func linuxPackageFiles(p *project, dir string) ([]linuxPackageEntry, error) {
 		return nil, err
 	}
 	mkdir("usr/bin")
-	files = append(files, linuxPackageEntry{name: "usr/bin/" + slug, link: "/" + opt + "/" + p.Name, mode: 0o777})
+	files = append(files, linuxPackageEntry{name: "usr/bin/" + slug, link: "/" + opt + "/" + p.outputStem(), mode: 0o777})
 	// The packages own the links, so removing them removes the links too.
 	for _, path := range p.commandFiles(dir, "linux") {
 		name := filepath.Base(path)
+		if !p.commandLinked(name) {
+			continue
+		}
 		files = append(files, linuxPackageEntry{name: "usr/bin/" + name, link: "/" + opt + "/" + name, mode: 0o777})
 	}
 	if p.Keyboard != nil && p.Keyboard.Main != "." {
@@ -218,13 +225,20 @@ func linuxPackageFiles(p *project, dir string) ([]linuxPackageEntry, error) {
 	if err != nil {
 		return nil, err
 	}
-	desktop, err := p.linuxDesktopEntry("/"+opt+"/"+p.Name, types)
+	desktop, err := p.linuxDesktopEntry("/"+opt+"/"+p.outputStem(), types)
 	if err != nil {
 		return nil, err
 	}
 	add("usr/share/applications/"+p.ID+".desktop", desktop, 0o644)
 	if len(definitions) > 0 {
 		add("usr/share/mime/packages/"+p.ID+".xml", definitions, 0o644)
+	}
+	if p.installsAuthenticationPolicy(share) {
+		policy, err := p.authenticationPolicy()
+		if err != nil {
+			return nil, err
+		}
+		add(p.authenticationPolicyPath(), policy, 0o644)
 	}
 	if p.Keyboard != nil {
 		installedExec := "/" + opt + "/" + linuxKeyboardBinaryName(p)
@@ -382,6 +396,7 @@ const (
 // debian-binary, control.tar.gz and data.tar.gz. It depends on GTK 4 and
 // recommends WebKitGTK, which only web views load.
 func debPackage(p *project, files []linuxPackageEntry, arch string) ([]byte, error) {
+	files, loadProfile, unloadProfile := p.debApparmor(files)
 	var md5sums bytes.Buffer
 	for _, f := range files {
 		if !f.dir && f.link == "" {
@@ -404,11 +419,18 @@ func debPackage(p *project, files []linuxPackageEntry, arch string) ([]byte, err
 		{name: "control", data: []byte(control), mode: 0o644},
 		{name: "md5sums", data: md5sums.Bytes(), mode: 0o644},
 	}
-	if p.linuxRegisters() {
-		for _, script := range []string{"postinst", "postrm"} {
-			controlFiles = append(controlFiles, linuxPackageEntry{name: script, data: []byte(linuxCacheScript), mode: 0o755})
+	script := func(name, commands string) {
+		if commands != "" {
+			controlFiles = append(controlFiles, linuxPackageEntry{name: name, data: []byte("#!/bin/sh\nset -e\n" + commands), mode: 0o755})
 		}
 	}
+	refreshCaches := ""
+	if p.linuxRegisters() {
+		refreshCaches = linuxCacheCommands
+	}
+	script("postinst", refreshCaches+loadProfile)
+	script("prerm", unloadProfile)
+	script("postrm", refreshCaches)
 	controlTar, err := tarGz(controlFiles, "./")
 	if err != nil {
 		return nil, err

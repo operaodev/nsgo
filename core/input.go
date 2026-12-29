@@ -6,6 +6,7 @@ import (
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
 	"github.com/nsgo-dev/nsgo/internal/layout"
+	"github.com/nsgo-dev/nsgo/internal/mdlist"
 )
 
 // EditAction is an editing action of an input's edit menus (Ref.OpenEditMenu, Input.OnEditAction), and a set of them (Ref.EditActions).
@@ -39,23 +40,54 @@ func InputContextMenu(cx *Scope) func(ContextMenuEvent) {
 	return inputContextMenuKey.Use(cx)
 }
 
+// inputContextMenuAnchor returns the vertical band at page.X that an input's
+// context menu should open beside so it does not occlude the selected text (or
+// the input itself when no selection bounds were reported).
+func inputContextMenuAnchor(field Bounds, page Point, sel Bounds) Bounds {
+	top, bottom := field.Origin.Y, field.Origin.Y+field.Size.Height
+	if sel.Size.Height > 0 {
+		sTop, sBottom := sel.Origin.Y, sel.Origin.Y+sel.Size.Height
+		if field.Size.Height > 0 {
+			sTop = min(max(sTop, top), bottom)
+			sBottom = min(max(sBottom, top), bottom)
+		}
+		if sBottom > sTop {
+			top, bottom = sTop, sBottom
+		}
+	}
+	if bottom <= top {
+		return Bounds{}
+	}
+	return Bounds{
+		Origin: Point{X: page.X, Y: top},
+		Size:   Size{Height: bottom - top},
+	}
+}
+
 // Composition is an input method's composition in a text field.
 type Composition struct {
 	// Composing is false once the composition ended.
 	Composing bool
 	// Text is what is being composed; empty once it ended.
 	Text string
+	// Selection is the caret or selected range inside Text, in UTF-16
+	// units; Start equals End for a caret. Valid when HasSelection is true;
+	// otherwise the platform did not report an inner selection and views
+	// place the caret at the end of Text.
+	Selection TextRange
+	// HasSelection reports whether the input method reported Selection.
+	HasSelection bool
 	// Clauses are how the input method styles Text, for a view that
-	// draws the composition itself, such as a terminal: nil where the
-	// platform does not say, which draws a solid line under the whole
-	// text. Windows reports them.
+	// draws the composition itself, such as a terminal or rich editor: nil
+	// where the platform does not say, which draws a solid line under the
+	// whole text. macOS, Windows, Linux and Android report them.
 	Clauses []CompositionClause
 }
 
 const (
-	KeyboardAppearanceDefault KeyboardAppearance = iota
-	KeyboardAppearanceLight
-	KeyboardAppearanceDark
+	KeyboardAppearanceDefault = driver.KeyboardAppearanceDefault
+	KeyboardAppearanceLight   = driver.KeyboardAppearanceLight
+	KeyboardAppearanceDark    = driver.KeyboardAppearanceDark
 )
 
 // SetSelection selects start to end, in UTF-16 units, in the element, a
@@ -64,7 +96,7 @@ func (r *Ref) SetSelection(start, end int) {
 	if r.n == nil || r.n.deleted || r.n.input == nil {
 		return
 	}
-	r.t.commands = append(r.t.commands, driver.MountItem{Kind: driver.ItemSelection, ID: r.n.id, Selection: TextRange{Start: start, End: end}})
+	r.t.selectText(r.n, TextRange{Start: start, End: end})
 	r.t.changed = true
 }
 
@@ -77,7 +109,7 @@ func (r *Ref) InsertText(text string) {
 	if r == nil || r.n == nil || r.n.deleted || r.n.input == nil {
 		return
 	}
-	r.t.commands = append(r.t.commands, driver.MountItem{Kind: driver.ItemInsertText, ID: r.n.id, Value: text})
+	r.t.commands = append(r.t.commands, driver.MountItem{Kind: driver.ItemInsertText, ID: r.n.id, Value: text, On: r.n.input.config.Masked})
 	r.t.changed = true
 }
 
@@ -151,17 +183,76 @@ func (r *Ref) CloseEditMenu() {
 	r.OpenEditMenu(Bounds{}, 0)
 }
 
+// ShowTextLoupe shows or updates the platform's native text selection
+// magnifier (UITextLoupeSession on iOS 17+, Magnifier on Android) for the element, with point the
+// touch center and caret the active caret or handle box, both in the surface's
+// points. Passing a zero-height caret tracks point directly. It is a no-op
+// where the platform has none.
+func (r *Ref) ShowTextLoupe(point Point, caret Bounds) {
+	if !r.placed() {
+		return
+	}
+	r.t.commands = slices.DeleteFunc(r.t.commands, func(it driver.MountItem) bool {
+		return it.Kind == driver.ItemTextLoupe && it.ID == r.n.id
+	})
+	r.t.commands = append(r.t.commands, driver.MountItem{
+		Kind:  driver.ItemTextLoupe,
+		ID:    r.n.id,
+		Point: point,
+		Frame: caret,
+		On:    true,
+	})
+	r.t.changed = true
+}
+
+// HideTextLoupe dismisses any text selection magnifier Ref.ShowTextLoupe
+// opened on the element.
+func (r *Ref) HideTextLoupe() {
+	if !r.placed() {
+		return
+	}
+	r.t.commands = slices.DeleteFunc(r.t.commands, func(it driver.MountItem) bool {
+		return it.Kind == driver.ItemTextLoupe && it.ID == r.n.id
+	})
+	r.t.commands = append(r.t.commands, driver.MountItem{
+		Kind: driver.ItemTextLoupe,
+		ID:   r.n.id,
+	})
+	r.t.changed = true
+}
+
 // defaultInputWidth is a field's width when its style sets none.
 const defaultInputWidth Points = 160
 
-func (p *preparedInput) set(e driver.TextEngine, at driver.AttributedText) bool {
-	if p.prepared != nil && at.Equal(&p.text) {
+// set prepares at, by editor when it is not nil, and reports whether that changed what p measures.
+func (p *preparedInput) set(t *Tree, editor driver.InputTextEngine, at driver.AttributedText) bool {
+	if p.prepared != nil && at.Equal(&p.text) && p.editor == editor && (editor == nil || p.ratio == t.ratio) {
 		return false
 	}
 	p.release()
-	p.text = at
-	p.prepared = e.Prepare(&p.text)
+	p.text, p.editor, p.ratio = at, editor, t.ratio
+	if editor != nil {
+		p.prepared = editor.PrepareInput(&p.text, p.ratio)
+	} else {
+		p.prepared = t.text.Prepare(&p.text)
+	}
 	return true
+}
+
+// setValue has p measure a multiline field's value as its editor lays it out, or its placeholder, which is drawn as a text, while it is empty.
+func (p *preparedInput) setValue(t *Tree, in *inputNode) bool {
+	if in.value == "" {
+		return p.set(t, nil, inputText(in.config.Placeholder, &in.config))
+	}
+	return p.set(t, t.inputText, inputText(in.value, &in.config))
+}
+
+// height returns how tall the text is wrapped at width.
+func (p *preparedInput) height(width Points) Points {
+	if in, ok := p.prepared.(driver.PreparedInput); ok {
+		return in.Height(width)
+	}
+	return p.prepared.Measure(width).Height
 }
 
 func (p *preparedInput) release() {
@@ -214,11 +305,7 @@ func (t *Tree) prepareInput(n *node) {
 			in.measured.release()
 			in.measuredDirty = true
 		} else {
-			s := in.value
-			if s == "" {
-				s = c.Placeholder
-			}
-			if in.measured.set(t.text, inputText(s, c)) {
+			if in.measured.setValue(t, in) {
 				in.platformScroll = Size{}
 				t.markLayout(n)
 			}
@@ -231,7 +318,11 @@ func (t *Tree) prepareInput(n *node) {
 		t.markLayout(n)
 	}
 	if in.contentSize != nil && in.value != "" {
-		in.sized.set(t.text, inputText(in.value, c))
+		editor := t.inputText
+		if !c.Multiline {
+			editor = nil
+		}
+		in.sized.set(t, editor, inputText(in.value, c))
 	} else {
 		in.sized.release()
 	}
@@ -250,7 +341,8 @@ func (in *inputNode) measure(known layout.Size[layout.Opt], available layout.Siz
 	} else if known.Width.Valid {
 		width = Points(known.Width.Value)
 	}
-	m.Height = max(m.Height, ceil(in.measured.prepared.Measure(max(width, 0)).Height, in.ratio))
+	// The editor gets whole pixels, no fewer than these.
+	m.Height = max(m.Height, ceil(in.measured.height(floor(max(width, 0), in.ratio)), in.ratio))
 	return m
 }
 
@@ -307,11 +399,7 @@ func (t *Tree) inputScrollContent(n *node) Size {
 		return n.frame.Size
 	}
 	if in.measuredDirty {
-		s := in.value
-		if s == "" {
-			s = in.config.Placeholder
-		}
-		in.measured.set(t.text, inputText(s, &in.config))
+		in.measured.setValue(t, in)
 		in.measuredDirty = false
 	}
 	size := n.frame.Size
@@ -319,7 +407,7 @@ func (t *Tree) inputScrollContent(n *node) Size {
 		return size
 	}
 	w := max(in.config.Content.Size.Width, 0)
-	textH := ceil(in.measured.prepared.Measure(w).Height, t.ratio)
+	textH := ceil(in.measured.height(w), t.ratio)
 	overflow := max(textH-in.config.Content.Size.Height, 0)
 	return Size{Width: size.Width, Height: size.Height + overflow}
 }
@@ -345,4 +433,60 @@ func (t *Tree) scrollInputTo(n *node, p Point, animated bool) {
 	n.input.scroll.Issue(true, animated, p)
 	t.commands = append(t.commands, driver.MountItem{Kind: driver.ItemScrollTo, ID: n.id, Point: p, Animated: animated})
 	t.changed = true
+}
+
+// setContinueLists turns ContinueLists on or off. It finds the line break by the selection, which the platform then reports.
+func (in *inputNode) setContinueLists(on bool) {
+	in.continueLists = on
+	if on && in.selection == nil {
+		in.selection = func(TextRange) {}
+	}
+}
+
+// selected takes the selection the platform reports. After a line break that a list went on from it is where the value sent for it puts the caret.
+func (in *inputNode) selected(r TextRange) TextRange {
+	if in.typedCaret != in.listCaret && r == (TextRange{Start: in.typedCaret, End: in.typedCaret}) {
+		r = TextRange{Start: in.listCaret, End: in.listCaret}
+	}
+	in.typedCaret, in.listCaret = 0, 0
+	in.at = r
+	return r
+}
+
+// continued is text, the field's after an edit of the user's, with the Markdown list gone on with where the edit is a line break in an item of one and ContinueLists asks for it.
+func (in *inputNode) continued(text string) string {
+	in.typedCaret, in.listCaret = 0, 0
+	if !in.continueLists || !in.config.Multiline || in.composing {
+		return text
+	}
+	old := in.shown
+	start, end, ok := lineBreak(old, text, in.at)
+	if !ok {
+		return text
+	}
+	from, to, insert, ok := mdlist.Break(old, start, end)
+	if !ok {
+		return text
+	}
+	next := old[:from] + insert + old[to:]
+	if limit := in.config.MaxLength; limit > 0 && driver.UTF16Len(next) > limit {
+		return text
+	}
+	in.typedCaret, in.listCaret = driver.UTF16Len(old[:start])+1, driver.UTF16Len(old[:from]+insert)
+	return next
+}
+
+// lineBreak is what of old one line break replaced to make text, in bytes, or not ok when the edit was another. at is the selection from before the edit, which tells breaks beside each other apart.
+func lineBreak(old, text string, at TextRange) (start, end int, ok bool) {
+	replaced := func() bool {
+		return start <= end && start < len(text) && text[start] == '\n' && len(text) == len(old)-(end-start)+1 && text[:start] == old[:start] && text[start+1:] == old[end:]
+	}
+	start, end = driver.UTF16Offset(old, at.Start), driver.UTF16Offset(old, at.End)
+	if replaced() {
+		return start, end, true
+	}
+	for start = 0; start < len(old) && start < len(text) && old[start] == text[start]; start++ {
+	}
+	end = start
+	return start, end, replaced()
 }

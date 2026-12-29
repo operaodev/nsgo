@@ -20,7 +20,7 @@ func TestCanvasAtlasWire(t *testing.T) {
 		}).
 		SetAlpha(0.5)
 	var w writer
-	writeDrawing(&w, d)
+	writeDrawing(&w, d, true)
 	r := reader{buf: w.buf}
 	length := r.u32()
 	before := len(r.buf)
@@ -59,8 +59,8 @@ func TestCanvasAtlasWire(t *testing.T) {
 func TestCanvasLeavesShaderOpsOut(t *testing.T) {
 	paint := driver.NewShaderPaint(&driver.Shader{Program: &driver.ShaderProgram{}, Lanes: []float64{1}})
 	var empty, shaded writer
-	writeDrawing(&empty, driver.NewDrawing(nil))
-	writeDrawing(&shaded, driver.NewDrawing(nil).DrawShader(paint, 0, 0, 10, 10))
+	writeDrawing(&empty, driver.NewDrawing(nil), true)
+	writeDrawing(&shaded, driver.NewDrawing(nil).DrawShader(paint, 0, 0, 10, 10), true)
 	if !slices.Equal(empty.buf, shaded.buf) {
 		t.Errorf("a shader op wrote %v, an empty drawing %v", shaded.buf, empty.buf)
 	}
@@ -77,7 +77,7 @@ func TestCanvasResolutionWire(t *testing.T) {
 		d := driver.NewDrawing(nil).FillRect(0, 0, 4, 4)
 		d.Resolution, d.Upscale = c.resolution, c.sampling
 		var w writer
-		writeDrawing(&w, d)
+		writeDrawing(&w, d, true)
 		r := reader{buf: w.buf}
 		n := int(r.u32())
 		r.buf = r.buf[n:]

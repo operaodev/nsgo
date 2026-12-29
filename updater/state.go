@@ -193,7 +193,7 @@ func rolloutID(cx *core.Scope) uint32 {
 	return id
 }
 
-// SetAutomaticDownloads persists the user's choice of whether a check in the background downloads what it finds without asking: Linux, Windows and macOS then install it as the app quits (InstallOnQuit), and Android, whose installer the user confirms, offers to install it. Copies that download nothing, which report it false, ignore it.
+// SetAutomaticDownloads persists the user's choice of whether a check in the background downloads what it finds without asking: Linux, Windows and macOS then install it as the app quits (InstallOnQuit), and Android, whose installer the user confirms, offers to install it. Turning it off skips an install on quit that a background download registered and leaves the staged package for Download and Install; an explicit InstallOnQuit stays. Copies that download nothing, which report it false, ignore it.
 func SetAutomaticDownloads(cx *core.Scope, on bool) {
 	s := core.UpdaterStatus(cx)
 	switch {

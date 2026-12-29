@@ -130,7 +130,7 @@ func TestRichEditPropertyBitsAndStyles(t *testing.T) {
 	if bits&txtBitD2DDWrite == 0 {
 		t.Error("expected TXTBIT_D2DDWRITE")
 	}
-	if bits&(txtBitMultiline|txtBitWordWrap|txtBitReadOnly|txtBitUsePassword|txtBitRichText) != 0 {
+	if bits&(txtBitMultiline|txtBitWordWrap|txtBitReadOnly|txtBitUsePassword|txtBitRichText|txtBitAllowBeep) != 0 {
 		t.Errorf("unexpected bits on default single-line input: %#x", bits)
 	}
 	es, _ := richEditEditStyle(base)
@@ -231,9 +231,15 @@ func TestRichEditFormatsAndRTL(t *testing.T) {
 		},
 	}
 
-	cf := buildCharFormat2W(cfg, "Segoe UI")
+	cf := buildCharFormat2W(cfg, "Segoe UI", 0)
 	if cf.cbSize != 116 {
 		t.Fatalf("cbSize = %d, want 116", cf.cbSize)
+	}
+	if cf.charSet != ansiCharSet {
+		t.Errorf("charSet = %d, want ANSI_CHARSET (%d)", cf.charSet, ansiCharSet)
+	}
+	if cf.mask&cfmLCID != 0 {
+		t.Errorf("zero LCID unexpectedly set CFM_LCID: mask=%#x", cf.mask)
 	}
 	if cf.yHeight != 240 { // 16 DIPs * 15 twips/DIP
 		t.Errorf("yHeight = %d, want 240", cf.yHeight)
@@ -257,9 +263,23 @@ func TestRichEditFormatsAndRTL(t *testing.T) {
 	}
 
 	// Long font family name truncates safely with trailing NUL.
-	longCF := buildCharFormat2W(cfg, "AVeryLongFontFamilyNameThatExceedsThirtyTwoChars")
+	longCF := buildCharFormat2W(cfg, "AVeryLongFontFamilyNameThatExceedsThirtyTwoChars", 0x0804)
 	if longCF.faceName[31] != 0 {
 		t.Errorf("long faceName not NUL-terminated: last=%#x", longCF.faceName[31])
+	}
+	if longCF.mask&cfmLCID == 0 || longCF.lcid != 0x0804 || longCF.charSet != ansiCharSet {
+		t.Errorf("CJK LCID format = (mask=%#x, lcid=%#x, charSet=%d), want CFM_LCID, 0x0804, ANSI_CHARSET",
+			longCF.mask, longCF.lcid, longCF.charSet)
+	}
+
+	// Only a multiline input with a LineHeight is in rich text mode, with plain text mode's fallback fonts.
+	plain := cfg
+	plain.Style.LineHeight = 0
+	if richEditPropertyBits(cfg)&txtBitRichText == 0 || richEditLangOptions(cfg)&imfUIFonts == 0 {
+		t.Error("a multiline input with a LineHeight is in plain text mode")
+	}
+	if richEditPropertyBits(plain)&txtBitRichText != 0 || richEditLangOptions(plain)&imfUIFonts != 0 {
+		t.Error("a multiline input without a LineHeight is in rich text mode")
 	}
 
 	pf := buildParaFormat2(cfg)
@@ -321,12 +341,16 @@ func TestRichEditTextNormalizationAndUnits(t *testing.T) {
 }
 
 func TestRichEditYOffsetAndClientHeight(t *testing.T) {
-	// Multiline with explicit LineHeight adds half-leading and cancels any per-font line0Top inset (#3261).
-	if got := richEditYOffset(true, 64, 23.68, 21.28, 0); got < 1.19 || got > 1.21 {
-		t.Errorf("multiline Segoe UI yOffset = %v, want ~1.20", got)
+	// Multiline without a LineHeight only cancels a per-font line0Top inset (#3261).
+	if got := richEditYOffset(true, 64, 0, 19.34, 16); got != -16 {
+		t.Errorf("multiline Sarasa yOffset = %v, want -16", got)
 	}
-	if got := richEditYOffset(true, 64, 23.68, 19.34, 16); got < -13.84 || got > -13.82 {
-		t.Errorf("multiline Sarasa yOffset = %v, want ~-13.83", got)
+	// With one, the editor is in rich text mode, which leaves all of the leading above the glyphs and rounds the descent up (#6810).
+	if got := richTextYOffset(40, 21.28, 4.02, 1, 0); got < -8.39 || got > -8.37 {
+		t.Errorf("rich text Segoe UI yOffset = %v, want ~-8.38", got)
+	}
+	if got := richTextYOffset(40, 21.28, 4.02, 2, 16); got < -24.89 || got > -24.87 {
+		t.Errorf("rich text yOffset at 200 %% with an inset = %v, want ~-24.88", got)
 	}
 	// Single-line centers the line box, adds half-leading, and cancels line0Top.
 	if got := richEditYOffset(false, 32, 20, 17.29, 0); got < 7.35 || got > 7.36 {
@@ -393,7 +417,7 @@ func TestRichEditHeldValueAfterPreedit(t *testing.T) {
 		var s field.State
 		baseline := "start"
 		s.Value(baseline, 0)
-		s.Compose(true, "nihao", nil, baseline)
+		s.Compose(true, "nihao", nil, nil, baseline)
 		s.Value("first", 0)
 		s.Value("external-sync", 0)
 		// A key or selection can mirror the inline text before cancellation.
@@ -401,7 +425,7 @@ func TestRichEditHeldValueAfterPreedit(t *testing.T) {
 			t.Fatal("inline preedit was reported as an edit")
 		}
 		reportRichEditChange(&s, &baseline, end, false)
-		value, apply := s.Compose(false, "", nil, end)
+		value, apply := s.Compose(false, "", nil, nil, end)
 		if end == "start" {
 			if !apply || value != "external-sync" || s.Count != 0 {
 				t.Fatalf("cancel: held value = %q, apply = %v, edits = %d", value, apply, s.Count)
@@ -494,6 +518,204 @@ func TestRichEditLayoutWidth(t *testing.T) {
 	} {
 		if got := richEditLayoutWidth(tc.cfg, tc.w); got != tc.want {
 			t.Errorf("%s: richEditLayoutWidth(%v) = %v, want %v", tc.name, tc.w, got, tc.want)
+		}
+	}
+}
+
+func TestBuildLCIDFormatsKeepsANSICharSet(t *testing.T) {
+	allCF, defCF := buildLCIDFormats(0x0804)
+	if allCF.cbSize != 116 || allCF.mask != cfmLCID || allCF.lcid != 0x0804 {
+		t.Fatalf("allCF = (cbSize=%d, mask=%#x, lcid=%#x), want (116, CFM_LCID, 0x0804)", allCF.cbSize, allCF.mask, allCF.lcid)
+	}
+	if allCF.mask&cfmCharSet != 0 {
+		t.Fatal("allCF must not set CFM_CHARSET so existing bound CJK runs keep their charset")
+	}
+	if defCF.cbSize != 116 || defCF.mask != (cfmLCID|cfmCharSet) || defCF.charSet != ansiCharSet || defCF.lcid != 0x0804 {
+		t.Fatalf("defCF = (cbSize=%d, mask=%#x, charSet=%d, lcid=%#x), want (116, CFM_LCID|CFM_CHARSET, ANSI_CHARSET, 0x0804)",
+			defCF.cbSize, defCF.mask, defCF.charSet, defCF.lcid)
+	}
+}
+
+func TestSplitRichEditTypedRuns(t *testing.T) {
+	if got := splitRichEditTypedRuns(""); len(got) != 0 {
+		t.Fatalf("empty input returned %+v, want nil", got)
+	}
+	cases := []struct {
+		in   string
+		want []richEditTypedRun
+	}{
+		{"hello café", []richEditTypedRun{{text: "hello café", ansi: true}}},
+		{"诊断信息", []richEditTypedRun{{text: "诊断信息", ansi: false}}},
+		{"a诊断b信c", []richEditTypedRun{
+			{text: "a", ansi: true},
+			{text: "诊断", ansi: false},
+			{text: "b", ansi: true},
+			{text: "信", ansi: false},
+			{text: "c", ansi: true},
+		}},
+		{"hi 👍🏽!", []richEditTypedRun{
+			{text: "hi ", ansi: true},
+			{text: "👍🏽", ansi: false},
+			{text: "!", ansi: true},
+		}},
+	}
+	for _, tc := range cases {
+		got := splitRichEditTypedRuns(tc.in)
+		if len(got) != len(tc.want) {
+			t.Fatalf("splitRichEditTypedRuns(%q) = %+v, want %+v", tc.in, got, tc.want)
+		}
+		for i := range got {
+			if got[i] != tc.want[i] {
+				t.Fatalf("splitRichEditTypedRuns(%q)[%d] = %+v, want %+v", tc.in, i, got[i], tc.want[i])
+			}
+		}
+	}
+}
+
+func TestRichEditDisablesSystemBeep(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		cfg  driver.InputConfig
+	}{
+		{"single-line", driver.InputConfig{}},
+		{"multiline", driver.InputConfig{Multiline: true}},
+		{"masked", driver.InputConfig{Masked: true}},
+		{"readonly", driver.InputConfig{Readonly: true}},
+		{"disabled", driver.InputConfig{Disabled: true}},
+		{"hide-caret", driver.InputConfig{HideCaret: true}},
+	} {
+		if bits := richEditPropertyBits(tc.cfg); bits&txtBitAllowBeep != 0 {
+			t.Errorf("%s: richEditPropertyBits(%+v) = %#x, want TXTBIT_ALLOWBEEP (%#x) clear", tc.name, tc.cfg, bits, txtBitAllowBeep)
+		}
+	}
+}
+
+func TestRichEditCursorHandle(t *testing.T) {
+	const (
+		arrow  uintptr = 0x1001
+		ibeam  uintptr = 0x1002
+		selBar uintptr = 0x2001
+	)
+	for _, tc := range []struct {
+		name       string
+		hcur       uintptr
+		isText     bool
+		wantMargin bool
+		wantHandle uintptr
+	}{
+		{"text-null-handle", 0, true, false, ibeam},
+		{"text-explicit-handle", selBar, true, false, ibeam},
+		{"selection-arrow", arrow, false, false, arrow},
+		{"explicit-ibeam", ibeam, false, false, ibeam},
+		{"margin-reverse-arrow", selBar, false, true, ibeam},
+		{"null-non-text", 0, false, false, 0},
+	} {
+		if got := richEditMarginCursor(tc.hcur, tc.isText, arrow, ibeam); got != tc.wantMargin {
+			t.Errorf("%s: richEditMarginCursor(%#x, %v) = %v, want %v", tc.name, tc.hcur, tc.isText, got, tc.wantMargin)
+		}
+		if got := richEditCursorHandle(tc.hcur, tc.isText, arrow, ibeam); got != tc.wantHandle {
+			t.Errorf("%s: richEditCursorHandle(%#x, %v) = %#x, want %#x", tc.name, tc.hcur, tc.isText, got, tc.wantHandle)
+		}
+	}
+}
+
+func TestClampRichEditPressX(t *testing.T) {
+	// LTR right-aligned text occupying [165, 240): [0, 165) is margin.
+	ltrRight := func(x int32) bool { return x < 165 }
+	for _, tc := range []struct {
+		px         int32
+		wantX      int32
+		wantMargin bool
+	}{
+		{-10, 165, true},
+		{0, 165, true},
+		{80, 165, true},
+		{164, 165, true},
+		{165, 165, false},
+		{200, 200, false},
+		{245, 245, false},
+	} {
+		gotX, gotM := clampRichEditPressX(tc.px, 240, false, ltrRight)
+		if gotX != tc.wantX || gotM != tc.wantMargin {
+			t.Errorf("LTR right px=%d: got (%d, %v), want (%d, %v)", tc.px, gotX, gotM, tc.wantX, tc.wantMargin)
+		}
+	}
+
+	// LTR left-aligned text occupying [0, 100): no margin inside [0, 240), only negative padding x < 0.
+	ltrLeft := func(int32) bool { return false }
+	if gotX, gotM := clampRichEditPressX(-8, 240, false, ltrLeft); gotX != 0 || !gotM {
+		t.Errorf("LTR left negative padding: got (%d, %v), want (0, true)", gotX, gotM)
+	}
+	if gotX, gotM := clampRichEditPressX(50, 240, false, ltrLeft); gotX != 50 || gotM {
+		t.Errorf("LTR left inside: got (%d, %v), want (50, false)", gotX, gotM)
+	}
+
+	// Empty LTR right-aligned line: entire [0, 240) is margin.
+	allMargin := func(int32) bool { return true }
+	if gotX, gotM := clampRichEditPressX(20, 240, false, allMargin); gotX != 240 || !gotM {
+		t.Errorf("LTR empty line: got (%d, %v), want (240, true)", gotX, gotM)
+	}
+
+	// RTL left-aligned (TextAlignEnd) text occupying [0, 66): [66, 240) is margin.
+	rtlEnd := func(x int32) bool { return x >= 66 }
+	for _, tc := range []struct {
+		px         int32
+		wantX      int32
+		wantMargin bool
+	}{
+		{-5, -5, false},
+		{10, 10, false},
+		{65, 65, false},
+		{66, 65, true},
+		{180, 65, true},
+		{239, 65, true},
+		{250, 65, true},
+	} {
+		gotX, gotM := clampRichEditPressX(tc.px, 240, true, rtlEnd)
+		if gotX != tc.wantX || gotM != tc.wantMargin {
+			t.Errorf("RTL end px=%d: got (%d, %v), want (%d, %v)", tc.px, gotX, gotM, tc.wantX, tc.wantMargin)
+		}
+	}
+
+	// Empty RTL left-aligned line: entire [0, 240) is margin -> clamps to 0.
+	if gotX, gotM := clampRichEditPressX(200, 240, true, allMargin); gotX != 0 || !gotM {
+		t.Errorf("RTL empty line: got (%d, %v), want (0, true)", gotX, gotM)
+	}
+}
+
+// TestRichEditZoomKeepsHalfPixels checks that RichEdit's own rounding, to twips and then to pixels, never makes a font's lines smaller than its size in the window's pixels rounds to (#7025).
+func TestRichEditZoomKeepsHalfPixels(t *testing.T) {
+	for _, c := range []struct {
+		size           float64
+		scale, started float64
+		want           zoomRatio
+	}{
+		{13, 1, 1, zoomRatio{96, 96}},
+		{13, 1.5, 1.5, zoomRatio{144, 144}},
+		{13, 1, 2, zoomRatio{96, 192}},
+		{13, 1.5, 1, zoomRatio{144, 96}},
+		{13, 1.5, 2, zoomRatio{147, 195}},
+		{13, 1.5, 1.25, zoomRatio{235, 195}},
+		{14, 1.25, 2, zoomRatio{132, 210}},
+	} {
+		if got := richEditZoom(dipsToTwips(c.size), c.scale, c.started); got != c.want {
+			t.Errorf("%v points at %v, started at %v: %v, want %v", c.size, c.scale, c.started, got, c.want)
+		}
+	}
+	scales := []float64{1, 1.25, 1.5, 1.75, 2, 2.25, 2.5, 3}
+	for _, started := range scales {
+		for _, scale := range scales {
+			for size := int32(8 * 15); size <= 40*15; size++ {
+				z := richEditZoom(size, scale, started)
+				zoomed := math.Round(float64(size) * float64(z.num) / float64(z.den))
+				if z.num == z.den {
+					continue
+				}
+				want := float64(size) * scale / 15
+				if got := zoomed * started / 15; math.Ceil(got-0.5) < math.Floor(want+0.5) || math.Abs(got-want) > 1.5*started/15+1e-9 {
+					t.Fatalf("%v twips at %v, started at %v: %v pixels, want %v", size, scale, started, got, want)
+				}
+			}
 		}
 	}
 }

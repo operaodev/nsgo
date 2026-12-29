@@ -28,10 +28,12 @@ const (
 	dxgiFmtR32G32B32Uint      uint32 = 7
 	dxgiFmtR32G32B32Sint      uint32 = 8
 	dxgiFmtR16G16B16A16Float  uint32 = 10
+	dxgiFmtR16G16B16A16Unorm  uint32 = 11
 	dxgiFmtR32G32Float        uint32 = 16
 	dxgiFmtR32G32Uint         uint32 = 17
 	dxgiFmtR32G32Sint         uint32 = 18
 	dxgiFmtR10G10B10A2Unorm   uint32 = 24
+	dxgiFmtR11G11B10Float     uint32 = 26
 	dxgiFmtR8G8B8A8Unorm      uint32 = 28
 	dxgiFmtR8G8B8A8UnormSRGB  uint32 = 29
 	dxgiFmtR32Typeless        uint32 = 39
@@ -42,16 +44,23 @@ const (
 	dxgiFmtR24G8Typeless      uint32 = 44
 	dxgiFmtD24UnormS8Uint     uint32 = 45
 	dxgiFmtR24UnormX8Typeless uint32 = 46
+	dxgiFmtR16G16Float        uint32 = 34
 	dxgiFmtR16G16Unorm        uint32 = 35
 	dxgiFmtR8G8Unorm          uint32 = 49
+	dxgiFmtR16Float           uint32 = 54
 	dxgiFmtR16Unorm           uint32 = 56
 	dxgiFmtR16Uint            uint32 = 57
 	dxgiFmtR8Unorm            uint32 = 61
 	dxgiFmtB8G8R8A8Unorm      uint32 = 87
+	dxgiFmtB8G8R8A8UnormSRGB  uint32 = 91
 	dxgiFmtBC1Unorm           uint32 = 71
 	dxgiFmtBC1UnormSRGB       uint32 = 72
 	dxgiFmtBC3Unorm           uint32 = 77
 	dxgiFmtBC3UnormSRGB       uint32 = 78
+	dxgiFmtBC4Unorm           uint32 = 80
+	dxgiFmtBC5Unorm           uint32 = 83
+	dxgiFmtBC6HUF16           uint32 = 95
+	dxgiFmtBC6HSF16           uint32 = 96
 	dxgiFmtBC7Unorm           uint32 = 98
 	dxgiFmtBC7UnormSRGB       uint32 = 99
 	dxgiFmtNV12               uint32 = 103
@@ -122,6 +131,9 @@ const (
 
 	// D3D_FEATURE_LEVEL and Direct3D 11 compute limits (d3dcommon.h, d3d11.h).
 	d3dFeatureLevel11_0                  uint32 = 0xb000
+	d3dFeatureLevel11_1                  uint32 = 0xb100
+	d3d11UAVSlots                               = 8  // D3D11_PS_CS_UAV_REGISTER_COUNT, which render targets share.
+	d3d11_1UAVSlots                             = 64 // D3D11_1_UAV_SLOT_COUNT, which render targets share.
 	d3d11CSThreadGroupMaxX               uint32 = 1024
 	d3d11CSThreadGroupMaxY               uint32 = 1024
 	d3d11CSThreadGroupMaxZ               uint32 = 64
@@ -213,6 +225,9 @@ const (
 	d2dHRErrRecreateTarget         uint32 = 0x8899000C
 	winHRErrOutOfMemory            uint32 = 0x8007000E
 	d3d11MaxSimultaneousRenderTgts        = 8
+
+	// d3d11KeepRenderTargets is the NumRTVs that leaves the render targets and depth-stencil view bound (D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL).
+	d3d11KeepRenderTargets uintptr = 0xffffffff
 )
 
 // d3d11BufferDesc matches D3D11_BUFFER_DESC (24 bytes).
@@ -381,6 +396,7 @@ func d3d11LimitsForFeatureLevel(featureLevel uint32) driver.GPULimits {
 		MaxTextureArrayLayers:     2048,
 	}
 	if featureLevel >= d3dFeatureLevel11_0 {
+		lim.MaxColorAttachments = d3d11MaxSimultaneousRenderTgts // Feature level 10_0 cannot blend each target its own way.
 		lim.MaxStorageBufferBindingSize = 128 << 20
 		lim.MaxComputeWorkgroupSizeX = d3d11CSThreadGroupMaxX
 		lim.MaxComputeWorkgroupSizeY = d3d11CSThreadGroupMaxY
@@ -400,16 +416,20 @@ func d3d11Features() driver.GPUFeatures {
 func d3d11FeaturesForFeatureLevel(featureLevel uint32) driver.GPUFeatures {
 	hasCS5 := featureLevel >= d3dFeatureLevel11_0
 	return driver.GPUFeatures{
-		StorageBuffers:  hasCS5,
-		StorageTextures: hasCS5,
-		Compute:         hasCS5,
-		MSAA4x:          true,
-		Depth32Float:    true,
-		Anisotropy:      true,
+		StorageBuffers:      hasCS5,
+		StorageTextures:     hasCS5,
+		StorageSubresources: hasCS5,
+		Compute:             hasCS5,
+		MSAA4x:              true,
+		Depth32Float:        true,
+		Anisotropy:          true,
 		// ID3D11Device1::OpenSharedResource1, which every Windows 10 device has.
 		ImportD3D11Shared:    true,
 		Texture3D:            true,
+		InstanceStepRate:     true,
 		TextureCompressionBC: true,
+
+		IndirectFirstInstance: true,
 	}
 }
 
@@ -636,6 +656,20 @@ func d3dTextureFormats(f driver.GPUTextureFormat, sampled bool) (texFmt, srvFmt,
 		return dxgiFmtR8Unorm, dxgiFmtR8Unorm, dxgiFmtR8Unorm, dxgiFmtUnknown
 	case driver.GPUFormatRGBA16Float:
 		return dxgiFmtR16G16B16A16Float, dxgiFmtR16G16B16A16Float, dxgiFmtR16G16B16A16Float, dxgiFmtUnknown
+	case driver.GPUFormatBGRA8UnormSRGB:
+		return dxgiFmtB8G8R8A8UnormSRGB, dxgiFmtB8G8R8A8UnormSRGB, dxgiFmtB8G8R8A8UnormSRGB, dxgiFmtUnknown
+	case driver.GPUFormatR16Unorm:
+		return dxgiFmtR16Unorm, dxgiFmtR16Unorm, dxgiFmtR16Unorm, dxgiFmtUnknown
+	case driver.GPUFormatRG16Unorm:
+		return dxgiFmtR16G16Unorm, dxgiFmtR16G16Unorm, dxgiFmtR16G16Unorm, dxgiFmtUnknown
+	case driver.GPUFormatRGBA16Unorm:
+		return dxgiFmtR16G16B16A16Unorm, dxgiFmtR16G16B16A16Unorm, dxgiFmtR16G16B16A16Unorm, dxgiFmtUnknown
+	case driver.GPUFormatR16Float:
+		return dxgiFmtR16Float, dxgiFmtR16Float, dxgiFmtR16Float, dxgiFmtUnknown
+	case driver.GPUFormatRG16Float:
+		return dxgiFmtR16G16Float, dxgiFmtR16G16Float, dxgiFmtR16G16Float, dxgiFmtUnknown
+	case driver.GPUFormatRG11B10Float:
+		return dxgiFmtR11G11B10Float, dxgiFmtR11G11B10Float, dxgiFmtR11G11B10Float, dxgiFmtUnknown
 	case driver.GPUFormatR32Float:
 		return dxgiFmtR32Float, dxgiFmtR32Float, dxgiFmtR32Float, dxgiFmtUnknown
 	case driver.GPUFormatRGBA32Float:
@@ -650,6 +684,14 @@ func d3dTextureFormats(f driver.GPUTextureFormat, sampled bool) (texFmt, srvFmt,
 		return dxgiFmtBC3Unorm, dxgiFmtBC3Unorm, dxgiFmtUnknown, dxgiFmtUnknown
 	case driver.GPUFormatBC3RGBAUnormSRGB:
 		return dxgiFmtBC3UnormSRGB, dxgiFmtBC3UnormSRGB, dxgiFmtUnknown, dxgiFmtUnknown
+	case driver.GPUFormatBC4RUnorm:
+		return dxgiFmtBC4Unorm, dxgiFmtBC4Unorm, dxgiFmtUnknown, dxgiFmtUnknown
+	case driver.GPUFormatBC5RGUnorm:
+		return dxgiFmtBC5Unorm, dxgiFmtBC5Unorm, dxgiFmtUnknown, dxgiFmtUnknown
+	case driver.GPUFormatBC6HRGBUfloat:
+		return dxgiFmtBC6HUF16, dxgiFmtBC6HUF16, dxgiFmtUnknown, dxgiFmtUnknown
+	case driver.GPUFormatBC6HRGBFloat:
+		return dxgiFmtBC6HSF16, dxgiFmtBC6HSF16, dxgiFmtUnknown, dxgiFmtUnknown
 	case driver.GPUFormatBC7RGBAUnorm:
 		return dxgiFmtBC7Unorm, dxgiFmtBC7Unorm, dxgiFmtUnknown, dxgiFmtUnknown
 	case driver.GPUFormatBC7RGBAUnormSRGB:
@@ -793,6 +835,39 @@ func d3dTexture2DUAVDescriptor(desc driver.GPUTextureDesc, td d3d11Texture2DDesc
 	}
 }
 
+// d3dStorageUAVDescriptor narrows full, a storage texture's own UAV, to what a storage binding of mip level mip and array layer layer writes: that mip slice and, of a 2D-array or cube texture, that one array slice; a volume keeps every depth slice of the level. It returns full itself where that covers no more.
+func d3dStorageUAVDescriptor(full d3d11UAVDesc, mip, layer uint32) d3d11UAVDesc {
+	v := full
+	v.u0 = mip // MipSlice
+	switch full.viewDimension {
+	case d3d11UAVDimTexture2DArray:
+		v.u1, v.u2 = layer, 1 // FirstArraySlice, ArraySize
+	case d3d11UAVDimTexture3D:
+		if mip != 0 {
+			v.u1, v.u2 = 0, ^uint32(0) // FirstWSlice, WSize -1: every slice of the level
+		}
+	}
+	return v
+}
+
+// d3dTexture3DUAVDescriptor builds a D3D11_UNORDERED_ACCESS_VIEW_DESC covering every depth slice of mip 0 of a Dim3D storage texture.
+func d3dTexture3DUAVDescriptor(desc driver.GPUTextureDesc) d3d11UAVDesc {
+	if desc.Usage&driver.GPUTextureStorage == 0 {
+		return d3d11UAVDesc{}
+	}
+	texFmt, _, _, _ := d3dTextureFormats(desc.Format, false)
+	if texFmt == dxgiFmtUnknown {
+		return d3d11UAVDesc{}
+	}
+	return d3d11UAVDesc{
+		format:        texFmt,
+		viewDimension: d3d11UAVDimTexture3D,
+		u0:            0,                  // MipSlice
+		u1:            0,                  // FirstWSlice
+		u2:            max(desc.Depth, 1), // WSize
+	}
+}
+
 // d3dTexture3DDescriptor builds D3D11_TEXTURE3D_DESC plus optional SRV and RTV view descriptors for a Dim3D texture.
 func d3dTexture3DDescriptor(desc driver.GPUTextureDesc) (d3d11Texture3DDesc, d3d11SRVDesc, d3d11RTVDesc) {
 	mipLevels := max(desc.MipLevels, 1)
@@ -805,6 +880,9 @@ func d3dTexture3DDescriptor(desc driver.GPUTextureDesc) (d3d11Texture3DDesc, d3d
 	}
 	if desc.Usage&driver.GPUTextureRenderAttachment != 0 {
 		bindFlags |= d3d11BindRenderTarget
+	}
+	if desc.Usage&driver.GPUTextureStorage != 0 {
+		bindFlags |= d3d11BindUnorderedAccess
 	}
 	td := d3d11Texture3DDesc{
 		width:     max(desc.Width, 1),
@@ -899,7 +977,7 @@ func d3dBuildInputElements(layouts []driver.GPUVertexBufferLayout) ([]d3dInputEl
 		stepRate := uint32(0)
 		if vb.StepMode == driver.GPUStepInstance {
 			slotClass = d3d11InputPerInstanceData
-			stepRate = 1
+			stepRate = max(vb.StepRate, 1)
 		}
 		for _, attr := range vb.Attributes {
 			elements = append(elements, d3dInputElementSpec{
@@ -1330,10 +1408,13 @@ type d3dHLSLInflight struct {
 	diag string
 }
 
+const d3dHLSLCacheMaxEntries = 256
+
 // d3dHLSLCache caches compiled HLSL DXBC bytecode across devices in the same process, deduplicating concurrent compilations of identical shaders and optionally persisting blobs through driver.GPUPipelineBlobCache (#3718, #3828).
 type d3dHLSLCache struct {
 	mu       sync.Mutex
 	entries  map[string][]byte
+	order    []string
 	inflight map[string]*d3dHLSLInflight
 }
 
@@ -1349,7 +1430,20 @@ var globalHLSLCache = newD3DHLSLCache()
 func (c *d3dHLSLCache) Clear() {
 	c.mu.Lock()
 	clear(c.entries)
+	c.order = nil
 	c.mu.Unlock()
+}
+
+func (c *d3dHLSLCache) storeLocked(key string, bc []byte) {
+	if _, exists := c.entries[key]; !exists {
+		if len(c.order) >= d3dHLSLCacheMaxEntries {
+			evict := c.order[0]
+			c.order = c.order[1:]
+			delete(c.entries, evict)
+		}
+		c.order = append(c.order, key)
+	}
+	c.entries[key] = bc
 }
 
 func (c *d3dHLSLCache) Len() int {
@@ -1401,7 +1495,7 @@ func (c *d3dHLSLCache) GetOrCompile(
 		}
 		c.mu.Lock()
 		if diag == "" && len(bc) > 0 {
-			c.entries[key] = bc
+			c.storeLocked(key, bc)
 		}
 		delete(c.inflight, key)
 		in.bc = bc
@@ -1420,7 +1514,7 @@ func (c *d3dHLSLCache) GetOrCompile(
 	}
 	c.mu.Lock()
 	if diag == "" && len(bc) > 0 {
-		c.entries[key] = bc
+		c.storeLocked(key, bc)
 	}
 	delete(c.inflight, key)
 	in.bc = bc
@@ -1498,7 +1592,7 @@ func d3dCompilePipelineHLSL(desc *driver.GPUPipelineDesc) (d3dCompiledHLSL, erro
 	out := d3dCompiledHLSL{
 		VertexSource: vsOut.VertexSource,
 		VertexEntry:  vsOut.VertexEntry,
-		VSRegisters:  d3dRegisters(vsOut.Registers),
+		VSRegisters:  d3dRegisters(vsOut.VertexRegisters),
 	}
 	if desc.Fragment.IR == nil {
 		return out, nil
@@ -1506,7 +1600,7 @@ func d3dCompilePipelineHLSL(desc *driver.GPUPipelineDesc) (d3dCompiledHLSL, erro
 	if desc.Fragment.IR == desc.Vertex.IR {
 		out.PixelSource = vsOut.PixelSource
 		out.PixelEntry = vsOut.PixelEntry
-		out.PSRegisters = d3dRegisters(vsOut.Registers)
+		out.PSRegisters = d3dRegisters(vsOut.PixelRegisters)
 	} else {
 		psOut, err := hlslCompilePipeline(desc.Fragment.IR)
 		if err != nil {
@@ -1514,7 +1608,7 @@ func d3dCompilePipelineHLSL(desc *driver.GPUPipelineDesc) (d3dCompiledHLSL, erro
 		}
 		out.PixelSource = psOut.PixelSource
 		out.PixelEntry = psOut.PixelEntry
-		out.PSRegisters = d3dRegisters(psOut.Registers)
+		out.PSRegisters = d3dRegisters(psOut.PixelRegisters)
 	}
 	return out, nil
 }
@@ -1603,6 +1697,7 @@ type d3dTrackedPipeline struct {
 	topology  uint32
 	vsRegs    []d3dRegisterBinding
 	psRegs    []d3dRegisterBinding
+	uavRegs   []d3dRegisterBinding // the read-write storage buffers and storage textures of both stages
 	handle    d3dReleaser
 }
 
@@ -1631,6 +1726,12 @@ type d3dFeatureLevelOps interface {
 	FeatureLevel() uint32
 }
 
+// d3dCUDAOps is implemented by d3d11NativeOps (and test fakes) to report whether a CUDA device drives the Direct3D 11 device, so GPUOpImportTexture takes gpu.ExternalCUDA planes, and to release the registered textures closed imports left.
+type d3dCUDAOps interface {
+	SupportsCUDAImport() bool
+	ReleaseCUDAPool()
+}
+
 // d3dNativeOps abstracts the Windows COM calls so d3dGPUController can run identically on real Direct3D 11 (gpu.go) and on pure-Go host unit tests.
 type d3dNativeOps interface {
 	CreateSwapTargets(w, h uint32, cfg driver.GPUViewConfig) (d3dReleaser, uint32, error)
@@ -1646,7 +1747,7 @@ type d3dNativeOps interface {
 	ExecuteComputePass(pass driver.GPUPass, lookup *d3dPassLookup) (hr uint32, err error)
 	ReadTexture(swap d3dReleaser, swapW, swapH uint32, tex *d3dTrackedTexture, region driver.GPUTextureRegion, surface bool) ([]byte, uint32, error)
 	ReadBuffer(buf *d3dTrackedBuffer, offset, size uint64) ([]byte, uint32, error)
-	// ImportTexture opens a shared texture's plane and returns its handle and the shared texture's descriptor.
+	// ImportTexture opens a shared texture's plane, or copies a CUDA plane into a texture of its own, and returns its handle and the texture's descriptor.
 	ImportTexture(desc driver.GPUExternalTextureDesc) (d3dReleaser, d3d11Texture2DDesc, uint32, error)
 	// EndImportBatch drops per-submit shared-handle cache entries without releasing opened textures, so an NT handle closed and recycled by Windows in a later Submit opens the new resource.
 	EndImportBatch()
@@ -1694,6 +1795,51 @@ func (f *d3dTimestampFrame) release() {
 	}
 }
 
+// d3dFormatOps is implemented by the native ops, which ask the device about a format.
+type d3dFormatOps interface {
+	// FormatSupport returns the format's D3D11_FORMAT_SUPPORT flags and whether the device makes 4x textures of it.
+	FormatSupport(dxgi uint32) (flags uint32, msaa4x bool)
+}
+
+// D3D11_FORMAT_SUPPORT flags (d3d11.h).
+const (
+	d3d11FormatTexture2D          uint32 = 0x20
+	d3d11FormatShaderLoad         uint32 = 0x100
+	d3d11FormatShaderSample       uint32 = 0x200
+	d3d11FormatRenderTarget       uint32 = 0x4000
+	d3d11FormatBlendable          uint32 = 0x8000
+	d3d11FormatMultisampleResolve uint32 = 0x40000
+	d3d11FormatMultisampleTarget  uint32 = 0x200000
+)
+
+// d3dFormatUsages is what the device behind ops does with the extended formats. Stencil8 is left out, because no attachment here is stencil alone.
+func d3dFormatUsages(ops d3dFormatOps) map[driver.GPUTextureFormat]driver.GPUFormatUsage {
+	usages := map[driver.GPUTextureFormat]driver.GPUFormatUsage{}
+	for _, f := range append(driver.GPU16BitFormats(), driver.GPUFormatBGRA8UnormSRGB, driver.GPUFormatRG11B10Float, driver.GPUFormatR32Float, driver.GPUFormatRGBA32Float) {
+		dxgi, _, _, _ := d3dTextureFormats(f, true)
+		flags, msaa4x := ops.FormatSupport(dxgi)
+		has := func(want uint32) bool { return flags&want == want }
+		if !has(d3d11FormatTexture2D | d3d11FormatShaderLoad) {
+			continue
+		}
+		u := driver.GPUFormatSampled
+		if has(d3d11FormatShaderSample) {
+			u |= driver.GPUFormatFilterable
+		}
+		if has(d3d11FormatRenderTarget) {
+			u |= driver.GPUFormatRenderable
+			if has(d3d11FormatBlendable) {
+				u |= driver.GPUFormatBlendable
+			}
+			if msaa4x && has(d3d11FormatMultisampleTarget|d3d11FormatMultisampleResolve) {
+				u |= driver.GPUFormatMultisampled
+			}
+		}
+		usages[f] = u
+	}
+	return usages
+}
+
 // d3dTimestampOps is implemented by d3d11NativeOps (and test fakes) when the Direct3D 11 device supports D3D11_QUERY_TIMESTAMP and D3D11_QUERY_TIMESTAMP_DISJOINT.
 type d3dTimestampOps interface {
 	SupportsTimestampQueries() bool
@@ -1720,12 +1866,12 @@ func d3dTimestampDuration(startTicks, endTicks, freq uint64, disjoint bool) time
 	return time.Duration(min(ns, math.MaxInt64))
 }
 
-// d3dGPUController manages one KindGPU view's swapchain, retained resources, generation tracking, device-loss transitions, and GPUEvent emission.
 // d3dSwapInfo is optionally implemented by swap target handles to report the
-// negotiated swapchain pixel format and color space.
+// negotiated swapchain pixel format, color space and samples.
 type d3dSwapInfo interface {
 	SurfaceFormat() driver.GPUTextureFormat
 	SurfaceColorSpace() driver.GPUColorSpace
+	SurfaceSamples() int
 }
 
 // d3dResolveSwapFormat chooses the swapchain pixel format, color space, DXGI
@@ -1743,6 +1889,7 @@ func d3dResolveSwapFormat(cfg driver.GPUViewConfig) (driver.GPUTextureFormat, dr
 	return driver.GPUFormatBGRA8Unorm, driver.GPUColorSpaceSRGB, dxgiFmtB8G8R8A8Unorm, dxgiColorSpaceRGBFullG22NoneP709
 }
 
+// d3dGPUController manages one KindGPU view's swapchain, retained resources, generation tracking, device-loss transitions, and GPUEvent emission.
 type d3dGPUController struct {
 	ops  d3dNativeOps
 	emit func(*driver.GPUEvent)
@@ -1755,6 +1902,7 @@ type d3dGPUController struct {
 	ready       bool
 	lost        bool
 	disposed    bool
+	single      bool // whether the device's surface has 1 sample a pixel, whatever cfg asks for
 
 	swap             d3dReleaser
 	buffers          map[driver.GPUID]*d3dTrackedBuffer
@@ -1803,11 +1951,16 @@ func (c *d3dGPUController) MountOrResize(pw, ph uint32) bool {
 		return true
 	}
 	wasReady := c.ready && !c.lost
+	hadSamples := c.swapSamples() == 4
 	if c.swap != nil {
 		c.swap.Release()
 		c.swap = nil
 	}
-	swap, hr, err := c.ops.CreateSwapTargets(pw, ph, c.cfg)
+	cfg := c.cfg
+	if wasReady && c.single {
+		cfg.SampleCount = 1
+	}
+	swap, hr, err := c.ops.CreateSwapTargets(pw, ph, cfg)
 	if err != nil {
 		if c.checkDeviceLost(hr, err.Error()) {
 			return false
@@ -1838,17 +1991,22 @@ func (c *d3dGPUController) MountOrResize(pw, ph uint32) bool {
 			adapter = p.AdapterInfo()
 		}
 		adapter.API = driver.GPUAPIDirect3D11
-		featureLevel := d3dFeatureLevel11_0
-		if fl, ok := c.ops.(d3dFeatureLevelOps); ok {
-			featureLevel = fl.FeatureLevel()
-		}
+		featureLevel := c.featureLevel()
 		feats := d3d11FeaturesForFeatureLevel(featureLevel)
+		if fo, ok := c.ops.(d3dFormatOps); ok {
+			feats.FormatUsages = d3dFormatUsages(fo)
+		}
+		if cu, ok := c.ops.(d3dCUDAOps); ok {
+			feats.ImportCUDA = cu.SupportsCUDAImport()
+		}
 		if ts, ok := c.ops.(d3dTimestampOps); ok && ts.SupportsTimestampQueries() {
 			c.timestampQueries = true
 			feats.TimestampQueries = true
 		} else {
 			c.timestampQueries = false
 		}
+		samples := c.swapSamples()
+		c.single = samples == 1
 		c.emitEvent(&driver.GPUEvent{
 			Kind:              driver.GPUEventDeviceReady,
 			Generation:        c.generation,
@@ -1856,6 +2014,7 @@ func (c *d3dGPUController) MountOrResize(pw, ph uint32) bool {
 			Height:            int(ph),
 			SurfaceFormat:     surfFmt,
 			SurfaceColorSpace: surfCS,
+			SurfaceSamples:    samples,
 			Limits:            d3d11LimitsForFeatureLevel(featureLevel),
 			Features:          feats,
 			Adapter:           adapter,
@@ -1868,7 +2027,25 @@ func (c *d3dGPUController) MountOrResize(pw, ph uint32) bool {
 			Height:     int(ph),
 		})
 	}
+	if wasReady && hadSamples && cfg.SampleCount == 4 && c.swapSamples() == 1 {
+		c.emitError(driver.GPUErrorOutOfMemory, driver.GPUSamplesLost(int(pw), int(ph)))
+	}
 	return true
+}
+
+// swapSamples returns how many samples a pixel of the swapchain has, 0 where its handle does not say.
+func (c *d3dGPUController) swapSamples() int {
+	if info, ok := c.swap.(d3dSwapInfo); ok {
+		return info.SurfaceSamples()
+	}
+	return 0
+}
+
+func (c *d3dGPUController) featureLevel() uint32 {
+	if fl, ok := c.ops.(d3dFeatureLevelOps); ok {
+		return fl.FeatureLevel()
+	}
+	return d3dFeatureLevel11_0
 }
 
 // NotifyDeviceLost releases all GPU resources, marks the controller lost, and emits GPUEventDeviceLost once for the active generation.
@@ -1935,6 +2112,9 @@ func (c *d3dGPUController) releaseResourcesOnly() {
 			t.handle.Release()
 		}
 		delete(c.textures, id)
+	}
+	if cu, ok := c.ops.(d3dCUDAOps); ok {
+		cu.ReleaseCUDAPool()
 	}
 	for id, b := range c.buffers {
 		if b.handle != nil {
@@ -2295,6 +2475,9 @@ func (c *d3dGPUController) execCreateOrWrite(op driver.GPUResourceOp) bool {
 		}
 		td, srv, rtv, dsv := d3dTexture2DDescriptor(*op.Texture)
 		uav := d3dTexture2DUAVDescriptor(*op.Texture, td)
+		if op.Texture.Dimension == driver.GPUDim3D {
+			uav = d3dTexture3DUAVDescriptor(*op.Texture)
+		}
 		handle, hr, err := c.ops.CreateTexture(*op.Texture, td, srv, rtv, dsv)
 		if err != nil {
 			if c.checkDeviceLost(hr, err.Error()) {
@@ -2443,6 +2626,10 @@ func (c *d3dGPUController) execCreateOrWrite(op driver.GPUResourceOp) bool {
 			c.emitError(driver.GPUErrorShaderCompile, err.Error())
 			return false
 		}
+		if err := d3dCheckGraphicsUAVs(compiled, len(op.Pipeline.Targets), c.featureLevel()); err != nil {
+			c.emitError(driver.GPUErrorUnsupported, err.Error())
+			return false
+		}
 		elements, strides := d3dBuildInputElements(op.Pipeline.VertexBuffers)
 		rs := d3dRasterizerDescriptor(op.Pipeline.Primitive, op.Pipeline.DepthStencil, op.Pipeline.SampleCount)
 		dss := d3dDepthStencilDescriptor(op.Pipeline.DepthStencil)
@@ -2469,6 +2656,7 @@ func (c *d3dGPUController) execCreateOrWrite(op driver.GPUResourceOp) bool {
 			topology:  d3dPrimitiveTopology(op.Pipeline.Primitive.Topology),
 			vsRegs:    compiled.VSRegisters,
 			psRegs:    compiled.PSRegisters,
+			uavRegs:   d3dUAVRegisters(compiled.VSRegisters, compiled.PSRegisters),
 			handle:    handle,
 		}
 		return true
@@ -2666,6 +2854,16 @@ func d3dResolveBinding(rb d3dRegisterBinding, bound [8]*d3dTrackedBindGroup) (dr
 	return e, ok
 }
 
+// d3dDrawBaseRegister returns the constant buffer register from which a vertex shader with registers regs reads a draw's base vertex and first instance, or -1 if it reads neither.
+func d3dDrawBaseRegister(regs []d3dRegisterBinding) int {
+	for _, rb := range regs {
+		if rb.Group == shaderir.DrawBaseGroup {
+			return int(rb.Register)
+		}
+	}
+	return -1
+}
+
 // d3dResolveBindingWithOffset maps one HLSL RegisterBinding to its resource entry and effective byte offset (static Offset plus any SetBindGroup dynamic offset).
 func d3dResolveBindingWithOffset(rb d3dRegisterBinding, bound [8]*d3dTrackedBindGroup, dynOffsets [8][]uint32) (driver.GPUBindGroupEntry, uint64, bool) {
 	if rb.Group >= uint32(len(bound)) {
@@ -2686,6 +2884,71 @@ func d3dResolveBindingWithOffset(rb d3dRegisterBinding, bound [8]*d3dTrackedBind
 		}
 	}
 	return e, offset, true
+}
+
+// d3dStorageMipFloor returns the lowest mip level of texture tex that a storage binding of regs names, or 0 if none names one above level 0. Direct3D 11 unbinds an SRV that overlaps a bound UAV, which would read a shader's own texture as zeros, so a sampled binding of tex beside such a storage binding keeps only the levels before that one, as a pass that makes each level of a mip chain from the previous one needs.
+func d3dStorageMipFloor(regs []d3dRegisterBinding, bound [8]*d3dTrackedBindGroup, tex driver.GPUID) uint32 {
+	floor, found := uint32(0), false
+	for _, rb := range regs {
+		if rb.Kind != shaderir.BindingStorageTexture {
+			continue
+		}
+		if e, ok := d3dResolveBinding(rb, bound); ok && e.Texture == tex && (!found || e.MipLevel < floor) {
+			floor, found = e.MipLevel, true
+		}
+	}
+	return floor
+}
+
+func d3dIsUAVBinding(k shaderir.BindingKind) bool {
+	return k == shaderir.BindingStorageBufferReadWrite || k == shaderir.BindingStorageTexture
+}
+
+// d3dUAVRegisters returns the read-write storage buffers and storage textures of a render pipeline's stages, each once.
+func d3dUAVRegisters(vs, ps []d3dRegisterBinding) []d3dRegisterBinding {
+	var out []d3dRegisterBinding
+	for _, rb := range slices.Concat(vs, ps) {
+		if d3dIsUAVBinding(rb.Kind) && !slices.Contains(out, rb) {
+			out = append(out, rb)
+		}
+	}
+	return out
+}
+
+// d3dCheckGraphicsUAVs returns an error where a device of featureLevel cannot bind the read-write storage buffers and storage textures of a render pipeline that draws to targets render targets, whose writes would be dropped. Those of every graphics stage are bound to the output merger, in one row of slots with the render targets, which take the first ones.
+func d3dCheckGraphicsUAVs(c d3dCompiledHLSL, targets int, featureLevel uint32) error {
+	slots := 0
+	switch {
+	case featureLevel >= d3dFeatureLevel11_1:
+		slots = d3d11_1UAVSlots
+	case featureLevel >= d3dFeatureLevel11_0:
+		slots = d3d11UAVSlots
+	}
+	for _, v := range c.VSRegisters {
+		if !d3dIsUAVBinding(v.Kind) {
+			continue
+		}
+		if featureLevel < d3dFeatureLevel11_1 {
+			return fmt.Errorf("d3d11: the vertex stage's read-write storage binding @group(%d) @binding(%d) needs Direct3D feature level 11_1", v.Group, v.Binding)
+		}
+		for _, p := range c.PSRegisters {
+			if d3dIsUAVBinding(p.Kind) && p.Group == v.Group && p.Binding == v.Binding && p.Register != v.Register {
+				return fmt.Errorf("d3d11: the vertex and fragment stages both write @group(%d) @binding(%d), which Direct3D 11 binds only where one shader module declares it for both", v.Group, v.Binding)
+			}
+		}
+	}
+	n := 0
+	for _, p := range c.PSRegisters {
+		if d3dIsUAVBinding(p.Kind) {
+			n++
+		}
+	}
+	for _, p := range c.PSRegisters {
+		if d3dIsUAVBinding(p.Kind) && (int(p.Register) < targets || int(p.Register) >= slots) {
+			return fmt.Errorf("d3d11: this device cannot bind the fragment stage's %d read-write storage buffers and storage textures beside %d color targets", n, targets)
+		}
+	}
+	return nil
 }
 
 // d3dBindingStageKind is a helper alias for readability when dispatching shaderir.BindingKind in native binding loops.

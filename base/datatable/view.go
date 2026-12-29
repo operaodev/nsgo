@@ -1,9 +1,9 @@
 package datatable
 
 import (
-	"fmt"
 	"math"
 	"slices"
+	"strconv"
 	"time"
 
 	"github.com/nsgo-dev/nsgo/base"
@@ -102,9 +102,18 @@ func px[T float32 | float64 | int](v T) core.Length { return core.Pt(core.Points
 func merge(styles ...core.Style) core.Style {
 	var out core.Style
 	for _, s := range styles {
-		out = out.Merge(s)
+		if !s.IsZero() {
+			out = out.Merge(s)
+		}
 	}
 	return out
+}
+
+func mergeNonZero(base, over core.Style) core.Style {
+	if over.IsZero() {
+		return base
+	}
+	return base.Merge(over)
 }
 
 // contentWidth is the scaled horizontal scroll bar's width, whole columns included.
@@ -192,7 +201,7 @@ func (t *dataTable) hitLayer() core.Node {
 			Style:     core.Style{Direction: core.Row, AlignItems: core.AlignStretch},
 			StyleFunc: func() core.Style { return core.Style{Height: px(t.sizes.Get().y.windowExtent())} },
 			Children: []core.Node{core.Scroll{
-				Horizontal: true, Ref: t.hscroll, HideIndicator: true, Behavior: behavior,
+				Horizontal: true, Ref: t.hscroll, TestID: "data-table-columns", HideIndicator: true, Behavior: behavior,
 				OffsetValues: core.AnimatedXY{X: t.follow.offX},
 				Style:        core.Style{FlexGrow: 1},
 				OnScroll: func(e core.ScrollEvent) {
@@ -201,7 +210,7 @@ func (t *dataTable) hitLayer() core.Node {
 					}
 					g := t.untrackedGeo()
 					origin := t.originX.GetUntracked()
-					scroll := e.Offset.X
+					scroll := core.Untracked(t.cx, func() core.Points { return t.nativeX(e.Offset.X) })
 					if next, shift, ok := g.x.rebase(origin, float64(scroll)); ok {
 						origin = next
 						scroll = core.Points(float64(scroll) - shift)
@@ -209,13 +218,15 @@ func (t *dataTable) hitLayer() core.Node {
 							t.originX.Set(next)
 							t.scrollX.Set(scroll)
 						})
-						t.hscroll.ScrollBy(core.Point{X: core.Points(-shift)})
+						t.hscroll.ScrollBy(core.Point{X: t.nativeBy(core.Points(-shift))})
 					} else {
 						t.scrollX.Set(scroll)
 					}
 					// The desktops' bar follows, unless it leads.
 					if t.hlead.take(false) {
-						t.stripRef.ScrollTo(core.Point{X: core.Points(g.x.scrollPoints(g.x.contentAt(origin, float64(scroll))))}, false)
+						t.cx.Untrack(func() {
+							t.stripRef.ScrollTo(core.Point{X: t.stripX(core.Points(g.x.scrollPoints(g.x.contentAt(origin, float64(scroll)))))}, false)
+						})
 					}
 				},
 				Children: []core.Node{box},
@@ -258,9 +269,15 @@ func (t *dataTable) strip() core.Node {
 			return core.Scroll{
 				Horizontal: true, Ref: t.stripRef, TestID: "data-table-scrollbar", Bar: p.Bar,
 				Style: core.Style{Position: core.Absolute, Left: z, Right: z, Bottom: z, Height: px(stripHeight)},
+				ContentOffset: core.Point{X: core.Untracked(cx, func() core.Points {
+					return t.stripX(core.Points(t.sizes.Get().x.scrollPoints(t.geo().cx)))
+				})},
 				OnScroll: func(e core.ScrollEvent) {
+					if e.Stale {
+						return
+					}
 					g := t.untrackedGeo()
-					cx := g.x.contentOffset(float64(e.Offset.X))
+					cx := g.x.contentOffset(float64(core.Untracked(t.cx, func() core.Points { return t.stripX(e.Offset.X) })))
 					if t.hlead.take(true) && math.Abs(cx-g.cx) > 0.5 {
 						t.scrollToContentX(cx, false)
 					}
@@ -338,24 +355,33 @@ func (t *dataTable) windows(cx *core.Scope) tableWindows {
 	rowOrigin, colOrigin := core.NewSignal(cx, 0), core.NewSignal(cx, 0)
 	w.shownCols = core.NewSignal(cx, [2]int{})
 	cx.Effect(func() {
-		vs, ve := t.visibleRows()
+		g := t.geo()
+		rowTotal := t.rowCount()
+		rh := float64(g.rowHeight)
+		vs := min(int(math.Max(math.Floor(g.cy/rh), 0)), rowTotal)
+		ve := max(min(int(math.Max(math.Ceil((g.cy+g.y.viewport)/rh), 0)), rowTotal), vs)
 		// As many rows as the viewport can show at any offset, so the
 		// window keeps its length as a scroll moves a row in and out at
 		// each edge and no slot is hidden and shown again.
-		if g := t.geo(); g.rowHeight > 0 {
-			ve = max(ve, min(vs+int(math.Ceil(g.y.viewport/float64(g.rowHeight)))+1, t.rowCount()))
+		if g.rowHeight > 0 {
+			ve = max(ve, min(vs+int(math.Ceil(g.y.viewport/rh))+1, rowTotal))
 		}
-		rows.Set(rowWindow(vs, ve, t.rowCount()))
+		rows.Set(rowWindow(vs, ve, rowTotal))
 		rowOrigin.Set(vs / rowChunk * rowChunk)
-		cvs, cve := t.visibleCols()
 		c := t.st.columns
+		fromX := c.fixedWidth() + g.cx
+		cvs, cve := c.visible(fromX, fromX+g.x.viewport)
 		colOrigin.Set(max(cvs/columnChunk*columnChunk, c.fixed))
 		w.shownCols.Set([2]int{max(cvs-1, c.fixed), min(cve+1, c.scrollEnd())})
 		var defs []int
 		if cvs < cve {
 			cs, ce := t.colsWin.Span(cvs, cve, c.scrollEnd())
-			for d := max(cs, c.fixed); d < min(ce, c.scrollEnd()); d++ {
-				defs = append(defs, c.def(d))
+			lo, hi := max(cs, c.fixed), min(ce, c.scrollEnd())
+			if lo < hi {
+				defs = make([]int, 0, hi-lo)
+				for d := lo; d < hi; d++ {
+					defs = append(defs, c.def(d))
+				}
 			}
 		}
 		cols.Set(defs)
@@ -619,7 +645,21 @@ func newTableFollow(cx *core.Scope, t *dataTable) tableFollow {
 		return core.Sub(f.baseY, content(f.offY, t.sizes.Get().y, f.madeY.Get()))
 	}, nil)
 	f.shiftX = core.NewMemoFunc(cx, func() core.AnimatedNode {
-		return core.Sub(f.baseX, content(f.offX, t.sizes.Get().x, f.madeX.Get()))
+		x := t.sizes.Get().x
+		if t.rtl.Get() {
+			// The offset counts down from the columns' start at the right,
+			// and they move left as it grows.
+			span := math.Max(x.windowExtent()-x.viewport, 0)
+			made := f.madeX.Get()
+			lo := clampF(made[0], 0, span)
+			hi := math.Max(math.Min(made[1], span), lo)
+			in, out := []float64{span - hi, span - lo}, []float64{hi, lo}
+			if hi == lo {
+				in[1]++
+			}
+			return core.Sub(core.Interpolate(f.offX, core.Interpolation{Input: in, Output: out, Extrapolate: core.ExtrapolateClamp}), f.baseX)
+		}
+		return core.Sub(f.baseX, content(f.offX, x, f.madeX.Get()))
 	}, nil)
 	return f
 }
@@ -723,7 +763,21 @@ func (t *dataTable) rowParts(cx *core.Scope, row *core.Memo[int]) (func() core.S
 	return style, class
 }
 
-// pressRegion is the hit a press at x in a row of which region names.
+// regionWidth is how wide the rows of a region are (untracked).
+func (t *dataTable) regionWidth(which tableRegion, w tableWindows) core.Points {
+	g := t.untrackedGeo()
+	switch which {
+	case regionLead:
+		return core.Points(g.lead)
+	case regionFixed:
+		return core.Points(g.fixed)
+	case regionRight:
+		return core.Points(g.right)
+	}
+	return core.Points(w.span.GetUntracked())
+}
+
+// rowHit is the hit a press at x from the start of a row of which region names.
 func (t *dataTable) rowHit(row int, which tableRegion, x core.Points, w tableWindows) tableHit {
 	h := tableHit{row: row, col: -1, lead: which == regionLead}
 	c := t.st.columns
@@ -808,7 +862,7 @@ func (t *dataTable) bodyRow(cx *core.Scope, row *core.Memo[int], which tableRegi
 		// and tests; a pointer reaches the hit layer.
 		OnPress: func(e core.PressEvent) {
 			if r := row.GetUntracked(); r >= 0 {
-				t.press(t.rowHit(r, which, e.Position.X, w), e.Clicks, e.Modifiers)
+				t.press(t.rowHit(r, which, t.inward(e.Position.X, t.regionWidth(which, w)), w), e.Clicks, e.Modifiers)
 			}
 		},
 		// A row's cells ask for their own menus.
@@ -829,7 +883,7 @@ func (t *dataTable) rowNumber(row *core.Memo[int]) core.Node {
 		StyleFunc: func() core.Style { return t.styles().RowHeader },
 		Children: []core.Node{core.Text{MaxLines: 1, ContentFunc: func() string {
 			if r := row.Get(); r >= 0 {
-				return fmt.Sprint(r + 1)
+				return strconv.Itoa(r + 1)
 			}
 			return ""
 		}}},
@@ -994,22 +1048,22 @@ func (t *dataTable) cell(cx *core.Scope, row, def *core.Memo[int], which tableRe
 			st.JustifyContent = justify(col.Align)
 			f := marks.Get()
 			ts := t.styles()
-			st = merge(st, ts.Cell)
+			st = mergeNonZero(st, ts.Cell)
 			if f.columnSelected {
-				st = merge(st, ts.CellColumnSelected)
+				st = mergeNonZero(st, ts.CellColumnSelected)
 			}
 			if f.selected {
-				st = merge(st, ts.CellSelected)
+				st = mergeNonZero(st, ts.CellSelected)
 			}
 			if f.active {
-				st = merge(st, ts.CellActive)
+				st = mergeNonZero(st, ts.CellActive)
 			}
-			st = merge(st, col.CellStyle)
+			st = mergeNonZero(st, col.CellStyle)
 			switch sign.Get() {
 			case 1:
-				st = merge(st, col.PositiveStyle)
+				st = mergeNonZero(st, col.PositiveStyle)
 			case -1:
-				st = merge(st, col.NegativeStyle)
+				st = mergeNonZero(st, col.NegativeStyle)
 			}
 			return st
 		},
@@ -1206,11 +1260,15 @@ func (t *dataTable) titleCell(cx *core.Scope, def int, which tableRegion, w tabl
 		Claims: []core.TouchClaim{{OnMove: true, Ask: func(e core.ResponderEvent) bool {
 			dx, dy := math.Abs(float64(e.Gesture.Delta.X)), math.Abs(float64(e.Gesture.Delta.Y))
 			// A drag from the resize handle's band resizes.
-			start := float32(e.Position.X - e.Gesture.Delta.X)
+			start := float32(t.inward(e.Position.X-e.Gesture.Delta.X, core.Points(t.st.columns.width(def))))
 			if t.resizing == def || t.resizable(def) && start > t.st.columns.width(def)-float32(parts.HandleBand) {
 				return false
 			}
-			return dx > moveSlop && dx > dy && t.movable(def)
+			slop := float64(moveSlop)
+			if e.Pointer == core.PointerTouch {
+				slop = touchMoveSlop
+			}
+			return dx > slop && dx > dy && t.movable(def)
 		}}},
 		OnGrant: func(core.ResponderEvent) {
 			moved = true
@@ -1224,7 +1282,7 @@ func (t *dataTable) titleCell(cx *core.Scope, def int, which tableRegion, w tabl
 			}
 			g := t.untrackedGeo()
 			at := t.viewX(t.st.columns.displayOf(def), g)
-			t.moveTo(at+float32(e.Position.X), float32(e.Gesture.Delta.X))
+			t.moveTo(at+float32(t.inward(e.Position.X, core.Points(t.st.columns.width(def)))), float32(e.Gesture.Delta.X))
 		},
 		OnRelease:   func(core.ResponderEvent) { t.moveEnd(true) },
 		OnTerminate: func(core.ResponderEvent) { t.moveEnd(false) },
@@ -1265,8 +1323,19 @@ func (t *dataTable) titleCell(cx *core.Scope, def int, which tableRegion, w tabl
 		Style:         core.Style{FlexGrow: 1, Direction: core.Row, AlignItems: core.AlignCenter, MinWidth: px(0), ZIndex: 2},
 		StyleFunc: func() core.Style {
 			s := t.styles().HeaderContent
-			if resizable && s.Margin.Right < parts.HandleBand {
-				s.Margin.Right = parts.HandleBand
+			if resizable {
+				// The cell's own padding already keeps the title off the
+				// handle's band; only the rest of the band needs a margin.
+				rtl := t.rtl.Get()
+				pad := t.titleCellTrailingPadding(col, sorted.Get().Key != "", selected.Get(), dragging.Get(), rtl)
+				if need := parts.HandleBand - pad; need > 0 {
+					if rtl && s.PhysicalEdges.Margin&(core.SideLeft|core.SideRight) != 0 {
+						s.PhysicalEdges.Margin |= core.SideLeft
+						s.Margin.Left = max(s.Margin.Left, need)
+					} else if s.Margin.Right < need {
+						s.Margin.Right = need
+					}
+				}
 			}
 			return s
 		},
@@ -1275,6 +1344,7 @@ func (t *dataTable) titleCell(cx *core.Scope, def int, which tableRegion, w tabl
 	if resizable {
 		children = append(children, base.ResizeHandle{
 			Axis: base.Horizontal, Edge: base.HandleTrailing, TestID: "resize:" + col.Key,
+			LabelFunc:   func() string { return locales.ResizeColumn(t.cx, t.title(def)) },
 			OnDragStart: func() { t.resizeStart(def) },
 			OnDragMove:  t.resizeMove,
 			OnDragEnd:   t.resizeEnd,
@@ -1283,10 +1353,39 @@ func (t *dataTable) titleCell(cx *core.Scope, def int, which tableRegion, w tabl
 			StyleFunc:   func() core.Style { return t.styles().ResizeHandle },
 		})
 	}
+	// An element of iOS hides what is inside it from VoiceOver, so the cell has the actions of its controls too.
+	actions := func() (list []core.AccessibilityAction) {
+		if col.Sortable {
+			list = append(list, core.AccessibilityAction{Name: "sort", Label: locales.SortBy(t.cx, t.title(def))})
+		}
+		if resizable {
+			list = append(list, core.AccessibilityAction{Name: core.ActionIncrement}, core.AccessibilityAction{Name: core.ActionDecrement})
+		}
+		return list
+	}
+	act := func(name string) {
+		by := parts.HandleStep
+		switch name {
+		case "sort":
+			t.sortNext(def)
+			return
+		case core.ActionDecrement:
+			by = -by
+		case core.ActionIncrement:
+		default:
+			return
+		}
+		if t.resizable(def) {
+			t.resizeStart(def)
+			t.resizeMove(by)
+			t.resizeEnd(by)
+		}
+	}
 	return core.View{
-		Role:     core.RoleColumnHeader,
-		Selected: selected.Get,
-		NoFocus:  true,
+		Role:                     core.RoleColumnHeader,
+		Selected:                 selected.Get,
+		NoFocus:                  true,
+		AccessibilityActionsFunc: actions, OnAccessibilityAction: act,
 		ClassFunc: func() string {
 			tc := &t.p.Classes
 			out := tc.HeaderCell
@@ -1338,6 +1437,33 @@ func (t *dataTable) titleCell(cx *core.Scope, def int, which tableRegion, w tabl
 		Responder:     responder,
 		Children:      children,
 	}
+}
+
+// titleCellTrailingPadding is the trailing padding the column's title cell
+// gets from the HeaderCell part styles and the title's state, as the resize
+// handle and the title's margin measure it.
+func (t *dataTable) titleCellTrailingPadding(col Column, sorted, selected, dragging, rtl bool) core.Points {
+	ts := t.styles()
+	st := ts.HeaderCell
+	if sorted {
+		st = st.Merge(ts.HeaderCellSorted)
+	}
+	if selected {
+		st = st.Merge(ts.HeaderCellSelected)
+	}
+	if dragging {
+		st = st.Merge(ts.HeaderCellDragging)
+	}
+	st = merge(st, col.HeaderStyle)
+	if rtl {
+		if st.PhysicalEdges.Padding&core.SideLeft != 0 {
+			return st.Padding.Left
+		}
+		if st.PhysicalEdges.Padding&core.SideRight != 0 {
+			return 0
+		}
+	}
+	return st.Padding.Right
 }
 
 // sortButton is the button at the end of a sortable title, which asks for

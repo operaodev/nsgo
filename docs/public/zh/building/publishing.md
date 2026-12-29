@@ -169,7 +169,7 @@ Linux、Windows、macOS 和 Android 先通过 `updates.mirrors` 读取 `nsgo-upd
 | `steam` | Steam | 由 Steam 更新（[depot](stores.md#steam-depot)） |
 | `none` | Linux 发行版和重新打包者 | 不检查更新 |
 
-不要把直接分发的构建上传到商店。直接发布还会在 `dist/releases` 中写出 Homebrew cask 和 winget 清单。由商店、Flatpak 或 TestFlight 安装的应用会把更新交给它们。
+不要把直接分发的构建上传到商店。直接发布还会在 `dist/releases` 中写出 Homebrew cask 和 winget 清单。由商店、Flatpak、Nix 或 TestFlight 安装的应用会把更新交给它们。
 
 ### Linux 上的副本
 
@@ -212,7 +212,7 @@ updater.Configure(updater.Config{Policy: func(o updater.Origin) updater.Action {
 - `updater.Check(cx)` 立即检查，与菜单项相同；`updater.CheckInBackground(cx)` 只在有新版本时提示；`updater.CheckDaily(cx)` 每天最多一次。
 - `updater.Status(cx)` 跟踪状态，包括 Linux、Windows、macOS 和 Android 上的下载进度。
 - `updater.SetAutomaticChecks`、`updater.SetAutomaticDownloads` 和 `updater.SetChannel` 保存用户的选择。
-- 开启自动下载（`updates.automatic_downloads`）后，后台检查会不经询问下载新版本：Linux、Windows 和 macOS 在应用退出时安装，Android 在下载完成后提示安装。
+- 开启自动下载（`updates.automatic_downloads`）后，后台检查会不经询问下载新版本：Linux、Windows 和 macOS 在应用退出时安装，Android 在下载完成后提示安装。退出前关闭自动下载会保留已下载的更新但不自动安装。
 - `updater.CapabilityOf(cx)` 说明这份副本如何更新，在 Linux、Windows 和 macOS 上还说明它从何而来（`Origin`），不需要网络请求。
 
 开发构建永远不会更新。
@@ -241,7 +241,7 @@ updater.Find(cx, false, func(u updater.Update) {
 
 - `Find` 传 `true` 时像自动检查一样检查，包括分阶段推送。
 - 每个版本的 `Notes` 是 App 显示的语言的 Markdown，没有则是默认说明。放在清单旁文件里的说明，在 `updater.LoadNotes(cx, r.Notes, func(markdown string, err error) {…})` 读取前 `Markdown` 为空。可以用 `ui.TextView{Markdown: markdown}` 显示。
-- `updater.Status(cx)` 跟踪下载（`Phase`、`Loaded`、`Total`），直到更新就绪（`PhaseReady`）。
+- `updater.Status(cx)` 跟踪下载（`Phase`、`Loaded`、`Total`），直到更新就绪（`PhaseReady`）。所有源都返回 404 或 410 时（如新版本已替换该安装包），`Download` 以 `updater.ErrGone` 失败，此时重新调用 `Find`。
 - `Install` 立即安装并重启。`InstallOnQuit` 在 Linux、Windows 和 macOS 上于应用退出时安装；Android 的安装器会询问用户，所以在 Android 上用 `Install`。
 
 ### 运行时配置

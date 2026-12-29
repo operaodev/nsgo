@@ -2,7 +2,11 @@
 
 package core
 
-import goruntime "runtime"
+import (
+	goruntime "runtime"
+
+	"github.com/nsgo-dev/nsgo/internal/driver"
+)
 
 // graphOwner is present only in instrumented builds: a development build records the goroutine of every graph, a test build that of each graph created with RootOptions.CheckCommits.
 type graphOwner struct{ goroutine uint64 }
@@ -24,6 +28,13 @@ func (rt *runtime) check() {
 	}
 }
 
+// checkOwner panics when the calling goroutine does not own the graph, even inside a batch. It reads only the fixed owner field, so a caller can run it before touching the graph.
+func (rt *runtime) checkOwner() {
+	if rt.goroutine != 0 && rt.goroutine != currentGoroutine() {
+		panic("core: the reactive graph belongs to another goroutine; use Scope.Post")
+	}
+}
+
 func currentGoroutine() uint64 {
 	var header [64]byte
 	n := goruntime.Stack(header[:], false)
@@ -35,4 +46,12 @@ func currentGoroutine() uint64 {
 		id = id*10 + uint64(b-'0')
 	}
 	return id
+}
+
+func init() {
+	driver.ScopeCheckGraph = func(scope any) {
+		if cx, ok := scope.(*Scope); ok && cx != nil && cx.rt != nil {
+			cx.rt.checkOwner()
+		}
+	}
 }

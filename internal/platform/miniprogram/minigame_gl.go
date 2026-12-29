@@ -22,13 +22,13 @@ import (
 
 // A mini game built with shaders (without nsgo_noshader: nsgo build drops that tag when the app compiles shaders or links package gpu) draws through the screen's WebGL 2 context. A canvas holds one kind of context, so the screen is WebGL's and the views' 2D drawing goes on an offscreen 2D canvas of the screen's size, which WebGL takes as a texture (texImage2D from a canvas, the documented stand-in for wx's wxBindCanvasTexture) and draws over the screen.
 //
-// A shader view, a GPU view or an effect stands among the views, so the painter walks them once per run of 2D drawing between two such items (screen.go's segments): each walk paints its run onto the 2D canvas, which is drawn onto the screen, then GL draws the item that ends the run at its place, its clip's box and its alpha. A shader view renders its program into a framebuffer of its own, a GPU view runs package webgl's backend with that framebuffer as its swapchain, and an effect renders its program over a picture of its children painted on a 2D canvas of their own; each is then drawn onto the screen through its view's transform. A canvas's shaded op (canvasshade) is rendered the same way and read back onto the canvas's 2D context, so it stays under what the drawing draws after it.
+// A shader view, a GPU view or an effect stands among the views, so the painter walks them once per run of 2D drawing between two such items (screen.go's segments): each walk paints its run onto the 2D canvas, which is drawn onto the screen, then GL draws the item that ends the run at its place, its clip's box and its alpha. A shader view renders its program into a framebuffer of its own, a GPU view runs package webgl's backend with that framebuffer as its swapchain, its 4x one, if it asks for 4 samples, the backend's own, and an effect renders its program over a picture of its children painted on a 2D canvas of their own; each is then drawn onto the screen through its view's transform. A canvas's shaded op (canvasshade) is rendered the same way and read back onto the canvas's 2D context, so it stays under what the drawing draws after it.
 //
 // Each run's drawing is kept in a texture of its own, so a frame where only GL's pictures changed (a GPU view's frame, a shader's animated lanes) draws the runs and the items again without walking the views or uploading anything.
 //
 // The friend ranking's shared canvas may be drawn onto the screen canvas only, or taken as a WebGL texture (WeChat's open data guide), never drawn onto an offscreen 2D canvas, so a ranking view is a GL item too: its shared canvas is uploaded each time it is drawn, as it changes on its own, and drawn fitted in its box. The 2D canvases (the layer and the effects' pictures) are marked offscreen, so the 2D path never draws it there.
 //
-// Transitions, screen and navigation shaders, a picture of the backdrop, the GPU views' multisampling and the context's loss are not drawn or handled: the views show as they are.
+// Transitions, screen and navigation shaders, a picture of the backdrop and the context's loss are not drawn or handled: the views show as they are.
 
 // screenAttributes are the screen context's attributes: premultiplied as the 2D canvas it stands in for, no depth or stencil buffer of its own (a GPU view has its own), and its pixels kept between the frames a game draws nothing new in.
 var screenAttributes = map[string]any{"alpha": true, "premultipliedAlpha": true, "antialias": false, "depth": false, "stencil": false, "preserveDrawingBuffer": true}
@@ -52,6 +52,8 @@ type screenWebGL struct {
 	canvas *canvasShading
 	// ranking is the texture the friend ranking's shared canvas is uploaded to, undefined until one is drawn.
 	ranking js.Value
+	// fencesHeld counts the handlers blocking the event loop on the engine, during which GPU frames complete as they are submitted (holdFences).
+	fencesHeld int
 }
 
 type glTexture struct {
@@ -96,11 +98,12 @@ type glView struct {
 	gpu           *glGPU
 }
 
-// glGPU is a GPU view's device: its controller, its backend once it initialized, and whether it waits to.
+// glGPU is a GPU view's device: its controller, its backend once it initialized, whether it waits to, and its frames the GPU has yet to finish.
 type glGPU struct {
 	ctrl    *webgl.Controller
 	backend *webgl.Backend
 	due     bool
+	fences  webgl.FrameFences
 }
 
 // glProgram is a shader's program linked for a shader view or an effect, with its uniform block.
@@ -258,22 +261,48 @@ func (gm *game) EnableCanvasShaders() {
 	}
 }
 
-// SubmitGPU runs a GPU view's frame on its backend and paints the screen again.
+// SubmitGPU runs a GPU view's frame on its backend and paints the screen again. The frame completes (gpu.FrameFence) once the GPU has finished it, or at once if no view took it.
 func (gm *game) SubmitGPU(frame driver.GPUFrame) {
-	// The backend copies the frame's data into WebGL as it runs it, so its sender may reuse that memory now (gpu.FrameFence), whether or not a view took it.
-	if frame.OnComplete != nil {
-		defer frame.OnComplete()
+	complete := frame.OnComplete
+	frame.OnComplete = nil
+	taken := gm.runGPU(frame)
+	switch {
+	case complete == nil:
+	case taken != nil && gm.gl.fencesHeld == 0:
+		taken.fences.Add(gm.gl.gl, complete)
+	default:
+		complete()
 	}
+}
+
+// runGPU runs frame on its view's backend and returns the view's device, nil if no view took the frame.
+func (gm *game) runGPU(frame driver.GPUFrame) *glGPU {
 	if gm.gl == nil {
-		return
+		return nil
 	}
 	v := gm.m.view(frame.ViewID)
 	g := gm.gl.views[v]
 	if v == nil || g == nil || g.gpu == nil || g.gpu.backend == nil || !g.gpu.ctrl.AcceptFrame(frame) {
-		return
+		return nil
 	}
 	g.gpu.backend.Submit(frame)
 	gm.invalidateGL()
+	return g.gpu
+}
+
+// holdFences completes every GPU frame still waiting and, until the returned release runs, every frame as it is submitted. A handler that blocks the event loop on the engine holds them: the engine may be waiting in gpu.Device.BeginFrame on a frame's fence, which only the event loop could complete.
+func (gm *game) holdFences() (release func()) {
+	sg := gm.gl
+	if sg == nil {
+		return func() {}
+	}
+	sg.fencesHeld++
+	for _, g := range sg.views {
+		if g.gpu != nil {
+			g.gpu.fences.Finish()
+		}
+	}
+	return func() { sg.fencesHeld-- }
 }
 
 // ratio is the screen's pixels per point.
@@ -605,6 +634,8 @@ func (sg *screenWebGL) release(v *view) {
 			g.gpu.backend.Destroy()
 		}
 		g.gpu.ctrl.Destroy()
+		// Completing a frame runs the app's callbacks, which may take mu.
+		sg.gm.afterUnlock(g.gpu.fences.Finish)
 	}
 	sg.deleteTarget(&g.target)
 	if g.prog != nil {

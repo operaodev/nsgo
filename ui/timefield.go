@@ -15,8 +15,9 @@ type TimeField struct {
 	Disabled     func() bool
 	OnChange     func(value base.TimeOfDay)
 	// Label names it for assistive technology.
-	Label  string
-	TestID string
+	Label     string
+	LabelFunc func() string
+	TestID    string
 	// Style merges over the field's.
 	Style core.Style
 }
@@ -34,7 +35,8 @@ func timeBox() (core.Style, core.Style) {
 // Render implements core.Node.
 func (t TimeField) Render(_ *core.Scope) core.Node {
 	box, segment := timeBox()
+	label, labelFunc := textPair(t.Label, t.LabelFunc)
 	return base.TimeField{Value: t.Value, DefaultValue: t.DefaultValue, Precision: t.Precision, HourCycle: t.HourCycle, Disabled: t.Disabled,
-		OnChange: t.OnChange, Label: t.Label, TestID: t.TestID, Style: box.Merge(t.Style),
+		OnChange: t.OnChange, Label: label, LabelFunc: labelFunc, TestID: t.TestID, Style: box.Merge(t.Style),
 		SegmentStyle: segment, SeparatorStyle: TypeBody}
 }

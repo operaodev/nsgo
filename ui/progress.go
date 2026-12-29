@@ -65,7 +65,8 @@ func (p Progress) Render(cx *core.Scope) core.Node {
 		}
 		cx.AfterFunc(0, tick)
 	}
-	detStyle := bar.Merge(core.Style{Transition: core.Transition{Duration: 200 * time.Millisecond, Easing: core.EaseOut, Properties: core.TransitionLayout}})
+	detStyle := bar
+	detStyle.Transition = core.Transition{Duration: 200 * time.Millisecond, Easing: core.EaseOut, Properties: core.TransitionLayout}
 	var indicatorStyle core.Style
 	var indicatorStyleFunc func() core.Style
 	if p.Indeterminate == nil {
@@ -83,20 +84,24 @@ func (p Progress) Render(cx *core.Scope) core.Node {
 				}
 				return full
 			}
-			third := core.Style{Width: core.Pct(100.0 / 3)}
-			if vertical {
-				third = core.Style{Height: core.Pct(100.0 / 3)}
+			s := core.Style{
+				Width:      core.Pct(100.0 / 3),
+				Transition: core.Transition{Duration: 900 * time.Millisecond, Easing: core.EaseInOut, Properties: core.TransitionTransform},
 			}
-			s := third.Merge(core.Style{
-				Transition: core.Transition{Duration: 900 * time.Millisecond, Easing: core.EaseInOut, Properties: core.TransitionTransform}})
+			if vertical {
+				s.Width = core.Length{}
+				s.Height = core.Pct(100.0 / 3)
+			}
 			if sweep.Get() {
 				sweepTo(&s)
 			}
 			return s
 		}
 	}
+	track := thick
+	track.CornerRadius, track.BorderWidth, track.Overflow, track.Background = RadiusFull, 0, core.Hidden, Alpha(core.ColorText, 0.12)
 	return base.Progress{Value: p.Value, Indeterminate: p.Indeterminate, Axis: p.Axis, Inverted: p.Inverted, Label: p.Label, LabelFunc: p.LabelFunc, TestID: p.TestID, Style: p.Style,
-		TrackStyle:         thick.Merge(core.Style{CornerRadius: RadiusFull, BorderWidth: 0, Overflow: core.Hidden, Background: ColorInset}),
+		TrackStyle:         track,
 		IndicatorStyle:     indicatorStyle,
 		IndicatorStyleFunc: indicatorStyleFunc}
 }

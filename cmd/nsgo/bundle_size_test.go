@@ -65,7 +65,7 @@ func TestListedPackagesCoreFeatures(t *testing.T) {
 		t.Fatalf("plain app features = %+v, want all false", got)
 	}
 
-	if err := os.WriteFile(filepath.Join(dir, "feats.go"), []byte("package main\nimport \"github.com/nsgo-dev/nsgo/core\"\nvar _ = core.View{Class: \"p-4\", Style: core.Style{CursorImage: &core.CustomCursor{}, Display: core.DisplayGrid, GlassEffect: core.GlassRegular}, SelectionBlock: &core.SelectionBlock{}}\nvar _ = core.CompileWGSL\nfunc f(cx *core.Scope) { cx.ScanCode(core.ScanOptions{}, nil); cx.CallHost(\"x\", nil, nil); cx.AuthSession(nil, core.AuthSessionOptions{}, nil); cx.Speak(\"hi\", core.Voice{}, nil) }\nvar _ = core.WebView{}\nvar _ = core.Image{}\nvar _ = struct{ Busy func() bool }{}\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "feats.go"), []byte("package main\nimport \"github.com/nsgo-dev/nsgo/core\"\nvar _ = core.View{Class: \"p-4\", Style: core.Style{CursorImage: &core.CustomCursor{}, Display: core.DisplayGrid, GlassEffect: core.GlassRegular}, SelectionBlock: &core.SelectionBlock{}}\nvar _ = core.CompileWGSL\nfunc f(cx *core.Scope) { cx.ScanCode(core.ScanOptions{}, nil); cx.CallHost(\"x\", nil, nil); cx.AuthSession(nil, core.AuthSessionOptions{}, nil); cx.AuthenticateUser(\"why\", core.UserAuthOptions{}, nil); cx.Speak(\"hi\", core.Voice{}, nil); cx.OnDownloadUpdate(nil) }\nvar _ = core.WebView{}\nvar _ = core.Image{}\nvar _ = struct{ Busy func() bool }{}\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	pkgs[0].GoFiles = append(pkgs[0].GoFiles, "feats.go")
@@ -84,9 +84,82 @@ func TestListedPackagesCoreFeatures(t *testing.T) {
 		webView:         true,
 		glass:           true,
 		imageDecode:     true,
+		downloads:       true,
+		userAuth:        true,
 	}
 	if got != want {
 		t.Fatalf("feature app = %+v, want %+v", got, want)
+	}
+}
+
+// TestListedPackagesCoreFeaturesFormRow keeps CSS Grid in an app whose only grid is the one a ui.FormRow lays its Value out with.
+func TestListedPackagesCoreFeaturesFormRow(t *testing.T) {
+	dir := t.TempDir()
+	writeFiles(t, dir, map[string]string{"main.go": "package main\nimport \"github.com/nsgo-dev/nsgo/ui\"\nvar _ = ui.FormRow{Title: \"Version\", Value: func() string { return \"1.0\" }}\n"})
+	pkgs := []licensePackage{{ImportPath: "example.com/app", Dir: dir, Imports: []string{nsgoModule + "/ui"}, GoFiles: []string{"main.go"}}}
+	if !listedPackagesCoreFeatures(pkgs, nil).grid {
+		t.Fatal("an app with a ui.FormRow is built without CSS Grid")
+	}
+}
+
+func TestListedPackagesCoreFeaturesDownloads(t *testing.T) {
+	cases := []struct {
+		name string
+		src  string
+		want bool
+	}{
+		{
+			name: "plain_text",
+			src:  "package main\nimport \"github.com/nsgo-dev/nsgo/core\"\nvar _ = core.Text{Content: \"hi\"}\n",
+			want: false,
+		},
+		{
+			name: "webview_ondownload_not_background_downloads",
+			src:  "package main\nimport \"github.com/nsgo-dev/nsgo/core\"\nvar _ = core.WebView{OnDownload: nil}\n",
+			want: false,
+		},
+		{
+			name: "user_dir_downloads_not_background_downloads",
+			src:  "package main\nimport \"github.com/nsgo-dev/nsgo/desktop\"\nvar _ = desktop.UserDirDownloads\n",
+			want: false,
+		},
+		{
+			name: "scope_download_call",
+			src:  "package main\nimport \"github.com/nsgo-dev/nsgo/core\"\nfunc f(cx *core.Scope) { _, _ = cx.Download(core.DownloadRequest{}, \"/tmp/a\", core.DownloadOptions{}) }\n",
+			want: true,
+		},
+		{
+			name: "on_download_update",
+			src:  "package main\nimport \"github.com/nsgo-dev/nsgo/core\"\nfunc f(cx *core.Scope) { cx.OnDownloadUpdate(func(core.DownloadProgress) {}) }\n",
+			want: true,
+		},
+		{
+			name: "download_task_type",
+			src:  "package main\nimport \"github.com/nsgo-dev/nsgo/core\"\nfunc f(t core.DownloadTask) { t.Cancel() }\n",
+			want: true,
+		},
+		{
+			name: "err_download_unavailable",
+			src:  "package main\nimport \"github.com/nsgo-dev/nsgo/core\"\nvar _ = core.ErrDownloadUnavailable\n",
+			want: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, "app.go"), []byte(tc.src), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			got := listedPackagesCoreFeatures([]licensePackage{{
+				ImportPath: "example.com/app",
+				Dir:        dir,
+				GoFiles:    []string{"app.go"},
+				Imports:    []string{"github.com/nsgo-dev/nsgo/core"},
+			}}, nil)
+			if got.downloads != tc.want {
+				t.Fatalf("downloads = %v, want %v", got.downloads, tc.want)
+			}
+		})
 	}
 }
 

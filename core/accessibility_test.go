@@ -74,6 +74,26 @@ func TestAccessibilityPropsFollowTheirSignals(t *testing.T) {
 	}
 }
 
+func TestTextAccessibilityImportance(t *testing.T) {
+	h := newHost(t, Size{Width: 100, Height: 100}, func(cx *Scope) Node {
+		return View{Children: []Node{
+			Text{TestID: "no", Content: "drawn", ImportantForAccessibility: ImportantNo},
+			Text{TestID: "nohide", Content: "gone", ImportantForAccessibility: ImportantNoHideDescendants},
+			Text{TestID: "yes", Content: "one", ImportantForAccessibility: ImportantYes},
+		}}
+	})
+	props := propsOf(h.commit())
+	if p := props[h.find("no").id]; p.ElementsHidden || p.Accessible != driver.AccessibleNo {
+		t.Errorf("important no props = %+v", p)
+	}
+	if p := props[h.find("nohide").id]; !p.ElementsHidden || p.Accessible != driver.AccessibleNo {
+		t.Errorf("important no-hide-descendants props = %+v", p)
+	}
+	if p := props[h.find("yes").id]; p.ElementsHidden || p.Accessible != driver.AccessibleYes {
+		t.Errorf("important yes props = %+v", p)
+	}
+}
+
 func TestALabelChangingAloneGoesAlone(t *testing.T) {
 	var count *Signal[int]
 	var off *Signal[bool]
@@ -644,5 +664,81 @@ func TestElementSetReadsTestIDFunc(t *testing.T) {
 	props = propsOf(h.commit())
 	if props[viewEl.n.id].TestID != "el-view-2" || props[textEl.n.id].TestID != "el-text-2" || props[imageEl.n.id].TestID != "el-image-2" {
 		t.Fatalf("updated Element TestIDs = %q, %q, %q", props[viewEl.n.id].TestID, props[textEl.n.id].TestID, props[imageEl.n.id].TestID)
+	}
+}
+
+// A view that yields to its controls is a named element only while it holds none, and comes back once they go.
+func TestYieldsToControls(t *testing.T) {
+	var shown *Signal[bool]
+	h := newHost(t, Size{Width: 300, Height: 300}, func(cx *Scope) Node {
+		shown = NewSignal(cx, false)
+		return View{TestID: "image", YieldsToControls: true, Role: RoleImage, Label: "A chart", OnPress: func(PressEvent) {}, Children: []Node{
+			View{Style: Style{Width: Pt(20), Height: Pt(20)}},
+			View{Style: Style{Display: DisplayNone}, Children: []Node{View{Role: RoleButton}}},
+			View{AccessibilityElementsHidden: func() bool { return true }, Children: []Node{View{Role: RoleButton}}},
+			Show{When: shown.Get, Then: func(*Scope) Node {
+				return View{Children: []Node{View{TestID: "zoom", Role: RoleButton, Label: "Zoom", OnPress: func(PressEvent) {}}}}
+			}},
+		}}
+	})
+	for i, on := range []bool{false, true, false} {
+		shown.Set(on)
+		h.commit()
+		p := h.find("image").sent.props
+		if on {
+			if p.Role != RoleNone || p.Label != "" || p.Accessible != driver.AccessibleNo || p.FocusStop(h.find("image").events()) {
+				t.Fatalf("step %d: a view around a control is an element: %+v", i, p)
+			}
+		} else if p.Role != RoleImage || p.Label != "A chart" || p.Accessible != driver.AccessibleAuto || !p.FocusStop(h.find("image").events()) {
+			t.Fatalf("step %d: a view without a control is no named image: %+v", i, p)
+		}
+	}
+}
+
+// An element a renderer builds yields too, and stops once it no longer asks to.
+func TestElementYieldsToControls(t *testing.T) {
+	var image *Element
+	h := newHost(t, Size{Width: 300, Height: 300}, func(cx *Scope) Node {
+		image = NewElement(cx, View{YieldsToControls: true, Role: RoleImage, Label: "A chart"})
+		image.Insert(NewElement(cx, View{Role: RoleButton, Label: "Zoom"}), nil)
+		return image
+	})
+	h.commit()
+	if p := image.n.sent.props; p.Role != RoleNone || p.Accessible != driver.AccessibleNo {
+		t.Fatalf("an element around a control is an element: %+v", p)
+	}
+	image.Set(View{Role: RoleImage, Label: "A chart"})
+	h.commit()
+	if p := image.n.sent.props; p.Role != RoleImage || p.Label != "A chart" {
+		t.Fatalf("an element that no longer yields is no image: %+v", p)
+	}
+}
+
+// TestTimerRole checks that a timer keeps its role and is no live region as it ticks, unless the app makes it one.
+func TestTimerRole(t *testing.T) {
+	var left *Signal[string]
+	h := newHost(t, Size{Width: 200, Height: 100}, func(cx *Scope) Node {
+		left = NewSignal(cx, "0:10")
+		return View{Children: []Node{
+			Text{TestID: "timer", Role: RoleTimer, ContentFunc: left.Get},
+			View{TestID: "view", Role: RoleTimer, Children: []Node{Text{Content: "0:10"}}},
+			Text{TestID: "spoken", Role: RoleTimer, LiveRegion: LiveRegionAssertive, Content: "0:10"},
+		}}
+	})
+	check := func() {
+		t.Helper()
+		for id, live := range map[string]LiveRegion{"timer": LiveRegionNone, "view": LiveRegionNone, "spoken": LiveRegionAssertive} {
+			if p := h.find(id).props; p.Role != RoleTimer || p.LiveRegion != live {
+				t.Errorf("%s: role %v, live region %v; want %v, %v", id, p.Role, p.LiveRegion, RoleTimer, live)
+			}
+		}
+	}
+	h.commit()
+	check()
+	left.Set("0:09")
+	h.commit()
+	check()
+	if got := driver.RoleName(RoleTimer); got != "timer" {
+		t.Errorf("timer selector name = %q", got)
 	}
 }

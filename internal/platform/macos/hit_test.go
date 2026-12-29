@@ -314,6 +314,24 @@ func TestCanReleasePressGuardsDisabledHiddenNonInteractiveAndDetached(t *testing
 	}
 	parent.nsHidden = false
 
+	// Zero opacity on self or ancestor (static or bound animated), while nil style defaults to opaque (1).
+	savedStyle := btn.style
+	btn.style = nil
+	if !btn.canReleasePress() {
+		t.Fatal("unstyled view (nil style) should default to opacity 1 and complete press")
+	}
+	btn.style = savedStyle
+	btn.style.Opacity = 0
+	if btn.canReleasePress() {
+		t.Fatal("zero-opacity view was allowed to complete press")
+	}
+	btn.style.Opacity = 1
+	parent.animated = driver.AnimatedValues{Set: 1 << driver.PropOpacity, Opacity: 0}
+	if btn.canReleasePress() {
+		t.Fatal("view inside zero-opacity animated ancestor was allowed to complete press")
+	}
+	parent.animated = driver.AnimatedValues{}
+
 	// PointerEventsNone on self/ancestor, PointerEventsBoxOnly on ancestor.
 	btn.props.PointerEvents = driver.PointerEventsNone
 	if btn.canReleasePress() {

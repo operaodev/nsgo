@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
+	"github.com/nsgo-dev/nsgo/internal/imageframes"
 )
 
 // The WebP fixtures in testdata were written with Pillow:
@@ -25,13 +26,14 @@ import (
 //	Image.new("RGBA", (2, 2), (255, 0, 0, 255)).save("red-2x2.webp", lossless=True)
 //	Image.new("RGBA", (2, 2), (0, 0, 255, 128)).save("blue-half-2x2.webp", lossless=True)
 //	Image.new("RGBA", (16, 16), (0, 255, 0, 128)).save("green-half-lossy-16x16.webp", quality=90)
+//	Five 16x16 patches, black, white, (128, 128, 128), red and blue, as "RGB".save("patches-lossy-80x16.webp", quality=90)
 //	f0 = Image.new("RGBA", (8, 8), (255, 0, 0, 255))
 //	f1 = f0.copy(); f1.paste((0, 0, 255, 255), (4, 4, 8, 8))
 //	f2 = Image.new("RGBA", (8, 8), (0, 0, 0, 0)); f2.paste((0, 255, 0, 255), (2, 2, 6, 6))
 //	f0.save("animated-8x8.webp", save_all=True, append_images=[f1, f2],
 //		duration=[50, 120, 5], loop=2, lossless=True)
 
-func readFixture(t *testing.T, name string) []byte {
+func readFixture(t testing.TB, name string) []byte {
 	t.Helper()
 	b, err := os.ReadFile("testdata/" + name)
 	if err != nil {
@@ -213,9 +215,9 @@ func TestDecodeRefusesHugeBitmaps(t *testing.T) {
 	var buf bytes.Buffer
 	png.Encode(&buf, image.NewGray(image.Rect(0, 0, 1, 1)))
 	data := buf.Bytes()
-	// Claim 10000×10000 pixels in IHDR, with its checksum fixed.
-	binary.BigEndian.PutUint32(data[16:], 10000)
-	binary.BigEndian.PutUint32(data[20:], 10000)
+	// Claim 11000×11000 pixels in IHDR, with its checksum fixed.
+	binary.BigEndian.PutUint32(data[16:], 11000)
+	binary.BigEndian.PutUint32(data[20:], 11000)
 	binary.BigEndian.PutUint32(data[29:], crc32.ChecksumIEEE(data[12:29]))
 	if _, err := Decode(data, Options{}); !errors.Is(err, ErrTooLarge) {
 		t.Fatalf("err = %v, want ErrTooLarge", err)
@@ -233,7 +235,7 @@ func gifFrame(r image.Rectangle, index ...uint8) *image.Paletted {
 	return m
 }
 
-func encodeGIF(t *testing.T, g *gif.GIF) []byte {
+func encodeGIF(t testing.TB, g *gif.GIF) []byte {
 	t.Helper()
 	var buf bytes.Buffer
 	if err := gif.EncodeAll(&buf, g); err != nil {
@@ -286,8 +288,8 @@ func TestGIFDisposalAndDelays(t *testing.T) {
 
 func TestGIFPlays(t *testing.T) {
 	for loops, want := range map[int]int{0: 0, -1: 1, 1: 2, 5: 6} {
-		if got := gifPlays(loops); got != want {
-			t.Errorf("gifPlays(%d) = %d, want %d", loops, got, want)
+		if got := imageframes.GIFPlays(loops); got != want {
+			t.Errorf("imageframes.GIFPlays(%d) = %d, want %d", loops, got, want)
 		}
 	}
 	still := &gif.GIF{Image: []*image.Paletted{gifFrame(image.Rect(0, 0, 1, 1), 1)}, Delay: []int{0}, LoopCount: -1}
@@ -407,8 +409,15 @@ func TestWebPStill(t *testing.T) {
 		t.Fatalf("lossless = %v %dx%d %v", img.Format, img.Width, img.Height, px(img, 0, 1, 1))
 	}
 	img = decode(t, readFixture(t, "green-half-lossy-16x16.webp"), Options{})
-	if got := px(img, 0, 8, 8); !near(got, [4]byte{0, 128, 0, 128}, 12) {
+	if got := px(img, 0, 8, 8); !near(got, [4]byte{0, 128, 0, 128}, 2) {
 		t.Errorf("lossy with alpha = %v, want half green premultiplied", got)
+	}
+	// libwebp decodes the patches' centers to these colors.
+	img = decode(t, readFixture(t, "patches-lossy-80x16.webp"), Options{})
+	for i, want := range [][4]byte{{0, 0, 0, 255}, {255, 255, 255, 255}, {128, 128, 128, 255}, {255, 1, 0, 255}, {0, 0, 255, 255}} {
+		if got := px(img, 0, i*16+7, 7); !near(got, want, 2) {
+			t.Errorf("lossy patch %d = %v, want %v", i, got, want)
+		}
 	}
 }
 
@@ -442,7 +451,7 @@ func TestWebPAnimation(t *testing.T) {
 }
 
 // anmf makes an ANMF chunk of the picture in a still WebP's file.
-func anmf(t *testing.T, still []byte, x, y, w, h, ms int, flags byte) riffChunk {
+func anmf(t testing.TB, still []byte, x, y, w, h, ms int, flags byte) imageframes.RIFFChunk {
 	t.Helper()
 	b := make([]byte, 16)
 	put24 := func(at, v int) { b[at], b[at+1], b[at+2] = byte(v), byte(v>>8), byte(v>>16) }
@@ -454,12 +463,12 @@ func anmf(t *testing.T, still []byte, x, y, w, h, ms int, flags byte) riffChunk 
 	b[15] = flags
 	var payload []byte
 	for _, c := range riffChunks(still[12:]) {
-		if c.id == "VP8X" {
+		if c.ID == "VP8X" {
 			continue
 		}
 		payload = append(payload, riff(c)[12:]...)
 	}
-	return riffChunk{"ANMF", append(b, payload...)}
+	return imageframes.RIFFChunk{ID: "ANMF", Data: append(b, payload...)}
 }
 
 func TestWebPAnimationBlendingAndDisposal(t *testing.T) {
@@ -474,14 +483,14 @@ func TestWebPAnimationBlendingAndDisposal(t *testing.T) {
 		noBlend = 0x02
 	)
 	file := riff(
-		riffChunk{"VP8X", header},
-		riffChunk{"ANIM", []byte{0, 0, 0, 0, 3, 0}},
+		imageframes.RIFFChunk{ID: "VP8X", Data: header},
+		imageframes.RIFFChunk{ID: "ANIM", Data: []byte{0, 0, 0, 0, 3, 0}},
 		anmf(t, redStill, 0, 0, 2, 2, 0, dispose),
 		anmf(t, blueStill, 2, 2, 2, 2, 40, 0),
 		anmf(t, blueStill, 2, 2, 2, 2, 40, 0),
 		anmf(t, blueStill, 2, 2, 2, 2, 40, noBlend),
 		anmf(t, greenStill, 0, 0, 16, 16, 40, noBlend),
-		riffChunk{"ANMF", append(make([]byte, 16), riff(riffChunk{"VP8L", []byte("damaged")})[12:]...)},
+		imageframes.RIFFChunk{ID: "ANMF", Data: append(make([]byte, 16), riff(imageframes.RIFFChunk{ID: "VP8L", Data: []byte("damaged")})[12:]...)},
 	)
 	img := decode(t, file, Options{})
 	if img.Width != 16 || img.Height != 16 || img.Plays != 3 {
@@ -519,12 +528,12 @@ func TestWebPAnimationLimits(t *testing.T) {
 	header[0] = 0x02
 	header[4], header[5], header[6] = 0xff, 0xff, 0x0f // 1Mi wide
 	header[7] = 99
-	file := riff(riffChunk{"VP8X", header}, riffChunk{"ANIM", make([]byte, 6)})
+	file := riff(imageframes.RIFFChunk{ID: "VP8X", Data: header}, imageframes.RIFFChunk{ID: "ANIM", Data: make([]byte, 6)})
 	if _, err := Decode(file, Options{}); !errors.Is(err, ErrTooLarge) {
 		t.Errorf("a huge canvas: err = %v, want ErrTooLarge", err)
 	}
 	header[4], header[5], header[6], header[7] = 1, 0, 0, 1
-	file = riff(riffChunk{"VP8X", header}, riffChunk{"ANIM", make([]byte, 6)})
+	file = riff(imageframes.RIFFChunk{ID: "VP8X", Data: header}, imageframes.RIFFChunk{ID: "ANIM", Data: make([]byte, 6)})
 	if _, err := Decode(file, Options{}); err == nil {
 		t.Error("an animation without frames decoded")
 	}
@@ -534,12 +543,12 @@ func TestWebPOversizedNoOverflow(t *testing.T) {
 	put24 := func(b []byte, v int) {
 		b[0], b[1], b[2] = byte(v), byte(v>>8), byte(v>>16)
 	}
-	vp8x := func(flags byte, w, h int) riffChunk {
+	vp8x := func(flags byte, w, h int) imageframes.RIFFChunk {
 		hbuf := make([]byte, 10)
 		hbuf[0] = flags
 		put24(hbuf[4:7], w-1)
 		put24(hbuf[7:10], h-1)
-		return riffChunk{"VP8X", hbuf}
+		return imageframes.RIFFChunk{ID: "VP8X", Data: hbuf}
 	}
 	// 65536*65536 overflows 32-bit int to 0; 65535*65535 overflows to negative.
 	anmfHeader := make([]byte, 16)
@@ -552,11 +561,11 @@ func TestWebPOversizedNoOverflow(t *testing.T) {
 	}{
 		{
 			"65536x65536 animated VP8X",
-			riff(vp8x(0x02, 65536, 65536), riffChunk{"ANIM", make([]byte, 6)}),
+			riff(vp8x(0x02, 65536, 65536), imageframes.RIFFChunk{ID: "ANIM", Data: make([]byte, 6)}),
 		},
 		{
 			"65535x65535 animated VP8X",
-			riff(vp8x(0x02, 65535, 65535), riffChunk{"ANIM", make([]byte, 6)}),
+			riff(vp8x(0x02, 65535, 65535), imageframes.RIFFChunk{ID: "ANIM", Data: make([]byte, 6)}),
 		},
 		{
 			"65536x65536 still VP8X",
@@ -564,7 +573,7 @@ func TestWebPOversizedNoOverflow(t *testing.T) {
 		},
 		{
 			"16x16 animated VP8X with 65536x65536 ANMF frame",
-			riff(vp8x(0x02, 16, 16), riffChunk{"ANIM", make([]byte, 6)}, riffChunk{"ANMF", anmfHeader}),
+			riff(vp8x(0x02, 16, 16), imageframes.RIFFChunk{ID: "ANIM", Data: make([]byte, 6)}, imageframes.RIFFChunk{ID: "ANMF", Data: anmfHeader}),
 		},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -1012,10 +1021,10 @@ func TestDecodeStillGIFAndWebP(t *testing.T) {
 		header[0] = 0x12
 		header[4], header[7] = 1, 1
 		withBadFrame1 := riff(
-			riffChunk{"VP8X", header},
-			riffChunk{"ANIM", []byte{0, 0, 0, 0, 0, 0}},
+			imageframes.RIFFChunk{ID: "VP8X", Data: header},
+			imageframes.RIFFChunk{ID: "ANIM", Data: []byte{0, 0, 0, 0, 0, 0}},
 			anmf(t, redStill, 0, 0, 2, 2, 50, 0),
-			riffChunk{"ANMF", append(make([]byte, 16), riff(riffChunk{"VP8L", []byte("corrupt")})[12:]...)},
+			imageframes.RIFFChunk{ID: "ANMF", Data: append(make([]byte, 16), riff(imageframes.RIFFChunk{ID: "VP8L", Data: []byte("corrupt")})[12:]...)},
 		)
 		got := decode(t, withBadFrame1, Options{Layout: RGBA, Still: true})
 		if len(got.Frames) != 1 {

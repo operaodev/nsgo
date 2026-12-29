@@ -15,6 +15,7 @@ import (
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
 	"github.com/nsgo-dev/nsgo/internal/logging"
+	"github.com/nsgo-dev/nsgo/internal/platform/cuda"
 	"github.com/nsgo-dev/nsgo/internal/platform/glgpu"
 	"github.com/nsgo-dev/nsgo/internal/platform/imagedecode"
 	"github.com/nsgo-dev/nsgo/internal/platform/imageload"
@@ -39,6 +40,7 @@ type glGPUView struct {
 	hdrTex            uint32
 	hdrW, hdrH        int
 	msaa              glgpu.SwapchainMSAA
+	single            bool // whether the device's surface has 1 sample a pixel, whatever cfg asks for
 	frames            []driver.GPUFrame
 }
 
@@ -63,6 +65,7 @@ var (
 	glCompressedTexSubImage2D         func(target uint32, level, x, y, w, h int32, format uint32, imageSize int32, data unsafe.Pointer)
 	glCompressedTexImage3D            func(target uint32, level int32, internalFormat uint32, w, h, d, border, imageSize int32, data unsafe.Pointer)
 	glCompressedTexSubImage3D         func(target uint32, level, x, y, z, w, h, d int32, format uint32, imageSize int32, data unsafe.Pointer)
+	glCopyImageSubData                func(src, srcTarget uint32, srcLevel, srcX, srcY, srcZ int32, dst, dstTarget uint32, dstLevel, dstX, dstY, dstZ, w, h, d int32)
 	glGenSamplers                     func(n int32, out *uint32)
 	glDeleteSamplers                  func(n int32, ids *uint32)
 	glBindSampler                     func(unit, sampler uint32)
@@ -94,6 +97,12 @@ var (
 	glColorMask                       func(r, g, b, a uint8)
 	glBlendFuncSeparate               func(srcRGB, dstRGB, srcA, dstA uint32)
 	glBlendEquationSeparate           func(modeRGB, modeA uint32)
+	glClearBufferfv                   func(buffer uint32, drawBuffer int32, value *float32)
+	glEnablei                         func(cap, index uint32)
+	glDisablei                        func(cap, index uint32)
+	glColorMaski                      func(index uint32, r, g, b, a uint8)
+	glBlendFuncSeparatei              func(index, srcRGB, dstRGB, srcA, dstA uint32)
+	glBlendEquationSeparatei          func(index, modeRGB, modeA uint32)
 	glBlendColor                      func(r, g, b, a float32)
 	glClearDepth                      func(d float64)
 	glClearDepthf                     func(d float32)
@@ -109,7 +118,6 @@ var (
 	glDrawElementsIndirect            func(mode uint32, typ uint32, offset uintptr)
 	glGetIntegerv                     func(pname uint32, data *int32)
 	glGetString                       func(name uint32) uintptr
-	glGetError                        func() uint32
 	glGetGraphicsResetStatus          func() uint32
 	glGetGraphicsResetStatusARB       func() uint32
 	glGetGraphicsResetStatusEXT       func() uint32
@@ -131,6 +139,7 @@ var (
 	glMemoryBarrier                   func(barriers uint32)
 	glBindImageTexture                func(unit, texture uint32, level int32, layered uint8, layer int32, access, format uint32)
 	glTexStorage2D                    func(target uint32, levels int32, internalFormat uint32, width, height int32)
+	glTexStorage3D                    func(target uint32, levels int32, internalFormat uint32, width, height, depth int32)
 	glMapBufferRange                  func(target uint32, offset, length int, access uint32) uintptr
 	glUnmapBuffer                     func(target uint32) uint8
 	glGetIntegeri_v                   func(target, index uint32, data *int32)
@@ -216,6 +225,7 @@ func loadGPUFuncs() bool {
 			opt(&glCompressedTexSubImage2D, "glCompressedTexSubImage2D")
 			opt(&glCompressedTexImage3D, "glCompressedTexImage3D")
 			opt(&glCompressedTexSubImage3D, "glCompressedTexSubImage3D")
+			opt(&glCopyImageSubData, "glCopyImageSubData")
 			opt(&glGetStringi, "glGetStringi")
 			fn(&glGenSamplers, "glGenSamplers")
 			fn(&glDeleteSamplers, "glDeleteSamplers")
@@ -248,6 +258,7 @@ func loadGPUFuncs() bool {
 			fn(&glColorMask, "glColorMask")
 			fn(&glBlendFuncSeparate, "glBlendFuncSeparate")
 			fn(&glBlendEquationSeparate, "glBlendEquationSeparate")
+			fn(&glClearBufferfv, "glClearBufferfv")
 			fn(&glBlendColor, "glBlendColor")
 			fn(&glClearStencil, "glClearStencil")
 			fn(&glDrawArraysInstanced, "glDrawArraysInstanced")
@@ -255,7 +266,6 @@ func loadGPUFuncs() bool {
 			fn(&glDrawElementsInstanced, "glDrawElementsInstanced")
 			fn(&glGetIntegerv, "glGetIntegerv")
 			fn(&glGetString, "glGetString")
-			fn(&glGetError, "glGetError")
 
 			// API-specific depth range / base-vertex entry points.
 			opt(&glClearDepth, "glClearDepth")
@@ -274,6 +284,11 @@ func loadGPUFuncs() bool {
 			opt(&glGetQueryObjectuiv, "glGetQueryObjectuiv")
 			opt(&glGetQueryObjectui64v, "glGetQueryObjectui64v")
 			opt(&glGetQueryObjectui64vEXT, "glGetQueryObjectui64vEXT")
+			opt(&glEnablei, "glEnablei")
+			opt(&glDisablei, "glDisablei")
+			opt(&glColorMaski, "glColorMaski")
+			opt(&glBlendFuncSeparatei, "glBlendFuncSeparatei")
+			opt(&glBlendEquationSeparatei, "glBlendEquationSeparatei")
 			opt(&glProgramParameteri, "glProgramParameteri")
 			opt(&glGetProgramBinary, "glGetProgramBinary")
 			opt(&glProgramBinary, "glProgramBinary")
@@ -282,6 +297,7 @@ func loadGPUFuncs() bool {
 			opt(&glMemoryBarrier, "glMemoryBarrier")
 			opt(&glBindImageTexture, "glBindImageTexture")
 			opt(&glTexStorage2D, "glTexStorage2D")
+			opt(&glTexStorage3D, "glTexStorage3D")
 			opt(&glMapBufferRange, "glMapBufferRange")
 			opt(&glUnmapBuffer, "glUnmapBuffer")
 			opt(&glGetIntegeri_v, "glGetIntegeri_v")
@@ -471,11 +487,8 @@ func (e epoxyGL) CompressedTexSubImage3D(target uint32, level, x, y, z, width, h
 	}
 }
 
-// probeGLCompressionFeatures queries the active OpenGL / GLES context for BC, ETC2 and ASTC texture compression support.
-func probeGLCompressionFeatures(api epoxyGL, es bool) (bc, etc2, astc bool, formats []driver.GPUTextureFormat) {
-	if glCompressedTexImage2D == nil || glCompressedTexSubImage2D == nil {
-		return false, false, false, nil
-	}
+// glExtensions are the extensions of the current context.
+func glExtensions(api epoxyGL) map[string]bool {
 	exts := map[string]bool{}
 	if glGetStringi != nil {
 		n := api.GetIntegerv(glgpu.GLNumExtensions)
@@ -485,9 +498,15 @@ func probeGLCompressionFeatures(api epoxyGL, es bool) (bc, etc2, astc bool, form
 			}
 		}
 	}
-	major := api.GetIntegerv(glgpu.GLMajorVersion)
-	minor := api.GetIntegerv(glgpu.GLMinorVersion)
-	return glgpu.ProbeCompressionFeatures(exts, major, minor, es)
+	return exts
+}
+
+// probeGLCompressionFeatures queries the active OpenGL / GLES context for BC, ETC2 and ASTC texture compression support.
+func probeGLCompressionFeatures(api epoxyGL, es bool) (bc, etc2, astc bool, formats []driver.GPUTextureFormat) {
+	if glCompressedTexImage2D == nil || glCompressedTexSubImage2D == nil {
+		return false, false, false, nil
+	}
+	return glgpu.ProbeCompressionFeatures(glExtensions(api), api.GetIntegerv(glgpu.GLMajorVersion), api.GetIntegerv(glgpu.GLMinorVersion), es)
 }
 func (e epoxyGL) TexParameteri(target, pname uint32, param int32) {
 	glTexParameteri(target, pname, param)
@@ -601,6 +620,33 @@ func (e epoxyGL) BlendFuncSeparate(srcRGB, dstRGB, srcAlpha, dstAlpha uint32) {
 func (e epoxyGL) BlendEquationSeparate(modeRGB, modeAlpha uint32) {
 	glBlendEquationSeparate(modeRGB, modeAlpha)
 }
+func (e epoxyGL) ClearBufferfv(buffer uint32, drawBuffer int32, value *[4]float32) {
+	glClearBufferfv(buffer, drawBuffer, &value[0])
+}
+
+// SupportsIndexedBlend asks for a version or extension, because libepoxy exports every function and aborts in one the context lacks. It resolves the core names to the extensions' functions.
+func (e epoxyGL) SupportsIndexedBlend() bool {
+	if glEnablei == nil || glDisablei == nil || glColorMaski == nil || glBlendFuncSeparatei == nil || glBlendEquationSeparatei == nil {
+		return false
+	}
+	major := e.GetIntegerv(glgpu.GLMajorVersion)
+	minor := e.GetIntegerv(glgpu.GLMinorVersion)
+	if e.es {
+		return major > 3 || (major == 3 && minor >= 2) || e.hasExtension("GL_OES_draw_buffers_indexed") || e.hasExtension("GL_EXT_draw_buffers_indexed")
+	}
+	return major >= 4 || e.hasExtension("GL_ARB_draw_buffers_blend")
+}
+func (e epoxyGL) Enablei(cap, index uint32)  { glEnablei(cap, index) }
+func (e epoxyGL) Disablei(cap, index uint32) { glDisablei(cap, index) }
+func (e epoxyGL) ColorMaski(index uint32, r, g, b, a bool) {
+	glColorMaski(index, boolU8(r), boolU8(g), boolU8(b), boolU8(a))
+}
+func (e epoxyGL) BlendFuncSeparatei(index, srcRGB, dstRGB, srcAlpha, dstAlpha uint32) {
+	glBlendFuncSeparatei(index, srcRGB, dstRGB, srcAlpha, dstAlpha)
+}
+func (e epoxyGL) BlendEquationSeparatei(index, modeRGB, modeAlpha uint32) {
+	glBlendEquationSeparatei(index, modeRGB, modeAlpha)
+}
 func (e epoxyGL) BlendColor(r, g, b, a float32) { glBlendColor(r, g, b, a) }
 func (e epoxyGL) ClearColor(r, g, b, a float32) { glClearColor(r, g, b, a) }
 func (e epoxyGL) ClearDepthf(d float32) {
@@ -656,6 +702,9 @@ func (e epoxyGL) GetIntegerv(pname uint32) int32 {
 	return v
 }
 func (e epoxyGL) GetError() uint32 { return glGetError() }
+
+// SupportsBaseInstance reports whether an OpenGL ES context's indirect draws take a first instance.
+func (e epoxyGL) SupportsBaseInstance() bool { return e.hasExtension("GL_EXT_base_instance") }
 
 func (e epoxyGL) hasExtension(name string) bool {
 	if glGetStringi == nil {
@@ -763,9 +812,23 @@ func (e epoxyGL) GetProgramBinary(prog uint32) (uint32, []byte, bool) {
 	return binFmt, buf[:written], true
 }
 
+// SupportsCopyImage asks for a version or extension, as SupportsIndexedBlend does.
+func (e epoxyGL) SupportsCopyImage() bool {
+	if glCopyImageSubData == nil {
+		return false
+	}
+	major, minor := e.GetIntegerv(glgpu.GLMajorVersion), e.GetIntegerv(glgpu.GLMinorVersion)
+	if e.es {
+		return major > 3 || (major == 3 && minor >= 2)
+	}
+	return major > 4 || (major == 4 && minor >= 3) || e.hasExtension("GL_ARB_copy_image")
+}
+func (e epoxyGL) CopyImageSubData(src, srcTarget uint32, srcLevel, srcX, srcY, srcZ int32, dst, dstTarget uint32, dstLevel, dstX, dstY, dstZ, width, height, depth int32) {
+	glCopyImageSubData(src, srcTarget, srcLevel, srcX, srcY, srcZ, dst, dstTarget, dstLevel, dstX, dstY, dstZ, width, height, depth)
+}
 func (e epoxyGL) SupportsCompute() bool {
 	if glDispatchCompute == nil || glDispatchComputeIndirect == nil || glMemoryBarrier == nil ||
-		glBindImageTexture == nil || glTexStorage2D == nil || glMapBufferRange == nil ||
+		glBindImageTexture == nil || glTexStorage2D == nil || glTexStorage3D == nil || glMapBufferRange == nil ||
 		glUnmapBuffer == nil || glGetIntegeri_v == nil || glGetInteger64v == nil {
 		return false
 	}
@@ -793,6 +856,9 @@ func (e epoxyGL) BindImageTexture(unit, texture uint32, level int32, layered boo
 }
 func (e epoxyGL) TexStorage2D(target uint32, levels int32, internalFormat uint32, width, height int32) {
 	glTexStorage2D(target, levels, internalFormat, width, height)
+}
+func (e epoxyGL) TexStorage3D(target uint32, levels int32, internalFormat uint32, width, height, depth int32) {
+	glTexStorage3D(target, levels, internalFormat, width, height, depth)
 }
 func (e epoxyGL) MapBufferRangeRead(target uint32, offset, length int) ([]byte, bool) {
 	if glMapBufferRange == nil || glUnmapBuffer == nil || length <= 0 {
@@ -971,11 +1037,18 @@ func (w *window) SubmitGPU(frame driver.GPUFrame) {
 	w.gpuPosted = true
 	w.gpuMu.Unlock()
 	if wake {
-		gIdleApply(cbGPUFlush, w.handle)
+		gIdleApply(cbGPUFlush, w.handle, gpuFlushWork)
 	}
 }
 
 func gpuFlushCallback(data uintptr) int32 {
+	if !loopWork.start(cbGPUFlush, data) {
+		return 0
+	}
+	return gpuFlushWork(data)
+}
+
+func gpuFlushWork(data uintptr) int32 {
 	if w := windowOf(data); w != nil {
 		if w.closing.Load() {
 			w.closeAllGPU()
@@ -1115,16 +1188,21 @@ func (w *window) initGPUContext(v *view, g *glGPUView, context uintptr) bool {
 	bc, etc2, astc, compFormats := probeGLCompressionFeatures(api, es)
 	msaa4x := hasGLRenderbufferFuncs() && glgpu.SupportsMSAA4x(api)
 	feat := driver.GPUFeatures{
+		IndirectFirstInstance:  glgpu.IndirectFirstInstance(glExtensions(api), api.GetIntegerv(glgpu.GLMajorVersion), api.GetIntegerv(glgpu.GLMinorVersion), es),
 		MSAA4x:                 msaa4x,
 		Depth32Float:           true,
 		Texture3D:              true,
+		InstanceStepRate:       true,
 		TextureCompressionBC:   bc,
 		TextureCompressionETC2: etc2,
 		TextureCompressionASTC: astc,
 		CompressedFormats:      compFormats,
+		FormatUsages:           glgpu.FormatUsages(glExtensions(api), api.GetIntegerv(glgpu.GLMajorVersion), api.GetIntegerv(glgpu.GLMinorVersion), es),
 	}
 	importer := newEGLImporter()
 	feat.ImportDMABuf = importer != nil
+	cu := cuda.ForCurrentGL()
+	feat.ImportCUDA = cu != nil
 	g.generation++
 	g.ctx = glgpu.NewContext(api, es, g.generation, lim, feat)
 	if glGetString != nil {
@@ -1140,6 +1218,9 @@ func (w *window) initGPUContext(v *view, g *glGPUView, context uintptr) bool {
 	if importer != nil {
 		g.ctx.SetImporter(importer)
 	}
+	if cu != nil {
+		g.ctx.SetCUDA(cu)
+	}
 	if g.colorCleanup != nil {
 		g.colorCleanup()
 		g.colorCleanup = nil
@@ -1154,6 +1235,7 @@ func (w *window) initGPUContext(v *view, g *glGPUView, context uintptr) bool {
 	surfFmt, surfCS := resolveLinuxGPUSurface(g.cfg, negotiatedCS)
 	g.surfaceFormat = surfFmt
 	g.surfaceColorSpace = surfCS
+	g.ctx.SetSurfaceFormat(surfFmt)
 	g.colorCleanup = colorCleanup
 	g.resetStatus = probeGLGraphicsResetStatus(api, es)
 
@@ -1161,6 +1243,17 @@ func (w *window) initGPUContext(v *view, g *glGPUView, context uintptr) bool {
 	g.hasRendered = false
 	pw, ph := gpuPhysicalSize(v, g.area)
 	g.width, g.height = pw, ph
+	// Making the 4x framebuffer now tells the app how many samples it has before it makes a pipeline.
+	g.single = true
+	if g.cfg.SampleCount == 4 && feat.MSAA4x {
+		bound := uint32(api.GetIntegerv(glgpu.GLFramebufferBinding))
+		g.single = !g.msaa.Ensure(g.ctx, int32(pw), int32(ph), 4, surfFmt, g.cfg.DepthFormat)
+		api.BindFramebuffer(glgpu.GLFramebuffer, bound)
+	}
+	samples := 4
+	if g.single {
+		samples = 1
+	}
 	w.gpuMu.Lock()
 	if w.gpuMaxTex == nil {
 		w.gpuMaxTex = map[driver.NodeID]uint32{}
@@ -1178,6 +1271,7 @@ func (w *window) initGPUContext(v *view, g *glGPUView, context uintptr) bool {
 				Height:            ph,
 				SurfaceFormat:     surfFmt,
 				SurfaceColorSpace: surfCS,
+				SurfaceSamples:    samples,
 				Limits:            lim,
 				Features:          feat,
 				Adapter:           glAdapterInfo(es),
@@ -1254,10 +1348,12 @@ func glAdapterInfo(es bool) driver.GPUAdapterInfo {
 	if glGetString == nil {
 		return driver.GPUAdapterInfo{API: api}
 	}
+	renderer := goString(glGetString(gpuGLRenderer))
 	return driver.GPUAdapterInfo{
 		API:         api,
 		Vendor:      goString(glGetString(gpuGLVendor)),
-		Description: goString(glGetString(gpuGLRenderer)),
+		Description: renderer,
+		Software:    driver.IsSoftwareGPU(renderer),
 	}
 }
 
@@ -1296,6 +1392,10 @@ func (g *glGPUView) ensureHDRTarget(pw, ph int) uint32 {
 	gl.TexParameteri(glgpu.GLTexture2D, glgpu.GLTextureMinFit, glgpu.GLNearest)
 	gl.TexParameteri(glgpu.GLTexture2D, glgpu.GLTextureMagFit, glgpu.GLNearest)
 	gl.BindTexture(glgpu.GLTexture2D, 0)
+	if g.ctx.RanOutOfMemory() {
+		gl.DeleteTexture(tex)
+		return 0
+	}
 
 	fbo := gl.GenFramebuffer()
 	gl.BindFramebuffer(glgpu.GLFramebuffer, fbo)
@@ -1357,6 +1457,11 @@ func gpuResizeCallback(area uintptr, width, height int32, data uintptr) {
 // cleanup, clears dead GL state, and emits GPUEventDeviceLost (when realized)
 // or GPUEventError (before first realization).
 func (w *window) handleGPURenderError(v *view, g *glGPUView, msg string) {
+	w.loseGPU(v, g, driver.GPULostReset, msg)
+}
+
+// loseGPU is handleGPURenderError for a device lost for reason.
+func (w *window) loseGPU(v *view, g *glGPUView, reason driver.GPUDeviceLostReason, msg string) {
 	frames := g.frames
 	g.frames = nil
 	completeGPUFrames(frames)
@@ -1374,7 +1479,7 @@ func (w *window) handleGPURenderError(v *view, g *glGPUView, msg string) {
 		linuxDispatchGPUEvent(w, v.id, &driver.GPUEvent{
 			Kind:       driver.GPUEventDeviceLost,
 			Generation: g.generation,
-			LostReason: driver.GPULostReset,
+			LostReason: reason,
 			Message:    msg,
 		})
 	} else {
@@ -1382,9 +1487,17 @@ func (w *window) handleGPURenderError(v *view, g *glGPUView, msg string) {
 	}
 }
 
-// checkGPUGraphicsReset polls glGetGraphicsResetStatus (when supported by the
-// active context) and transitions the view to device-lost on a non-zero status.
+// checkGPUGraphicsReset transitions the view to device-lost when OpenGL ran out of memory, or when
+// glGetGraphicsResetStatus (when supported by the active context) returns a non-zero status.
 func (w *window) checkGPUGraphicsReset(v *view, g *glGPUView) bool {
+	if g.ctx != nil && g.ctx.RanOutOfMemory() {
+		// The context lives on, so what the view holds in it goes first.
+		g.releaseHDRTarget()
+		g.msaa.Release(g.ctx.GL())
+		g.ctx.DestroyAll()
+		w.loseGPU(v, g, driver.GPULostOutOfMemory, "OpenGL ran out of memory")
+		return true
+	}
 	if g.resetStatus == nil {
 		return false
 	}
@@ -1439,10 +1552,10 @@ func gpuRenderCallback(area, context, data uintptr) uintptr {
 	if hdrFBO := g.ensureHDRTarget(pw, ph); hdrFBO != 0 {
 		singleFBO = hdrFBO
 	}
-	drawFBO := singleFBO
-	if g.cfg.SampleCount == 4 && g.ctx.Features().MSAA4x {
-		if msaaFBO := g.msaa.Ensure(g.ctx.GL(), int32(pw), int32(ph), 4, g.surfaceFormat, g.cfg.DepthFormat); msaaFBO != 0 {
-			drawFBO = msaaFBO
+	if g.cfg.SampleCount == 4 && !g.single {
+		had := g.msaa.FBO() != 0
+		if !g.msaa.Ensure(g.ctx, int32(pw), int32(ph), 4, g.surfaceFormat, g.cfg.DepthFormat) && had {
+			w.dispatchGPUError(v.id, g.generation, driver.GPUErrorOutOfMemory, driver.GPUSamplesLost(pw, ph))
 		}
 	} else if g.msaa.FBO() != 0 {
 		g.msaa.Release(g.ctx.GL())
@@ -1456,11 +1569,11 @@ func gpuRenderCallback(area, context, data uintptr) uintptr {
 		if fr.Generation != 0 && fr.Generation != g.generation {
 			continue
 		}
-		if drawFBO != singleFBO && g.hasRendered && !wroteSwapchain && !resolvedMSAA && glgpu.FrameHasSurfaceReadback(fr) && !glgpu.FrameHasSwapchainPass(fr) {
-			g.msaa.ResolveTo(g.ctx.GL(), singleFBO, int32(pw), int32(ph))
+		if g.msaa.FBO() != 0 && g.hasRendered && !wroteSwapchain && !resolvedMSAA && glgpu.FrameHasSurfaceReadback(fr) && !glgpu.FrameHasSwapchainPass(fr) {
+			g.msaa.ResolveTo(g.ctx, singleFBO, int32(pw), int32(ph))
 			resolvedMSAA = true
 		}
-		readbacks, errs := g.ctx.ExecuteFrameResolved(fr, drawFBO, singleFBO, int32(pw), int32(ph))
+		readbacks, errs := g.ctx.ExecuteFrameResolved(fr, &g.msaa, singleFBO, int32(pw), int32(ph))
 		if glgpu.FrameHasSwapchainPass(fr) {
 			g.hasRendered = true
 			wroteSwapchain = true
@@ -1497,9 +1610,13 @@ func gpuRenderCallback(area, context, data uintptr) uintptr {
 			})
 		}
 	}
+	if g.ctx.RanOutOfMemory() {
+		w.checkGPUGraphicsReset(v, g)
+		return 0
+	}
 	if g.hasRendered {
-		if drawFBO != singleFBO && !wroteSwapchain && !resolvedMSAA {
-			g.msaa.ResolveTo(g.ctx.GL(), singleFBO, int32(pw), int32(ph))
+		if g.msaa.FBO() != 0 && !wroteSwapchain && !resolvedMSAA {
+			g.msaa.ResolveTo(g.ctx, singleFBO, int32(pw), int32(ph))
 		}
 		if singleFBO != defaultFBO {
 			g.ctx.GL().Disable(glgpu.GLScissorTest)
@@ -1525,7 +1642,7 @@ func gpuRenderCallback(area, context, data uintptr) uintptr {
 }
 
 func gpuUnrealizeCallback(area, data uintptr) {
-	w, v := nativeOf(data, area)
+	w, v := nativeOwner(data, area)
 	if v == nil || v.gpu == nil || v.gpu.area != area {
 		return
 	}

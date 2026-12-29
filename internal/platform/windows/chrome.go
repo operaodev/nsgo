@@ -191,21 +191,29 @@ type chrome struct {
 
 	fullScreen        bool
 	fullScreenMonitor uintptr
-	savedStyle        uintptr
-	savedPlace        windowPlacement
+	// fullScreenStale is set when the displays changed under a minimized full screen window, which covers its own again once restored.
+	fullScreenStale bool
+	savedStyle      uintptr
+	savedPlace      windowPlacement
 
 	menu    []driver.MenuEntry // nil: no menu bar, Windows' default
 	bar     uintptr
 	tree    []winMenuItem      // the items in bar, which own its HBITMAPs, for updating it in place
-	entries []menuRef          // the bar's commands; a command's id is its index + 1
+	entries []menuRef          // the commands of the bar shown last; a command's id is commandBase + its index + 1
 	keys    map[string]menuRef // the menu's shortcuts
+	// commandBase moves as entries change, so that the WM_COMMAND of an item since replaced, still queued, chooses nothing rather than what took its place (setEntries).
+	commandBase uint32
 	// menuBar says when the bar shows; with MenuBarAutoHide, revealed is
-	// set while Alt alone showed it, menuOpen while a key opened a menu,
-	// and altAlone while Alt is down with no other key.
-	menuBar                      driver.MenuBarMode
-	revealed, menuOpen, altAlone bool
+	// set while Alt alone or a key that opens a menu shows it, altAlone
+	// while Alt is down with no other key, and f10 while the last system
+	// key was F10 without Shift.
+	menuBar                 driver.MenuBarMode
+	revealed, altAlone, f10 bool
 	// barExtra is how many pixels the window grew for the menu bar, so its content keeps its height (fitMenuBar).
 	barExtra int32
+	// menuFont is the font of a blended menu bar's labels, for menuFontDPI (menuBarFont).
+	menuFont    uintptr
+	menuFontDPI uint32
 }
 
 // hidden reports whether the title bar is hidden now: full screen has
@@ -310,15 +318,19 @@ func (w *window) chromeChanged() {
 
 // windowCommand carries out an ItemWindow.
 func (w *window) windowCommand(c *driver.WindowCommand) {
-	if w.primary && w.opts.PlatformMain {
-		if w.opts.Hidden && c.Action != driver.WindowDestroy {
-			return
-		}
-		if c.Action == driver.WindowClose {
-			// Like the close button, this can be canceled, including before first show.
+	if w.primary && w.opts.PlatformMain && w.opts.Hidden && c.Action != driver.WindowDestroy {
+		return
+	}
+	if c.Action == driver.WindowClose && !w.embedded && (!w.primary || w.opts.PlatformMain) {
+		// Like the close button, this can be canceled, including before first show: only the app's answer, WindowDestroy, ends the window.
+		if !w.destroying {
 			w.engine.Dispatch(driver.Event{Kind: driver.EventWindowClose})
-			return
 		}
+		return
+	}
+	if w.showFirst.pending {
+		// Whether it opens with the keyboard may change with it (opensForeground).
+		w.post(w.reportFrameWindow)
 	}
 	w.showFirst.command(c.Action)
 	switch c.Action {
@@ -660,9 +672,7 @@ func (w *window) setFullScreen(on bool, displayID string) {
 		if monitor == 0 || c.fullScreen && (displayID == "" || c.fullScreenMonitor == monitor) {
 			return
 		}
-		var mi monitorInfo
-		mi.Size = uint32(unsafe.Sizeof(mi))
-		if r, _, _ := getMonitorInfoW.Call(monitor, uintptr(unsafe.Pointer(&mi))); r == 0 {
+		if _, ok := monitorBounds(monitor); !ok {
 			return
 		}
 		w.cancelPanelFrame()
@@ -677,16 +687,13 @@ func (w *window) setFullScreen(on bool, displayID string) {
 			w.showMenuBar()
 			setWindowLongPtrW.Call(w.hwnd, gwlStyle, c.savedStyle&^wsOverlappedWindow|wsPopup)
 		}
-		c.fullScreenMonitor = monitor
-		m := mi.Monitor
-		setWindowPos.Call(w.hwnd, 0, uintptr(m.Left), uintptr(m.Top), uintptr(m.Right-m.Left), uintptr(m.Bottom-m.Top),
-			swpNoOwnerZOrder|swpFrameChanged)
+		w.coverMonitor(monitor)
 	} else {
 		if !c.fullScreen {
 			return
 		}
 		w.cancelPanelFrame()
-		c.fullScreen, c.fullScreenMonitor = false, 0
+		c.fullScreen, c.fullScreenMonitor, c.fullScreenStale = false, 0, false
 		setWindowLongPtrW.Call(w.hwnd, gwlStyle, c.savedStyle)
 		w.showMenuBar()
 		setWindowPlacement.Call(w.hwnd, uintptr(unsafe.Pointer(&c.savedPlace)))
@@ -695,6 +702,46 @@ func (w *window) setFullScreen(on bool, displayID string) {
 	}
 	if w.engine != nil {
 		w.chromeChanged()
+	}
+}
+
+// monitorBounds returns a monitor's rectangle in the virtual desktop's pixels.
+func monitorBounds(monitor uintptr) (rect, bool) {
+	var mi monitorInfo
+	mi.Size = uint32(unsafe.Sizeof(mi))
+	r, _, _ := getMonitorInfoW.Call(monitor, uintptr(unsafe.Pointer(&mi)))
+	return mi.Monitor, r != 0
+}
+
+// coverMonitor has a full screen window cover monitor, whatever size Windows suggests as the move changes its DPI (wmDPIChanged).
+func (w *window) coverMonitor(monitor uintptr) {
+	m, ok := monitorBounds(monitor)
+	if !ok {
+		return
+	}
+	w.chrome.fullScreenMonitor = monitor
+	placing := w.placing
+	w.placing = true
+	setWindowPos.Call(w.hwnd, 0, uintptr(m.Left), uintptr(m.Top), uintptr(m.Right-m.Left), uintptr(m.Bottom-m.Top),
+		swpNoOwnerZOrder|swpFrameChanged)
+	w.placing = placing
+}
+
+// displayChanged has a full screen window cover the monitor it is on again, whose resolution, scale or place changed, or which it was moved to.
+func (w *window) displayChanged() {
+	c := &w.chrome
+	if !c.fullScreen {
+		return
+	}
+	if c.fullScreenStale = isIconicWindow(w.hwnd); c.fullScreenStale {
+		return
+	}
+	monitor, _, _ := monitorFromWindow.Call(w.hwnd, monitorDefaultNear)
+	if m, ok := monitorBounds(monitor); ok {
+		var at rect
+		if getWindowRect.Call(w.hwnd, uintptr(unsafe.Pointer(&at))); at != m || monitor != c.fullScreenMonitor {
+			w.coverMonitor(monitor)
+		}
 	}
 }
 
@@ -951,6 +998,7 @@ func (w *window) captionMouse(message uint32, lParam uintptr) bool {
 			return false
 		}
 		w.hideMenuBar()
+		w.pressOutside(int32(x), int32(y))
 		c.pressed = code
 		w.setHover(code)
 		setCapture.Call(w.hwnd)
@@ -1047,6 +1095,7 @@ func (w *window) ncActivate(wParam, lParam uintptr) uintptr {
 		lParam = ^uintptr(0)
 	}
 	r, _, _ := defWindowProcW.Call(w.hwnd, wmNCActivate, wParam, lParam)
+	w.paintMenuBarBottomBorder()
 	return r
 }
 
@@ -1128,6 +1177,9 @@ func (p *painter) drawCaptionButtons(width int32) {
 // window, as core.Tree.WindowDragAt decides: the nearest view around it
 // that sets WindowDrag, unless a view nearer than it takes presses.
 func (w *window) windowDragAt(p driver.Point) bool {
+	if w.kind == driver.SurfacePanel && !w.floating {
+		return false
+	}
 	root := w.view(w.root)
 	if root == nil {
 		return false
@@ -1139,23 +1191,11 @@ func (w *window) windowDragAt(p driver.Point) bool {
 		case driver.WindowDragOff:
 			return false
 		}
-		if takesPointer(v) {
+		if driver.TakesPress(v.kind, v.events, v.viewProps()) {
 			return false
 		}
 	}
 	return false
-}
-
-// takesPointer reports whether presses on v are the app's.
-func takesPointer(v *view) bool {
-	if v.kind == driver.KindInput || v.kind == driver.KindScroll {
-		return true
-	}
-	if slices.ContainsFunc([]driver.EventKind{driver.EventPress, driver.EventPressDown, driver.EventLongPress,
-		driver.EventPan, driver.EventPinch, driver.EventRotation, driver.EventContextMenu}, v.events.Has) {
-		return true
-	}
-	return v.dragsFiles()
 }
 
 // setMenu replaces the application menu; nil is Windows' default, none.
@@ -1219,34 +1259,42 @@ func (w *window) menuChar(char uintptr) bool {
 	if !w.menuPopups() {
 		return false
 	}
+	e := w.mnemonicEntry(char)
+	if e == nil {
+		return false
+	}
+	if len(e.Items) > 0 {
+		w.popupApplicationMenu(e.Items)
+	} else if !w.menuEntryDisabled(e) {
+		w.chooseMenu(menuRef{e.ID, e.Role, e.NotInText})
+	}
+	return true
+}
+
+// mnemonicEntry returns the first top-level entry of the application menu that char, pressed with Alt, is the mnemonic of, or nil.
+func (w *window) mnemonicEntry(char uintptr) *driver.MenuEntry {
 	key := unicode.ToLower(rune(char))
 	for i := range w.chrome.menu {
 		e := &w.chrome.menu[i]
-		if e.Separator || e.Disabled || driver.MenuRoleUnsupported(e.Role, driver.OSWindows, speakAvailable()) || menutext.Mnemonic(menutext.Label(w.language, e, "")) != key {
-			continue
+		if !e.Separator && !e.Disabled && !driver.MenuRoleUnsupported(e.Role, driver.OSWindows, speakAvailable()) && menutext.Mnemonic(menutext.Label(w.language, e, "")) == key {
+			return e
 		}
-		if len(e.Items) > 0 {
-			w.popupApplicationMenu(e.Items)
-		} else {
-			w.chooseMenu(menuRef{e.ID, e.Role, e.NotInText})
-		}
-		return true
 	}
-	return false
+	return nil
 }
 
 // showMenuBar shows the application menu as the window's menu bar, unless the title bar is hidden, the window is in full screen or transparent, the bar hides until Alt shows it or the window is a hidden root. A bar already shown is updated in place, so setting the menu again (such as checking an item) neither flickers the bar nor closes a menu the user has open.
 func (w *window) showMenuBar() {
 	defer w.fitMenuBar()
 	c := &w.chrome
-	shown := c.menuBar == driver.MenuBarShown || c.revealed || c.menuOpen
+	shown := c.menuBar == driver.MenuBarShown || c.revealed
 	// A hidden root only ever shows as an app-modal alert's window (showAlertWindow), which must not offer the app's menus while the alert waits.
 	hiddenRoot := w.primary && w.opts.Hidden
 	if c.menu == nil || c.titleBar == driver.TitleBarHidden || c.fullScreen || !shown || hiddenRoot || w.transparent {
-		c.entries = nil
 		if c.bar == 0 {
 			return
 		}
+		// entries stay: Windows queues the WM_COMMAND of an item chosen before it sends WM_EXITMENULOOP, which hides the bar, so the command comes after.
 		setMenu.Call(w.hwnd, 0)
 		destroyMenu.Call(c.bar)
 		w.freeMenuBitmaps()
@@ -1255,10 +1303,10 @@ func (w *window) showMenuBar() {
 		return
 	}
 	var refs []menuRef
-	next := buildWinMenuTree(c.menu, w.language, w.menuTypeFlags(), speakAvailable(), w.menuIconLook(), &refs)
+	next := buildWinMenuTreeValidated(c.menu, w.language, w.menuTypeFlags(), speakAvailable(), w.menuIconLook(), &refs, w.validateEditingMenuRole)
+	c.setEntries(refs, next)
 	ops := win32MenuOps{w}
 	if c.bar != 0 {
-		c.entries = refs
 		changed := syncWinMenu(ops, c.bar, c.tree, next)
 		c.tree = next
 		if changed {
@@ -1268,13 +1316,31 @@ func (w *window) showMenuBar() {
 	}
 	bar, _, _ := createMenu.Call()
 	if bar == 0 {
-		c.entries = nil
 		return
 	}
 	syncWinMenu(ops, bar, nil, next)
-	c.bar, c.tree, c.entries = bar, next, refs
+	c.bar, c.tree = bar, next
 	setMenu.Call(w.hwnd, bar)
 	drawMenuBar.Call(w.hwnd)
+}
+
+// maxMenuCommand bounds a command's id, which WM_COMMAND carries in 16 bits.
+const maxMenuCommand = 0xffff
+
+// setEntries makes refs the bar's commands and numbers tree's items, which buildWinMenuTree numbered from 1, after commandBase. Changed commands take ids past those before them, starting over once they run out, long after a message with a first id has been read.
+func (c *chrome) setEntries(refs []menuRef, tree []winMenuItem) {
+	if !slices.Equal(refs, c.entries) {
+		c.commandBase += uint32(len(c.entries))
+		if c.commandBase+uint32(len(refs)) > maxMenuCommand {
+			c.commandBase = 0
+		}
+		c.entries = refs
+	}
+	var items []*winMenuItem
+	trayMenuCommands(tree, &items)
+	for _, it := range items {
+		it.commandID += c.commandBase
+	}
 }
 
 // fitMenuBar keeps the content the size the app asked for as the menu bar attaches, changes height or goes: the window grows by the bar's height and shrinks back without it, its top left staying put. A bar Alt reveals with MenuBarAutoHide shows over the content instead, as it soon hides again. A maximized, minimized or full-screen window keeps its size, and so does the extra it already has.
@@ -1388,7 +1454,7 @@ func (win32MenuOps) deleteItem(menu uintptr, pos uint32) {
 
 func (o win32MenuOps) iconBitmap(icon driver.MenuIcon) uintptr {
 	if fn, ok := winMenuIcons.Get(); ok {
-		return fn(o.w, icon)
+		return fn(o.w, icon, o.w != nil && o.w.shownDark())
 	}
 	return 0
 }
@@ -1446,8 +1512,11 @@ func (w *window) popupFlags() uintptr {
 
 // appendMenuTo appends entries to menu, numbering their commands by their index in refs plus one, records the HBITMAPs it creates in bitmaps, and returns how many items it appended. A separator goes between items only, so the roles Windows leaves out leave no separator at either end, and a submenu left with no items is left out too (buildWinMenuTree).
 func (w *window) appendMenuTo(menu uintptr, entries []driver.MenuEntry, refs *[]menuRef, bitmaps *[]uintptr) int {
-	tree := buildWinMenuTree(entries, w.language, w.menuTypeFlags(), speakAvailable(), w.menuIconLook(), refs)
+	tree := buildWinMenuTreeValidated(entries, w.language, w.menuTypeFlags(), speakAvailable(), w.menuIconLook(), refs, w.validateEditingMenuRole)
 	syncWinMenu(win32MenuOps{w}, menu, nil, tree)
+	if w != nil {
+		w.popupHMenu, w.popupTree = menu, tree
+	}
 	if bitmaps != nil {
 		*bitmaps = appendWinMenuBitmaps(*bitmaps, tree)
 	}
@@ -1467,15 +1536,36 @@ func appendWinMenuBitmaps(bitmaps []uintptr, items []winMenuItem) []uintptr {
 
 // menuCommand handles a WM_COMMAND from the menu bar.
 func (w *window) menuCommand(command uint16) {
-	if i := int(command) - 1; i >= 0 && i < len(w.chrome.entries) {
+	if i := int(command) - int(w.chrome.commandBase) - 1; i >= 0 && i < len(w.chrome.entries) {
 		w.chooseMenu(w.chrome.entries[i])
 	}
+}
+
+// lookupMenuShortcut finds the application menu item with shortcut key and the window whose menu it is in: w's own, else, in a window the app opened, the app's own surface's, which is every such window's opener.
+func (w *window) lookupMenuShortcut(key string) (ref menuRef, owner *window, ok bool) {
+	if ref, ok := w.chrome.keys[key]; ok {
+		return ref, w, true
+	}
+	if opener := w.menuOpener(); opener != nil {
+		if ref, ok := opener.chrome.keys[key]; ok {
+			return ref, opener, true
+		}
+	}
+	return menuRef{}, nil, false
+}
+
+// menuOpener returns the window whose menu's shortcuts w falls back to, nil for the app's own surface and once that one closes.
+func (w *window) menuOpener() *window {
+	if opener := w.appWindow(); opener != w && !opener.destroying && !opener.destroyed {
+		return opener
+	}
+	return nil
 }
 
 // menuShortcut chooses the item with shortcut key, reporting whether
 // there is one.
 func (w *window) menuShortcut(key string) bool {
-	ref, ok := w.chrome.keys[key]
+	ref, owner, ok := w.lookupMenuShortcut(key)
 	if ok && (ref.notInText || ref.role.EditsText()) && w.editing() {
 		return false // the field's or the page's key
 	}
@@ -1483,15 +1573,18 @@ func (w *window) menuShortcut(key string) bool {
 		return false // the app's key, in a window that cannot go full screen
 	}
 	if ok {
-		w.chooseMenu(ref)
+		w.chooseMenuOf(owner, ref)
 	}
 	return ok
 }
 
-// chooseMenu carries out an item's role and tells the app about it. An editing role tells the app only when neither the focused field, the focused page nor the text selection takes it.
-func (w *window) chooseMenu(ref menuRef) {
+// chooseMenu carries out an item of w's own menu (chooseMenuOf).
+func (w *window) chooseMenu(ref menuRef) { w.chooseMenuOf(w, ref) }
+
+// chooseMenuOf carries out an item's role on w and tells the app about it through owner, the window whose menu it is in. An editing role tells the app only when neither the focused field, the focused page nor the text selection takes it.
+func (w *window) chooseMenuOf(owner *window, ref menuRef) {
 	if ref.id != 0 && !ref.role.EditsText() && ref.role != driver.MenuPasteAndMatchStyle {
-		w.engine.Dispatch(driver.Event{Kind: driver.EventMenu, Count: ref.id})
+		owner.engine.Dispatch(driver.Event{Kind: driver.EventMenu, Count: ref.id})
 		return
 	}
 	edited := false
@@ -1509,28 +1602,33 @@ func (w *window) chooseMenu(ref menuRef) {
 			w.toggleFullScreen()
 		}
 	case driver.MenuUndo, driver.MenuRedo, driver.MenuCut, driver.MenuCopy, driver.MenuPaste, driver.MenuPasteAndMatchStyle, driver.MenuDelete, driver.MenuSelectAll:
-		edited = w.menuEdit(ref.role)
+		edited = w.menuEdit(ref.role, ref.id != 0)
 	case driver.MenuStartSpeaking:
 		w.speakMenu(true)
 	case driver.MenuStopSpeaking:
 		w.speakMenu(false)
 	}
 	if ref.id != 0 && !edited {
-		w.engine.Dispatch(driver.Event{Kind: driver.EventMenu, Count: ref.id})
+		owner.engine.Dispatch(driver.Event{Kind: driver.EventMenu, Count: ref.id})
 	}
 }
 
-// menuEdit carries out an editing role with the focused field's own keys, else the focused page's editing command, else on the text selection (Copy and Select All), reporting whether one of them took it. A focused field takes every editing role, even one it has nothing to do for.
-func (w *window) menuEdit(role driver.MenuRole) bool {
+// menuEdit carries out an editing role with the focused field's own keys, else the focused page's editing command, else, for an item with no OnSelect of its own (fallback), with the app's key binding for its shortcut, else on the text selection (Copy and Select All), reporting whether one of them took it. A focused field takes every editing role, even one it has nothing to do for.
+func (w *window) menuEdit(role driver.MenuRole, fallback bool) bool {
 	in := w.focusedField()
 	switch {
 	case in == nil:
 		if wh := webViews.Load(); wh != nil && wh.edit(w, role) {
 			return true
 		}
+		if !fallback && w.editMenuBinding(role, true) {
+			return true
+		}
 		return w.selectionEdit(role)
 	case role == driver.MenuPasteAndMatchStyle:
-		w.paste(in)
+		if in.editable() {
+			w.paste(in)
+		}
 	case role == driver.MenuDelete:
 		// Delete removes the selection alone, as the field's context menu does; with none it would remove the character after the caret.
 		if in.model.hasSelection() {

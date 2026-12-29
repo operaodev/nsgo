@@ -360,8 +360,8 @@ func layoutOofBox(candidate oofCandidate, areaSize Size[float32], areaOffset Poi
 		Top:    styleMargin.Top.resolveToOption(areaWidth),
 		Bottom: styleMargin.Bottom.resolveToOption(areaWidth),
 	}
-	padding := rectResolveOrZero(cs.padding(), Some(areaWidth))
-	border := rectResolveOrZero(cs.border(), Some(areaWidth))
+	padding := rectResolveOrZero(cs.Padding, Some(areaWidth))
+	border := rectResolveOrZero(cs.Border, Some(areaWidth))
 	paddingBorderSum := rectSumAxes(rectAdd(padding, border))
 	var boxSizingAdjustment Size[float32]
 	if cs.BoxSizing == ContentBox {
@@ -376,7 +376,7 @@ func layoutOofBox(candidate oofCandidate, areaSize Size[float32], areaOffset Poi
 
 	// Known dimensions from the size styles.
 	sizeStyle := cs.Size
-	styleSize := optsAddF(optsAspectRatio(sizeMaybeResolve(sizeStyle, areaOpts), aspectRatio), boxSizingAdjustment)
+	styleSize := optsAddF(resolveSize(sizeStyle, cs.MinSize, cs.MaxSize, areaOpts, aspectRatio), boxSizingAdjustment)
 	minSize := optsMaxF(optsOr(
 		optsAddF(optsAspectRatio(sizeMaybeResolve(cs.MinSize, areaOpts), aspectRatio), boxSizingAdjustment),
 		sizeSome(paddingBorderSum)), paddingBorderSum)

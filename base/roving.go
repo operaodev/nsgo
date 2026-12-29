@@ -48,6 +48,8 @@ type rovingGroup struct {
 	// stops leaves every item the Tab stop it is on its own, as an
 	// accordion's triggers are, the arrow keys only moving between them.
 	stops bool
+	// invalid is a RadioGroup's Invalid, which its radios report.
+	invalid func() bool
 }
 
 var rovingKey = core.NewKey[*rovingGroup]("base.roving", nil)
@@ -202,6 +204,7 @@ func (g *rovingGroup) move(s step) {
 	g.focus.Set(item)
 	g.last.Set(item)
 	item.ref.Focus()
+	item.ref.Reveal(core.RevealOptions{Vertical: core.ScrollAlignNearest, Horizontal: core.ScrollAlignNearest})
 	if item.activate != nil {
 		item.activate()
 	}

@@ -112,7 +112,7 @@ nsgo test -target macos
 
 Su macOS la finestra di test è visibile per impostazione predefinita. Usa `nsgo test -target macos -offscreen` per provare una sola finestra nativa nascosta. Puoi fare clic con il pulsante principale, trascinare, scorrere e acquisire immagini della vista. AppKit ridisegna la vista per ogni acquisizione. Per verificare il focus e la composizione finale sul desktop, usa una finestra visibile.
 
-`-offscreen` richiede `nsgotest.Main` o `nsgotest.MainFunc` ed è incompatibile con `-activate` e `-fps`. Campi di testo, pressioni di tasti, pannelli e finestre di dialogo di sistema fanno fallire il test. L’opzione controlla solo l’host di test di NSGo. Le chiamate dirette al sistema possono ancora interferire con il desktop.
+`-offscreen` richiede `nsgotest.Main` o `nsgotest.MainFunc` ed è incompatibile con `-activate` e `-fps`. Campi di testo, overlay ancorati (`core.Overlay` con `Anchor`), pressioni di tasti, pannelli e finestre di dialogo di sistema fanno fallire il test. Da quel momento la finestra non viene più disegnata, quindi il passo, la query o lo screenshot successivo termina il test e indica l’operazione. L’opzione controlla solo l’host di test di NSGo. Le chiamate dirette al sistema possono ancora interferire con il desktop.
 
 Target: `macos`, `windows`, `linux`, `tui`, `web`, `ios`, `ios_simulator`, `tvos_simulator`, `watchos_simulator`, `android` o `harmonyos`.
 

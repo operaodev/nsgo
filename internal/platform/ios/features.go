@@ -196,6 +196,7 @@ func (*surface) EnableWebView() {
 		create: func(v *view) {
 			v.web = apple.NewWeb(v.native)
 			v.web.Dispatch = v.report
+			v.web.ShowDialog = func(d apple.WebDialog, answer func(bool, string)) func() { return v.surface.showWebDialog(d, answer) }
 		},
 		configure: func(v *view, c *driver.WebConfig) {
 			if v.web != nil {
@@ -205,6 +206,10 @@ func (*surface) EnableWebView() {
 		command: func(v *view, it *driver.MountItem) {
 			if it.WebCommand == driver.WebSnapshotPage {
 				v.snapshotWeb(it)
+				return
+			}
+			if it.WebCommand == driver.WebFindText {
+				v.findWeb(it)
 				return
 			}
 			if v.web == nil {

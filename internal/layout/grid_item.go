@@ -61,8 +61,8 @@ func newGridItem(node Node, style *Style, parentAlignItems, parentJustifyItems A
 		minSize:                style.MinSize,
 		maxSize:                style.MaxSize,
 		aspectRatio:            style.AspectRatio,
-		padding:                style.padding(),
-		border:                 style.border(),
+		padding:                style.Padding,
+		border:                 style.Border,
 		margin:                 style.margin(),
 		alignSelf:              style.alignSelfOr(parentAlignItems),
 		justifySelf:            style.justifySelfOr(parentJustifyItems),
@@ -211,7 +211,7 @@ func (it *gridItem) knownDimensions(gridAreaSize Size[Opt]) Size[Opt] {
 	if it.boxSizing == ContentBox {
 		boxSizingAdjustment = paddingBorderSize
 	}
-	inherentSize := optsAddF(optsAspectRatio(sizeMaybeResolve(it.size, gridAreaSize), aspectRatio),
+	inherentSize := optsAddF(resolveSize(it.size, it.minSize, it.maxSize, gridAreaSize, aspectRatio),
 		boxSizingAdjustment)
 	// The size of the item is floored by its padding and border.
 	minSize := optsMaxF(optsOr(optsAddF(optsAspectRatio(sizeMaybeResolve(it.minSize, gridAreaSize), aspectRatio),
@@ -417,7 +417,7 @@ func (it *gridItem) minimumContribution(axis AbstractAxis, axisTracks []gridTrac
 		boxSizingAdjustment = paddingBorderSize
 	}
 
-	preferred := optsAddF(optsAspectRatio(sizeMaybeResolve(it.size, gridAreaSize), it.aspectRatio),
+	preferred := optsAddF(resolveSize(it.size, it.minSize, it.maxSize, gridAreaSize, it.aspectRatio),
 		boxSizingAdjustment).getAbstract(axis)
 	if preferred.Valid {
 		// A definite preferred size is clamped by the min and max sizes. For a

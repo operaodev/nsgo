@@ -1,9 +1,11 @@
 package dev.oneo.nsgo;
 
+import android.annotation.TargetApi;
 import android.content.Context;
 import android.graphics.Bitmap;
 import android.graphics.BitmapShader;
 import android.graphics.BlendMode;
+import android.graphics.BlurMaskFilter;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.ColorMatrix;
@@ -13,6 +15,7 @@ import android.graphics.LinearGradient;
 import android.graphics.Matrix;
 import android.graphics.Paint;
 import android.graphics.Path;
+import android.graphics.PathMeasure;
 import android.graphics.PorterDuff;
 import android.graphics.PorterDuffXfermode;
 import android.graphics.RadialGradient;
@@ -33,9 +36,14 @@ import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.accessibility.AccessibilityNodeProvider;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.text.Bidi;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.Locale;
 import java.util.Map;
 import java.util.function.Supplier;
 
@@ -116,6 +124,17 @@ class CanvasNode extends View {
 
     private byte[] ops;
     private int[] offsets = new int[0];
+    private CanvasSplit.Analysis analysis = CanvasSplit.Analysis.EMPTY;
+    /** Persistent player keeping unchanged paths and reusable drawing buffers across replays. */
+    private final Player player = new Player(CanvasShadows.UI);
+    /**
+     * Static operations before the first animated argument recorded once into an API 29+
+     * RenderNode; kept as Object so API 28 never resolves RenderNode.
+     */
+    private Object prefix;
+    private boolean prefixStale = true;
+    private int prefixWidth, prefixHeight;
+    private float prefixScale;
     /**
      * Whether the drawing has geometric-precision text, drawn as outlines,
      * which the backing bitmap rasterizes on the CPU: the GPU's path
@@ -215,11 +234,59 @@ class CanvasNode extends View {
         System.arraycopy(ops, 0, drawnOps, 0, ops.length);
     }
 
+    private boolean canSplit(int w, int h, float eff) {
+        return Build.VERSION.SDK_INT >= 29 && eff == 1f && !geometricText && analysis.allowsSplit(w, h);
+    }
+
+    private void discardPrefix() {
+        if (prefix != null && Build.VERSION.SDK_INT >= 29) discardPrefixApi29();
+        prefixStale = true;
+    }
+
+    @TargetApi(29)
+    private void discardPrefixApi29() {
+        ((android.graphics.RenderNode) prefix).discardDisplayList();
+    }
+
+    @TargetApi(29)
+    private void drawSplit(Canvas canvas, int w, int h, float density) {
+        if (prefix == null) prefix = new android.graphics.RenderNode("nsgo-canvas-prefix");
+        android.graphics.RenderNode node = (android.graphics.RenderNode) prefix;
+        if (prefixStale || w != prefixWidth || h != prefixHeight || density != prefixScale) {
+            node.setPosition(0, 0, w, h);
+            node.setUseCompositingLayer(analysis.prefixLayered, null);
+            android.graphics.RecordingCanvas recording = node.beginRecording(w, h);
+            try {
+                int base = recording.save();
+                recording.clipRect(0, 0, w, h);
+                recording.scale(density, density);
+                player.playPrefix(recording, w / density, h / density, density, density, pictures, pixels,
+                        ByteBuffer.wrap(ops, 0, analysis.split));
+                recording.restoreToCount(base);
+            } finally {
+                node.endRecording();
+            }
+            prefixStale = false;
+            prefixWidth = w;
+            prefixHeight = h;
+            prefixScale = density;
+        }
+        canvas.drawRenderNode(node);
+        int base = canvas.save();
+        canvas.clipRect(0, 0, w, h);
+        canvas.scale(density, density);
+        ByteBuffer tail = ByteBuffer.wrap(ops);
+        tail.position(analysis.split);
+        player.playSuffix(canvas, w / density, h / density, density, density, pictures, pixels, tail);
+        canvas.restoreToCount(base);
+    }
+
     @Override
     public void invalidate() {
         backingDirty = true;
         fullRedraw = true;
         pendingClip = null;
+        prefixStale = true;
         super.invalidate();
     }
 
@@ -230,6 +297,7 @@ class CanvasNode extends View {
         fullRedraw = true;
         drawnOps = null;
         pendingClip = null;
+        prefixStale = true;
     }
 
     @Override
@@ -238,6 +306,7 @@ class CanvasNode extends View {
         removeCallbacks(settleClick);
         clickedPart = -1;
         releaseBacking();
+        discardPrefix();
     }
 
     /** Retains exactly the frames the new drawing uses. A new version can reuse a bitmap of its size. */
@@ -270,9 +339,12 @@ class CanvasNode extends View {
     void setOps(byte[] ops, int[] offsets, boolean[] colors, CanvasPart[] parts, boolean geometricText) {
         this.ops = ops;
         this.offsets = offsets;
+        this.analysis = CanvasSplit.analyze(ops, offsets);
+        this.player.setHasShadow(analysis.hasShadow);
         this.geometricText = geometricText;
         this.colors = colors;
         drawnOps = null;
+        prefixStale = true;
         if (ops == null || ops.length == 0 || (rasterScale <= 1f && resolution >= 1f && !retains())) {
             releaseBacking();
         }
@@ -293,15 +365,28 @@ class CanvasNode extends View {
             setImportantForAccessibility(parts.length > 0 ? IMPORTANT_FOR_ACCESSIBILITY_YES
                     : IMPORTANT_FOR_ACCESSIBILITY_AUTO);
         }
-        if (!accessibilityHidden && accessibilityOn()) {
-            if ((parts.length > 0 || prev.length > 0) && CanvasPart.structureChanged(prev, parts)) {
-                AccessibilityEvent e = AccessibilityEvent.obtain(AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED);
-                e.setContentChangeTypes(AccessibilityEvent.CONTENT_CHANGE_TYPE_SUBTREE);
-                sendAccessibilityEventUnchecked(e);
-            }
-            sendPartChanges(CanvasPart.changes(prev, parts));
-        }
+        if (reported == null) reported = prev;
         invalidate();
+    }
+
+    /** The parts before the first setOps of the batch being mounted, null outside one. */
+    private CanvasPart[] reported;
+
+    /** Tells assistive technology what the batch changed in the parts, once the batch is applied and its modals cover what they do. A canvas hidden before the batch or after it, itself or in a view around it, says nothing: Android tells of a view it shows again. shown are the views the batch showed again. */
+    void reportParts(Collection<View> shown) {
+        CanvasPart[] prev = reported;
+        reported = null;
+        if (prev == null || !accessibilityOn()) return;
+        for (View v = this; v != null; v = v.getParent() instanceof View ? (View) v.getParent() : null) {
+            if (v.getVisibility() != VISIBLE || shown.contains(v)
+                    || v.getImportantForAccessibility() == IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS) return;
+        }
+        if ((parts.length > 0 || prev.length > 0) && CanvasPart.structureChanged(prev, parts)) {
+            AccessibilityEvent e = AccessibilityEvent.obtain(AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED);
+            e.setContentChangeTypes(AccessibilityEvent.CONTENT_CHANGE_TYPE_SUBTREE);
+            sendAccessibilityEventUnchecked(e);
+        }
+        sendPartChanges(CanvasPart.changes(prev, parts));
     }
 
     /** Tells assistive technology what changed in each node, from its own virtual view, as Android's widgets do: TalkBack speaks a focused node's new state, and a live node's new text once. A node activated through ACTION_CLICK reports the click once its new state arrives, which TalkBack speaks for a plain checkable node in place of the state change. */
@@ -421,7 +506,13 @@ class CanvasNode extends View {
         if (w <= 0 || h <= 0) return;
         float density = getResources().getDisplayMetrics().density;
         float eff = RasterScale.canvasScale(w, h, rasterScale, resolution);
+        if (canvas.isHardwareAccelerated() && canSplit(w, h, eff)) {
+            releaseBacking();
+            drawSplit(canvas, w, h, density);
+            return;
+        }
         if (usesBacking(w, h, eff)) {
+            discardPrefix();
             int bw = eff != 1f ? RasterScale.scaledPixels(w, eff) : w;
             int bh = eff != 1f ? RasterScale.scaledPixels(h, eff) : h;
             if (backing == null || backing.getWidth() != bw || backing.getHeight() != bh) {
@@ -436,10 +527,13 @@ class CanvasNode extends View {
             return;
         }
         releaseBacking();
-        int layer = canvas.saveLayer(0, 0, w, h, null);
+        discardPrefix();
+        int base = canvas.save();
+        canvas.clipRect(0, 0, w, h);
         canvas.scale(density, density);
-        new Player(canvas, w / density, h / density, density, density, pictures, pixels).play(ByteBuffer.wrap(ops));
-        canvas.restoreToCount(layer);
+        if (analysis.needsLayer) canvas.saveLayer(null, null);
+        player.play(canvas, w / density, h / density, density, density, pictures, pixels, ByteBuffer.wrap(ops));
+        canvas.restoreToCount(base);
     }
 
     private void updateBacking(int w, int h, int bw, int bh, float density) {
@@ -474,12 +568,12 @@ class CanvasNode extends View {
             bmCanvas.clipRect(clip.left, clip.top, clip.right, clip.bottom);
             bmCanvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR);
             bmCanvas.scale(sx, sy);
-            new Player(bmCanvas, w / density, h / density, sx, sy, pictures, pixels).play(ByteBuffer.wrap(ops));
+            player.play(bmCanvas, w / density, h / density, sx, sy, pictures, pixels, ByteBuffer.wrap(ops));
             bmCanvas.restoreToCount(save);
         } else {
             backing.eraseColor(Color.TRANSPARENT);
             bmCanvas.scale(sx, sy);
-            new Player(bmCanvas, w / density, h / density, sx, sy, pictures, pixels).play(ByteBuffer.wrap(ops));
+            player.play(bmCanvas, w / density, h / density, sx, sy, pictures, pixels, ByteBuffer.wrap(ops));
         }
         snapshotDrawnOps();
         backingDirty = false;
@@ -489,7 +583,7 @@ class CanvasNode extends View {
 
     /** Replays a static drawing, also used by the tab bar's SVG icons. */
     static void play(Canvas canvas, float width, float height, byte[] ops) {
-        new Player(canvas, width, height, null, Collections.emptyMap()).play(ByteBuffer.wrap(ops));
+        new Player(null).play(canvas, width, height, 1f, 1f, null, Collections.emptyMap(), ByteBuffer.wrap(ops));
     }
 
     // Assistive technology sees the parts as virtual views.
@@ -858,37 +952,172 @@ class CanvasNode extends View {
     private static final class Player {
         /** Four times the 1/4096 under which Skia counts a transform axis-aligned (shearText). */
         private static final float TEXT_SHEAR = 1f / 1024f;
-        private final Canvas canvas;
-        private final float width, height;
-        private final float scaleX, scaleY;
+        /** Maximum fills and strokes per replay whose unchanged paths are kept for Skia mask reuse. */
+        private static final int MAX_DRAWN = 64;
+        private static final Matrix IDENTITY = new Matrix();
+        private static final PorterDuffXfermode ADD = new PorterDuffXfermode(PorterDuff.Mode.ADD);
+
+        /** A path a replay drew ({@link #stable}): its elements, fill rule and, for strokes, matrix. */
+        private static final class Drawn {
+            final CanvasSplit.PathKey key = new CanvasSplit.PathKey();
+            boolean evenOdd, stroked;
+            boolean kept;
+            final float[] ctm = new float[9], drawnCtm = new float[9];
+            Path path;
+        }
+
+        private Canvas canvas;
+        private float width, height;
+        private float scaleX = 1f, scaleY = 1f;
+        private CanvasImages<Picture> pictures;
+        private Map<String, Picture> pixels = Collections.emptyMap();
+
+        private final CanvasShadows shadows;
         private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final ArrayDeque<State> saved = new ArrayDeque<>();
         private final float[] pt = new float[6];
-        private Path path = new Path();
+        private final Path path = new Path();
+        private final Path strokeLocal = new Path();
+        private final Matrix inverse = new Matrix();
         private boolean has;
         private float curX, curY, startX, startY; // in the canvas's points
         private State state = new State();
 
-        private final CanvasImages<Picture> pictures;
+        // Unchanged path keeping + analytical oval tracking (#6139).
+        private final CanvasSplit.PathKey pathKey = new CanvasSplit.PathKey();
+        private Drawn[] drawn = new Drawn[0];
+        private int draws;
+        private int ovalAt = -1;
+        private final RectF ovalLocal = new RectF(), ovalView = new RectF();
+        private final float[] ovalMatrix = new float[9];
+        private boolean ovalInView, ovalCcw;
 
-        private final Map<String, Picture> pixels;
+        // Prefix/suffix snapshot state (#6181).
+        private State splitState;
+        private final Path splitPath = new Path();
+        private final CanvasSplit.PathKey splitKey = new CanvasSplit.PathKey();
+        private int splitDraws, splitOvalAt = -1;
+        private final RectF splitOvalLocal = new RectF(), splitOvalView = new RectF();
+        private final float[] splitOvalMatrix = new float[9];
+        private boolean splitOvalInView, splitOvalCcw, splitHas;
+        private float splitCurX, splitCurY, splitStartX, splitStartY;
 
-        Player(Canvas canvas, float width, float height, CanvasImages<Picture> pictures, Map<String, Picture> pixels) {
-            this(canvas, width, height, 1f, 1f, pictures, pixels);
+        // Shadow mask drawing state (#5644): pathShape stays null until a drawing has shadows.
+        private boolean hasShadow;
+        private CanvasShadows.Shape pathShape;
+        private final Paint maskPaint = new Paint(), blurPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Path maskPath = new Path();
+        private final Rect maskSource = new Rect(), maskTarget = new Rect();
+        private final int[] slicesX = new int[12], slicesY = new int[12];
+
+        Player(CanvasShadows shadows) {
+            this.shadows = shadows;
         }
 
-        Player(Canvas canvas, float width, float height, float scaleX, float scaleY,
+        void setHasShadow(boolean hasShadow) {
+            this.hasShadow = hasShadow;
+            if (hasShadow && shadows != null && pathShape == null) {
+                pathShape = new CanvasShadows.Shape();
+            }
+        }
+
+        private void bind(Canvas canvas, float width, float height, float scaleX, float scaleY,
                 CanvasImages<Picture> pictures, Map<String, Picture> pixels) {
-            this.pictures = pictures;
-            this.pixels = pixels;
             this.canvas = canvas;
             this.width = width;
             this.height = height;
             this.scaleX = scaleX > 0f ? scaleX : 1f;
             this.scaleY = scaleY > 0f ? scaleY : 1f;
+            this.pictures = pictures;
+            this.pixels = pixels != null ? pixels : Collections.emptyMap();
         }
 
-        void play(ByteBuffer b) {
+        private void unbind() {
+            this.canvas = null;
+            this.pictures = null;
+            this.pixels = Collections.emptyMap();
+        }
+
+        private void begin() {
+            state = new State();
+            saved.clear();
+            path.rewind();
+            path.setFillType(Path.FillType.WINDING);
+            pathKey.reset();
+            ovalAt = -1;
+            if (pathShape != null) pathShape.reset();
+            draws = 0;
+            has = false;
+            curX = curY = startX = startY = 0f;
+        }
+
+        void play(Canvas canvas, float width, float height, float scaleX, float scaleY,
+                CanvasImages<Picture> pictures, Map<String, Picture> pixels, ByteBuffer b) {
+            bind(canvas, width, height, scaleX, scaleY, pictures, pixels);
+            try {
+                begin();
+                runOps(b);
+            } finally {
+                unbind();
+            }
+        }
+
+        void playPrefix(Canvas canvas, float width, float height, float scaleX, float scaleY,
+                CanvasImages<Picture> pictures, Map<String, Picture> pixels, ByteBuffer b) {
+            bind(canvas, width, height, scaleX, scaleY, pictures, pixels);
+            try {
+                begin();
+                runOps(b);
+                splitState = state.copy();
+                splitPath.set(path);
+                splitPath.setFillType(path.getFillType());
+                splitKey.set(pathKey);
+                splitDraws = draws;
+                splitOvalAt = ovalAt;
+                splitOvalLocal.set(ovalLocal);
+                splitOvalView.set(ovalView);
+                System.arraycopy(ovalMatrix, 0, splitOvalMatrix, 0, 9);
+                splitOvalInView = ovalInView;
+                splitOvalCcw = ovalCcw;
+                splitHas = has;
+                splitCurX = curX;
+                splitCurY = curY;
+                splitStartX = startX;
+                splitStartY = startY;
+            } finally {
+                unbind();
+            }
+        }
+
+        void playSuffix(Canvas canvas, float width, float height, float scaleX, float scaleY,
+                CanvasImages<Picture> pictures, Map<String, Picture> pixels, ByteBuffer b) {
+            bind(canvas, width, height, scaleX, scaleY, pictures, pixels);
+            try {
+                state = splitState != null ? splitState.copy() : new State();
+                saved.clear();
+                path.set(splitPath);
+                path.setFillType(splitPath.getFillType());
+                pathKey.set(splitKey);
+                draws = splitDraws;
+                ovalAt = splitOvalAt;
+                ovalLocal.set(splitOvalLocal);
+                ovalView.set(splitOvalView);
+                System.arraycopy(splitOvalMatrix, 0, ovalMatrix, 0, 9);
+                ovalInView = splitOvalInView;
+                ovalCcw = splitOvalCcw;
+                has = splitHas;
+                curX = splitCurX;
+                curY = splitCurY;
+                startX = splitStartX;
+                startY = splitStartY;
+                if (pathShape != null) pathShape.reset();
+                runOps(b);
+            } finally {
+                unbind();
+            }
+        }
+
+        private void runOps(ByteBuffer b) {
             while (b.hasRemaining()) {
                 switch (b.get()) {
                     case Protocol.DRAW_SAVE:
@@ -916,7 +1145,10 @@ class CanvasNode extends View {
                         state.ctm.set(matrix(b));
                         break;
                     case Protocol.DRAW_BEGIN_PATH:
-                        path = new Path();
+                        path.rewind();
+                        pathKey.reset();
+                        ovalAt = -1;
+                        if (pathShape != null) pathShape.reset();
                         has = false;
                         break;
                     case Protocol.DRAW_MOVE_TO:
@@ -930,6 +1162,7 @@ class CanvasNode extends View {
                         if (!has) moveTo(cx, cy);
                         map(cx, cy, x, y);
                         path.quadTo(pt[0], pt[1], pt[2], pt[3]);
+                        keep(CanvasShadows.QUAD, 2);
                         curX = pt[2];
                         curY = pt[3];
                         break;
@@ -971,8 +1204,10 @@ class CanvasNode extends View {
                     }
                     case Protocol.DRAW_ELLIPSE: {
                         float x = b.getFloat(), y = b.getFloat(), rx = b.getFloat(), ry = b.getFloat();
+                        boolean alone = isAlone();
                         moveTo(x + rx, y);
                         ellipseArc(x, y, rx, ry, 0, 2 * Math.PI);
+                        if (alone) oval(state.ctm, x, y, rx, ry, 0f, 0f, 2 * Math.PI);
                         close();
                         break;
                     }
@@ -1095,9 +1330,78 @@ class CanvasNode extends View {
             state.ctm.mapPoints(pt, 0, pt, 0, xy.length / 2);
         }
 
+        /** Records an added path element into pathKey (for unchanged path reuse) and pathShape (for shadow masks). */
+        private void keep(int verb, int n) {
+            pathKey.add(verb);
+            if (n > 0) pathKey.add(pt, 2 * n);
+            if (hasShadow && pathShape != null) pathShape.add(verb, pt, n);
+        }
+
+        private boolean isAlone() {
+            return pathKey.length == 0;
+        }
+
+        /**
+         * Notes the arc just added to an empty path as an analytical oval when it is a
+         * single whole, unrotated circle or ellipse starting at angle 0.
+         */
+        private void oval(Matrix m, float cx, float cy, float rx, float ry, float rotation, float start, double sweep) {
+            if (!(rx > 0f && ry > 0f) || rotation != 0f || start != 0f || Math.abs(sweep) != 2 * Math.PI) return;
+            ovalAt = pathKey.length;
+            ovalCcw = sweep < 0;
+            ovalLocal.set(cx - rx, cy - ry, cx + rx, cy + ry);
+            m.getValues(ovalMatrix);
+            ovalInView = m.rectStaysRect();
+            if (ovalInView) m.mapRect(ovalView, ovalLocal);
+        }
+
+        /**
+         * Returns the Path to draw for this replay's next fill (ctm == null) or stroke (under ctm):
+         * the Path kept from the previous replay when elements match (preserving Skia's path
+         * generation for coverage-mask caching), an analytical oval for one whole circle/ellipse,
+         * or p itself when changed.
+         */
+        private Path stable(Path p, Matrix ctm) {
+            if (draws >= MAX_DRAWN) return p;
+            int at = draws++;
+            if (at >= drawn.length) drawn = Arrays.copyOf(drawn, Math.min(MAX_DRAWN, Math.max(8, at * 2)));
+            Drawn d = drawn[at];
+            if (d == null) drawn[at] = d = new Drawn();
+            boolean evenOdd = p.getFillType() == Path.FillType.EVEN_ODD;
+            boolean stroked = ctm != null;
+            if (stroked) ctm.getValues(d.ctm);
+            boolean same = d.evenOdd == evenOdd && d.stroked == stroked && pathKey.sameAs(d.key)
+                    && (!stroked || Arrays.equals(d.ctm, d.drawnCtm));
+            if (same && d.kept) return d.path;
+            if (!same) {
+                d.key.set(pathKey);
+                d.evenOdd = evenOdd;
+                d.stroked = stroked;
+                if (stroked) System.arraycopy(d.ctm, 0, d.drawnCtm, 0, 9);
+            }
+            int n = pathKey.length;
+            boolean oval = ovalAt > 0
+                    && (ovalAt == n || (ovalAt == n - 1 && pathKey.values[ovalAt] == CanvasShadows.CLOSE))
+                    && (stroked ? Arrays.equals(d.ctm, ovalMatrix) : ovalInView);
+            d.kept = same || oval;
+            if (!d.kept) return p;
+            if (d.path == null) d.path = new Path();
+            else d.path.rewind();
+            if (oval) {
+                d.path.addOval(stroked ? ovalLocal : ovalView, ovalCcw ? Path.Direction.CCW : Path.Direction.CW);
+            } else if (stroked) {
+                p.transform(inverse, d.path);
+            } else {
+                d.path.set(p);
+            }
+            d.path.setFillType(p.getFillType());
+            return d.path;
+        }
+
         private void moveTo(float x, float y) {
             map(x, y);
             path.moveTo(pt[0], pt[1]);
+            keep(CanvasShadows.MOVE, 1);
             curX = startX = pt[0];
             curY = startY = pt[1];
             has = true;
@@ -1110,6 +1414,7 @@ class CanvasNode extends View {
             }
             map(x, y);
             path.lineTo(pt[0], pt[1]);
+            keep(CanvasShadows.LINE, 1);
             curX = pt[0];
             curY = pt[1];
         }
@@ -1117,6 +1422,7 @@ class CanvasNode extends View {
         private void cubic(float x1, float y1, float x2, float y2, float x, float y) {
             map(x1, y1, x2, y2, x, y);
             path.cubicTo(pt[0], pt[1], pt[2], pt[3], pt[4], pt[5]);
+            keep(CanvasShadows.CUBIC, 3);
             curX = pt[4];
             curY = pt[5];
         }
@@ -1124,6 +1430,7 @@ class CanvasNode extends View {
         private void close() {
             if (!has) return;
             path.close();
+            keep(CanvasShadows.CLOSE, 0);
             curX = startX;
             curY = startY;
         }
@@ -1151,13 +1458,17 @@ class CanvasNode extends View {
             double d = ccw ? a0 - a1 : a1 - a0;
             double sweep = d >= tau ? tau : ((d % tau) + tau) % tau;
             if (ccw) sweep = -sweep;
+            boolean alone = isAlone();
             float sx = (float) (x + r * Math.cos(a0)), sy = (float) (y + r * Math.sin(a0));
             if (has) {
                 lineTo(sx, sy);
             } else {
                 moveTo(sx, sy);
             }
-            if (sweep != 0) ellipseArc(x, y, r, r, a0, sweep);
+            if (sweep != 0) {
+                ellipseArc(x, y, r, r, a0, sweep);
+                if (alone) oval(state.ctm, x, y, r, r, 0f, a0, sweep);
+            }
         }
 
         /** Sets the paint to the color, or the gradient over it in to's space, under the global alpha. */
@@ -1279,26 +1590,152 @@ class CanvasNode extends View {
             return true;
         }
 
+        private boolean shadowed() {
+            return Color.alpha(state.shadowColor) != 0
+                    && (state.shadowX != 0 || state.shadowY != 0 || state.shadowBlur > 0);
+        }
+
         /** Fills the path, built in the canvas's points, in which the gradient is mapped by the transform. */
         private void fill() {
             if (unseen(state.fill, state.fillGradient)) return;
             if (!paintWith(state.fill, state.fillGradient, state.ctm)) return;
             paint.setStyle(Paint.Style.FILL);
-            draw(() -> canvas.drawPath(path, paint), false);
+            Path p = stable(path, null);
+            if (shadowed() && maskShadow(p, pathShape)) {
+                if (state.composite == LIGHTER) {
+                    if (Build.VERSION.SDK_INT >= 29) paint.setBlendMode(BlendMode.PLUS);
+                    else paint.setXfermode(ADD);
+                }
+                canvas.drawPath(p, paint);
+                return;
+            }
+            draw(() -> canvas.drawPath(p, paint), false);
+        }
+
+        /**
+         * Draws the shadow of a solid fill from a cached blurred ALPHA_8 mask
+         * ({@link CanvasShadows}) for source-over and lighter composites.
+         * Returns false to fall back to {@code Paint.setShadowLayer}.
+         */
+        private boolean maskShadow(Path p, CanvasShadows.Shape shape) {
+            if (state.fillGradient != null) return false;
+            if (state.composite != SOURCE_OVER && state.composite != LIGHTER) return false;
+            if (shadows == null || shape == null || Math.abs(scaleX - scaleY) > 1e-4f) return false;
+            float radiusPt = Math.max((state.shadowBlur / 2f - 0.5f) / 0.57735f, 0.01f);
+            float sigma = scaleX * (0.57735f * radiusPt + 0.5f);
+            float maskRadius = Math.max(0.01f, (sigma - 0.5f) / 0.57735f);
+            float dx = state.shadowX * scaleX, dy = state.shadowY * scaleY;
+            boolean evenOdd = p.getFillType() == Path.FillType.EVEN_ODD;
+            if (!shadows.prepare(shape, scaleX, sigma, evenOdd, dx, dy)) return false;
+            long now = System.nanoTime();
+            CanvasShadows.Entry entry = shadows.find(now);
+            if (entry == null && shadows.admits(shadows.maskWidth * shadows.maskHeight, now)) {
+                Bitmap mask = blurredMask(keyPath(shadows), shadows.maskWidth, shadows.maskHeight, maskRadius);
+                if (mask != null) entry = shadows.insert(mask, shadows.maskWidth * shadows.maskHeight, now);
+            }
+            if (entry == null) return false;
+            drawMask((Bitmap) entry.mask, shadows.originX - entry.margin, shadows.originY - entry.margin,
+                    shadows.bandColumn, shadows.extraX, shadows.bandRow, shadows.extraY);
+            return true;
+        }
+
+        /** Rebuilds the prepared key path in mask pixel coordinates. */
+        private Path keyPath(CanvasShadows cache) {
+            Path p = maskPath;
+            p.rewind();
+            int[] key = cache.key;
+            float x0 = cache.margin + cache.quarterX / 4f, y0 = cache.margin + cache.quarterY / 4f;
+            int k = 0, end = cache.keyLength - CanvasShadows.TRAILER;
+            while (k < end) {
+                int verb = key[k++];
+                switch (verb) {
+                    case CanvasShadows.MOVE:
+                        p.moveTo(x0 + key[k] / 64f, y0 + key[k + 1] / 64f);
+                        k += 2;
+                        break;
+                    case CanvasShadows.LINE:
+                        p.lineTo(x0 + key[k] / 64f, y0 + key[k + 1] / 64f);
+                        k += 2;
+                        break;
+                    case CanvasShadows.QUAD:
+                        p.quadTo(x0 + key[k] / 64f, y0 + key[k + 1] / 64f,
+                                x0 + key[k + 2] / 64f, y0 + key[k + 3] / 64f);
+                        k += 4;
+                        break;
+                    case CanvasShadows.CUBIC:
+                        p.cubicTo(x0 + key[k] / 64f, y0 + key[k + 1] / 64f,
+                                x0 + key[k + 2] / 64f, y0 + key[k + 3] / 64f,
+                                x0 + key[k + 4] / 64f, y0 + key[k + 5] / 64f);
+                        k += 6;
+                        break;
+                    default:
+                        p.close();
+                }
+            }
+            p.setFillType(key[end] == 1 ? Path.FillType.EVEN_ODD : Path.FillType.WINDING);
+            return p;
+        }
+
+        private Bitmap blurredMask(Path p, int w, int h, float radius) {
+            if (w <= 0 || h <= 0) return null;
+            Bitmap mask;
+            try {
+                mask = Bitmap.createBitmap(w, h, Bitmap.Config.ALPHA_8);
+            } catch (OutOfMemoryError | IllegalArgumentException e) {
+                return null;
+            }
+            blurPaint.reset();
+            blurPaint.setAntiAlias(true);
+            blurPaint.setStyle(Paint.Style.FILL);
+            blurPaint.setMaskFilter(new BlurMaskFilter(radius, BlurMaskFilter.Blur.NORMAL));
+            new Canvas(mask).drawPath(p, blurPaint);
+            return mask;
+        }
+
+        private void drawMask(Bitmap mask, int x, int y, int column, int extraX, int row, int extraY) {
+            Paint p = maskPaint;
+            p.reset();
+            p.setFilterBitmap(true);
+            p.setColor(fade(state.shadowColor));
+            if (state.composite == LIGHTER) {
+                if (Build.VERSION.SDK_INT >= 29) p.setBlendMode(BlendMode.PLUS);
+                else p.setXfermode(ADD);
+            }
+            canvas.save();
+            canvas.scale(1f / scaleX, 1f / scaleY);
+            if (column < 0 && row < 0) {
+                canvas.drawBitmap(mask, x, y, p);
+            } else {
+                int nx = CanvasShadows.slices(slicesX, mask.getWidth(), x, column, extraX);
+                int ny = CanvasShadows.slices(slicesY, mask.getHeight(), y, row, extraY);
+                for (int j = 0; j < ny; j += 4) {
+                    for (int i = 0; i < nx; i += 4) {
+                        maskSource.set(slicesX[i], slicesY[j], slicesX[i + 1], slicesY[j + 1]);
+                        maskTarget.set(slicesX[i + 2], slicesY[j + 2], slicesX[i + 3], slicesY[j + 3]);
+                        p.setFilterBitmap(slicesX[i + 3] - slicesX[i + 2] == slicesX[i + 1] - slicesX[i]
+                                && slicesY[j + 3] - slicesY[j + 2] == slicesY[j + 1] - slicesY[j]);
+                        canvas.drawBitmap(mask, maskSource, maskTarget, p);
+                    }
+                }
+            }
+            canvas.restore();
         }
 
         /** Strokes the path in the transform, as the web's canvas does: its width in the drawing's units. */
         private void stroke() {
             if (unseen(state.stroke, state.strokeGradient)) return;
-            Matrix inv = new Matrix();
-            if (!state.ctm.invert(inv)) return;
-            if (!paintWith(state.stroke, state.strokeGradient, new Matrix())) return;
+            if (!state.ctm.invert(inverse)) return;
+            if (!paintWith(state.stroke, state.strokeGradient, IDENTITY)) return;
             strokeStyle();
-            Path local = new Path();
-            path.transform(inv, local);
+            Path local = stable(path, state.ctm);
+            if (local == path) {
+                local = strokeLocal;
+                path.transform(inverse, local);
+            }
             canvas.save();
             canvas.concat(state.ctm);
-            draw(() -> canvas.drawPath(local, paint), true);
+            final Path drawnPath = local;
+            draw(() -> canvas.drawPath(drawnPath, paint), true);
             canvas.restore();
         }
 
@@ -1322,11 +1759,13 @@ class CanvasNode extends View {
             boolean hasAxes = (flags & 2) != 0;
             boolean hasFeatures = (flags & 4) != 0;
             boolean geometric = (flags & 8) != 0;
+            boolean hasLanguage = (flags & 16) != 0;
             int variant = b.get() & 0xff;
             String variations = hasAxes ? string(b) : null;
             if (variations != null && variations.isEmpty()) variations = null;
             String features = hasFeatures ? string(b) : Text.features(variant);
             if (features != null && features.isEmpty()) features = null;
+            String language = hasLanguage ? string(b) : null;
             if (unseen(stroke ? state.stroke : state.fill, stroke ? state.strokeGradient : state.fillGradient)) {
                 return;
             }
@@ -1337,6 +1776,9 @@ class CanvasNode extends View {
                 if (!paintWith(state.fill, state.fillGradient, new Matrix())) return;
                 paint.setStyle(Paint.Style.FILL);
             }
+            Locale locale = Text.textLocale(language);
+            // Without one, paintWith's reset left the user's whole locale list, which Text measures with too.
+            if (locale != null) paint.setTextLocale(locale);
             paint.setTypeface(Text.typeface(family, weight, italic, variations));
             paint.setTextSize(size);
             paint.setFlags(paint.getFlags() | Paint.LINEAR_TEXT_FLAG | Paint.SUBPIXEL_TEXT_FLAG);
@@ -1344,52 +1786,184 @@ class CanvasNode extends View {
             if (Build.VERSION.SDK_INT >= 26) paint.setFontVariationSettings(variations);
             canvas.save();
             canvas.concat(state.ctm);
-            if (geometric && !colorGlyphs(text)) {
+            if (geometric) {
                 // Skia places glyphs at quarter pixels across, while their
                 // unhinted outlines, filled or stroked, go where they are
                 // on the backing bitmap (geometricText).
                 paint.setHinting(Paint.HINTING_OFF);
                 Path outline = new Path();
                 paint.getTextPath(text, 0, text.length(), x, y, outline);
-                draw(() -> canvas.drawPath(outline, paint), true);
+                int[] emoji = emojiRuns(text);
+                ArrayList<GlyphRun> glyphs = emoji.length > 0 ? glyphRuns(text, emoji, x) : new ArrayList<>();
+                for (GlyphRun run : glyphs) dropOutline(outline, text, run, y);
+                draw(() -> {
+                    canvas.drawPath(outline, paint);
+                    for (GlyphRun run : glyphs) {
+                        canvas.save();
+                        shearText(run.x + run.advance / 2f);
+                        canvas.drawTextRun(text, run.start, run.end, 0, text.length(), run.x, y, run.rtl, paint);
+                        canvas.restore();
+                    }
+                }, true);
             } else {
-                if (geometric) shearText(text, x);
                 draw(() -> canvas.drawText(text, x, y, paint), true);
             }
             canvas.restore();
         }
 
-        /**
-         * Reports whether text may draw color glyphs, such as emoji, which
-         * have no outlines to fill, so its geometric-precision run still
-         * draws as glyphs.
-         */
-        private static boolean colorGlyphs(String text) {
-            for (int i = 0; i < text.length(); ) {
-                int cp = text.codePointAt(i);
-                // ASCII's digits, # and * draw as emoji only when U+FE0F, which this finds, follows.
-                if (cp > 0x7F && (UCharacter.hasBinaryProperty(cp, UProperty.EMOJI)
-                        || UCharacter.hasBinaryProperty(cp, UProperty.EMOJI_COMPONENT))) {
-                    return true;
-                }
-                i += Character.charCount(cp);
+        /** Part of a text, in one direction, that draws as glyphs beside the others' outlines. */
+        private static final class GlyphRun {
+            final int start, end;
+            final boolean rtl;
+            /** Its left edge where the whole text places it, and its width. */
+            final float x, advance;
+
+            GlyphRun(int start, int end, boolean rtl, float x, float advance) {
+                this.start = start;
+                this.end = end;
+                this.rtl = rtl;
+                this.x = x;
+                this.advance = advance;
             }
-            return false;
+        }
+
+        private static boolean emojiPart(int cp) {
+            return cp > 0x7F && (UCharacter.hasBinaryProperty(cp, UProperty.EMOJI)
+                    || UCharacter.hasBinaryProperty(cp, UProperty.EMOJI_COMPONENT));
         }
 
         /**
-         * Shears a geometric-precision text's y by its x around its middle,
-         * TEXT_SHEAR in device space: Skia rounds the baseline of glyphs
-         * under a transform it counts axis-aligned, skewed under 1/4096,
-         * even with subpixel text, as the web backend's shearText says.
+         * Returns the starts and ends of text's emoji, which have no
+         * outlines to fill, each run as long as they follow one another
+         * and whole sequences: joined ones, skin tones, flags and keycaps.
+         * A joiner or selector without an emoji before it shapes letters,
+         * such as Persian's and Hindi's, and stays with them.
          */
-        private void shearText(String text, float x) {
+        private static int[] emojiRuns(String text) {
+            int[] runs = new int[0];
+            int n = text.length();
+            for (int i = 0; i < n; ) {
+                int cp = text.codePointAt(i);
+                int end = i + Character.charCount(cp);
+                char next = end < n ? text.charAt(end) : 0;
+                // ASCII's digits, # and * draw as emoji only before U+FE0F or a keycap,
+                // whose glyph is a color font's after a letter too.
+                if (cp != 0x20E3 && !UCharacter.hasBinaryProperty(cp, UProperty.EMOJI)
+                        || cp <= 0x7F && next != 0xFE0F && next != 0x20E3) {
+                    i = end;
+                    continue;
+                }
+                while (end < n) {
+                    cp = text.codePointAt(end);
+                    if (!emojiPart(cp) && cp != 0xFE0E) break;
+                    end += Character.charCount(cp);
+                }
+                int k = runs.length;
+                if (k > 0 && runs[k - 1] == i) {
+                    runs[k - 1] = end;
+                } else {
+                    runs = Arrays.copyOf(runs, k + 2);
+                    runs[k] = i;
+                    runs[k + 1] = end;
+                }
+                i = end;
+            }
+            return runs;
+        }
+
+        /**
+         * Places the emoji runs of text drawn at x, in the paint's font,
+         * where drawText does: it orders the directions as ICU does and
+         * advances over the whole of each, so kerning beside an emoji stays.
+         */
+        private ArrayList<GlyphRun> glyphRuns(String text, int[] emoji, float x) {
+            ArrayList<GlyphRun> out = new ArrayList<>();
+            // android.icu's Bidi is public only from Android 10: an app that uses it crashes on 9.
+            Bidi bidi = new Bidi(text, Bidi.DIRECTION_DEFAULT_LEFT_TO_RIGHT);
+            byte[] levels = new byte[bidi.getRunCount()];
+            Integer[] order = new Integer[levels.length];
+            for (int i = 0; i < levels.length; i++) {
+                levels[i] = (byte) bidi.getRunLevel(i);
+                order[i] = i;
+            }
+            Bidi.reorderVisually(levels, 0, order, 0, order.length);
+            float left = x;
+            for (int i : order) {
+                int start = bidi.getRunStart(i), limit = bidi.getRunLimit(i);
+                boolean rtl = (levels[i] & 1) != 0;
+                float width = advance(text, start, limit, rtl, limit);
+                for (int e = 0; e < emoji.length; e += 2) {
+                    int from = Math.max(emoji[e], start), to = Math.min(emoji[e + 1], limit);
+                    if (from >= to) continue;
+                    // From the side the direction starts at.
+                    float before = advance(text, start, limit, rtl, from);
+                    float after = advance(text, start, limit, rtl, to);
+                    float slip = 0;
+                    if (Build.VERSION.SDK_INT < 29) {
+                        // Android 9 draws each word from the whole unit below where it starts.
+                        int word = rtl ? to : from;
+                        while (word > start && word < limit && !startsWord(text, word)) word += rtl ? 1 : -1;
+                        float at = advance(text, start, limit, rtl, word);
+                        slip = (x - left + (rtl ? width - at : at)) % 1;
+                    }
+                    out.add(new GlyphRun(from, to, rtl, x + (rtl ? width - after : before) - slip, after - before));
+                }
+                x += width;
+            }
+            return out;
+        }
+
+        /** Whether Android 9 lays text out in a word of its own from i, as it does around spaces and before Han. */
+        private static boolean startsWord(String text, int i) {
+            char c = text.charAt(i);
+            return spaces(c) || spaces(text.charAt(i - 1)) || c >= 0x3400 && c <= 0x9FFF;
+        }
+
+        private static boolean spaces(char c) {
+            return c == ' ' || c >= 0x2000 && c <= 0x200A || c == 0x3000;
+        }
+
+        private float advance(String text, int start, int end, boolean rtl, int to) {
+            return paint.getRunAdvance(text, start, end, 0, text.length(), rtl, to);
+        }
+
+        /**
+         * Takes run's glyphs out of its text's outline, so none draws twice.
+         * Color glyphs have no outline there on API 35, but those a text font
+         * draws, such as Roboto's ©, do.
+         */
+        private void dropOutline(Path outline, String text, GlyphRun run, float y) {
+            Path own = new Path();
+            paint.getTextPath(text, run.start, run.end, run.x, y, own);
+            if (own.isEmpty()) return;
+            RectF box = new RectF(), bounds = new RectF();
+            own.computeBounds(box, true);
+            float slack = paint.getTextSize() / 256f; // for rounding
+            box.inset(-slack, -slack);
+            Path kept = new Path();
+            PathMeasure contours = new PathMeasure(outline, false);
+            do {
+                Path contour = new Path();
+                if (!contours.getSegment(0f, contours.getLength(), contour, true)) continue;
+                if (contours.isClosed()) contour.close();
+                contour.computeBounds(bounds, true);
+                if (!box.contains(bounds)) kept.addPath(contour);
+            } while (contours.nextContour());
+            outline.set(kept);
+        }
+
+        /**
+         * Shears a geometric-precision text's y by its x around mid, its
+         * middle, TEXT_SHEAR in device space: Skia rounds the baseline of
+         * glyphs under a transform it counts axis-aligned, skewed under
+         * 1/4096, even with subpixel text, as the web backend's shearText says.
+         */
+        private void shearText(float mid) {
             float[] v = new float[9];
             canvas.getMatrix().getValues(v);
             float scale = (float) Math.sqrt(Math.abs(v[Matrix.MSCALE_X] * v[Matrix.MSCALE_Y] - v[Matrix.MSKEW_X] * v[Matrix.MSKEW_Y]));
             if (!(scale > 0f)) return;
             float e = TEXT_SHEAR / scale;
-            float mid = x + paint.measureText(text) / 2f;
             Matrix shear = new Matrix();
             shear.setValues(new float[] {1f, 0f, 0f, e, 1f, -e * mid, 0f, 0f, 1f});
             canvas.concat(shear);

@@ -2,7 +2,9 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -11,8 +13,10 @@ import (
 	"testing"
 
 	"github.com/nsgo-dev/nsgo/cmd/nsgo/internal/wasmsplit"
+	"github.com/nsgo-dev/nsgo/internal/brotli"
 	"github.com/nsgo-dev/nsgo/internal/fullmatrix"
 	projectcfg "github.com/nsgo-dev/nsgo/project"
+	"go.yaml.in/yaml/v3"
 )
 
 func TestDiscoverDeferredChunks(t *testing.T) {
@@ -247,5 +251,221 @@ func TestMiniProgramRuntimeSplitHelpers(t *testing.T) {
 		!bytes.Contains(src, []byte("function applyDataBlob(")) ||
 		!bytes.Contains(src, []byte("function initSplitChunks(")) {
 		t.Fatalf("runtime.js missing split chunk helpers")
+	}
+}
+
+func TestWebHasShippedWOFF(t *testing.T) {
+	t.Run("no fonts or TTF only", func(t *testing.T) {
+		dir := t.TempDir()
+		writeFiles(t, dir, map[string]string{
+			"resources/fonts/Body.ttf": "\x00\x01\x00\x00ttf-data",
+			"resources/readme.txt":     "hello",
+		})
+		if webHasShippedWOFF(&project{Dir: dir}) {
+			t.Fatal("webHasShippedWOFF = true for TTF-only resources, want false")
+		}
+	})
+
+	t.Run("woff2 extension", func(t *testing.T) {
+		dir := t.TempDir()
+		writeFiles(t, dir, map[string]string{
+			"resources/fonts/Brand.woff2": "wOF2rest",
+		})
+		if !webHasShippedWOFF(&project{Dir: dir}) {
+			t.Fatal("webHasShippedWOFF = false for .woff2 asset, want true")
+		}
+	})
+
+	t.Run("woff magic header without extension", func(t *testing.T) {
+		dir := t.TempDir()
+		writeFiles(t, dir, map[string]string{
+			"resources/fonts/custom.bin": "wOFFrest",
+		})
+		if !webHasShippedWOFF(&project{Dir: dir}) {
+			t.Fatal("webHasShippedWOFF = false for wOFF magic bytes, want true")
+		}
+	})
+}
+
+func TestWebLazyWOFFLoaderAndSplit(t *testing.T) {
+	// Verify nsgo.js exposes woffDict() and fetches entry.dict alongside lazy chunks.
+	if !bytes.Contains(loaderJS, []byte("function fetchBinaryAsset(")) ||
+		!bytes.Contains(loaderJS, []byte("woffDict()")) ||
+		!bytes.Contains(loaderJS, []byte("if (entry.dict)")) {
+		t.Fatal("nsgo.js missing lazy WOFF dictionary fetch support")
+	}
+
+	fullmatrix.Needs(t, "js/wasm")
+	t.Parallel()
+
+	// Compile a small js/wasm module that calls driver.NormalizeFontData (as
+	// NSGo's web backend does) with nsgo_lazy_woff and verify wasmsplit carves
+	// DecodeWOFF / decodeWOFF2 / internal/brotli into a lazy "woff" chunk.
+	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmp := t.TempDir()
+	// Build a package inside the repo? No, internal/driver is internal to
+	// github.com/nsgo-dev/nsgo, so compile a tiny main under cmd/nsgo/testdata
+	// or verify via wasmsplit on a real built example if available; instead
+	// compile examples/hello for js/wasm with and without nsgo_lazy_woff!
+	helloDir := filepath.Join(repoRoot, "examples", "hello")
+	wasmNormal := filepath.Join(tmp, "normal.wasm")
+	wasmLazy := filepath.Join(tmp, "lazy.wasm")
+
+	runGo := func(out string, tags string) {
+		args := []string{"build", "-ldflags=-s=false", "-o", out}
+		if tags != "" {
+			args = append(args, "-tags", tags)
+		}
+		args = append(args, ".")
+		cmd := exec.Command("go", args...)
+		cmd.Dir = helloDir
+		cmd.Env = append(os.Environ(), "GOOS=js", "GOARCH=wasm")
+		if o, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("go build (%s): %v\n%s", tags, err, o)
+		}
+	}
+	runGo(wasmNormal, "")
+	runGo(wasmLazy, "nsgo_lazy_woff")
+
+	rawNormal, err := os.ReadFile(wasmNormal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawLazy, err := os.ReadFile(wasmLazy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := wasmsplit.Split(rawLazy, wasmsplit.Options{
+		Mode:           wasmsplit.ModeShared,
+		LazyChunks:     []wasmsplit.LazyChunkSpec{woffLazyChunkSpec()},
+		LoadChunkFuncs: []string{"github.com/nsgo-dev/nsgo/internal/driver.ensureWOFFDecoder"},
+	})
+	if err != nil {
+		t.Fatalf("wasmsplit.Split(woff): %v", err)
+	}
+	if len(res.LazyChunks) != 1 || res.LazyChunks[0].Name != woffChunkName {
+		t.Fatalf("LazyChunks = %d, want 1 named %q", len(res.LazyChunks), woffChunkName)
+	}
+	if res.LazyChunks[0].FuncCount == 0 {
+		t.Fatal("woff lazy chunk has 0 functions")
+	}
+	if len(res.Primary) >= len(rawNormal) {
+		t.Errorf("split primary (%d B) did not shrink below unsplit normal (%d B)", len(res.Primary), len(rawNormal))
+	}
+}
+
+// The scan for run-time fonts keeps the decoder whenever a package could register one, however it is written, and whenever it cannot tell.
+func TestListedPackagesRegisterFonts(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		pkg  licensePackage
+		src  string
+		want bool
+	}{
+		{"no font", licensePackage{ImportPath: "example.com/app"}, "package main\n", false},
+		{"a call", licensePackage{ImportPath: "example.com/app"}, "package main\nfunc f(cx *core.Scope) { cx.RegisterFont(nil) }\n", true},
+		{"a comment", licensePackage{ImportPath: "example.com/app"}, "package main\n// Register the font with Scope.RegisterFont.\n/* RegisterFont */\n", false},
+		{"a name for reflection", licensePackage{ImportPath: "example.com/app"}, "package main\nconst method = \"RegisterFont\"\n", true},
+		{"an interface in a package that does not import NSGo", licensePackage{ImportPath: "example.com/fonts", DepOnly: true}, "package fonts\ntype R interface{ RegisterFont([]byte) ([]string, error) }\n", true},
+		{"an NSGo component package", licensePackage{ImportPath: nsgoModule + "/ui", DepOnly: true}, "package ui\nfunc f(cx *core.Scope) { cx.RegisterFont(nil) }\n", true},
+		{"core's own method", licensePackage{ImportPath: corePath, DepOnly: true}, "package core\nfunc (cx *Scope) RegisterFont() {}\n", false},
+		{"a backend's own method", licensePackage{ImportPath: nsgoModule + "/internal/platform/web", DepOnly: true}, "package web\nfunc (s *surface) RegisterFont() {}\n", false},
+		{"an app under NSGo's internal", licensePackage{ImportPath: nsgoModule + "/internal/testhost/testdata/fonts"}, "package main\nfunc f(cx *core.Scope) { cx.RegisterFont(nil) }\n", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.pkg.Dir, tc.pkg.GoFiles = t.TempDir(), []string{"a.go"}
+			writeFiles(t, tc.pkg.Dir, map[string]string{"a.go": tc.src})
+			if got := listedPackagesRegisterFonts([]licensePackage{tc.pkg}); got != tc.want {
+				t.Errorf("listedPackagesRegisterFonts = %v, want %v", got, tc.want)
+			}
+		})
+	}
+	if !listedPackagesRegisterFonts([]licensePackage{{ImportPath: "example.com/app", Dir: t.TempDir(), GoFiles: []string{"missing.go"}}}) {
+		t.Error("a file that cannot be read does not keep the decoder")
+	}
+}
+
+// A web release leaves the WOFF decoder out only of an app that has no use for it, and keeps it for everything the build cannot tell.
+func TestWebNeedsNoWOFF(t *testing.T) {
+	env := []string{"GOOS=js", "GOARCH=wasm"}
+	plain := func() *project {
+		p, err := load("testdata/web-batches")
+		if err != nil {
+			t.Fatal(err)
+		}
+		p.Release = true
+		return p
+	}
+	if !plain().webNeedsNoWOFF(t.Context(), env) {
+		t.Error("an app without WOFF fonts or RegisterFont keeps the decoder")
+	}
+	for name, change := range map[string]func(*project){
+		"a development build": func(p *project) { p.Release = false },
+		"a test binary":       func(p *project) { p.testBinary = true },
+		"plugins":             func(p *project) { p.Plugins = map[string]yaml.Node{"example.com/plugin": {}} },
+		"a WOFF resource": func(p *project) {
+			p.resourceDir = t.TempDir()
+			writeFiles(t, p.resourceDir, map[string]string{"fonts/Brand.woff2": "wOF2"})
+		},
+		"packages that cannot be listed": func(p *project) { p.Dir = t.TempDir() },
+	} {
+		p := plain()
+		change(p)
+		if p.webNeedsNoWOFF(t.Context(), env) {
+			t.Errorf("%s: the build leaves the decoder out", name)
+		}
+	}
+}
+
+// A release site of an app without WOFF fonts carries no decoder, neither in its module nor in a chunk, with wasm.split off as well.
+func TestWebReleaseLeavesOutWOFF(t *testing.T) {
+	fullmatrix.Needs(t, "js/wasm")
+	if testing.Short() {
+		t.Skip("builds an app for the web")
+	}
+	// The dictionary the decoder embeds, which no stripping hides.
+	dictionary := brotli.DictionaryBytes()[:256]
+	for _, split := range []string{"", "off"} {
+		t.Run("split "+cmp.Or(split, "auto"), func(t *testing.T) {
+			p, err := load("testdata/web-batches")
+			if err != nil {
+				t.Fatal(err)
+			}
+			p.Release, p.Wasm.Split = true, split
+			dir := t.TempDir()
+			if err := buildWeb(t.Context(), p, dir, false); err != nil {
+				t.Fatal(err)
+			}
+			err = filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+				if err != nil || d.IsDir() {
+					return err
+				}
+				if strings.Contains(d.Name(), woffChunkName) {
+					t.Errorf("the site has %s", d.Name())
+				}
+				data, err := os.ReadFile(path)
+				if bytes.Contains(data, dictionary) {
+					t.Errorf("%s holds the Brotli dictionary", d.Name())
+				}
+				return err
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestWasmExecWithSplitFallback(t *testing.T) {
+	base := []byte("globalThis.Go = class { constructor() { this.importObject = { gojs: {} }; } };\n")
+	wrapped := wasmExecWithSplitFallback(base)
+	if !bytes.HasPrefix(wrapped, base) {
+		t.Fatal("wasmExecWithSplitFallback did not preserve original wasm_exec.js prefix")
+	}
+	if !bytes.Contains(wrapped, []byte("this.importObject.__nsgo")) || !bytes.Contains(wrapped, []byte("unloadedTrap(slot)")) {
+		t.Fatalf("wasmExecWithSplitFallback missing __nsgo.unloadedTrap fallback:\n%s", wrapped)
 	}
 }

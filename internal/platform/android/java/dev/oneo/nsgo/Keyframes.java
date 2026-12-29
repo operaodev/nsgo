@@ -12,13 +12,24 @@ import java.util.Arrays;
  * to the next.
  */
 final class Keyframes {
+    /** driver.KeyframeFill's values. */
+    static final int FILL_NONE = 0, FILL_FORWARDS = 1, FILL_BACKWARDS = 2, FILL_BOTH = 3;
+
     long duration, delay;
     int iterations;
+    /** Maximum update rate in Hz (KeyframeAnimation.FrameRate); 0 runs at the display's rate. */
+    float frameRate;
+    /** What the view shows during the delay and after the last iteration, as driver.KeyframeFill. */
+    int fill;
     /** Each step: offset, opacity, scale, rotate, translateX, translateY, then its easing's x1, y1, x2, y2. */
     float[][] steps = new float[0][];
     private PathInterpolator[] easings = new PathInterpolator[0];
 
     static Keyframes read(DataInputStream in) throws IOException {
+        return read(in, true, true);
+    }
+
+    static Keyframes read(DataInputStream in, boolean readFrameRate, boolean readFill) throws IOException {
         Keyframes k = new Keyframes();
         k.duration = in.readInt() & 0xffffffffL;
         k.delay = in.readInt() & 0xffffffffL;
@@ -31,7 +42,31 @@ final class Keyframes {
             boolean linear = s[6] == 0 && s[7] == 0 && s[8] == 0 && s[9] == 0;
             k.easings[i] = linear ? null : new PathInterpolator(s[6], s[7], s[8], s[9]);
         }
+        k.frameRate = readFrameRate ? in.readFloat() : 0f;
+        k.fill = readFill ? in.readUnsignedByte() : FILL_NONE;
         return k;
+    }
+
+    /**
+     * Period index of animation clock time nowMs (milliseconds) at rate hz, counted from 0
+     * in double precision so rates not dividing the display refresh keep their average cadence
+     * and large uptime values do not lose precision in float multiplication.
+     */
+    static long period(long nowMs, float hz) {
+        return (long) Math.floor(nowMs * (double) hz / 1000.0);
+    }
+
+    /**
+     * Whether a ValueAnimator tick at nowMs and animated fraction should update the view.
+     * Leaves the view untouched between periods so nothing invalidates and no frame draws;
+     * the final frame (fraction >= 1) always shows.
+     */
+    boolean shouldUpdate(long nowMs, float fraction, long[] lastPeriod) {
+        if (!(frameRate > 0f) || Float.isInfinite(frameRate)) return true;
+        long p = period(nowMs, frameRate);
+        if (p == lastPeriod[0] && fraction < 1f) return false;
+        lastPeriod[0] = p;
+        return true;
     }
 
     /** A translated or resized view can return under its own motion. Only suspend it when the containing viewport is also hidden. */
@@ -48,6 +83,13 @@ final class Keyframes {
             if (step[1] != steps[0][1]) return true;
         }
         return false;
+    }
+
+    /** The fraction of a cycle the view shows while an animator with value, started and running runs the steps, or -1 for its own look: started but not running is the delay, where a backwards fill shows the first step, and neither is the end, where a forwards fill keeps the last. */
+    float shown(boolean started, boolean running, float value) {
+        if (running) return value;
+        if (started) return fill == FILL_BACKWARDS || fill == FILL_BOTH ? 0 : -1;
+        return fill == FILL_FORWARDS || fill == FILL_BOTH ? 1 : -1;
     }
 
     /** The look l shows at fraction x of a cycle on a view width by height pixels, over its own. */
@@ -74,12 +116,13 @@ final class Keyframes {
     public boolean equals(Object o) {
         if (!(o instanceof Keyframes)) return false;
         Keyframes k = (Keyframes) o;
-        return duration == k.duration && delay == k.delay && iterations == k.iterations
+        return duration == k.duration && delay == k.delay && iterations == k.iterations && fill == k.fill
+                && Float.compare(frameRate, k.frameRate) == 0
                 && Arrays.deepEquals(steps, k.steps);
     }
 
     @Override
     public int hashCode() {
-        return Arrays.deepHashCode(steps);
+        return 31 * Arrays.deepHashCode(steps) + Float.floatToIntBits(frameRate);
     }
 }

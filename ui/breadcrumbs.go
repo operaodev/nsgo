@@ -37,6 +37,16 @@ const (
 	breadcrumbMinWidth core.Points = 28
 )
 
+var (
+	breadcrumbHoverStyle   = core.Style{Color: core.ColorText, Background: core.ColorSurfaceHover}
+	breadcrumbCurrentStyle = core.Style{
+		FontSize:   TypeLabel.FontSize,
+		LineHeight: TypeLabel.LineHeight,
+		FontWeight: TypeLabel.FontWeight,
+		Color:      core.ColorText,
+	}
+)
+
 // Render implements core.Node.
 func (b Breadcrumbs) Render(cx *core.Scope) core.Node {
 	sep := func() core.Node {
@@ -50,21 +60,21 @@ func (b Breadcrumbs) Render(cx *core.Scope) core.Node {
 	crumb := func(i int) core.Node {
 		return base.Button{Role: core.RoleLink, Label: b.Items[i], OnPress: func(core.PressEvent) { choose(i) },
 			Style: core.Style{Padding: core.Symmetric(2, breadcrumbInset), CornerRadius: RadiusSmall, MinWidth: core.Pt(min(b.itemWidth(cx, i), breadcrumbMinWidth)), FlexShrink: core.Shrink(1),
-				Color: core.ColorTextMuted, Hover: &core.Style{Color: core.ColorText, Background: core.ColorSurfaceHover}, FocusVisible: FocusRing(0)},
+				Color: core.ColorTextMuted, Hover: &breadcrumbHoverStyle, FocusVisible: FocusRing(0)},
 			Children: []core.Node{line(b.Items[i], TypeBody, 1)}}
 	}
 	more := locales.BreadcrumbsMore(cx)
 	width := core.NewSignal(cx, core.Points(0))
 	collapsed := core.NewMemo(cx, func() int { return b.hidden(cx, width.Get()) })
 	return core.View{TestID: b.TestID, OnLayout: func(f core.Bounds) { width.Set(f.Size.Width) },
-		Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: breadcrumbGap, Width: core.Pct(100), MinWidth: core.Pt(0), FlexShrink: core.Shrink(1)}.Merge(b.Style),
+		Style: mergeStyle(core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: breadcrumbGap, Width: core.Pct(100), MinWidth: core.Pt(0), FlexShrink: core.Shrink(1)}, b.Style),
 		Children: []core.Node{core.Dynamic(func(*core.Scope) core.Node {
 			hidden := collapsed.Get()
-			var out []core.Node
+			out := make([]core.Node, 0, max(0, 2*len(b.Items)-1))
 			for i := range b.Items {
 				if hidden > 0 && i >= 1 && i <= hidden {
 					if i == 1 {
-						var items []core.Node
+						items := make([]core.Node, 0, hidden)
 						for j := 1; j <= hidden; j++ {
 							items = append(items, MenuItem{Text: b.Items[j], OnSelect: func() { choose(j) }})
 						}
@@ -77,8 +87,13 @@ func (b Breadcrumbs) Render(cx *core.Scope) core.Node {
 					out = append(out, sep())
 				}
 				if i == len(b.Items)-1 {
-					out = append(out, core.Text{Content: b.Items[i], MaxLines: 1,
-						Style: TypeLabel.Merge(core.Style{FlexShrink: core.Shrink(1), Padding: core.Symmetric(2, breadcrumbInset), Color: core.ColorText})})
+					out = append(out, core.View{
+						Accessible:           true,
+						Label:                b.Items[i],
+						AccessibilityCurrent: func() core.AccessibilityCurrent { return core.AccessibilityCurrentPage },
+						Style:                core.Style{Padding: core.Symmetric(2, breadcrumbInset), MinWidth: core.Pt(0), FlexShrink: core.Shrink(1)},
+						Children:             []core.Node{line(b.Items[i], breadcrumbCurrentStyle, 1)},
+					})
 					continue
 				}
 				out = append(out, crumb(i))
@@ -120,5 +135,6 @@ func (b Breadcrumbs) itemWidth(cx *core.Scope, i int) core.Points {
 	if i == len(b.Items)-1 {
 		font = core.Font{Size: TypeLabel.FontSize, Weight: TypeLabel.FontWeight}
 	}
+	font.Size *= core.Points(cx.Env().FontScale())
 	return core.Points(math.Ceil(float64(cx.MeasureText(b.Items[i], font).Width))) + 2*breadcrumbInset
 }

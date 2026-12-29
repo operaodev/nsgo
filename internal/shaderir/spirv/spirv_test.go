@@ -2,6 +2,7 @@ package spirv
 
 import (
 	"encoding/binary"
+	"slices"
 	"testing"
 
 	"github.com/nsgo-dev/nsgo/internal/shader/wgsl"
@@ -775,6 +776,37 @@ fn fill(@builtin(global_invocation_id) gid: vec3<u32>) {
 	}
 }
 
+func TestComputeStorageTexture3D(t *testing.T) {
+	const src = `
+@group(0) @binding(0) var vol: texture_storage_3d<rgba16float, write>;
+
+@compute @workgroup_size(4, 4, 4)
+fn fill(@builtin(global_invocation_id) gid: vec3<u32>) {
+	let dims = textureDimensions(vol);
+	if (all(gid < dims)) {
+		textureStore(vol, vec3<i32>(gid), vec4<f32>(vec3<f32>(gid), 1.0));
+	}
+}
+`
+	_, parsed := compileWGSLCompute(t, src)
+	if parsed.opCounts[opImageWrite] == 0 {
+		t.Error("missing OpImageWrite")
+	}
+	if parsed.opCounts[opImageQuerySize] == 0 {
+		t.Error("missing OpImageQuerySize")
+	}
+	var storage3D bool
+	for _, in := range parsed.insts {
+		// OpTypeImage: result, sampled type, dim, depth, arrayed, ms, sampled, format.
+		if in.op == opTypeImage && len(in.operands) >= 7 && in.operands[2] == dim3D && in.operands[6] == 2 {
+			storage3D = true
+		}
+	}
+	if !storage3D {
+		t.Error("missing a 3D storage OpTypeImage (Dim3D, Sampled=2)")
+	}
+}
+
 func TestComputeMultiStageIgnoresFragmentOnlyHelpers(t *testing.T) {
 	const src = `
 @group(0) @binding(0) var<storage, read_write> out: array<f32>;
@@ -842,5 +874,53 @@ fn fma_check(@builtin(global_invocation_id) gid: vec3<u32>) {
 	}
 	if got := countNoContraction(preciseParsed); got < 2 {
 		t.Errorf("precise mode emitted %d NoContraction decorations, want >= 2 (FMul and FSub)", got)
+	}
+}
+
+func TestComputePreserveNaNInf(t *testing.T) {
+	const src = `
+@group(0) @binding(0) var<storage, read_write> buf: array<f32>;
+
+@compute @workgroup_size(1)
+fn main() {
+	buf[1] = buf[0] - buf[0];
+}
+`
+	prog, err := wgsl.CompilePipeline(src)
+	if err != nil {
+		t.Fatalf("wgsl.CompilePipeline: %v", err)
+	}
+	for _, opts := range []CompileOptions{
+		{},
+		{PreciseMath: true},
+		{PreciseMath: true, PreserveNaNInf: true},
+	} {
+		mod, err := CompileComputeWithOptions(prog.IR, opts)
+		if err != nil {
+			t.Fatalf("CompileComputeWithOptions(%+v): %v", opts, err)
+		}
+		p := validateSPIRV(t, mod.Words)
+		var entry uint32
+		var modes [][]uint32
+		for _, in := range p.insts {
+			switch {
+			case in.op == opEntryPoint:
+				entry = in.operands[1]
+			case in.op == opExecutionMode && in.operands[1] == execModeSignedZeroInfNanPreserve:
+				modes = append(modes, in.operands)
+			}
+		}
+		if got := p.caps[capSignedZeroInfNanPreserve]; got != opts.PreserveNaNInf {
+			t.Errorf("%+v: SignedZeroInfNanPreserve capability = %v", opts, got)
+		}
+		if !opts.PreserveNaNInf {
+			if len(modes) != 0 {
+				t.Errorf("%+v: SignedZeroInfNanPreserve modes = %v, want none", opts, modes)
+			}
+			continue
+		}
+		if len(modes) != 1 || !slices.Equal(modes[0], []uint32{entry, execModeSignedZeroInfNanPreserve, 32}) {
+			t.Errorf("%+v: SignedZeroInfNanPreserve modes = %v, want one of 32 bits on entry point %d", opts, modes, entry)
+		}
 	}
 }

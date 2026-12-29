@@ -369,7 +369,7 @@ func TestVideoPrerollsWhenItsSourceStartsBeforeItsDecoder(t *testing.T) {
 	}
 	videoGST.refSink(pipeline)
 	defer func() {
-		videoGST.setState(pipeline, null)
+		gstElementSetState(pipeline, null)
 		gObjectUnref(pipeline)
 	}()
 	videoGST.setObject(pipeline, cstr("uri"), uri,
@@ -381,7 +381,7 @@ func TestVideoPrerollsWhenItsSourceStartsBeforeItsDecoder(t *testing.T) {
 	var held atomic.Int32
 	hold := purego.NewCallback(func(bin, _, _ uintptr) {
 		var state, pending int32
-		if videoGST.elementState(bin, &state, &pending, 0); pending == paused && held.Add(1) == 1 {
+		if gstElementGetState(bin, &state, &pending, 0); pending == paused && held.Add(1) == 1 {
 			time.Sleep(300 * time.Millisecond)
 		}
 	})
@@ -395,9 +395,9 @@ func TestVideoPrerollsWhenItsSourceStartsBeforeItsDecoder(t *testing.T) {
 	videoGST.unsetValue(&child)
 	videoGST.freeChildren(children)
 
-	videoGST.setState(pipeline, paused)
+	gstElementSetState(pipeline, paused)
 	var state, pending int32
-	if ret := videoGST.elementState(pipeline, &state, &pending, uint64(10*time.Second)); ret != stateSuccess || state != paused {
+	if ret := gstElementGetState(pipeline, &state, &pending, uint64(10*time.Second)); ret != stateSuccess || state != paused {
 		t.Fatalf("the pipeline did not preroll: get_state returned %d, state %d, pending %d", ret, state, pending)
 	}
 	if held.Load() == 0 {

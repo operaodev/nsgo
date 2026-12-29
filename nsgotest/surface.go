@@ -158,6 +158,8 @@ func (a *App) openSurface(config SurfaceConfig, t *core.Tree, main bool) *Surfac
 			size:  driver.Size{Width: config.Width, Height: config.Height},
 			views: map[driver.NodeID]*View{}, edits: map[driver.NodeID]uint32{},
 			ImageCacheLimit: a.ImageCacheLimit,
+			gpuFeatures:     a.gpuFeatures, gpuLimits: a.gpuLimits,
+			inlineComposition: a.inlineComposition,
 		}
 		model.anim = driver.NewAnimator(func(ev driver.Event) { a.postTo(t, ev) })
 	}
@@ -216,6 +218,47 @@ func (a *App) surfaceWork() bool {
 	}
 	for _, s := range a.surfaceModels {
 		if s.model != a && needsFrame(s.model) {
+			return true
+		}
+	}
+	return false
+}
+
+// anyTree reports whether is holds for the tree of any modeled headless surface.
+func (a *App) anyTree(is func(*core.Tree) bool) bool {
+	if is(a.tree) {
+		return true
+	}
+	for _, s := range a.surfaceModels {
+		if s.model != a && is(s.model.tree) {
+			return true
+		}
+	}
+	return false
+}
+
+// hasEnteringTransition reports whether any visible non-modal view in a or its
+// open surfaces currently sits at Opacity <= 0 with a style Transition
+// configured (the first-frame StartingStyle pattern used by base.Toast and
+// base popups).
+func (a *App) hasEnteringTransition() bool {
+	check := func(m *App) bool {
+		for _, v := range m.views {
+			if v.Kind == KindModal {
+				continue
+			}
+			s := v.Animated.Apply(v.Style)
+			if !s.Hidden && s.Opacity <= 0 && s.Transition.Duration > 0 {
+				return true
+			}
+		}
+		return false
+	}
+	if check(a) {
+		return true
+	}
+	for _, s := range a.surfaceModels {
+		if s.model != a && check(s.model) {
 			return true
 		}
 	}

@@ -8,6 +8,115 @@ import (
 	"github.com/nsgo-dev/nsgo/internal/driver"
 )
 
+func TestOverlayFollowsKeyboard(t *testing.T) {
+	var anchor Ref
+	var pos OverlayPosition
+	h := newHost(t, Size{Width: 390, Height: 844}, func(*Scope) Node {
+		return View{Children: []Node{
+			View{Ref: &anchor, Style: Style{Position: Absolute, Top: Pt(444), Width: Pt(40), Height: Pt(40)}},
+			Overlay{TestID: "menu", Anchor: &anchor, Margin: 8, Offset: 4, HoldToRoom: true,
+				OnPosition: func(p OverlayPosition) { pos = p },
+				Children:   []Node{View{Style: Style{Width: Pt(120), Height: Pt(96)}}}},
+		}}
+	})
+	for _, step := range []struct {
+		keyboard Points
+		side     Placement
+		y, room  Points
+	}{
+		{0, PlaceBottom, 488, 324},
+		{336, PlaceTop, 344, 432},
+		{252, PlaceBottom, 488, 96}, // Fits exactly above the keyboard.
+		{12, PlaceBottom, 488, 324}, // Still inside the bottom safe inset.
+		{336, PlaceTop, 344, 432},
+		{0, PlaceBottom, 488, 324},
+	} {
+		h.tree.SetEnvironment(Environment{OS: OSAndroid, SafeArea: Edges{Bottom: 24}, KeyboardHeight: step.keyboard})
+		h.commit()
+		h.drain()
+		frame := h.find("menu").frame
+		if frame.Origin.Y != step.y || frame.Size.Height != 96 || pos.Bounds != frame || pos.Placement != step.side || pos.Available.Height != step.room {
+			t.Errorf("keyboard %v: frame %v, position %+v, want side %v at y=%v with %v room", step.keyboard, frame, pos, step.side, step.y, step.room)
+		}
+	}
+}
+
+// TestOverlayHeldWithinMargins keeps an overlay with something wide in it off the window's edges, wherever its anchor is.
+func TestOverlayHeldWithinMargins(t *testing.T) {
+	for _, rtl := range []bool{false, true} {
+		for _, left := range []Points{0, 160, 320} {
+			var anchor Ref
+			h := newHost(t, Size{Width: 360, Height: 640}, func(*Scope) Node {
+				return View{Children: []Node{
+					View{Ref: &anchor, Style: Style{Position: Absolute, Left: Pt(left), Top: Pt(100), Width: Pt(40), Height: Pt(40)}},
+					Overlay{TestID: "menu", Anchor: &anchor, Margin: 8, HoldToRoom: true, Align: AlignStart, Children: []Node{
+						View{Style: Style{Direction: Row}, Children: []Node{View{TestID: "text", Style: Style{Width: Pt(500), Height: Pt(26), FlexShrink: Shrink(1), MinWidth: Pt(0)}}}},
+					}},
+				}}
+			})
+			h.tree.SetEnvironment(Environment{RTL: rtl, SafeArea: Edges{Left: 20}})
+			h.commit()
+			for range 2 {
+				if f := h.find("menu").frame; f.Origin.X != 28 || f.Size.Width != 324 || h.find("text").frame.Size.Width != 324 {
+					t.Errorf("anchor at %v, right to left %v: the overlay is at %v, want 28 to 352", left, rtl, f)
+				}
+				// A layout of the same content holds it again.
+				h.tree.SetEnvironment(Environment{RTL: rtl, SafeArea: Edges{Left: 20, Top: 10}})
+				h.commit()
+			}
+		}
+	}
+}
+
+func TestOverlayKeyboardOverlapInFrame(t *testing.T) {
+	for _, height := range []Points{408, 600} {
+		var pos OverlayPosition
+		h := newHost(t, Size{Width: 390, Height: 844}, func(*Scope) Node {
+			return View{Style: Style{Position: Absolute, Top: Pt(100), Width: Pt(390), Height: Pt(height)}, Children: []Node{
+				Func(func(cx *Scope) Node {
+					cx.Confine()
+					var anchor Ref
+					return Group{
+						View{Ref: &anchor, Style: Style{Position: Absolute, Top: Pt(250), Width: Pt(40), Height: Pt(40)}},
+						Overlay{Anchor: &anchor, Margin: 8, Offset: 4, Style: Style{Width: Pt(120), Height: Pt(96)},
+							OnPosition: func(p OverlayPosition) { pos = p }},
+					}
+				}),
+			}}
+		})
+		h.tree.SetEnvironment(Environment{SafeArea: Edges{Bottom: 24}, KeyboardHeight: 336})
+		h.commit()
+		h.drain()
+		// Both frames end at or below the keyboard. Room runs from surface y=394 to 500.
+		if pos.Placement != PlaceBottom || pos.Available.Height != 106 {
+			t.Errorf("frame height %v: got %+v, want 106 points below", height, pos)
+		}
+	}
+}
+
+func TestOverlayKeyboardOverlapInModal(t *testing.T) {
+	var pos OverlayPosition
+	h := newHost(t, Size{Width: 390, Height: 844}, func(*Scope) Node {
+		return Modal{TestID: "sheet", Children: []Node{
+			Overlay{AnchorBounds: func() Bounds { return Bounds{Origin: Point{X: 100, Y: 400}} },
+				Margin: 8, Style: Style{Width: Pt(120), Height: Pt(96)},
+				OnPosition: func(p OverlayPosition) { pos = p }},
+		}}
+	})
+	h.tree.SetEnvironment(Environment{OS: OSAndroid, SafeArea: Edges{Top: 24, Bottom: 24}, KeyboardHeight: 336})
+	h.commit()
+	h.drain()
+	if pos.Placement != PlaceBottom || pos.Available.Height != 100 {
+		t.Fatalf("modal below status bar: got %+v, want 100 points below", pos)
+	}
+	h.tree.Dispatch(driver.Event{Kind: driver.EventModalSize, ID: h.find("sheet").id, Size: Size{Width: 390, Height: 508}})
+	h.commit()
+	h.drain()
+	if pos.Anchor.Origin.Y != 400 || pos.Placement != PlaceBottom || pos.Available.Height != 100 {
+		t.Fatalf("resized modal: got %+v, want 100 points below", pos)
+	}
+}
+
 func TestOverlayOpensAtTranslatedAnchor(t *testing.T) {
 	var anchor, field Ref
 	var positions []OverlayPosition
@@ -867,5 +976,43 @@ func TestOverlayClosingPassesPressOutsideAndCancelThrough(t *testing.T) {
 	h.tree.Dispatch(driver.Event{Kind: driver.EventPressOutside, ID: upper.id, Point: Point{X: 300, Y: 200}})
 	if upperCancel != 2 || upperOutside != 1 {
 		t.Fatalf("after clearing closing: upperCancel=%d upperOutside=%d", upperCancel, upperOutside)
+	}
+}
+
+// An anchored overlay counts the software keyboard height at the bottom of the
+// window, flipping to PlaceTop instead of opening downward under the keyboard.
+func TestOverlayFlipsAboveSoftwareKeyboard(t *testing.T) {
+	var anchor Ref
+	var placed Placement
+	h := newHost(t, Size{Width: 390, Height: 800}, func(cx *Scope) Node {
+		return View{Style: Style{Width: Pt(390), Height: Pt(800)}, Children: []Node{
+			// Anchor sits just above a 300pt keyboard (y = 460..492).
+			View{Ref: &anchor, Style: Style{Position: Absolute, Left: Pt(12), Top: Pt(460), Width: Pt(32), Height: Pt(32)}},
+			Overlay{
+				TestID:     "menu",
+				Anchor:     &anchor,
+				Placement:  PlaceBottom,
+				Align:      AlignStart,
+				Offset:     4,
+				Margin:     8,
+				OnPosition: func(p OverlayPosition) { placed = p.Placement },
+				Style:      Style{Width: Pt(160), Height: Pt(100)},
+			},
+		}}
+	})
+	h.commit()
+	h.drain()
+	if placed != PlaceBottom {
+		t.Fatalf("without keyboard: placement = %v, want PlaceBottom", placed)
+	}
+
+	h.tree.SetEnvironment(Environment{KeyboardHeight: 300})
+	h.commit()
+	h.drain()
+	if placed != PlaceTop {
+		t.Fatalf("with 300pt keyboard: placement = %v, want PlaceTop", placed)
+	}
+	if got := h.find("menu").frame; got.Origin.Y+got.Size.Height > 460 {
+		t.Fatalf("menu frame %v overlaps anchor/keyboard, want above y=460", got)
 	}
 }

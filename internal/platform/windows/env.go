@@ -83,6 +83,10 @@ func (winEnvProbe) ProbeEnv(_ uint32, group driver.EnvLazy, env *driver.Environm
 		env.GPU = d3dCompile.Find() == nil
 		winProbed.Or(uint32(driver.EnvLazyGPU))
 	}
+	if group&driver.EnvLazyCanvasShaders != 0 {
+		env.CanvasShaders = d3dCompile.Find() == nil
+		winProbed.Or(uint32(driver.EnvLazyCanvasShaders))
+	}
 	if group&driver.EnvLazyDevice != 0 {
 		env.DeviceName, env.DeviceModel = deviceIdentity()
 		env.HardwareConcurrency = runtime.NumCPU()
@@ -222,6 +226,16 @@ func (w *window) buildEnvironment(lazy bool) driver.Environment {
 		gpuOK = gpuAvailable()
 	}
 
+	// Canvases shade on Direct2D's Direct3D 11 device, with programs D3DCompile builds, as GPU views do.
+	var canvasShadersOK bool
+	if lazy && mainGfx != nil && probed&driver.EnvLazyCanvasShaders == 0 {
+		lazyMask |= driver.EnvLazyCanvasShaders
+	} else if lazy && mainGfx != nil {
+		canvasShadersOK = d3dCompile.Find() == nil
+	} else {
+		canvasShadersOK = gpuAvailable()
+	}
+
 	var dnsOK bool
 	if lazy && probed&driver.EnvLazyDiscovery == 0 {
 		lazyMask |= driver.EnvLazyDiscovery
@@ -232,6 +246,7 @@ func (w *window) buildEnvironment(lazy bool) driver.Environment {
 	return driver.Environment{
 		LaunchedAtLogin:         w.opts.LaunchedAtLogin,
 		TreeOrder:               true,
+		FocusStart:              true,
 		DeviceName:              deviceName,
 		DeviceModel:             deviceModel,
 		HardwareConcurrency:     hardwareConcurrency,
@@ -243,6 +258,7 @@ func (w *window) buildEnvironment(lazy bool) driver.Environment {
 		IncreaseContrast:        highContrastEnabled(),
 		ScreenReader:            systemFlag(spiGetScreenReader, false),
 		KeyboardCues:            keyboardCuesSetting(systemFlag(spiGetKeyboardCues, false)),
+		DoubleClickInterval:     doubleClickInterval(),
 		MonoAudio:               regDWORD(`Software\Microsoft\Multimedia\Audio`, "AccessibilityMonoMixState", 0) != 0,
 		ScreenColor:             true,
 		RTL:                     rightToLeft(locale),
@@ -273,7 +289,7 @@ func (w *window) buildEnvironment(lazy bool) driver.Environment {
 		Idiom:                 driver.IdiomDesktop,
 		TitleBar:              w.titleBarArea(),
 		WindowMaterial:        w.material,
-		Maximized:             w.zoomed() || w.maximizeFirst && !w.chrome.fullScreen,
+		Maximized:             w.maximized(),
 		FullScreen:            w.chrome.fullScreen,
 		CanFullScreen:         w.kind == driver.SurfaceWindow && !w.embedded && !(w.primary && w.opts.Hidden),
 		Minimized:             w.minimized(),
@@ -295,6 +311,7 @@ func (w *window) buildEnvironment(lazy bool) driver.Environment {
 		NowPlaying:            nowPlayingOK,
 		FrontmostApp:          frontmostApp(),
 		GPU:                   gpuOK,
+		CanvasShaders:         canvasShadersOK,
 		DiscoverServices:      dnsOK,
 		ClipboardItems:        true,
 		ClipboardFiles:        true,
@@ -635,6 +652,9 @@ func (w *window) windowLifecycle() driver.Lifecycle {
 
 // updateEnvironment reads the environment again, after Windows broadcast
 // a settings change, and reports it when it changed.
+// maximized reports whether the window is maximized, or will be as it first shows.
+func (w *window) maximized() bool { return w.zoomed() || w.maximizeFirst && !w.chrome.fullScreen }
+
 func (w *window) updateEnvironment() {
 	env := w.environmentLazy()
 	w.reportFrameWindow()
@@ -645,7 +665,11 @@ func (w *window) updateEnvironment() {
 	dark := w.shownDark()
 	accentChanged := env.AccentColor != w.env.AccentColor
 	redock := w.dock.Edge != driver.WindowPlaceDefault && w.visible && !slices.Equal(env.Displays, w.env.Displays)
+	wasReduced := w.motionReduced()
 	w.env = env
+	if w.motionReduced() != wasReduced {
+		w.reviseKeyframes()
+	}
 	if accentChanged {
 		for _, v := range w.selected {
 			if !v.deleted && v.selEnd > v.selStart {
@@ -672,8 +696,20 @@ func (w *window) reportFrameWindow() {
 		return
 	}
 	foreground, _, _ := getForegroundWindow.Call()
-	visible := w.kind != driver.SurfaceTrayIcon && w.windowLifecycle() != driver.LifecycleBackground
-	w.engine.SetFrameWindow(visible, visible && foreground == w.owner())
+	window := w.kind != driver.SurfaceTrayIcon
+	visible := window && w.windowLifecycle() != driver.LifecycleBackground
+	w.engine.SetFrameWindow(visible, window && (foreground == w.owner() || w.opensForeground()))
+	if visible != w.frameVisible {
+		w.frameVisible = visible
+		if ops := webViews.Load(); ops != nil {
+			ops.visibility(w)
+		}
+	}
+}
+
+// opensForeground reports whether the window waits for its first batch to show and become the foreground window (presentFirst), as it does in the active app.
+func (w *window) opensForeground() bool {
+	return (w.showFirst.pending || w.showFirst.showing) && w.kind == driver.SurfaceWindow && *appActive()
 }
 
 // blendsCaption reports whether the default title bar takes the color along the top of the content: the core knows one, and DWM draws the caption of a framed window of the app's own, with no backdrop material showing through it.
@@ -684,6 +720,9 @@ func (w *window) blendsCaption() bool {
 
 // applyCaption has DWM draw the title bar as captionLookFor says: blending with the content in its color on Windows 11, and on Windows 10, which has no caption colors, in the dark mode that color reads in; else the system's in the window's appearance.
 func (w *window) applyCaption() {
+	if w.chrome.bar != 0 && w.hwnd != 0 {
+		drawMenuBar.Call(w.hwnd)
+	}
 	if dwmSetWindowAttribute.Find() != nil {
 		return
 	}

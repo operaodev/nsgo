@@ -18,6 +18,7 @@ type Menu struct {
 	OnOpenChange          func(open bool, reason base.Reason)
 	OnCancel              func()
 	NoCloseOnPressOutside bool
+	ConsumeOutsidePress   func() bool
 	// Trigger is the trigger's look and content; its OnPress and Disabled
 	// go unused.
 	Trigger Button
@@ -33,6 +34,8 @@ type Menu struct {
 	Label     string
 	LabelFunc func() string
 	TestID    string
+	// OnFocusIn and OnFocusOut are base.Menu's.
+	OnFocusIn, OnFocusOut func()
 }
 
 // Render implements core.Node.
@@ -63,7 +66,7 @@ func (m Menu) render(cx *core.Scope, compact bool) core.Node {
 	if !sheet {
 		end = popupFaded
 	}
-	return base.Menu{Open: m.Open, OnOpenChange: m.OnOpenChange, OnCancel: m.OnCancel, NoCloseOnPressOutside: m.NoCloseOnPressOutside, Presentation: present, Placement: m.Placement, Align: m.Align,
+	return base.Menu{OnFocusIn: m.OnFocusIn, OnFocusOut: m.OnFocusOut, Open: m.Open, OnOpenChange: m.OnOpenChange, OnCancel: m.OnCancel, NoCloseOnPressOutside: m.NoCloseOnPressOutside, ConsumeOutsidePress: m.ConsumeOutsidePress, Presentation: present, Placement: m.Placement, Align: m.Align,
 		Offset: 4, Margin: 8,
 		Style: style, StyleFunc: focus, Trigger: face, PopupStyleFunc: popup, BackdropStyle: backdrop, EndingStyle: end,
 		Children: children, Label: label, LabelFunc: labelFunc, TestID: m.TestID}
@@ -93,9 +96,8 @@ func popupSurface(cx *core.Scope, sheet bool, minWidth core.Length) (popup func(
 	}
 	env := cx.Env()
 	return func() core.Style {
-		safe := env.SafeArea()
-		bottomSafe := max(safe.Bottom-max(env.KeyboardHeight(), 0), 0)
-		return sheetPanel(cx, core.PlaceBottom).Merge(core.Style{Padding: core.Edges{Top: 8, Bottom: 8 + bottomSafe,
+		safe := sheetInsets(env)
+		return sheetPanel(cx, core.PlaceBottom).Merge(core.Style{Padding: core.Edges{Top: 8, Bottom: 8 + safe.Bottom,
 			Left: safe.Left, Right: safe.Right}})
 	}, scrim
 }
@@ -118,7 +120,8 @@ type MenuItem struct {
 	Icon     func() *core.SVG
 	// Shortcut is the keys that choose it, such as "mod+c", shown at its
 	// end in a popup as the platform writes them when a hardware keyboard
-	// is connected.
+	// is connected, and told to assistive technology
+	// (base.MenuItem.KeyShortcuts). The app binds them.
 	Shortcut string
 	// Leading goes before its text, after its check and icon, and Trailing
 	// at its end, where a button's presses stay its own.
@@ -132,14 +135,69 @@ type MenuItem struct {
 	TestID          string
 }
 
+var (
+	menuItemTextDefaultStyle = core.Style{
+		FontSize:   TypeBody.FontSize,
+		LineHeight: TypeBody.LineHeight,
+		FlexGrow:   1,
+		FlexShrink: core.Shrink(1),
+		Color:      core.ColorText,
+	}
+	menuItemTextDangerStyle = core.Style{
+		FontSize:   TypeBody.FontSize,
+		LineHeight: TypeBody.LineHeight,
+		FlexGrow:   1,
+		FlexShrink: core.Shrink(1),
+		Color:      core.ColorDanger,
+	}
+	menuShortcutTextStyle = core.Style{
+		FontSize:   TypeCaption.FontSize,
+		LineHeight: TypeCaption.LineHeight,
+		Margin:     core.Edges{Left: 16},
+		Color:      core.ColorTextMuted,
+	}
+	menuRowPopupStyle = core.Style{
+		Direction:    core.Row,
+		AlignItems:   core.AlignCenter,
+		Gap:          6,
+		MinHeight:    core.Pt(menuRowHeight),
+		Padding:      core.Symmetric(0, 8),
+		CornerRadius: RadiusControl - 2,
+		Disabled:     Dimmed(),
+		Hover:        &surfaceHoverStyle,
+		Active:       &surfacePressedStyle,
+	}
+	menuRowSheetStyle = core.Style{
+		Direction:  core.Row,
+		AlignItems: core.AlignCenter,
+		Gap:        12,
+		MinHeight:  core.Pt(sheetRowHeight),
+		Padding:    core.Symmetric(0, 20),
+		Disabled:   Dimmed(),
+		Active:     &surfacePressedStyle,
+	}
+)
+
 // Render implements core.Node.
 func (i MenuItem) Render(cx *core.Scope) core.Node {
-	style := menuRow(base.OnSheet(cx))
-	fg := core.ColorText
+	onSheet := base.OnSheet(cx)
+	style := menuRow(onSheet)
+	textStyle := menuItemTextDefaultStyle
 	if i.Variant == MenuItemDanger {
-		fg = core.ColorDanger
+		textStyle = menuItemTextDangerStyle
 	}
-	children := menuLeading(cx, i.Icon, i.Checked)
+	extraCap := 1
+	if i.Leading != nil {
+		extraCap++
+	}
+	hasShortcut := i.Shortcut != "" && !onSheet
+	if hasShortcut {
+		extraCap++
+	}
+	if i.Trailing != nil {
+		extraCap++
+	}
+	children := menuLeading(cx, i.Icon, i.Checked, extraCap)
 	if i.Leading != nil {
 		children = append(children, i.Leading)
 	}
@@ -147,14 +205,12 @@ func (i MenuItem) Render(cx *core.Scope) core.Node {
 	if i.TextFunc != nil {
 		text = ""
 	}
-	children = append(children, core.Text{Content: text, ContentFunc: i.TextFunc, MaxLines: 1,
-		Style: TypeBody.Merge(core.Style{FlexGrow: 1, FlexShrink: core.Shrink(1), Color: fg})})
-	if i.Shortcut != "" && !base.OnSheet(cx) {
+	children = append(children, core.Text{Content: text, ContentFunc: i.TextFunc, MaxLines: 1, Style: textStyle})
+	if hasShortcut {
 		children = append(children, core.Show{
 			When: func() bool { return showShortcuts(cx) },
 			Then: func(cx *core.Scope) core.Node {
-				return core.Text{ContentFunc: func() string { return cx.KeyLabel(i.Shortcut) }, MaxLines: 1,
-					Style: TypeCaption.Merge(core.Style{Margin: core.Edges{Left: 16}, Color: core.ColorTextMuted})}
+				return core.Text{ContentFunc: func() string { return cx.KeyLabel(i.Shortcut) }, MaxLines: 1, Style: menuShortcutTextStyle}
 			},
 		})
 	}
@@ -162,7 +218,7 @@ func (i MenuItem) Render(cx *core.Scope) core.Node {
 		children = append(children, i.Trailing)
 	}
 	return base.MenuItem{OnSelect: i.OnSelect, Disabled: i.Disabled, NoCloseOnSelect: i.NoCloseOnSelect, Style: style,
-		Children: children, Label: text, LabelFunc: i.TextFunc, TestID: i.TestID}
+		Children: children, Label: text, LabelFunc: i.TextFunc, KeyShortcuts: keyShortcuts(i.Shortcut), TestID: i.TestID}
 }
 
 // MenuSeparator divides groups of items.
@@ -192,23 +248,30 @@ func menuIconSize(cx *core.Scope) core.Points {
 // menuRow is an item's row and its look: compact in a popup, a sheet's
 // row across a sheet.
 func menuRow(sheet bool) core.Style {
-	s := core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 8, Disabled: Dimmed()}
-	if !sheet {
-		s.MinHeight, s.Padding, s.Gap, s.CornerRadius = core.Pt(menuRowHeight), core.Symmetric(0, 8), 6, RadiusControl-2
-		s.Hover = &core.Style{Background: core.ColorSurfaceHover}
-		s.Active = &core.Style{Background: core.ColorSurfacePressed}
-		return s
+	if sheet {
+		return menuRowSheetStyle
 	}
-	s.MinHeight, s.Padding, s.Gap = core.Pt(sheetRowHeight), core.Symmetric(0, 20), 12
-	s.Active = &core.Style{Background: core.ColorSurfacePressed}
-	return s
+	return menuRowPopupStyle
 }
 
 // menuLeading is what goes before an item's text: its check, its icon,
-// or nothing.
-func menuLeading(cx *core.Scope, icon func() *core.SVG, checked func() bool) []core.Node {
-	size := menuIconSize(cx)
-	var out []core.Node
+// or nothing, pre-sized with room for extraCap trailing nodes.
+func menuLeading(cx *core.Scope, icon func() *core.SVG, checked func() bool, extraCap int) []core.Node {
+	n := extraCap
+	if checked != nil {
+		n++
+	}
+	if icon != nil {
+		n++
+	}
+	if n == 0 {
+		return nil
+	}
+	out := make([]core.Node, 0, n)
+	var size core.Points
+	if checked != nil || icon != nil {
+		size = menuIconSize(cx)
+	}
 	if checked != nil {
 		out = append(out, core.View{Style: core.Style{FlexShrink: core.NoShrink}, StyleFunc: func() core.Style {
 			if !checked() {
@@ -224,12 +287,17 @@ func menuLeading(cx *core.Scope, icon func() *core.SVG, checked func() bool) []c
 }
 
 // MenuLabel heads a group of a menu's items.
-type MenuLabel struct{ Text string }
+type MenuLabel struct {
+	Text     string
+	TextFunc func() string
+}
 
 // Render implements core.Node.
 func (l MenuLabel) Render(*core.Scope) core.Node {
+	txt, fn := textPair(l.Text, l.TextFunc)
 	return core.Text{
-		Content: l.Text,
-		Style:   core.Style{FontSize: 11.5, FontWeight: Medium, Padding: core.Edges{Top: 6, Right: 8, Bottom: 3, Left: 8}, Color: core.ColorTextMuted},
+		Content:     txt,
+		ContentFunc: fn,
+		Style:       core.Style{FontSize: 11.5, FontWeight: Medium, Padding: core.Edges{Top: 6, Right: 8, Bottom: 3, Left: 8}, Color: core.ColorTextMuted},
 	}
 }

@@ -19,30 +19,31 @@ import (
 // view is the main thread's copy of one mounted view, drawn by its
 // widget.
 type view struct {
-	win         *window
-	widget      uintptr // NsgoView, or NsgoPassView for a box-none view
-	passWidget  bool    // widget is NsgoPassView
-	role        int32   // GtkAccessibleRole the widget was made with
-	roleSet     bool
-	id          driver.NodeID
-	kind        driver.ViewKind
-	parent      *view
-	children    []*view
-	frame       driver.Bounds
-	allocNeeded bool
-	placed      bool
-	style       *driver.ViewStyle
-	cursor      driver.Cursor // the cursor set on widget
-	cursorKey   string
-	cursorSet   bool
-	events      driver.EventMask
-	props       *driver.ViewProps
-	overflow    driver.Bounds // where its children reach outside it (ItemOverflow)
-	deleted     bool
-	allocated   bool         // true once place allocated v.widget with a non-empty size
-	allocOrigin driver.Point // shownFrame().Origin when place last allocated v.widget
+	win          *window
+	widget       uintptr // NsgoView, or NsgoPassView for a box-none view
+	role         int32   // GtkAccessibleRole the widget was made with
+	loads        int32   // hidden pages in it that load, for which its widget stays mapped (loadHidden)
+	pickNatives  int32   // native targets v and its subtree hold (canTarget)
+	passWidget   bool    // widget is NsgoPassView
+	roleSet      bool
+	allocNeeded  bool
+	placed       bool
+	nativeTarget bool // v holds a native widget that takes its own pointer events
+	pickCover    bool // v is drawn over a native target, so GTK's picking must stop at it (syncPickCovers)
+	deleted      bool
+	allocated    bool // true once place allocated v.widget with a non-empty size
 	// transformedKids is ItemOverflow's Transformed: a child may be drawn transformed, outside overflow.
 	transformedKids bool
+	id              driver.NodeID
+	kind            driver.ViewKind
+	parent          *view
+	children        []*view
+	frame           driver.Bounds
+	style           *driver.ViewStyle
+	events          driver.EventMask
+	props           *driver.ViewProps
+	overflow        driver.Bounds // where its children reach outside it (ItemOverflow)
+	allocOrigin     driver.Point  // shownFrame().Origin when place last allocated v.widget
 
 	// A text view's layout and where it goes in the view, its content
 	// and the UTF-16 range of it a selection highlights.
@@ -54,18 +55,24 @@ type view struct {
 
 	// glide is how a scroll view a finger let go comes to rest, and
 	// refreshing whether it keeps the refresh room (touchscroll.go).
+	// glideShows says v's glide is user momentum that shows its scroll indicator.
+	// presented reports whether modal came in yet.
 	glide      *scrollbar.Motion
+	modal      driver.ModalAnimation
 	refreshing bool
-
-	// modal is a modal's way in, and presented whether it came in yet.
-	modal     driver.ModalAnimation
-	presented bool
+	glideShows bool
+	presented  bool
+	// The bar: when it last showed, its opacity, and whether its fade runs on the frame clock.
+	barShown   time.Time
+	barAlpha   float32
+	barTicking bool
 
 	// access is what GTK was last told of the view, and parts a canvas's
 	// named parts (access.go). focusable and editorFocusable cache what
 	// gtk_widget_set_focusable last set on widget and its hosted input editor.
 	access          accessState
 	parts           []canvasPart
+	accessCovered   bool // a modal covers it: assistive technology does not see it
 	focusable       bool
 	editorFocusable bool
 
@@ -89,7 +96,7 @@ type view struct {
 	// GtkEntry, or a GtkScrolledWindow holding the GtkTextView textView
 	// of buffer; hint is a text view's placeholder label.
 	entry, textView, buffer, hint, vadj uintptr
-	langTag, keepAllTag                 uintptr
+	langTag, keepAllTag, alignTag       uintptr
 	riseTags                            map[int32]uintptr
 	editorPlaceholder                   editorPlaceholderState
 	provider                            uintptr // the editor's CSS, for the display
@@ -99,12 +106,18 @@ type view struct {
 	preedit                             preeditState
 	// setting is the window setting the text, not the user; clipping an
 	// insertion cut to maxLength.
-	setting, clipping   bool
-	inputScrollApplied  uint32
-	lastInputScroll     driver.Point
-	lastInputScrollMax  driver.Points
-	lastInputApplied    uint32
-	inputScrollReported bool
+	setting, clipping bool
+	// acting is a text view's user action in progress, which changed the
+	// text or not; deleting a deletion not reported yet, replacing one of the
+	// selection, which the text inserted next may replace.
+	acting, changed, deleting, replacing bool
+	entryRises                           bool // whether entry's attributes hold runRises
+	inputScrollApplied                   uint32
+	lastInputScroll                      driver.Point
+	lastInputScrollMax                   driver.Points
+	lastInputApplied                     uint32
+	inputScrollReported                  bool
+	imagePending                         bool // the image waits for its first layout to decode
 
 	// An image view's configuration, source and placeholder.
 	image               *driver.ImageConfig
@@ -127,15 +140,10 @@ type view struct {
 	fxArea uintptr
 
 	// What animates: the style after the first, and the scroll offset.
-	styled     bool
 	born       uint64 // the batch that created it
 	transition *transition
 	// keyframeStart is when the keyframe animation of style began.
 	keyframeStart time.Time
-	// keyframeDrawn is the value of drawKeyframe last recorded by step, moved,
-	// reposition, changed or a change path: a change of it reallocates the
-	// parent once.
-	keyframeDrawn bool
 	scrolling     *scrollbar.OffsetAnimation
 	// animated holds the values the animator binds over the style, nil
 	// while none are bound.
@@ -147,18 +155,23 @@ type view struct {
 	// holding its non-sticky direct children so offset-only scrolls translate
 	// one container widget and reuse its cached GskRenderNode instead of
 	// re-allocating and re-snapshotting every direct child.
-	scrollContent            uintptr
-	scrollContentSplit       int
-	scrollContentPlaced      bool
-	scrollContentAllocNeeded bool
+	scrollContent      uintptr
+	scrollContentSplit int
 	// blendingChildren counts direct children in v.children with BlendMode != BlendNormal.
 	blendingChildren int
 	// dying views are deleted but still drawn while they leave; their
 	// IDs may belong to new views already. dyingChildren counts leaving
 	// child widgets still parented to v.widget while detached from v.children.
-	dying         bool
 	dyingChildren int
 	dyingParent   *view
+	styled        bool
+	// keyframeDrawn is the value of drawKeyframe last recorded by step, moved,
+	// reposition, changed or a change path: a change of it reallocates the
+	// parent once.
+	keyframeDrawn            bool
+	scrollContentPlaced      bool
+	scrollContentAllocNeeded bool
+	dying                    bool
 }
 
 // plainChildren reports whether v.widget's GTK child list consists solely of
@@ -298,6 +311,9 @@ func (v *view) detach() {
 				p.win.keyframeChanged(p)
 			}
 		}
+		if v.pickNatives > 0 && v.win != nil {
+			v.win.addPickNatives(p, -v.pickNatives)
+		}
 		v.parent = nil
 		if v.win != nil {
 			v.win.keyframeChanged(v)
@@ -382,8 +398,8 @@ func (w *window) titleBarArea() driver.Edges {
 	if !w.captionButtons() {
 		return driver.Edges{Top: w.chrome.height}
 	}
-	left, right := caption.Insets(w.caption.controls, w.captionPlacement())
-	return driver.Edges{Top: caption.Height(w.chrome.height), Left: left, Right: right}
+	g := w.captionLayout(func(p driver.Points) driver.Points { return p }, w.captionPlacement())
+	return driver.Edges{Top: caption.Height(w.chrome.height), Left: g.LeftInset(), Right: g.RightInset()}
 }
 
 // shortcutOf returns e's shortcut, its role's when it has none.
@@ -414,8 +430,23 @@ func hit(v *view, p driver.Point, match func(*view) bool) *view {
 	return viewtree.Hit(v, p, match)
 }
 
+// above reports whether v shows above modal m though it is not in it.
+func above(v, m *view) bool {
+	return viewtree.Above(v, m, func(v *view) *view { return v.parent }, func(v *view) []*view { return v.children })
+}
+
+// reaches reports whether drops reach v while scope, the newest modal or the root, bounds them: v is in scope or above it.
+func reaches(scope, v *view) bool {
+	for p := v; p != nil; p = p.parent {
+		if p == scope {
+			return true
+		}
+	}
+	return above(v, scope)
+}
+
 func (v *view) PointerVisibility() (hidden, transparent bool) {
-	return v.viewStyle().Hidden, v.viewStyle().Opacity <= 0
+	return v.viewStyle().Hidden, v.kind != driver.KindModal && v.shownOpacity() <= 0
 }
 
 func (v *view) PointerChildren(local driver.Point) (driver.Point, []*view) {
@@ -497,113 +528,47 @@ func (w *window) onBarThumb(root *view, p driver.Point) bool {
 	if v == nil || !w.showsBar(v) {
 		return false
 	}
-	return v.bar().OnThumb(local, 4)
+	return v.bar().OnIndicatorThumb(local, 4)
 }
 
 // updatePointerCursor shows the resize-edge cursor, scroll-bar thumb arrow,
-// view cursor, text-span cursor, or selectable-text I-beam under the pointer,
-// restoring a widget's own cursor as the pointer leaves an edge, thumb, span,
-// or glyph: GTK shows the cursor of the deepest picked widget.
+// text-span cursor, selectable-text I-beam or view cursor under the pointer on the surface.
+// Views' widgets carry no cursor of their own: GTK shows the cursor of the
+// deepest picked widget or its nearest ancestor that sets one, and GTK's
+// picking reaches only native widgets, which keep their own (canTarget).
 func (w *window) updatePointerCursor() {
-	if !w.pointerIn && w.cursorText == nil && w.cursorEdge == nil && w.barDrag == nil {
+	if !w.pointerIn && w.barDrag == nil {
 		return
 	}
 	root := w.view(w.root)
-	overrideCursor := ""
-	if w.barDrag != nil {
-		overrideCursor = driver.CursorDefault.Name()
-	} else if w.pointerIn {
-		if _, edgeCursor, ok := w.resizeEdge(w.lastPointer); ok {
-			overrideCursor = edgeCursor
-		} else if w.onBarThumb(root, w.lastPointer) {
-			overrideCursor = driver.CursorDefault.Name()
-		}
-	}
-	if overrideCursor != "" {
-		key := "override:" + overrideCursor
-		if !w.surfaceCursorSet || w.surfaceCursorKey != key {
-			gtkWidgetSetCursorFromName(w.surface, cstr(overrideCursor))
-			w.surfaceCursor, w.surfaceCursorKey, w.surfaceCursorSet = driver.CursorAuto, key, true
-		}
-		var target *view
-		if root != nil {
-			if v := hit(root, w.lastPointer, func(*view) bool { return true }); v != nil && v.widget != 0 {
-				target = v
-			}
-		}
-		if old := w.cursorText; old != nil {
-			w.cursorText = nil
-			if old != target {
-				w.setCursor(old)
-			}
-		}
-		if old := w.cursorEdge; old != nil && old != target {
-			w.cursorEdge = nil
-			w.setCursor(old)
-		}
-		if target != nil {
-			if !target.cursorSet || target.cursorKey != key {
-				gtkWidgetSetCursorFromName(target.widget, cstr(overrideCursor))
-				target.cursor, target.cursorKey, target.cursorSet = driver.CursorAuto, key, true
-			}
-			w.cursorEdge = target
-		}
+	if name := w.overrideCursor(root); name != "" {
+		w.cursorText = nil
+		w.setSurfaceCursorName("override:"+name, name)
 		return
 	}
-	if old := w.cursorEdge; old != nil {
-		w.cursorEdge = nil
-		w.setCursor(old)
-	}
+	cursor := driver.CursorAuto
+	var custom *driver.CustomCursor
 	var text *view
-	if w.pointerIn {
-		cursor := driver.CursorAuto
-		var custom *driver.CustomCursor
-		if root != nil {
-			top := hit(root, w.lastPointer, func(*view) bool { return true })
-			if top != nil && top.kind == driver.KindText {
-				text = top
-			}
-			for v := top; v != nil; v = v.parent {
-				st := v.shownStyle()
-				if st.CursorImage != nil {
-					cursor, custom = st.Cursor, st.CursorImage
-					break
-				}
-				if c := st.Cursor; c != driver.CursorAuto {
-					cursor = c
-					break
-				}
-			}
+	if root != nil {
+		// The view the pointer hovers and presses, along the frontmost path:
+		// a fully transparent view, as a list waiting to show, gives none.
+		top := viewAt(root, w.lastPointer, func(*view) bool { return true })
+		if top != nil && top.kind == driver.KindText {
+			text = top
 		}
-		if w.surface != 0 {
-			var customCur uintptr
-			var customKey string
-			if custom != nil {
-				if getCur, ok := linuxCustomCursor.Get(); ok {
-					customCur, customKey = getCur(w, custom, cursor)
-				}
-				if customCur == 0 {
-					cursor = custom.EffectiveFallback(cursor)
-				}
+		for v := top; v != nil; v = v.parent {
+			st := v.shownStyle()
+			if st.CursorImage != nil {
+				cursor, custom = st.Cursor, st.CursorImage
+				break
 			}
-			switch {
-			case w.surfaceCursorSet && customKey != "" && customKey == w.surfaceCursorKey:
-				// Already showing this custom cursor.
-			case customCur != 0:
-				gtkWidgetSetCursor(w.surface, customCur)
-				w.surfaceCursor, w.surfaceCursorKey, w.surfaceCursorSet = cursor, customKey, true
-			case w.surfaceCursorSet && w.surfaceCursorKey == "" && cursor == w.surfaceCursor:
-				// GTK makes a new cursor for every name it is given.
-			case cursor == driver.CursorAuto:
-				gtkWidgetSetCursorFromName(w.surface, nil)
-				w.surfaceCursor, w.surfaceCursorKey, w.surfaceCursorSet = cursor, "", true
-			default:
-				gtkWidgetSetCursorFromName(w.surface, cstr(cursor.Name()))
-				w.surfaceCursor, w.surfaceCursorKey, w.surfaceCursorSet = cursor, "", true
+			if c := st.Cursor; c != driver.CursorAuto {
+				cursor = c
+				break
 			}
 		}
 	}
-	c, ok := driver.CursorAuto, false
+	w.cursorText = nil
 	// A text whose spans name no cursor and that does not select keeps its layout untouched: glyphAt would make one it has not drawn.
 	if text != nil {
 		hasSpanCursor := driver.HasSpanCursor(text.spans)
@@ -614,6 +579,7 @@ func (w *window) updatePointerCursor() {
 				if _, shown := w.surfaceBounds(text); shown {
 					local := text.surfacePoint(w.lastPointer)
 					idx := l.glyphAt(local.X-text.content.Origin.X, local.Y-text.content.Origin.Y)
+					c, ok := driver.CursorAuto, false
 					if hasSpanCursor {
 						c, ok = driver.SpanCursor(text.spans, idx)
 					}
@@ -621,21 +587,110 @@ func (w *window) updatePointerCursor() {
 					if !ok && canSelect && idx >= 0 && !(presses && driver.PressesAt(text.spans, idx)) {
 						c, ok = driver.CursorText, true
 					}
+					if ok {
+						cursor, custom = c, nil
+						w.cursorText = text
+					}
 				}
 			}
 		}
 	}
-	if old := w.cursorText; old != nil && (old != text || !ok) {
-		w.cursorText = nil
-		w.setCursor(old)
+	if w.surface == 0 {
+		return
 	}
-	if ok && text.widget != 0 && (text.cursor != c || text.cursorKey != "" || !text.cursorSet) {
-		text.cursor, text.cursorKey, text.cursorSet = c, "", true
-		gtkWidgetSetCursorFromName(text.widget, cstr(c.Name()))
+	var customCur uintptr
+	var customKey string
+	if custom != nil {
+		if getCur, ok := linuxCustomCursor.Get(); ok {
+			customCur, customKey = getCur(w, custom, cursor)
+		}
+		if customCur == 0 {
+			cursor = custom.EffectiveFallback(cursor)
+		}
 	}
-	if ok {
-		w.cursorText = text
+	switch {
+	case w.surfaceCursorSet && customKey != "" && customKey == w.surfaceCursorKey:
+		// Already showing this custom cursor.
+	case customCur != 0:
+		gtkWidgetSetCursor(w.surface, customCur)
+		if w.grabCursorWidget != 0 {
+			gtkWidgetSetCursor(w.grabCursorWidget, customCur)
+		}
+		w.surfaceCursor, w.surfaceCursorKey, w.surfaceCursorSet = cursor, customKey, true
+	case w.surfaceCursorSet && w.surfaceCursorKey == "" && cursor == w.surfaceCursor:
+		// GTK makes a new cursor for every name it is given.
+	case cursor == driver.CursorAuto:
+		gtkWidgetSetCursorFromName(w.surface, nil)
+		if w.grabCursorWidget != 0 {
+			gtkWidgetSetCursorFromName(w.grabCursorWidget, nil)
+		}
+		w.surfaceCursor, w.surfaceCursorKey, w.surfaceCursorSet = cursor, "", true
+	default:
+		name := cstr(cursor.Name())
+		gtkWidgetSetCursorFromName(w.surface, name)
+		if w.grabCursorWidget != 0 {
+			gtkWidgetSetCursorFromName(w.grabCursorWidget, name)
+		}
+		w.surfaceCursor, w.surfaceCursorKey, w.surfaceCursorSet = cursor, "", true
 	}
+}
+
+// overrideCursor names the cursor that wins over the views' under the
+// pointer: the arrow on a scroll bar's thumb, also while a drag of it is
+// past the window, and a resize edge's own. It is "" elsewhere.
+func (w *window) overrideCursor(root *view) string {
+	if w.barDrag != nil {
+		return driver.CursorDefault.Name()
+	}
+	if _, edge, ok := w.resizeEdge(w.lastPointer); ok {
+		return edge
+	}
+	if w.onBarThumb(root, w.lastPointer) {
+		return driver.CursorDefault.Name()
+	}
+	return ""
+}
+
+// setGrabCursorWidget mirrors w.surface's current cursor onto widget, a
+// non-native descendant of w.surface that took GTK4's implicit pointer grab on
+// button press. GTK4's update_cursor stops walking parents at the grabbed
+// widget, so mirroring keeps both the initial cursor and drag-time cursor
+// transitions (such as grab -> grabbing) visible until the grab ends.
+func (w *window) setGrabCursorWidget(widget uintptr) {
+	if widget == 0 || widget == w.surface {
+		return
+	}
+	w.grabCursorWidget = widget
+	if w.surface != 0 && gtkWidgetGetCursor != nil && gtkWidgetSetCursor != nil {
+		gtkWidgetSetCursor(widget, gtkWidgetGetCursor(w.surface))
+	}
+}
+
+// clearGrabCursorWidget removes the temporary cursor from the grabbed
+// descendant once the implicit pointer grab ends so it inherits from w.surface
+// again.
+func (w *window) clearGrabCursorWidget() {
+	if w.grabCursorWidget == 0 {
+		return
+	}
+	if gtkWidgetSetCursor != nil {
+		gtkWidgetSetCursor(w.grabCursorWidget, 0)
+	}
+	w.grabCursorWidget = 0
+}
+
+// setSurfaceCursorName shows the cursor name on the surface under key,
+// unless it already does.
+func (w *window) setSurfaceCursorName(key, name string) {
+	if w.surface == 0 || w.surfaceCursorSet && w.surfaceCursorKey == key {
+		return
+	}
+	c := cstr(name)
+	gtkWidgetSetCursorFromName(w.surface, c)
+	if w.grabCursorWidget != 0 {
+		gtkWidgetSetCursorFromName(w.grabCursorWidget, c)
+	}
+	w.surfaceCursor, w.surfaceCursorKey, w.surfaceCursorSet = driver.CursorAuto, key, true
 }
 
 // touch reports the views' fingers, when ok.
@@ -655,10 +710,6 @@ func (w *window) listensTouches() bool {
 	}
 	return false
 }
-
-// mouseButtons are a pointer state's button bits: GDK's second button is
-// the middle one, and it has none for back and forward.
-var mouseButtons = [5]uint32{gdkButton1, gdkButton3, gdkButton2}
 
 // mouseMoved reports the pointer's move to the views under it that
 // follow moves, innermost first.
@@ -697,6 +748,40 @@ func (w *window) hoverViews() {
 	}
 }
 
+// repickDelay is how long after a scroll's last step the views hovered and the cursor follow the content under a still pointer, as on macOS: a pick is a hit test of the surface, and a scroll moves content every frame.
+const repickDelay = 120 * time.Millisecond
+
+// scrolledUnderPointer has the views hovered and the cursor follow a scroll once it settles.
+func (w *window) scrolledUnderPointer() {
+	if !w.pointerIn {
+		return
+	}
+	w.repickAt = time.Now().Add(repickDelay)
+	if !w.repicking {
+		w.repicking = true
+		w.repickIn(repickDelay)
+	}
+}
+
+func (w *window) repickIn(wait time.Duration) {
+	time.AfterFunc(wait, func() {
+		w.post(func() {
+			if w.closing.Load() {
+				return
+			}
+			if wait := time.Until(w.repickAt); wait > time.Millisecond {
+				w.repickIn(wait)
+				return
+			}
+			w.repicking = false
+			if w.barDrag == nil {
+				w.hoverViews()
+				w.updatePointerCursor()
+			}
+		})
+	})
+}
+
 // barDrag is the pointer dragging a scroll bar: from is where it pressed
 // and origin the scroll view's, in the surface.
 type barDrag struct {
@@ -717,22 +802,35 @@ func (v *view) bar() scrollbar.Bar {
 	return b
 }
 
-// hoverBars shows the bars of the scroll views under at, the pointer.
+// hoverBars shows the bars of the scroll views whose edge track at, the
+// pointer, is over, as macOS does: moving along the track keeps the bar up,
+// while crossing the content leaves it alone.
 func (w *window) hoverBars(at driver.Point) {
-	var under []*view
-	if root := w.view(w.root); root != nil {
-		under = scrollsAt(root, at, nil)
+	root := w.view(w.root)
+	if root == nil {
+		return
 	}
-	if !slices.Equal(under, w.bars) {
-		w.bars = under
-		gtkWidgetQueueDraw(w.surface)
+	for _, v := range scrollsAt(root, at, nil) {
+		c := v.scrollConfig()
+		if c.HideIndicator || c.Behavior.NoScroll {
+			continue
+		}
+		if _, _, ok := v.bar().Indicator(); !ok {
+			continue
+		}
+		if v.bar().OnEdge(v.surfacePoint(at)) {
+			was := w.showsBar(v)
+			w.showBar(v)
+			if !was && w.pointerIn && w.barDrag == nil {
+				w.updatePointerCursor()
+			}
+		}
 	}
 }
 
-// showsBar reports whether v's scroll bar shows: while the pointer is
-// over v or drags the bar.
+// showsBar reports whether v's scroll bar is visible: its opacity is above zero.
 func (w *window) showsBar(v *view) bool {
-	return !v.scrollConfig().HideIndicator && (w.barDrag != nil && w.barDrag.v == v || slices.Contains(w.bars, v))
+	return v != nil && !v.scrollConfig().HideIndicator && v.barAlpha > 0
 }
 
 // pressBar starts dragging the scroll bar under at, if there is one.
@@ -742,10 +840,11 @@ func (w *window) pressBar(at driver.Point) bool {
 		return false
 	}
 	v, local := barAt(root, at)
-	if v == nil {
-		return false
+	if v == nil || !w.showsBar(v) {
+		return false // a faded bar leaves the press to the content, as macOS's does
 	}
-	w.barDrag = &barDrag{v: v, from: at, origin: driver.Point{X: at.X - local.X, Y: at.Y - local.Y}, drag: v.bar().Press(local)}
+	w.barDrag = &barDrag{v: v, from: at, origin: driver.Point{X: at.X - local.X, Y: at.Y - local.Y}, drag: v.bar().PressIndicator(local)}
+	w.showBar(v)
 	w.interruptScroll(v)
 	w.scrollEvent(v, driver.EventScrollDragStart)
 	w.updatePointerCursor()
@@ -764,12 +863,12 @@ func (w *window) dragBar(at driver.Point) {
 	local := driver.Point{X: at.X - d.origin.X, Y: at.Y - d.origin.Y}
 	if target, ok := d.drag.VirtualOffset(local); ok {
 		d.virtual, d.virtualAt = true, target
-		gtkWidgetQueueDraw(w.surface)
+		w.showBar(d.v)
+		w.changed(d.v)
 		w.engine.Dispatch(driver.Event{Kind: driver.EventVirtualScroll, ID: d.v.id, VirtualOffset: target, Count: d.v.applied})
 		return
 	}
 	w.scrollTo(d.v, d.drag.Offset(local))
-	gtkWidgetQueueDraw(w.surface)
 }
 
 func barAt(v *view, p driver.Point) (*view, driver.Point) {
@@ -783,6 +882,9 @@ func (w *window) pressTarget(at driver.Point) *view {
 		return nil
 	}
 	return viewAt(root, at, func(v *view) bool {
+		if v.linkText() {
+			return v.linkAt(at)
+		}
 		return v.events.Has(driver.EventPress) || v.kind == driver.KindInput || v.kind == driver.KindWeb
 	})
 }
@@ -812,11 +914,16 @@ func (w *window) pressOn(v *view, at driver.Point) {
 	w.engine.Dispatch(ev)
 }
 
-// pressOutside reports a press at at to each shown view that asks for presses outside it and does not contain the point. It does not take the press: on desktops a press outside goes on to what is under the pointer.
+// pressOutside reports a press at at to each shown view that asks for presses outside it and holds neither the point nor the view there, which may reach past its frame. It does not take the press: on desktops a press outside goes on to what is under the pointer.
 func (w *window) pressOutside(at driver.Point) {
+	var under *view
+	picked := false
 	for _, v := range w.views {
 		if v == nil || v.deleted || !v.events.Has(driver.EventPressOutside) {
 			continue
+		}
+		if root := w.view(w.root); root != nil && !picked {
+			picked, under = true, hit(root, at, func(*view) bool { return true })
 		}
 		hidden := false
 		for p := v; p != nil; p = p.parent {
@@ -828,7 +935,7 @@ func (w *window) pressOutside(at driver.Point) {
 		if hidden {
 			continue
 		}
-		if _, shown := w.surfaceBounds(v); shown && !(driver.Bounds{Size: v.frame.Size}).Contains(v.surfacePoint(at)) {
+		if _, shown := w.surfaceBounds(v); shown && !(driver.Bounds{Size: v.frame.Size}).Contains(v.surfacePoint(at)) && !descendant(under, v) {
 			w.engine.Dispatch(driver.Event{Kind: driver.EventPressOutside, ID: v.id, Point: at})
 		}
 	}
@@ -849,7 +956,7 @@ func (v *view) contextIndexAt(at driver.Point) int {
 // asks for it, at p in the view's coordinates.
 func (w *window) contextMenu(at driver.Point) {
 	root := w.view(w.root)
-	if root == nil || w.inputMenuAt(at, w.down.Modifiers) {
+	if root == nil || w.inputMenuAt(at, w.down.Modifiers, w.down.Pointer) {
 		return
 	}
 	idx := 0
@@ -868,7 +975,7 @@ func (w *window) contextMenu(at driver.Point) {
 	})
 	if v != nil {
 		ev := driver.Event{Kind: driver.EventContextMenu, ID: v.id,
-			Point: v.surfacePoint(at), Page: at, Modifiers: w.down.Modifiers}
+			Point: v.surfacePoint(at), Page: at, Modifiers: w.down.Modifiers, Pointer: w.down.Pointer}
 		if v.kind == driver.KindText {
 			ev.Index = idx
 		}
@@ -876,35 +983,10 @@ func (w *window) contextMenu(at driver.Point) {
 	}
 }
 
-// setCursor shows the cursor v's style names, or lets its parent's show.
+// setCursor notes that v's cursor changed, for the surface to show at the
+// end of the batch if v is under the pointer (updatePointerCursor).
 func (w *window) setCursor(v *view) {
-	if v.widget == 0 || w.cursorEdge == v {
-		return
-	}
-	cursor := v.viewStyle().Cursor
-	var customCur uintptr
-	var customKey string
-	if v.viewStyle().CursorImage != nil {
-		if getCur, ok := linuxCustomCursor.Get(); ok {
-			customCur, customKey = getCur(w, v.viewStyle().CursorImage, cursor)
-		}
-		if customCur == 0 {
-			cursor = v.viewStyle().CursorImage.EffectiveFallback(cursor)
-		}
-	}
-	if v.cursorSet && v.cursorKey == customKey && (customKey != "" || v.cursor == cursor) {
-		return
-	}
-	v.cursor, v.cursorKey, v.cursorSet = cursor, customKey, true
-	if customCur != 0 {
-		gtkWidgetSetCursor(v.widget, customCur)
-		return
-	}
-	if cursor != driver.CursorAuto {
-		gtkWidgetSetCursorFromName(v.widget, cstr(cursor.Name()))
-		return
-	}
-	gtkWidgetSetCursorFromName(v.widget, nil)
+	w.cursorStale = true
 }
 
 // treeChildren returns v's children in the tree's order, which Tab

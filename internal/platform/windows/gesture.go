@@ -145,11 +145,57 @@ func (w *window) panDown(p driver.Point, pointer driver.PointerKind) {
 		return
 	}
 	v := viewAt(root, p, func(v *view) bool { return v.events.Has(driver.EventPan) || v.dragsFiles() })
-	if v == nil {
+	if v == nil || (w.blockNative != 0 && v.id != w.blockNative) {
 		return
 	}
 	w.pan = &pan{v: v, start: p, pointer: pointer, lastTime: time.Now(), activation: v.viewProps().PanActivation}
 	setCapture.Call(w.hwnd)
+}
+
+// anyMouseButton are the bits of a mouse message's wParam for the buttons held.
+const anyMouseButton = mkLButton | mkRButton | mkMButton | mkXButton1 | mkXButton2
+
+// captureButtons keeps the mouse the window's while a button that went down in it is held, so what follows the button hears it come up outside the window too. A popup of the window holds the mouse for the presses in it.
+func (w *window) captureButtons() {
+	if w.hwnd == 0 {
+		return
+	}
+	if holder, _, _ := getCapture.Call(); holder == 0 {
+		setCapture.Call(w.hwnd)
+	}
+}
+
+// releaseButtons lets the mouse go once the last button came up; held is the wParam of its message.
+func (w *window) releaseButtons(held uintptr) {
+	if held&anyMouseButton == 0 {
+		w.dropCapture()
+	}
+}
+
+// releasePanCapture lets the mouse go as a pan ends, unless a button still held keeps it.
+func (w *window) releasePanCapture() { w.releaseButtons(w.held) }
+
+// dropCapture lets the mouse go without letting the synchronous
+// WM_CAPTURECHANGED cancel an active touch responder or press.
+func (w *window) dropCapture() {
+	if w.hwnd == 0 {
+		return
+	}
+	if cap, _, _ := getCapture.Call(); cap == w.hwnd {
+		w.droppingCapture = true
+		releaseCapture.Call()
+		w.droppingCapture = false
+	}
+}
+
+// setBlockNative updates the active blocking touch responder (ItemBlockNative),
+// cancelling any pending or active pan owned by another view.
+func (w *window) setBlockNative(id driver.NodeID) {
+	w.blockNative = id
+	if id != 0 && w.pan != nil && w.pan.v.id != id {
+		w.panLost()
+		w.releasePanCapture()
+	}
 }
 
 // endPan stops following the drag; the window lets the mouse go.
@@ -158,7 +204,7 @@ func (w *window) endPan() {
 		return
 	}
 	w.pan = nil
-	releaseCapture.Call()
+	w.releasePanCapture()
 }
 
 // panMove follows the drag to p: it decides whether the pan activates,
@@ -172,6 +218,11 @@ func (w *window) panMove(p driver.Point) {
 		w.endPan()
 		return
 	}
+	if w.blockNative != 0 && g.v.id != w.blockNative {
+		w.panLost()
+		w.releasePanCapture()
+		return
+	}
 	d := driver.Point{X: p.X - g.start.X, Y: p.Y - g.start.Y}
 	now := time.Now()
 	if !g.active {
@@ -180,6 +231,7 @@ func (w *window) panMove(p driver.Point) {
 			if g.v.dragsFiles() {
 				// The view drags its files out of the app instead, which takes the mouse until the drag ends.
 				w.endPan()
+				w.dropCapture()
 				w.pressCancel()
 				w.dragFilesOut(g.v)
 				// The button went up within the drag, which kept its release from the window.
@@ -193,7 +245,7 @@ func (w *window) panMove(p driver.Point) {
 			screen := w.screenPoint(p)
 			g.last, g.lastTime, g.lastPage, g.lastScreen = d, now, p, screen
 			w.pressCancel() // the pan took the press
-			w.gestured(driver.Event{Kind: driver.EventPan, ID: g.v.id, Phase: driver.GestureBegan, Point: d, Position: g.v.local(p), PagePosition: p, ScreenPosition: screen, Pointer: g.pointer})
+			w.gestured(driver.Event{Kind: driver.EventPan, ID: g.v.id, Phase: driver.GestureBegan, Point: d, Position: g.v.surfacePoint(p), PagePosition: p, ScreenPosition: screen, Pointer: g.pointer})
 		case -1:
 			w.endPan()
 		}
@@ -206,7 +258,7 @@ func (w *window) panMove(p driver.Point) {
 	screen := w.screenPoint(p)
 	g.last, g.lastTime = d, now
 	g.lastPage, g.lastScreen = p, screen
-	w.gestured(driver.Event{Kind: driver.EventPan, ID: g.v.id, Phase: driver.GestureChanged, Point: d, Position: g.v.local(p), PagePosition: p, ScreenPosition: screen, Velocity: g.velocity, Pointer: g.pointer})
+	w.gestured(driver.Event{Kind: driver.EventPan, ID: g.v.id, Phase: driver.GestureChanged, Point: d, Position: g.v.surfacePoint(p), PagePosition: p, ScreenPosition: screen, Velocity: g.velocity, Pointer: g.pointer})
 }
 
 // panUp ends the drag at p and reports whether an active pan took it,
@@ -226,7 +278,7 @@ func (w *window) panUp(p driver.Point) bool {
 		velocity = driver.Point{} // the pointer stopped before it let go
 	}
 	screen := w.screenPoint(p)
-	w.gestured(driver.Event{Kind: driver.EventPan, ID: g.v.id, Phase: driver.GestureEnded, Point: d, Position: g.v.local(p), PagePosition: p, ScreenPosition: screen, Velocity: velocity, Pointer: g.pointer})
+	w.gestured(driver.Event{Kind: driver.EventPan, ID: g.v.id, Phase: driver.GestureEnded, Point: d, Position: g.v.surfacePoint(p), PagePosition: p, ScreenPosition: screen, Velocity: velocity, Pointer: g.pointer})
 	return true
 }
 
@@ -238,7 +290,7 @@ func (w *window) panLost() {
 	}
 	w.pan = nil
 	if g.active && !g.v.deleted {
-		w.gestured(driver.Event{Kind: driver.EventPan, ID: g.v.id, Phase: driver.GestureCancelled, Point: g.last, Position: g.v.local(g.lastPage), PagePosition: g.lastPage, ScreenPosition: g.lastScreen, Pointer: g.pointer})
+		w.gestured(driver.Event{Kind: driver.EventPan, ID: g.v.id, Phase: driver.GestureCancelled, Point: g.last, Position: g.v.surfacePoint(g.lastPage), PagePosition: g.lastPage, ScreenPosition: g.lastScreen, Pointer: g.pointer})
 	}
 }
 

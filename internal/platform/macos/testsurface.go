@@ -106,6 +106,19 @@ func (t *testSurface) follow() {
 	}
 }
 
+// catchUp begins a step that gives input: like follow, and it applies the updates that wait for a display frame while something animates. The test has seen them in the model already, so its input must not meet the views of before. It also flushes any event-grouped NSUndoManager group left open by an asynchronous mount batch before the step edits.
+func (t *testSurface) catchUp() {
+	t.follow()
+	var undoID int64
+	onMainSync(func() {
+		if !t.s.closed {
+			t.s.applyBatches(0, true)
+			undoID = t.markUndoTurn()
+		}
+	})
+	waitUndoTurn(undoID)
+}
+
 func (t *testSurface) WindowSurface(id uint32) testhost.Surface {
 	var out *testSurface
 	onMainSync(func() {
@@ -142,6 +155,25 @@ func (t *testSurface) windowPoint(p driver.Point) apple.CGPoint {
 	return objc.Send[apple.CGPoint](t.s.native, sel("convertPoint:toView:"), apple.CGPoint{X: float64(p.X), Y: float64(p.Y)}, objc.ID(0))
 }
 
+// inPlace returns where the point p of the surface now shows is from then on, in the surface's points: the pointer of a press stays in place on the screen while the hover or the press moves or resizes the window under it.
+func (t *testSurface) inPlace(p driver.Point) func() driver.Point {
+	if t.s.closed {
+		return func() driver.Point { return p }
+	}
+	window := t.s.window
+	onScreen := func() apple.CGPoint {
+		return objc.Send[apple.CGPoint](window, sel("convertPointToScreen:"), t.windowPoint(p))
+	}
+	start := onScreen()
+	return func() driver.Point {
+		if t.s.closed || t.s.window != window {
+			return p
+		}
+		now := onScreen()
+		return driver.Point{X: p.X + driver.Points(start.X-now.X), Y: p.Y - driver.Points(start.Y-now.Y)}
+	}
+}
+
 // mouse sends a mouse event of kind at p to the test window.
 func (t *testSurface) mouse(kind uint, p driver.Point, clicks int) {
 	t.mouseWith(kind, p, clicks, driver.Modifiers{})
@@ -172,7 +204,7 @@ func (t *testSurface) postMouse(kind uint, p driver.Point, clicks int, mods driv
 		flags |= flagCommand
 	}
 	if t.s.testPointer != nil {
-		*t.s.testPointer = t.windowPoint(p)
+		t.s.setTestPointer(t.windowPoint(p))
 	}
 	// Over an overlay's panel, the panel's, as the system delivers it.
 	window, at := t.s.windowAt(t.windowPoint(p))
@@ -227,11 +259,13 @@ func (t *testSurface) press(at driver.Point, hold time.Duration, mods driver.Mod
 	if t.offscreen() && mods.Control {
 		return errors.New("macOS control-click is unavailable with -offscreen")
 	}
-	t.follow()
+	t.catchUp()
 	// The view the window's hit testing finds there: a press of another one starts a new click sequence.
 	var target any
+	var held func() driver.Point
 	onMainSync(func() {
 		t.s.commitPending()
+		held = t.inPlace(at)
 		if n := t.hit(at); n != 0 {
 			target = n
 			if v := views[n]; v != nil {
@@ -242,9 +276,10 @@ func (t *testSurface) press(at driver.Point, hold time.Duration, mods driver.Mod
 	interval := time.Duration(objc.Send[float64](objc.ID(apple.Class("NSEvent")), sel("doubleClickInterval")) * float64(time.Second))
 	clicks := t.clicks.Press(at, target, time.Now(), interval)
 	t.mouseWith(evMoved, at, 0, mods)
+	t.hoverPanel()
 	var downMarker int64
 	onMainSync(func() {
-		t.postMouse(evLeftDown, at, clicks, mods)
+		t.postMouse(evLeftDown, held(), clicks, mods)
 		if during != nil && !t.s.closed {
 			t.markPress()
 			downMarker = int64(t.pressID)
@@ -264,12 +299,34 @@ func (t *testSurface) press(at driver.Point, hold time.Duration, mods driver.Mod
 		}
 	}
 	onMainSync(func() {
-		t.postMouse(evLeftUp, at, clicks, mods)
+		t.postMouse(evLeftUp, held(), clicks, mods)
 		if hold == 0 && !t.s.closed {
 			t.markPress()
 		}
 	})
 	return nil
+}
+
+// hoverPanel waits, in a panel, for the app to show what the pointer coming over it changed. A panel sized by its content may move its window then, and AppKit takes a posted press where the window was as it was posted.
+func (t *testSurface) hoverPanel() {
+	if t.offscreen() {
+		return
+	}
+	var marker int64
+	onMainSync(func() {
+		if t.s.kind == driver.SurfacePanel && !t.s.closed {
+			t.markPress()
+			marker = int64(t.pressID)
+		}
+	})
+	if marker == 0 {
+		return
+	}
+	t.waitPressMarker(marker)
+	t.Sync()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_ = t.WaitApplied(ctx)
 }
 
 func (t *testSurface) waitPressMarker(id int64) {
@@ -318,11 +375,114 @@ func (t *testSurface) markPress() {
 	nsApp().Send(sel("postEvent:atStart:"), event, false)
 }
 
+const undoMarker int16 = 0x4e55
+
+var (
+	undoPosted   int
+	undoHandled  atomic.Int64
+	undoSignalMu sync.Mutex
+	undoSignalCh = make(chan struct{})
+)
+
+// hasOpenUndoGroup reports whether the surface's first responder, window, or
+// any extra responder currently holds an open event-grouped NSUndoManager group.
+// Must run on the main thread.
+func (t *testSurface) hasOpenUndoGroup(extra ...objc.ID) bool {
+	check := func(r objc.ID) bool {
+		if r == 0 || !objc.Send[bool](r, sel("respondsToSelector:"), selUndoManager) {
+			return false
+		}
+		um := r.Send(selUndoManager)
+		return um != 0 && objc.Send[bool](um, sel("groupsByEvent")) && objc.Send[int](um, sel("groupingLevel")) > 0
+	}
+	if t.s != nil && !t.s.closed && t.s.window != 0 {
+		if check(t.s.firstResponder()) || check(t.s.window) {
+			return true
+		}
+	}
+	return slices.ContainsFunc(extra, check)
+}
+
+// markUndoTurn posts an application-defined event when a scripted edit or mount
+// batch opened an event-grouped NSUndoManager group outside AppKit's event
+// loop, so [NSApplication run] cycles one NSEvent turn and closes the group
+// before the next edit. Must run on the main thread.
+func (t *testSurface) markUndoTurn(extra ...objc.ID) int64 {
+	if t.s == nil || t.s.closed || t.s.window == 0 || t.s.tracking || !t.hasOpenUndoGroup(extra...) {
+		return 0
+	}
+	app := nsApp()
+	if !objc.Send[bool](app, sel("isRunning")) {
+		const foundationPath = "/System/Library/Frameworks/Foundation.framework/Foundation"
+		rl := objc.ID(apple.Class("NSRunLoop")).Send(sel("currentRunLoop"))
+		rl.Send(sel("runMode:beforeDate:"), apple.Global(foundationPath, "NSDefaultRunLoopMode"),
+			objc.ID(apple.Class("NSDate")).Send(sel("distantPast")))
+		return 0
+	}
+	const applicationDefined = 15 // NSEventTypeApplicationDefined
+	nsEvent := objc.ID(apple.Class("NSEvent"))
+	if undoPosted == 0 {
+		handler := objcblock.New(func(_ objc.Block, event objc.ID) objc.ID {
+			if objc.Send[int16](event, sel("subtype")) != undoMarker {
+				return event
+			}
+			id := int64(objc.Send[int](event, sel("data1")))
+			advanced := false
+			for cur := undoHandled.Load(); id > cur; cur = undoHandled.Load() {
+				if undoHandled.CompareAndSwap(cur, id) {
+					advanced = true
+					break
+				}
+			}
+			if advanced {
+				undoSignalMu.Lock()
+				ch := undoSignalCh
+				undoSignalCh = make(chan struct{})
+				undoSignalMu.Unlock()
+				close(ch)
+			}
+			// Return event so nextEventMatchingMask: hands it to [NSApplication run]
+			// and finishes the per-event undo-grouping pass.
+			return event
+		})
+		nsEvent.Send(sel("addLocalMonitorForEventsMatchingMask:handler:"), uint64(1<<applicationDefined), handler)
+		handler.Release()
+	}
+	undoPosted++
+	id := undoPosted
+	event := nsEvent.Send(
+		sel("otherEventWithType:location:modifierFlags:timestamp:windowNumber:context:subtype:data1:data2:"),
+		uint(applicationDefined), apple.CGPoint{}, uint(0), uptime(), 0, objc.ID(0), undoMarker, id, 0)
+	app.Send(sel("postEvent:atStart:"), event, false)
+	return int64(id)
+}
+
+func waitUndoTurn(id int64) {
+	if id == 0 || undoHandled.Load() >= id {
+		return
+	}
+	timer := time.NewTimer(500 * time.Millisecond)
+	defer timer.Stop()
+	for undoHandled.Load() < id {
+		undoSignalMu.Lock()
+		ch := undoSignalCh
+		undoSignalMu.Unlock()
+		if undoHandled.Load() >= id {
+			return
+		}
+		select {
+		case <-ch:
+		case <-timer.C:
+			return
+		}
+	}
+}
+
 func (t *testSurface) RightClick(at driver.Point) error {
 	if t.offscreen() {
 		return errors.New("macOS secondary clicks are unavailable with -offscreen")
 	}
-	t.follow()
+	t.catchUp()
 	t.mouse(evRightDown, at, 1)
 	t.mouse(evRightUp, at, 1)
 	return nil
@@ -342,7 +502,7 @@ func (t *testSurface) mouseButtonStep(at driver.Point, button driver.MouseButton
 	if t.offscreen() && (button != driver.MouseButtonLeft || mods.Control) {
 		return errors.New("macOS -offscreen supports only primary clicks")
 	}
-	t.follow()
+	t.catchUp()
 	if button < driver.MouseButtonLeft || button > driver.MouseButtonForward {
 		return fmt.Errorf("unsupported mouse button %s", button)
 	}
@@ -364,7 +524,7 @@ func (t *testSurface) mouseButtonStep(at driver.Point, button driver.MouseButton
 			}
 			t.s.commitPending()
 			if t.s.testPointer != nil {
-				*t.s.testPointer = t.windowPoint(at)
+				t.s.setTestPointer(t.windowPoint(at))
 			}
 			cgType := uint32(evOtherUp)
 			if down {
@@ -407,8 +567,7 @@ func (t *testSurface) mouseButtonStep(at driver.Point, button driver.MouseButton
 			// When AppKit does not associate a synthetic CGEvent with a background window, deliver directly through the surface's handlers at the exact window point.
 			loc := t.windowPoint(at)
 			if down {
-				t.s.pressAuxAt(button, uint32(btnNum), loc)
-				t.s.mouseButtonDownAt(button, loc, mods, 1)
+				t.s.otherDownAt(btnNum, loc, mods, 1)
 			} else {
 				t.s.mouseButtonUpAt(button, loc, mods, 1)
 				t.s.releaseAuxAt(button, uint32(btnNum), loc, mods)
@@ -441,7 +600,7 @@ func (t *testSurface) BlurWindow() error {
 
 // Drag rests where it lands, then moves 10 points a frame, as a hand.
 func (t *testSurface) Drag(path []driver.Point) error {
-	t.follow()
+	t.catchUp()
 	if len(path) == 0 {
 		return errors.New("an empty drag")
 	}
@@ -463,7 +622,7 @@ func (t *testSurface) Drag(path []driver.Point) error {
 // Pinch finds the native view under at and gives its gesture handler
 // the samples AppKit would read from a magnify event.
 func (t *testSurface) Pinch(at driver.Point, scales []float32) error {
-	t.follow()
+	t.catchUp()
 	if len(scales) == 0 {
 		return nil
 	}
@@ -472,7 +631,7 @@ func (t *testSurface) Pinch(at driver.Point, scales []float32) error {
 		t.s.commitPending()
 		location := t.windowPoint(at)
 		if t.s.testPointer != nil {
-			*t.s.testPointer = location
+			t.s.setTestPointer(location)
 		}
 		hit := t.hit(at)
 		for hit != 0 && views[hit] == nil {
@@ -556,16 +715,16 @@ func loadCG() {
 // Scroll is a trackpad gesture: it begins, moves 20 points at most every
 // 16 ms, and ends without momentum.
 func (t *testSurface) Scroll(at driver.Point, delta driver.Point) error {
-	t.follow()
+	t.catchUp()
 	loadCG()
 	const pixel, scrollPhase, phaseBegan, phaseChanged, phaseEnded = 0, 99, 1, 2, 4
 	// A trackpad's deltas are continuous, in points.
 	const continuous = 88
-	n := int(max(abs(delta.X), abs(delta.Y))/20) + 1
+	steps := scrollWheelSteps(delta)
 	// The gesture finds its view with AppKit's geometry, as the window's monitor has it do. A trackpad scrolls under the pointer, so the hover pick after the scroll is made there too.
 	onMainSync(func() {
 		if t.s.testPointer != nil {
-			*t.s.testPointer = t.windowPoint(at)
+			t.s.setTestPointer(t.windowPoint(at))
 		}
 		t.s.commitPending()
 	})
@@ -590,8 +749,8 @@ func (t *testSurface) Scroll(at driver.Point, delta driver.Point) error {
 		time.Sleep(16 * time.Millisecond)
 	}
 	send(phaseBegan, 0, 0)
-	for range n {
-		send(phaseChanged, delta.X/driver.Points(n), delta.Y/driver.Points(n))
+	for _, step := range steps {
+		send(phaseChanged, step.X, step.Y)
 	}
 	send(phaseEnded, 0, 0)
 	return nil
@@ -602,7 +761,7 @@ func (t *testSurface) Wheel(at, delta driver.Point, mods driver.Modifiers) error
 	if delta.X == 0 && delta.Y == 0 {
 		return nil
 	}
-	t.follow()
+	t.catchUp()
 	loadCG()
 	const line = 1 // kCGScrollEventUnitLine
 	linesX := testhost.WheelSteps(-delta.X, wheelLine)
@@ -625,7 +784,7 @@ func (t *testSurface) Wheel(at, delta driver.Point, mods driver.Modifiers) error
 			return
 		}
 		if t.s.testPointer != nil {
-			*t.s.testPointer = t.windowPoint(at)
+			t.s.setTestPointer(t.windowPoint(at))
 		}
 		t.s.commitPending()
 		ev := cgEventCreateScrollWheelEvent2(0, line, 2, linesY, linesX, 0)
@@ -707,10 +866,10 @@ func (t *testSurface) trackHover(at driver.Point) []objc.ID {
 
 // Hover moves the mouse over at: posted moves reach only the first responder, so the views under it hear what their tracking areas would report. Tracking areas fire whatever a press would hit, so the views under it are found from the deepest one that takes the pointer (hitAt), not from the pressable ancestor hitTest: gives a press: a view inside a button is entered with the button (#3039).
 func (t *testSurface) Hover(at driver.Point) error {
-	t.follow()
+	t.catchUp()
 	onMainSync(func() {
 		if t.s.testPointer != nil {
-			*t.s.testPointer = t.windowPoint(at)
+			t.s.setTestPointer(t.windowPoint(at))
 		}
 		t.s.commitPending()
 		under := t.trackHover(at)
@@ -739,10 +898,6 @@ func (t *testSurface) Hover(at driver.Point) error {
 	})
 	return nil
 }
-
-// editActions are the Edit menu's items by their key, which Command
-// presses.
-var editActions = map[string]string{"a": "selectAll:", "c": "copy:", "v": "paste:", "x": "cut:", "z": "undo:"}
 
 // testModifiers are the left modifier keys' codes and the flags each sets, its device-dependent one included, by the names tests press them alone with.
 var testModifiers = map[string]struct {
@@ -777,6 +932,8 @@ func (t *testSurface) modifier(code uint16, flags uint) {
 
 // key sends a key event of kind, evKeyDown or evKeyUp, with chars, ignoring is what it types without modifiers, and repeat set for a down that is the auto-repeat of a key held. A background window receives its keys directly: the filter reports its down or up, and the responder then hears it.
 func (t *testSurface) key(kind uint, code uint16, flags uint, chars, ignoring string, repeat bool) {
+	chars, ignoring = testEventChars(code, flags, chars, ignoring)
+	var undoID int64
 	onMainSync(func() {
 		if t.s.closed {
 			// What it did closed the window, as a key or a press on Close does: its next event has nowhere to go.
@@ -785,6 +942,11 @@ func (t *testSurface) key(kind uint, code uint16, flags uint, chars, ignoring st
 		ev := apple.KeyEvent(kind, flags, uptime(), objc.Send[int](t.s.window, sel("windowNumber")), chars, ignoring, repeat, code)
 		rememberTestInput(ev)
 		if objc.Send[bool](t.s.window, sel("isKeyWindow")) {
+			if cg := apple.Msg(ev, sel("CGEvent")); kind == evKeyDown && code == 36 && flags == flagControl && cg != 0 {
+				// AppKit asks for a context menu only for an event of the window server's.
+				ev = objc.ID(apple.Class("NSEvent")).Send(sel("eventWithCGEvent:"), cg)
+				rememberTestInput(ev)
+			}
 			nsApp().Send(sel("postEvent:atStart:"), ev, false)
 		} else if ev = t.s.filter(ev); ev != 0 {
 			// A background app can have no key window. Its monitors still see queued keys, but AppKit never hands them to the responder: run the same filter and deliver to that responder, without activating the app.
@@ -792,6 +954,7 @@ func (t *testSurface) key(kind uint, code uint16, flags uint, chars, ignoring st
 			switch {
 			case kind == evKeyDown && flags&(flagCommand|flagControl) != 0 && t.keyEquivalent(ev):
 				// A view or the menu bar took it.
+			case kind == evKeyDown && passContextMenuKey(r, ev):
 			case code == 48 && kind == evKeyDown && (r == t.s.window || r == t.s.native || r == 0):
 				t.s.tabFromSurface(flags&flagShift != 0)
 			case kind == evKeyUp:
@@ -799,8 +962,10 @@ func (t *testSurface) key(kind uint, code uint16, flags uint, chars, ignoring st
 			default:
 				r.Send(sel("keyDown:"), ev)
 			}
+			undoID = t.markUndoTurn(r)
 		}
 	})
+	waitUndoTurn(undoID)
 	time.Sleep(10 * time.Millisecond)
 }
 
@@ -822,7 +987,6 @@ func keyItem(menu objc.ID, key string, flags uint) objc.ID {
 	if menu == 0 || key == "" {
 		return 0
 	}
-	const modifiers = flagCommand | flagControl | flagOption | flagShift
 	for i := range objc.Send[int](menu, sel("numberOfItems")) {
 		it := menu.Send(sel("itemAtIndex:"), i)
 		if sub := it.Send(sel("submenu")); sub != 0 {
@@ -831,7 +995,7 @@ func keyItem(menu objc.ID, key string, flags uint) objc.ID {
 			}
 			continue
 		}
-		if strings.EqualFold(apple.GoString(it.Send(sel("keyEquivalent"))), key) && objc.Send[uint](it, sel("keyEquivalentModifierMask"))&modifiers == flags&modifiers {
+		if matchMenuItemKey(apple.GoString(it.Send(sel("keyEquivalent"))), objc.Send[uint](it, sel("keyEquivalentModifierMask")), key, flags) {
 			return it
 		}
 	}
@@ -874,7 +1038,7 @@ func (t *testSurface) keyboard() error {
 
 // PrepareKeyboard implements testhost.KeyboardSurface. With the run's opt-in it activates the app and waits up to 2 seconds for it to be active with its window key: AppKit activates asynchronously, so the wait polls from the test goroutine rather than blocking the main thread. Without the opt-in it leaves the user's active app alone and does nothing.
 func (t *testSurface) PrepareKeyboard() error {
-	t.follow()
+	t.catchUp()
 	if !t.activates() || t.s.noActivate {
 		return nil
 	}
@@ -917,7 +1081,7 @@ func (t *testSurface) FocusRefusal() error {
 }
 
 func (t *testSurface) Type(text string) error {
-	t.follow()
+	t.catchUp()
 	if err := t.keyboard(); err != nil {
 		return err
 	}
@@ -940,7 +1104,7 @@ func (t *testSurface) Type(text string) error {
 // through NSTextInputClient: the field's editor shows it marked and
 // reports it, as it does a keyboard's composition.
 func (t *testSurface) Compose(text string) error {
-	t.follow()
+	t.catchUp()
 	if err := t.keyboard(); err != nil {
 		return err
 	}
@@ -964,11 +1128,12 @@ func (t *testSurface) Compose(text string) error {
 // Commit inserts text over what is marked, which ends the composition, as
 // an input method commits.
 func (t *testSurface) Commit(text string) error {
-	t.follow()
+	t.catchUp()
 	if err := t.keyboard(); err != nil {
 		return err
 	}
 	var err error
+	var undoID int64
 	onMainSync(func() {
 		r := t.s.firstResponder()
 		if r == 0 || !objc.Send[bool](r, sel("respondsToSelector:"), sel("insertText:replacementRange:")) {
@@ -976,13 +1141,15 @@ func (t *testSurface) Commit(text string) error {
 			return
 		}
 		r.Send(sel("insertText:replacementRange:"), apple.NSString(text), apple.NSRange{Location: nsNotFound})
+		undoID = t.markUndoTurn(r)
 	})
+	waitUndoTurn(undoID)
 	time.Sleep(10 * time.Millisecond)
 	return err
 }
 
 func (t *testSurface) Key(key string) error {
-	t.follow()
+	t.catchUp()
 	if err := t.keyboard(); err != nil {
 		return err
 	}
@@ -1012,29 +1179,41 @@ func (t *testSurface) Key(key string) error {
 		t.modifier(k.code, flags)
 		return nil
 	}
-	if action := editActions[name]; flags&(flagCommand|flagControl|flagOption|flagShift) == flagCommand && action != "" {
+	if action := editAction(name, flags); action != "" {
 		// The menu's key equivalents need the app active, which a test
 		// leaves to the app the user works in: the field does the edit the
 		// menu item would ask of it.
-		onMainSync(func() {
-			ev := apple.KeyEvent(evKeyDown, flags, uptime(), objc.Send[int](t.s.window, sel("windowNumber")), name, name, false, k.code)
-			rememberTestInput(ev)
-			if t.s.filter(ev) == 0 {
-				return
-			}
-			if r := t.s.firstResponder(); r != 0 {
-				r.Send(sel("tryToPerform:with:"), sel(action), objc.ID(0))
-			}
-		})
-		// Its up still comes, so a down the surface reported comes up.
+		chars, ignoring := testEventChars(k.code, flags, k.chars, k.chars)
+		var edited objc.ID
 		onMainSync(func() {
 			if t.s.closed {
 				return
 			}
-			ev := apple.KeyEvent(evKeyUp, flags, uptime(), objc.Send[int](t.s.window, sel("windowNumber")), name, name, false, k.code)
+			ev := apple.KeyEvent(evKeyDown, flags, uptime(), objc.Send[int](t.s.window, sel("windowNumber")), chars, ignoring, false, k.code)
+			rememberTestInput(ev)
+			if t.s.filter(ev) == 0 {
+				return
+			}
+			if !t.s.edits(sel(action)) && t.keyEquivalent(ev) {
+				return
+			}
+			if r := t.s.firstResponder(); r != 0 {
+				edited = r
+				r.Send(sel("tryToPerform:with:"), sel(action), objc.ID(0))
+			}
+		})
+		// Its up still comes, so a down the surface reported comes up.
+		var undoID int64
+		onMainSync(func() {
+			if t.s.closed {
+				return
+			}
+			ev := apple.KeyEvent(evKeyUp, flags, uptime(), objc.Send[int](t.s.window, sel("windowNumber")), chars, ignoring, false, k.code)
 			rememberTestInput(ev)
 			t.s.filter(ev)
+			undoID = t.markUndoTurn(edited)
 		})
+		waitUndoTurn(undoID)
 		return nil
 	}
 	t.key(evKeyDown, k.code, flags, k.chars, k.chars, false)
@@ -1050,7 +1229,7 @@ func (t *testSurface) KeyUp(key string) error { return t.hold(key, false) }
 
 // hold sends key, one key and not a chord, going down or coming up, with the modifiers KeyDown holds.
 func (t *testSurface) hold(key string, down bool) error {
-	t.follow()
+	t.catchUp()
 	if err := t.keyboard(); err != nil {
 		return err
 	}
@@ -1074,7 +1253,7 @@ func (t *testSurface) KeyCodeUp(code, name string) error { return t.holdCode(cod
 
 // holdCode is hold for a physical position: AppKit's key code is the position's, with the characters the current keyboard layout types there, as a real keyboard's key does, or else those of name, the US layout's key there. A modifier's position holds its own side.
 func (t *testSurface) holdCode(code, name string, down bool) error {
-	t.follow()
+	t.catchUp()
 	if err := t.keyboard(); err != nil {
 		return err
 	}
@@ -1164,15 +1343,18 @@ func testKeyNamed(name, key string) (testKey, error) {
 	}
 	c, ok := keyCodes[name]
 	if !ok {
+		switch name {
+		case "printscreen":
+			return testKey{}, fmt.Errorf("a Mac has no %s key: a PC keyboard's is its f13", name)
+		case "f21", "f22", "f23", "f24":
+			return testKey{}, fmt.Errorf("a Mac has no %s key: its function keys end at f20", name)
+		}
 		return testKey{}, fmt.Errorf("unknown key %q", key)
 	}
-	chars, special := keyChars[name]
-	switch {
-	case !special:
-		chars = name
-	case chars == "":
-		// A key that types nothing carries AppKit's function key character, which a text field reads as the arrow or the Home it is; its name would be typed as text.
-		chars = string(keyEquivalents[name])
+	chars, named := keyChars[name]
+	if !named {
+		// The key's own character, or AppKit's function key character for one that types nothing, whose name would be typed as text.
+		chars, _ = keyEquivalent(name)
 	}
 	return testKey{code: c, chars: chars}, nil
 }
@@ -1257,8 +1439,8 @@ func (t *testSurface) AnswerInput(id uint32, index int, text string) error {
 	return t.Answer(id, index)
 }
 
-// compositedAttempt captures the surface's window and any native popup it is
-// tracking, clipped to the view's bounds. WindowServer keeps the Core
+// compositedAttempt captures the surface's window, any native popup it is
+// tracking and the overlays it shows in panels of their own, clipped to the view's bounds. WindowServer keeps the Core
 // Animation effects (shadows, rings, masks, filters, presentation layers) that
 // an AppKit cacheDisplayInRect: redraw omits. Returns retry=true when the
 // window is visible and not minimized but WindowServer has not finished
@@ -1305,6 +1487,9 @@ func (s *surface) compositedAttempt(bounds apple.CGRect) (data []byte, retry boo
 	rect := apple.Rect(origin.X, origin.Y, bounds.Size.Width, bounds.Size.Height)
 	const imageOptions = windowImageBoundsIgnoreFrame | windowImageBestResolution
 	image := s.popupImage(rect, uint32(number), imageOptions)
+	if image == 0 {
+		image = s.overlayImage(rect, uint32(number), imageOptions)
+	}
 	if image == 0 && cgWindowListCreateImage != nil {
 		image = windowImage(w, rect, uint32(number), windowListIncludingWindow, imageOptions)
 	}
@@ -1453,11 +1638,14 @@ func windowImage(w objc.ID, rect apple.CGRect, number, option, imageOptions uint
 		return 0
 	}
 	defer apple.Release(whole)
-	frame := objc.Send[apple.CGRect](w, sel("frame"))
+	return cropComposite(whole, objc.Send[apple.CGRect](w, sel("frame")), rect, objc.Send[float64](w, sel("backingScaleFactor")))
+}
+
+// cropComposite cuts rect, in global top-left coordinates, out of a composite of the windows whose frames, in AppKit's screen coordinates, make up frame.
+func cropComposite(whole uintptr, frame, rect apple.CGRect, scale float64) uintptr {
 	main := objc.ID(apple.Class("NSScreen")).Send(sel("screens")).Send(sel("objectAtIndex:"), uint(0))
 	top := objc.Send[apple.CGRect](main, sel("frame")).Size.Height - frame.Origin.Y - frame.Size.Height
-	// A composite that is not yet the window's current size is stale; the caller tries again.
-	scale := objc.Send[float64](w, sel("backingScaleFactor"))
+	// A composite that is not yet the windows' current size is stale; the caller tries again.
 	width, height := apple.ImageSize(whole)
 	if width != int(math.Round(frame.Size.Width*scale)) || height != int(math.Round(frame.Size.Height*scale)) {
 		return 0
@@ -1467,10 +1655,18 @@ func windowImage(w objc.ID, rect apple.CGRect, number, option, imageOptions uint
 		math.Round(rect.Size.Width*scale), math.Round(rect.Size.Height*scale)))
 }
 
-// popupImage uses only explicit window IDs: other apps' windows must never
-// appear in the capture, even if they overlap the window or its menu.
+// popupImage captures the window with the native menu it tracks and the panels of its overlays shown past the window, 0 when it has neither. It uses only explicit window IDs: other apps' windows must never appear in the capture, even if they overlap the window or its menu.
 func (s *surface) popupImage(bounds apple.CGRect, window, options uint32) uintptr {
-	if s.popup == 0 || !s.tracking || cgWindowListCreateImageFromArray == nil || !loadWindowList() {
+	menus := s.popup != 0 && s.tracking
+	panels := map[uint32]bool{}
+	for _, p := range overlayPanels {
+		if p.s == s {
+			if n := objc.Send[int](p.panel, sel("windowNumber")); n > 0 {
+				panels[uint32(n)] = true
+			}
+		}
+	}
+	if !menus && len(panels) == 0 || cgWindowListCreateImageFromArray == nil || !loadWindowList() {
 		return 0
 	}
 	const windowListAboveWindow = 1 << 1
@@ -1489,18 +1685,59 @@ func (s *surface) popupImage(bounds apple.CGRect, window, options uint32) uintpt
 	// their parent menu and the test window goes last.
 	for i := range objc.Send[uint](list, sel("count")) {
 		info := list.Send(sel("objectAtIndex:"), i)
-		if objc.Send[int](info.Send(sel("objectForKey:"), ownerKey), sel("integerValue")) != pid ||
-			objc.Send[int32](info.Send(sel("objectForKey:"), layerKey), sel("intValue")) != cgPopupMenuLevel {
+		if objc.Send[int](info.Send(sel("objectForKey:"), ownerKey), sel("integerValue")) != pid {
 			continue
 		}
-		if id := objc.Send[uint32](info.Send(sel("objectForKey:"), numberKey), sel("unsignedIntValue")); id != 0 {
+		id := objc.Send[uint32](info.Send(sel("objectForKey:"), numberKey), sel("unsignedIntValue"))
+		menu := menus && objc.Send[int32](info.Send(sel("objectForKey:"), layerKey), sel("intValue")) == cgPopupMenuLevel
+		if id != 0 && (menu || panels[id]) {
 			windows = append(windows, uintptr(id))
 		}
 	}
 	if len(windows) == 0 {
 		return 0
 	}
-	windows = append(windows, uintptr(window))
+	for _, p := range s.shownOverlays() {
+		windows = append(windows, uintptr(objc.Send[int](p.panel, sel("windowNumber"))))
+	}
+	return windowsImage(bounds, append(windows, uintptr(window)), options)
+}
+
+// overlayImage captures the window with the anchored overlays the surface shows in panels of their own, cropped to rect as windowImage crops it, or returns 0 when it shows none.
+func (s *surface) overlayImage(rect apple.CGRect, window, options uint32) uintptr {
+	panels := s.shownOverlays()
+	if len(panels) == 0 || cgWindowListCreateImageFromArray == nil {
+		return 0
+	}
+	frame := objc.Send[apple.CGRect](s.window, sel("frame"))
+	var windows []uintptr
+	for _, p := range panels {
+		windows = append(windows, uintptr(objc.Send[int](p.panel, sel("windowNumber"))))
+		f := objc.Send[apple.CGRect](p.panel, sel("frame"))
+		x, y := min(frame.Origin.X, f.Origin.X), min(frame.Origin.Y, f.Origin.Y)
+		frame = apple.Rect(x, y, max(frame.Origin.X+frame.Size.Width, f.Origin.X+f.Size.Width)-x, max(frame.Origin.Y+frame.Size.Height, f.Origin.Y+f.Size.Height)-y)
+	}
+	whole := windowsImage(apple.Rect(math.Inf(1), math.Inf(1), 0, 0), append(windows, uintptr(window)), options)
+	if whole == 0 {
+		return 0
+	}
+	defer apple.Release(whole)
+	return cropComposite(whole, frame, rect, objc.Send[float64](s.window, sel("backingScaleFactor")))
+}
+
+// shownOverlays returns the panels on screen that show the surface's anchored overlays, front to back.
+func (s *surface) shownOverlays() []*overlayPanel {
+	var shown []*overlayPanel
+	for _, p := range slices.Backward(overlayPanels) {
+		if p.s == s && objc.Send[bool](p.panel, sel("isVisible")) && objc.Send[int](p.panel, sel("windowNumber")) > 0 {
+			shown = append(shown, p)
+		}
+	}
+	return shown
+}
+
+// windowsImage captures bounds of only the given windows, listed front to back.
+func windowsImage(bounds apple.CGRect, windows []uintptr, options uint32) uintptr {
 	// CGWindowIDs are packed into a CFArray as pointer-sized integers,
 	// not as CFNumbers. A nil callback table keeps them as raw values.
 	array := cfWindowIDArrayCreate(0, &windows[0], len(windows), 0)
@@ -1646,7 +1883,15 @@ func (t *testSurface) Sync() { t.s.engine.Sync() }
 
 func (t *testSurface) WaitApplied(ctx context.Context) error {
 	t.follow()
-	return t.s.surfaceEngine().WaitApplied(ctx, t.s.id)
+	if err := t.s.surfaceEngine().WaitApplied(ctx, t.s.id); err != nil {
+		return err
+	}
+	if pendingUndoBoundary.Swap(false) {
+		var undoID int64
+		onMainSync(func() { undoID = t.markUndoTurn() })
+		waitUndoTurn(undoID)
+	}
+	return nil
 }
 
 func (t *testSurface) WaitPresented(ctx context.Context) error {
@@ -1724,6 +1969,7 @@ func (t *testSurface) ChooseMenu(id uint32) error {
 	}
 	t.follow()
 	var err error
+	var undoID int64
 	onMainSync(func() {
 		main := objc.ID(apple.Class("NSApplication")).Send(sel("sharedApplication")).Send(sel("mainMenu"))
 		if t.s.menu != 0 && main != t.s.menu {
@@ -1736,7 +1982,9 @@ func (t *testSurface) ChooseMenu(id uint32) error {
 			return
 		}
 		menu.Send(sel("performActionForItemAtIndex:"), objc.Send[int](menu, sel("indexOfItem:"), item))
+		undoID = t.markUndoTurn()
 	})
+	waitUndoTurn(undoID)
 	return err
 }
 
@@ -1745,7 +1993,7 @@ func (t *testSurface) ChooseDockMenu(id uint32) error {
 	t.follow()
 	var err error
 	onMainSync(func() {
-		menu := dockMenu.menu
+		menu := currentDockMenu()
 		app := objc.ID(apple.Class("NSApplication")).Send(sel("sharedApplication"))
 		if d, dock := app.Send(sel("delegate")), sel("applicationDockMenu:"); d != 0 && objc.Send[bool](d, sel("respondsToSelector:"), dock) {
 			menu = d.Send(dock, app)
@@ -1758,6 +2006,12 @@ func (t *testSurface) ChooseDockMenu(id uint32) error {
 		in.Send(sel("performActionForItemAtIndex:"), objc.Send[int](in, sel("indexOfItem:"), item))
 	})
 	return err
+}
+
+// OpenLinks implements testhost.OpenLinksSurface, delivering links to the app's engine.
+func (t *testSurface) OpenLinks(links []string) {
+	t.follow()
+	t.s.engine.Dispatch(driver.Event{Kind: driver.EventOpenLinks, Data: links})
 }
 
 var _ testhost.TraySurface = (*testSurface)(nil)
@@ -1835,6 +2089,7 @@ func (t *testSurface) ChoosePopup(id uint32) error {
 	deadline := time.Now().Add(3 * time.Second)
 	for {
 		shown := false
+		var undoID int64
 		onMainSync(func() {
 			s := t.s
 			if !(s.popup != 0 && s.tracking) && t.own != nil && t.own != s && t.own.popup != 0 && t.own.tracking {
@@ -1851,7 +2106,9 @@ func (t *testSurface) ChoosePopup(id uint32) error {
 				}
 			}
 			s.closePopup()
+			undoID = t.markUndoTurn()
 		})
+		waitUndoTurn(undoID)
 		if shown || time.Now().After(deadline) {
 			if !shown {
 				return fmt.Errorf("no context menu shows")

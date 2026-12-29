@@ -21,12 +21,18 @@ const (
 	CompressedBC1RGBAUnormSRGB   CompressedFormat = CompressedFormat(GPUFormatBC1RGBAUnormSRGB)
 	CompressedBC3RGBAUnorm       CompressedFormat = CompressedFormat(GPUFormatBC3RGBAUnorm)
 	CompressedBC3RGBAUnormSRGB   CompressedFormat = CompressedFormat(GPUFormatBC3RGBAUnormSRGB)
+	CompressedBC4RUnorm          CompressedFormat = CompressedFormat(GPUFormatBC4RUnorm)
+	CompressedBC5RGUnorm         CompressedFormat = CompressedFormat(GPUFormatBC5RGUnorm)
+	CompressedBC6HRGBUfloat      CompressedFormat = CompressedFormat(GPUFormatBC6HRGBUfloat)
+	CompressedBC6HRGBFloat       CompressedFormat = CompressedFormat(GPUFormatBC6HRGBFloat)
 	CompressedBC7RGBAUnorm       CompressedFormat = CompressedFormat(GPUFormatBC7RGBAUnorm)
 	CompressedBC7RGBAUnormSRGB   CompressedFormat = CompressedFormat(GPUFormatBC7RGBAUnormSRGB)
 	CompressedETC2RGB8Unorm      CompressedFormat = CompressedFormat(GPUFormatETC2RGB8Unorm)
 	CompressedETC2RGB8UnormSRGB  CompressedFormat = CompressedFormat(GPUFormatETC2RGB8UnormSRGB)
 	CompressedETC2RGBA8Unorm     CompressedFormat = CompressedFormat(GPUFormatETC2RGBA8Unorm)
 	CompressedETC2RGBA8UnormSRGB CompressedFormat = CompressedFormat(GPUFormatETC2RGBA8UnormSRGB)
+	CompressedEACR11Unorm        CompressedFormat = CompressedFormat(GPUFormatEACR11Unorm)
+	CompressedEACRG11Unorm       CompressedFormat = CompressedFormat(GPUFormatEACRG11Unorm)
 	CompressedASTC4x4Unorm       CompressedFormat = CompressedFormat(GPUFormatASTC4x4Unorm)
 	CompressedASTC4x4UnormSRGB   CompressedFormat = CompressedFormat(GPUFormatASTC4x4UnormSRGB)
 )
@@ -79,7 +85,7 @@ type CompressedLevel struct {
 	Data []byte
 }
 
-// CompressedImage holds a GPU block-compressed 2D texture (BC1/BC3/BC7, ETC2, or ASTC 4x4) for ImageSource.Compressed.
+// CompressedImage holds a GPU block-compressed 2D texture (BC1/BC3/BC4/BC5/BC6H/BC7, ETC2, EAC, or ASTC 4x4) for ImageSource.Compressed.
 // Backends that draw images on the GPU upload it natively when the device supports Format; other backends and devices without Format decode level 0 to premultiplied RGBA once and cache it.
 type CompressedImage struct {
 	Format        CompressedFormat
@@ -248,6 +254,25 @@ func DecodeCompressedImageToRGBA(c *CompressedImage) (*image.RGBA, error) {
 	return out, nil
 }
 
+// DecodeCompressedImageToFloats decodes level 0 of c, whose format DecodesToFloats, into the linear RGBA floats of its width by height texels in raster order, alpha 1, keeping what DecodeCompressedImageToRGBA clamps or rounds to 8 bits.
+func DecodeCompressedImageToFloats(c *CompressedImage) (texels []float32, width, height uint32, err error) {
+	if c == nil || !CompressedGPUFormat(c.Format).DecodesToFloats() {
+		return nil, 0, 0, errors.New("compressed image: not a format that decodes to floats")
+	}
+	w, h, bpr, data, ok := c.BaseLevel()
+	if !ok {
+		return nil, 0, 0, errors.New("compressed image: missing level 0 data")
+	}
+	if uint64(w)*uint64(h) > maxCompressedDecodePixels {
+		return nil, 0, 0, fmt.Errorf("compressed image: %dx%d exceeds maximum %d pixels", w, h, maxCompressedDecodePixels)
+	}
+	texels = make([]float32, uint64(w)*uint64(h)*4)
+	if err := decodeCompressedToFloats(CompressedGPUFormat(c.Format), texels, w, h, 0, 0, w, h, GPUDataLayout{BytesPerRow: bpr}, data); err != nil {
+		return nil, 0, 0, err
+	}
+	return texels, w, h, nil
+}
+
 // KTX2 container parsing (Khronos KTX File Format Specification 2.0).
 
 var ktx2Identifier = [12]byte{0xAB, 'K', 'T', 'X', ' ', '2', '0', 0xBB, '\r', '\n', 0x1A, '\n'}
@@ -268,12 +293,18 @@ const (
 	vkFormatBC1RGBASRGB   = 134
 	vkFormatBC3Unorm      = 137
 	vkFormatBC3SRGB       = 138
+	vkFormatBC4Unorm      = 139
+	vkFormatBC5Unorm      = 141
+	vkFormatBC6HUfloat    = 143
+	vkFormatBC6HSfloat    = 144
 	vkFormatBC7Unorm      = 145
 	vkFormatBC7SRGB       = 146
 	vkFormatETC2RGB8Unorm = 147
 	vkFormatETC2RGB8SRGB  = 148
 	vkFormatETC2RGBAUnorm = 151
 	vkFormatETC2RGBASRGB  = 152
+	vkFormatEACR11Unorm   = 153
+	vkFormatEACRG11Unorm  = 155
 	vkFormatASTC4x4Unorm  = 157
 	vkFormatASTC4x4SRGB   = 158
 )
@@ -306,6 +337,14 @@ func compressedFormatFromVkFormat(vk uint32) (CompressedFormat, bool) {
 		return CompressedBC3RGBAUnorm, true
 	case vkFormatBC3SRGB:
 		return CompressedBC3RGBAUnormSRGB, true
+	case vkFormatBC4Unorm:
+		return CompressedBC4RUnorm, true
+	case vkFormatBC5Unorm:
+		return CompressedBC5RGUnorm, true
+	case vkFormatBC6HUfloat:
+		return CompressedBC6HRGBUfloat, true
+	case vkFormatBC6HSfloat:
+		return CompressedBC6HRGBFloat, true
 	case vkFormatBC7Unorm:
 		return CompressedBC7RGBAUnorm, true
 	case vkFormatBC7SRGB:
@@ -318,6 +357,10 @@ func compressedFormatFromVkFormat(vk uint32) (CompressedFormat, bool) {
 		return CompressedETC2RGBA8Unorm, true
 	case vkFormatETC2RGBASRGB:
 		return CompressedETC2RGBA8UnormSRGB, true
+	case vkFormatEACR11Unorm:
+		return CompressedEACR11Unorm, true
+	case vkFormatEACRG11Unorm:
+		return CompressedEACRG11Unorm, true
 	case vkFormatASTC4x4Unorm:
 		return CompressedASTC4x4Unorm, true
 	case vkFormatASTC4x4SRGB:
@@ -337,6 +380,14 @@ func vkFormatFromCompressedFormat(f CompressedFormat) (uint32, bool) {
 		return vkFormatBC3Unorm, true
 	case CompressedBC3RGBAUnormSRGB:
 		return vkFormatBC3SRGB, true
+	case CompressedBC4RUnorm:
+		return vkFormatBC4Unorm, true
+	case CompressedBC5RGUnorm:
+		return vkFormatBC5Unorm, true
+	case CompressedBC6HRGBUfloat:
+		return vkFormatBC6HUfloat, true
+	case CompressedBC6HRGBFloat:
+		return vkFormatBC6HSfloat, true
 	case CompressedBC7RGBAUnorm:
 		return vkFormatBC7Unorm, true
 	case CompressedBC7RGBAUnormSRGB:
@@ -349,6 +400,10 @@ func vkFormatFromCompressedFormat(f CompressedFormat) (uint32, bool) {
 		return vkFormatETC2RGBAUnorm, true
 	case CompressedETC2RGBA8UnormSRGB:
 		return vkFormatETC2RGBASRGB, true
+	case CompressedEACR11Unorm:
+		return vkFormatEACR11Unorm, true
+	case CompressedEACRG11Unorm:
+		return vkFormatEACRG11Unorm, true
 	case CompressedASTC4x4Unorm:
 		return vkFormatASTC4x4Unorm, true
 	case CompressedASTC4x4UnormSRGB:

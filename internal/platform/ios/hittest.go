@@ -208,7 +208,7 @@ func childTakesTouch(hit, stop objc.ID) bool {
 			c.kind == driver.KindVideo || c.kind == driver.KindNative {
 			return true
 		}
-		if c.pressable() || c.events != 0 || c.area || c.selectable == driver.SelectableOn || c.glassInteractive {
+		if c.pressable() || c.events != 0 || c.area || c.selectable == driver.SelectableOn || c.glassInteractive || c.hasContextMenu() {
 			return true
 		}
 	}

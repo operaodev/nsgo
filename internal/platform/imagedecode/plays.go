@@ -9,6 +9,8 @@ import (
 	"io"
 	"math"
 	"os"
+
+	"github.com/nsgo-dev/nsgo/internal/imageframes"
 )
 
 // Plays returns how many times an animated GIF, WebP or APNG plays, 0
@@ -20,23 +22,23 @@ func Plays(data []byte) int {
 		if n, ok := gifPlaysIn(data); ok {
 			return n
 		}
-		return gifPlays(-1)
+		return imageframes.GIFPlays(-1)
 	case WebP:
 		if len(data) < 12 {
 			return 0
 		}
 		for _, c := range riffChunks(data[12:]) {
-			if c.id == "ANIM" && len(c.data) >= 6 {
-				return int(binary.LittleEndian.Uint16(c.data[4:]))
+			if c.ID == "ANIM" && len(c.Data) >= 6 {
+				return int(binary.LittleEndian.Uint16(c.Data[4:]))
 			}
 		}
 	case PNG:
 		chunks, _ := readPNGChunks(data)
 		for _, c := range chunks {
-			if c.typ == "acTL" && len(c.data) >= 8 {
-				return int(min(uint64(binary.BigEndian.Uint32(c.data[4:8])), uint64(math.MaxInt32)))
+			if c.Type == "acTL" && len(c.Data) >= 8 {
+				return int(min(uint64(binary.BigEndian.Uint32(c.Data[4:8])), uint64(math.MaxInt32)))
 			}
-			if c.typ == "IDAT" {
+			if c.Type == "IDAT" {
 				break
 			}
 		}
@@ -54,7 +56,7 @@ func gifPlaysIn(data []byte) (int, bool) {
 		}
 		b := data[i+3+len(app):]
 		if len(b) >= 4 && b[0] >= 3 && b[1] == 1 {
-			return gifPlays(int(binary.LittleEndian.Uint16(b[2:]))), true
+			return imageframes.GIFPlays(int(binary.LittleEndian.Uint16(b[2:]))), true
 		}
 	}
 	return 0, false
@@ -88,7 +90,7 @@ func PlaysFile(path string) int {
 				return plays
 			}
 		}
-		return gifPlays(-1)
+		return imageframes.GIFPlays(-1)
 	case WebP:
 		if _, err := f.Seek(12, io.SeekStart); err != nil {
 			return 0

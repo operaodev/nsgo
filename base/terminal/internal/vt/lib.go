@@ -25,7 +25,8 @@ var (
 
 	fnRenderStateNew, fnRenderStateFree, fnRenderStateBeginUpdate, fnRenderStateEndUpdate, fnRenderStateClean,
 	fnRenderStateGet, fnRowIteratorNew, fnRowIteratorFree, fnRowIteratorNext, fnRowGet,
-	fnRowCellsNew, fnRowCellsFree, fnRowCellsSelect, fnRowCellsGet uintptr
+	fnRowCellsNew, fnRowCellsFree, fnRowCellsSelect, fnRowCellsGet,
+	fnImageIteratorNew, fnImageIteratorFree, fnImageIteratorNext, fnImageGet uintptr
 
 	fnKeyEncoderNew, fnKeyEncoderFree, fnKeyEncoderSet, fnKeyEncoderSetFromTerminal, fnKeyEncoderEncode,
 	fnKeyEventNew, fnKeyEventFree, fnKeyEventSetAction, fnKeyEventSetKey, fnKeyEventSetMods,
@@ -40,16 +41,17 @@ var (
 	fnGestureNew, fnGestureFree, fnGestureReset, fnGestureGet, fnGestureEventNew, fnGestureEventFree,
 	fnGestureEventSet, fnGestureEvent, fnSelectAll uintptr
 
-	fnGridRefHyperlinkURI, fnGridRefGraphemes, fnGridRefCell, fnGridRefRow, fnRowData, fnTypeJSON,
+	fnGridRefHyperlinkURI, fnGridRefGraphemes, fnGridRefCell, fnGridRefStyle, fnGridRefRow, fnRowData, fnTypeJSON,
 	fnFormatterTerminalNew, fnFormatterSet, fnFormatterFormatAlloc, fnFormatterFree uintptr
 
-	fnSearchNew, fnSearchFree, fnSearchSet, fnSearchGet, fnSearchFeed, fnSearchTick, fnSearchSelectNext, fnSearchSelectPrev, fnPointFromGridRef uintptr
+	fnSearchNew, fnSearchFree, fnSearchSet, fnSearchGet, fnSearchFeed, fnSearchTick, fnSearchSelectNext, fnSearchSelectPrev, fnPointFromGridRef,
+	fnTrackedGridRefPoint, fnTrackedGridRefFree uintptr
 
 	fnKittyGet, fnKittyAnimationTick, fnKittyImage, fnKittyImageGet, fnPlacementIteratorNew, fnPlacementIteratorFree,
 	fnPlacementNext, fnPlacementGet, fnPlacementRenderInfo, fnSysSet, fnAlloc uintptr
 
 	// Bound with registerFunc below: they take structs or floats.
-	fnTerminalScrollViewport, fnTerminalGridRef, fnKeyEventSetUTF8, fnMouseEventSetPosition uintptr
+	fnTerminalScrollViewport, fnTerminalGridRef, fnTerminalGridRefTrack, fnKeyEventSetUTF8, fnMouseEventSetPosition uintptr
 )
 
 // Functions taking structs or floats by value, which purego passes as the
@@ -57,6 +59,7 @@ var (
 var (
 	terminalScrollViewport func(t uintptr, v scrollViewport)
 	terminalGridRef        func(t uintptr, p point, out *GridRef) int32
+	terminalGridRefTrack   func(t uintptr, p point, out *uintptr) int32
 	keyEventSetUTF8        func(ev uintptr, utf8 cString) int32
 	mouseEventSetPosition  func(ev uintptr, pos mousePosition)
 )
@@ -90,6 +93,10 @@ var symbols = []struct {
 	{"ghostty_render_state_row_cells_free", &fnRowCellsFree},
 	{"ghostty_render_state_row_cells_select", &fnRowCellsSelect},
 	{"ghostty_render_state_row_cells_get", &fnRowCellsGet},
+	{"ghostty_render_state_image_iterator_new", &fnImageIteratorNew},
+	{"ghostty_render_state_image_iterator_free", &fnImageIteratorFree},
+	{"ghostty_render_state_image_iterator_next", &fnImageIteratorNext},
+	{"ghostty_render_state_image_get", &fnImageGet},
 	{"ghostty_key_encoder_new", &fnKeyEncoderNew},
 	{"ghostty_key_encoder_free", &fnKeyEncoderFree},
 	{"ghostty_key_encoder_set", &fnKeyEncoderSet},
@@ -145,6 +152,7 @@ var symbols = []struct {
 	{"ghostty_grid_ref_hyperlink_uri", &fnGridRefHyperlinkURI},
 	{"ghostty_grid_ref_graphemes", &fnGridRefGraphemes},
 	{"ghostty_grid_ref_cell", &fnGridRefCell},
+	{"ghostty_grid_ref_style", &fnGridRefStyle},
 	{"ghostty_grid_ref_row", &fnGridRefRow},
 	{"ghostty_row_get", &fnRowData},
 	{"ghostty_type_json", &fnTypeJSON},
@@ -161,6 +169,9 @@ var symbols = []struct {
 	{"ghostty_search_select_next", &fnSearchSelectNext},
 	{"ghostty_search_select_prev", &fnSearchSelectPrev},
 	{"ghostty_terminal_point_from_grid_ref", &fnPointFromGridRef},
+	{"ghostty_terminal_grid_ref_track", &fnTerminalGridRefTrack},
+	{"ghostty_tracked_grid_ref_point", &fnTrackedGridRefPoint},
+	{"ghostty_tracked_grid_ref_free", &fnTrackedGridRefFree},
 }
 
 // Load loads the library at path. Only the first call loads one: later
@@ -191,6 +202,7 @@ func load(path string) error {
 	}
 	registerFunc(&terminalScrollViewport, fnTerminalScrollViewport)
 	registerFunc(&terminalGridRef, fnTerminalGridRef)
+	registerFunc(&terminalGridRefTrack, fnTerminalGridRefTrack)
 	registerFunc(&keyEventSetUTF8, fnKeyEventSetUTF8)
 	registerFunc(&mouseEventSetPosition, fnMouseEventSetPosition)
 	makeCallbacks()
@@ -327,11 +339,30 @@ var enums = []struct {
 	{"GhosttyMouseButton", "FIVE", WheelDown},
 	{"GhosttyCursorStyle", "BLOCK_HOLLOW", int64(CursorBlockHollow)},
 	{"GhosttyRenderStateDirty", "FULL", int64(Full)},
+	{"GhosttyTerminalData", "CURSOR_SGR_STYLE", dataCursorStyle},
 	{"GhosttyTerminalData", "KITTY_GRAPHICS", dataKittyGraphics},
 	{"GhosttyTerminalData", "SELECTION", dataSelection},
 	{"GhosttyTerminalData", "CURSOR_AT_PROMPT", dataCursorAtPrompt},
 	{"GhosttyTerminalOption", "SELECTION", optSelection},
 	{"GhosttyTerminalOption", "SEMANTIC_PROMPT", optSemanticPrompt},
+	{"GhosttyTerminalOption", "PROGRESS_REPORT", optProgressReport},
+	{"GhosttyTerminalOption", "PROGRAM_STATUS", optProgramStatus},
+	{"GhosttyTerminalOption", "RESET", optReset},
+	{"GhosttyProgramStatusState", "IDLE", int64(ProgramStatusIdle)},
+	{"GhosttyProgramStatusState", "WORKING", int64(ProgramStatusWorking)},
+	{"GhosttyProgramStatusState", "DONE", int64(ProgramStatusDone)},
+	{"GhosttyProgramStatusState", "BLOCKED", int64(ProgramStatusBlocked)},
+	{"GhosttyProgramStatusState", "ERROR", int64(ProgramStatusError)},
+	{"GhosttyProgramStatusState", "CLEAR", int64(ProgramStatusClear)},
+	{"GhosttyProgramStatusKind", "NONE", int64(ProgramStatusKindNone)},
+	{"GhosttyProgramStatusKind", "PERMISSION", int64(ProgramStatusKindPermission)},
+	{"GhosttyProgramStatusKind", "QUESTION", int64(ProgramStatusKindQuestion)},
+	{"GhosttyProgramStatusKind", "AUTH", int64(ProgramStatusKindAuth)},
+	{"GhosttyTerminalProgressState", "REMOVE", 0},
+	{"GhosttyTerminalProgressState", "SET", 1},
+	{"GhosttyTerminalProgressState", "ERROR", 2},
+	{"GhosttyTerminalProgressState", "INDETERMINATE", 3},
+	{"GhosttyTerminalProgressState", "PAUSE", 4},
 	{"GhosttySemanticPromptKind", "PROMPT_START", int64(SemanticPromptStart)},
 	{"GhosttySemanticPromptKind", "INPUT_START", int64(SemanticInputStart)},
 	{"GhosttySemanticPromptKind", "OUTPUT_START", int64(SemanticOutputStart)},
@@ -366,6 +397,24 @@ var enums = []struct {
 	{"GhosttyRowData", "SEMANTIC_PROMPT", rowDataSemanticPrompt},
 	{"GhosttyRowSemanticPrompt", "PROMPT_CONTINUATION", int64(PromptContinuation)},
 	{"GhosttyRenderStateRowData", "RAW", rowDataRaw},
+	{"GhosttyRenderStateData", "IMAGE_ITERATOR", rsDataImageIterator},
+	{"GhosttyRenderStateImageData", "IMAGE_ID", rsImageID},
+	{"GhosttyRenderStateImageData", "Z", rsImageZ},
+	{"GhosttyRenderStateImageData", "VIEWPORT_COL", rsImageCol},
+	{"GhosttyRenderStateImageData", "VIEWPORT_ROW", rsImageRow},
+	{"GhosttyRenderStateImageData", "GRID_COLS", rsImageCols},
+	{"GhosttyRenderStateImageData", "GRID_ROWS", rsImageRows},
+	{"GhosttyRenderStateImageData", "CELL_OFFSET_X", rsImageXOffset},
+	{"GhosttyRenderStateImageData", "CELL_OFFSET_Y", rsImageYOffset},
+	{"GhosttyRenderStateImageData", "PIXEL_WIDTH", rsImageWidth},
+	{"GhosttyRenderStateImageData", "PIXEL_HEIGHT", rsImageHeight},
+	{"GhosttyRenderStateImageData", "SOURCE_X", rsImageSourceX},
+	{"GhosttyRenderStateImageData", "SOURCE_Y", rsImageSourceY},
+	{"GhosttyRenderStateImageData", "SOURCE_WIDTH", rsImageSourceW},
+	{"GhosttyRenderStateImageData", "SOURCE_HEIGHT", rsImageSourceH},
+	{"GhosttyRenderStateImageData", "KITTY_PLACEMENT_ID", rsImagePlacementID},
+	{"GhosttyRenderStateImageData", "KITTY_KIND", rsImageKind},
+	{"GhosttyRenderStateKittyPlacementKind", "VIRTUAL", kindVirtual},
 	{"GhosttyKittyGraphicsPlacementData", "Z", placementZ},
 	{"GhosttyKittyGraphicsImageData", "PIXELS", imagePixels},
 	{"GhosttyKittyGraphicsImageData", "GENERATION", imageGeneration},
@@ -386,6 +435,7 @@ var enums = []struct {
 	{"GhosttySearchOption", "SELECT_SCROLL", searchOptSelectScroll},
 	{"GhosttySearchData", "VIEWPORT_MATCHES", searchDataViewportMatches},
 	{"GhosttySearchScroll", "NONE", searchScrollNone},
+	{"GhosttyPointTag", "ACTIVE", pointActive},
 	{"GhosttyPointTag", "SCREEN", pointScreen},
 }
 

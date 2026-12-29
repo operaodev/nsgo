@@ -165,13 +165,16 @@ func TestHiddenTitleBarNoSystemCaptionButtonsOnMaximize(t *testing.T) {
 				t.Errorf("%s returned %d, want 0 while title bar is hidden", msg.name, r)
 			}
 		}
+		// Windows may refuse the foreground, leaving the console the tests run in over the window.
+		setWindowPos.Call(w.hwnd, hwndTopmost, 0, 0, 0, 0, swpNoMove|swpNoSize|swpNoActivate)
 		setForegroundWindow.Call(w.hwnd)
 		setWindowTextW.Call(w.hwnd, uintptr(unsafe.Pointer(wide(title+"-normal"))))
 		sendMessage.Call(w.hwnd, wmNCActivate, 0, 0)
 		sendMessage.Call(w.hwnd, wmNCActivate, 1, 0)
 		w.frame()
 	})
-	time.Sleep(150 * time.Millisecond)
+	// Opening animates too.
+	time.Sleep(600 * time.Millisecond)
 	checkNoNativeCaptionStrip("unmaximized")
 
 	onMain(t, hwnd, func(w *window) {

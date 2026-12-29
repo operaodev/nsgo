@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"slices"
 	"strconv"
 	"testing"
 
@@ -131,8 +132,8 @@ func TestCellFocusKeymapAndDisabledControls(t *testing.T) {
 		t.Fatal("Tab did not focus button")
 	}
 	tr.key("enter", "", driver.Modifiers{}, false)
-	if last := (*events)[len(*events)-1]; last.Kind != driver.EventPress || last.ID != 3 {
-		t.Fatalf("KeyAuto did not yield to button: %+v", last)
+	if last := (*events)[len(*events)-1]; last.Kind != driver.EventPress || last.ID != 3 || last.Pointer != driver.PointerUnknown {
+		t.Fatalf("KeyAuto did not yield to button with PointerUnknown: %+v", last)
 	}
 	tr.keys = append(tr.keys, driver.KeyBinding{Key: "enter", ID: 10})
 	tr.keyMatcher.SetKeymap(tr.keys)
@@ -169,7 +170,7 @@ func TestCellPointerClipsTransformsAndScrolls(t *testing.T) {
 	tr, events := fixture()
 	tr.mouseDown(driver.Point{X: 8, Y: 56}, driver.Modifiers{})
 	tr.mouseUp(driver.Point{X: 8, Y: 56}, driver.Modifiers{})
-	if last := (*events)[len(*events)-1]; last.Kind != driver.EventPress || last.ID != 3 {
+	if last := (*events)[len(*events)-1]; last.Kind != driver.EventPress || last.ID != 3 || last.Pointer != driver.PointerMouse {
 		t.Fatalf("mouse press: %+v", last)
 	}
 	tr.views[3].ownStyle().Transform.TranslateX = 80
@@ -446,5 +447,161 @@ func TestControlCharacterInInputDrawsOneBlankCellWithExactCaretAndSelection(t *t
 	g = tr.render(20, 4)
 	if g.at(0, 0).text != "•" || g.at(1, 0).text != "•" || g.at(2, 0).text != "•" {
 		t.Fatalf("masked input cells = [%q, %q, %q]", g.at(0, 0).text, g.at(1, 0).text, g.at(2, 0).text)
+	}
+}
+
+func TestBulkDeleteMixedModalsAndViewsCompactsCoversOnce(t *testing.T) {
+	tr := newTree(nil)
+	init := []driver.MountItem{
+		{Kind: driver.ItemCreate, ID: 1, View: driver.KindView},
+		{Kind: driver.ItemCreate, ID: 2, View: driver.KindModal},
+		{Kind: driver.ItemInsert, ID: 2, Parent: 1},
+		{Kind: driver.ItemCreate, ID: 3, View: driver.KindModal},
+		{Kind: driver.ItemInsert, ID: 3, Parent: 1},
+		{Kind: driver.ItemCreate, ID: 4, View: driver.KindModal},
+		{Kind: driver.ItemInsert, ID: 4, Parent: 1},
+	}
+	for id := driver.NodeID(10); id < 210; id++ {
+		init = append(init,
+			driver.MountItem{Kind: driver.ItemCreate, ID: id, View: driver.KindView},
+			driver.MountItem{Kind: driver.ItemInsert, ID: id, Parent: 1},
+		)
+	}
+	tr.apply(&driver.MountBatch{Root: 1, Items: init})
+	if len(tr.covers) != 3 {
+		t.Fatalf("initial covers = %d, want 3", len(tr.covers))
+	}
+
+	// Delete 2 of the 3 modals plus 200 ordinary views in one batch.
+	del := make([]driver.MountItem, 0, 202)
+	del = append(del,
+		driver.MountItem{Kind: driver.ItemDelete, ID: 2},
+		driver.MountItem{Kind: driver.ItemDelete, ID: 4},
+	)
+	for id := driver.NodeID(10); id < 210; id++ {
+		del = append(del, driver.MountItem{Kind: driver.ItemDelete, ID: id})
+	}
+	tr.apply(&driver.MountBatch{Root: 1, Items: del})
+	if len(tr.covers) != 1 || tr.covers[0].modal.id != 3 {
+		t.Fatalf("remaining covers = %v, want only modal 3", tr.covers)
+	}
+	if len(tr.views[1].children) != 1 || tr.views[1].children[0].id != 3 {
+		t.Fatalf("remaining root children = %v, want only modal 3", tr.views[1].children)
+	}
+}
+
+func TestTypingFocusesTheFieldTheKeymapNames(t *testing.T) {
+	tr, events := fixture()
+	field := tr.views[2]
+	tr.key("a", "a", driver.Modifiers{}, false)
+	if tr.focus != nil {
+		t.Fatal("typing focused a field that the keymap does not name")
+	}
+	name := driver.MountItem{Kind: driver.ItemKeymap, Field: 2, Payload: []driver.KeyBinding{{Key: "j", ID: 7}}}
+	tr.apply(&driver.MountBatch{Root: 1, Items: []driver.MountItem{name}})
+	tr.key("j", "j", driver.Modifiers{}, false)
+	tr.key("space", " ", driver.Modifiers{}, false)
+	tr.key("down", "", driver.Modifiers{}, false)
+	tr.key("k", "", driver.Modifiers{Control: true}, false)
+	if tr.focus != nil || !slices.ContainsFunc(*events, func(e driver.Event) bool { return e.Kind == driver.EventKey && e.Count == 7 }) {
+		t.Fatalf("a binding, Space, an arrow or a shortcut focused the field: %+v", *events)
+	}
+	tr.setFocus(tr.views[3])
+	tr.key("a", "a", driver.Modifiers{}, false)
+	if tr.focus != tr.views[3] || field.value != "" {
+		t.Fatal("typing took the focus from a view that has it")
+	}
+	tr.setFocus(nil)
+	tr.key("你好", "你好", driver.Modifiers{}, false)
+	tr.key("j", "j", driver.Modifiers{}, false)
+	if tr.focus != field || field.value != "你好j" {
+		t.Fatalf("typed %q with the focus on %+v, want the whole text in the field", field.value, tr.focus)
+	}
+}
+
+func TestCellTextDecorationStylesAndColors(t *testing.T) {
+	styles := []driver.TextDecorationStyle{
+		0,
+		driver.DecorationSolid,
+		driver.DecorationDouble,
+		driver.DecorationDotted,
+		driver.DecorationDashed,
+		driver.DecorationWavy,
+		driver.DecorationZigzag,
+	}
+
+	tr := newTree(nil)
+	base := driver.TextStyle{Color: driver.RGB(0xe2e8f0)}
+	var spans []driver.TextSpan
+	text := ""
+	for i, style := range styles {
+		start := len(text)
+		text += "a "
+		st := base
+		st.Decoration = driver.TextDecorationUnderline
+		st.DecorationStyle = style
+		if i == len(styles)-1 {
+			st.Decoration |= driver.TextDecorationLineThrough
+			st.DecorationColor = driver.RGB(0xf43f5e)
+		}
+		spans = append(spans, driver.TextSpan{Start: start, End: start + 1, Style: st})
+	}
+	at := &driver.AttributedText{Text: text, Style: base, Spans: spans}
+	layout := (textEngine{}).Prepare(at).Layout(driver.Size{Width: 320, Height: 16})
+	tr.apply(&driver.MountBatch{Root: 1, Items: []driver.MountItem{
+		{Kind: driver.ItemCreate, ID: 1, View: driver.KindText},
+		{Kind: driver.ItemFrame, ID: 1, Frame: driver.Bounds{Size: driver.Size{Width: 320, Height: 16}}},
+		{Kind: driver.ItemText, ID: 1, Text: &driver.TextContent{
+			Text:    text,
+			Style:   base,
+			Spans:   spans,
+			Layout:  layout,
+			Content: driver.Bounds{Size: driver.Size{Width: 320, Height: 16}},
+		}},
+	}})
+	g := tr.render(40, 1)
+	for i, wantStyle := range styles {
+		c := g.at(i*2, 0)
+		if !c.underline || c.underlineStyle != wantStyle {
+			t.Errorf("case %d: underline=%v style=%v, want true/%v", i, c.underline, c.underlineStyle, wantStyle)
+		}
+		if i == len(styles)-1 {
+			if !c.strike || c.underlineColor != driver.RGB(0xf43f5e) {
+				t.Errorf("zigzag cell strike=%v underlineColor=%#x", c.strike, c.underlineColor)
+			}
+		} else if c.underlineColor != 0 {
+			t.Errorf("case %d default underlineColor=%#x, want 0", i, c.underlineColor)
+		}
+		gap := g.at(i*2+1, 0)
+		if gap.underline || gap.underlineStyle != 0 || gap.underlineColor != 0 {
+			t.Errorf("gap after case %d kept underline: %+v", i, *gap)
+		}
+	}
+}
+
+func TestInputSaysWhatItShowed(t *testing.T) {
+	tr, events := fixture()
+	v := tr.views[2]
+	tr.setFocus(v)
+	set := func(text string, count uint32, at int) {
+		tr.apply(&driver.MountBatch{Root: 1, Items: []driver.MountItem{
+			{Kind: driver.ItemInputValue, ID: 2, Value: text, Count: count},
+			{Kind: driver.ItemSelection, ID: 2, Selection: driver.TextRange{Start: at, End: at}, Count: count + 1},
+		}})
+	}
+	tr.key("a", "a", driver.Modifiers{}, false)
+	tr.key("b", "b", driver.Modifiers{}, false)
+	set("", 1, 0) // too late, and its selection with it
+	tr.key("c", "c", driver.Modifiers{}, false)
+	set("x", 3, 0)
+	tr.key("d", "d", driver.Modifiers{}, false)
+	var shown []string
+	for _, ev := range *events {
+		if ev.Kind == driver.EventChangeText {
+			shown = append(shown, *ev.Shown)
+		}
+	}
+	if want := []string{"", "a", "ab", "x"}; !slices.Equal(shown, want) || v.value != "dx" {
+		t.Fatalf("shown %q and left %q, want %q and dx", shown, v.value, want)
 	}
 }

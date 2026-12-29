@@ -6,18 +6,24 @@ package richeditor
 
 import (
 	"maps"
+	"sync"
+	"time"
 
 	"github.com/nsgo-dev/nsgo/base"
 	"github.com/nsgo-dev/nsgo/base/richeditor"
 	"github.com/nsgo-dev/nsgo/core"
+	"github.com/nsgo-dev/nsgo/icons/lucide"
 	"github.com/nsgo-dev/nsgo/ui"
 )
 
 // View is richeditor.View in ui's look: reading text on the theme's
 // colors, the accent for the caret and links, tables on hairlines with a
-// recessed header, images shown, and ui.LinkHint over links unless the app's
-// LinkHint draws it. The app's Styles or StylesFunc merge over
-// ui's, part by part, and its NodeViews over the images'.
+// recessed header, images shown, ui.Checkbox's box and mark before tasks, a
+// chevron that turns before folds, the bubble menu on ui.Popover's surface, and
+// ui.LinkHint over links, unless the app's TaskCheckbox, DetailsMarker or
+// LinkHint draws them, or LinkHint returns nil to show none. A BubbleMenuOffset
+// of 0 is ui.Popover's gap, 4. The app's Styles or StylesFunc merge over ui's,
+// part by part, and its NodeViews over the images'.
 type View richeditor.View
 
 // Render implements core.Node.
@@ -25,6 +31,27 @@ func (v View) Render(cx *core.Scope) core.Node {
 	out := richeditor.View(v)
 	if out.LinkHint == nil {
 		out.LinkHint = func(h base.LinkHint) core.Node { return ui.LinkHint(h) }
+	}
+	if out.DetailsMarker == nil {
+		out.DetailsMarker = chevron
+	}
+	if out.TaskCheckbox == nil {
+		out.TaskCheckbox = checkMark
+	}
+	if out.BubbleMenuOffset == 0 {
+		out.BubbleMenuOffset = 4 // ui.Popover's.
+	}
+	if v.BubbleMenu != nil {
+		out.BubbleMenu = func() core.Node {
+			menu := v.BubbleMenu()
+			if menu == nil {
+				return nil
+			}
+			return core.Func(func(cx *core.Scope) core.Node {
+				inBubbleMenu.Provide(cx, true)
+				return menu
+			})
+		}
 	}
 	out.NodeViews = maps.Clone(v.NodeViews)
 	if out.NodeViews == nil {
@@ -45,6 +72,56 @@ func (v View) Render(cx *core.Scope) core.Node {
 		return merge(styles(cx), app)
 	})
 	return out
+}
+
+// chevron points along the reading direction before a closed fold, and turns
+// down as it opens.
+func chevron(cx *core.Scope, open func() bool) core.Node {
+	env := cx.Env()
+	s := core.Style{}
+	if !ui.ReduceMotion(cx) {
+		s.Transition = core.Transition{Duration: 200 * time.Millisecond, Easing: core.EaseOut, Properties: core.TransitionTransform}
+	}
+	return core.View{Style: s, StyleFunc: func() core.Style {
+		var degrees float32
+		if open() {
+			degrees = 90
+			if env.RTL() {
+				degrees = -90
+			}
+		}
+		return core.Style{Transform: core.Transform{Rotate: degrees}}
+	}, Children: []core.Node{core.Icon{
+		SVGFunc: func() *core.SVG {
+			if env.RTL() {
+				return lucide.ChevronLeft()
+			}
+			return lucide.ChevronRight()
+		},
+		Style: core.Style{Width: core.Pt(16), Height: core.Pt(16), Color: core.ColorTextMuted}}}}
+}
+
+func checkMark(_ *core.Scope, checked func() bool) core.Node {
+	return core.Show{When: checked, Then: func(*core.Scope) core.Node { return ui.CheckMark{} }}
+}
+
+// menuEnter and menuFade bring the bubble menu in and out as ui.Popover's
+// surface comes and goes.
+var menuFade = core.Transition{Duration: 140 * time.Millisecond, Easing: core.EaseOut, Properties: core.TransitionOpacity}
+var menuEnter = core.KeyframeAnimation{Duration: 140 * time.Millisecond, Easing: core.EaseOut, Iterations: 1,
+	Keyframes: core.CustomKeyframes(core.KeyframeStep{Offset: 0, Opacity: core.Alpha(0), Scale: 0.96}, core.KeyframeStep{Offset: 1, Opacity: core.Alpha(1), Scale: 1})}
+
+func bubbleMenu(cx *core.Scope) core.Style {
+	s := core.Style{Padding: core.All(4), CornerRadius: ui.RadiusCard, BorderWidth: 1, Color: core.ColorText, Transition: menuFade}
+	if !cx.Env().ReduceMotion() {
+		s.Animation = menuEnter
+	}
+	return ui.FinOf(cx).Menu().Over(s)
+}
+
+// BlockHandle is the grip a View.BlockHandle shows in the editor's margin.
+func BlockHandle(*core.Scope) core.Node {
+	return core.Icon{SVGFunc: lucide.GripVertical, Style: core.Style{Width: core.Pt(14), Height: core.Pt(14), Color: core.ColorTextMuted}}
 }
 
 // image is a block image's view, or an inline one's when its node is inline:
@@ -75,8 +152,34 @@ func image(cx *core.Scope, p richeditor.NodeProps) core.Node {
 			}}}}
 }
 
+const maxRichEditorStyleCacheLen = 32
+
+type richEditorStyleKey struct {
+	palette        ui.Palette
+	dark           bool
+	popupMaterials bool
+	reduceMotion   bool
+}
+
+var (
+	richEditorStylesMu    sync.RWMutex
+	richEditorStylesCache = map[richEditorStyleKey]*richeditor.Styles{}
+)
+
 func styles(cx *core.Scope) richeditor.Styles {
-	c := ui.ColorsOf(cx).Now()
+	key := richEditorStyleKey{
+		palette:        ui.ColorsOf(cx).Now(),
+		dark:           cx.Dark(),
+		popupMaterials: cx.Env().PopupMaterials(),
+		reduceMotion:   cx.Env().ReduceMotion(),
+	}
+	richEditorStylesMu.RLock()
+	cached := richEditorStylesCache[key]
+	richEditorStylesMu.RUnlock()
+	if cached != nil {
+		return *cached
+	}
+	c := key.palette
 	heading := func(size core.Points, top core.Points) core.Style {
 		return core.Style{FontSize: size, LineHeight: size * 1.3, FontWeight: core.FontWeightSemibold, Margin: core.Edges{Top: top}}
 	}
@@ -85,7 +188,7 @@ func styles(cx *core.Scope) richeditor.Styles {
 	// Blocks stand apart by their containers' gaps, so a cell's or an
 	// item's one paragraph takes no margin.
 	list := core.Style{Padding: core.Edges{Left: 24}, Gap: 4}
-	return richeditor.Styles{
+	built := richeditor.Styles{
 		Content: ui.TypeBody.Merge(core.Style{Color: c.Text, FontSize: 14, LineHeight: 22, Padding: core.Symmetric(12, 16), Gap: 8}),
 		Nodes: map[string]core.Style{
 			"heading[level=1]": heading(26, 12),
@@ -101,6 +204,9 @@ func styles(cx *core.Scope) richeditor.Styles {
 			"taskList":         list,
 			"listItem":         {Gap: 4},
 			"taskItem":         {Gap: 4},
+			"details":          {Gap: 4},
+			"detailsSummary":   {FontWeight: core.FontWeightMedium},
+			"detailsContent":   {Padding: core.Edges{Left: 24}, Gap: 8},
 			"horizontalRule":   {Height: core.Pt(1), Background: c.Line, Margin: core.Symmetric(4, 0)},
 			"table":            {Borders: core.Edges{Top: 1, Left: 1}, BorderColor: c.Line},
 			"tableCell":        cellBorders,
@@ -124,16 +230,33 @@ func styles(cx *core.Scope) richeditor.Styles {
 		Composition:     core.Style{TextDecoration: core.TextDecorationUnderline},
 		GapCursor:       core.Style{Background: c.Text},
 		DropCursor:      core.Style{Background: c.Accent},
+		DragSource:      core.Style{Opacity: core.Alpha(0.4)},
+		DragPreview:     core.Style{Opacity: core.Alpha(0.7), Padding: core.Symmetric(8, 12), CornerRadius: ui.RadiusControl, BorderWidth: 1}.Merge(ui.FinOf(cx).Menu().Style()), // see-through, for the drop line under it
 		SelectedNode:    core.Style{OutlineWidth: 2, OutlineColor: c.Accent},
 		SelectedCell:    core.Style{Background: ui.Alpha(c.Accent, 0.18)},
 		SelectionHandle: core.Style{CornerRadius: 5, Background: c.Accent},
 		ListMarker:      core.Style{Color: c.Muted},
-		TaskCheckbox: core.Style{Width: core.Pt(14), Height: core.Pt(14), Top: core.Pt(4), Left: core.Pt(-21), BorderWidth: 1, BorderColor: c.Border, CornerRadius: 3,
-			Selected: &core.Style{Background: c.Accent, BorderColor: c.Accent}},
+		// Its gap to the text is Checkbox's.
+		TaskCheckbox: ui.CheckboxBox(cx).Merge(core.Style{Left: core.Pt(-24)}),
+		// As tall as a line of the content, and as wide as its indent.
+		DetailsMarker:      core.Style{Width: core.Pt(24), Height: core.Pt(22), AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter},
 		TableResizeHandle:  core.Style{Background: c.Accent},
 		TableGrip:          core.Style{Background: c.Muted, CornerRadius: 3},
 		TableDropIndicator: core.Style{Background: c.Accent},
+		BubbleMenu:         bubbleMenu(cx),
+		BubbleMenuEnding:   core.Style{Opacity: core.Alpha(0)},
 	}
+	richEditorStylesMu.Lock()
+	if existing := richEditorStylesCache[key]; existing != nil {
+		richEditorStylesMu.Unlock()
+		return *existing
+	}
+	if len(richEditorStylesCache) >= maxRichEditorStyleCacheLen {
+		clear(richEditorStylesCache)
+	}
+	richEditorStylesCache[key] = &built
+	richEditorStylesMu.Unlock()
+	return built
 }
 
 // merge is app's parts over base's.
@@ -147,18 +270,27 @@ func merge(base, app richeditor.Styles) richeditor.Styles {
 	base.Composition = base.Composition.Merge(app.Composition)
 	base.GapCursor = base.GapCursor.Merge(app.GapCursor)
 	base.DropCursor = base.DropCursor.Merge(app.DropCursor)
+	base.BlockHandle = base.BlockHandle.Merge(app.BlockHandle)
+	base.DragSource = base.DragSource.Merge(app.DragSource)
+	base.DragPreview = base.DragPreview.Merge(app.DragPreview)
 	base.SelectedNode = base.SelectedNode.Merge(app.SelectedNode)
 	base.SelectedCell = base.SelectedCell.Merge(app.SelectedCell)
 	base.SelectionHandle = base.SelectionHandle.Merge(app.SelectionHandle)
 	base.ListMarker = base.ListMarker.Merge(app.ListMarker)
 	base.TaskCheckbox = base.TaskCheckbox.Merge(app.TaskCheckbox)
+	base.DetailsMarker = base.DetailsMarker.Merge(app.DetailsMarker)
 	base.TableResizeHandle = base.TableResizeHandle.Merge(app.TableResizeHandle)
 	base.TableGrip = base.TableGrip.Merge(app.TableGrip)
 	base.TableDropIndicator = base.TableDropIndicator.Merge(app.TableDropIndicator)
+	base.BubbleMenu = base.BubbleMenu.Merge(app.BubbleMenu)
+	base.BubbleMenuEnding = base.BubbleMenuEnding.Merge(app.BubbleMenuEnding)
 	return base
 }
 
 func mergeMap(base, app map[string]core.Style) map[string]core.Style {
+	if len(app) == 0 {
+		return base
+	}
 	out := maps.Clone(base)
 	for k, s := range app {
 		out[k] = out[k].Merge(s)

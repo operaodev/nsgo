@@ -2,7 +2,6 @@ package glsl
 
 import (
 	"fmt"
-	"regexp"
 	"strings"
 
 	"github.com/nsgo-dev/nsgo/internal/shaderir"
@@ -95,6 +94,6 @@ func Fragment(p *shaderir.Program, name string, o Options) string {
 		st = append(st, "};")
 	}
 	ls = strings.ReplaceAll(ls, "{{.Structs}}", strings.Join(st, "\n"))
-	ls = regexp.MustCompile(`\n\n+`).ReplaceAllString(ls, "\n\n")
+	ls = collapseBlankLines(ls)
 	return strings.TrimSpace(ls) + "\n"
 }

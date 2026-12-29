@@ -40,21 +40,35 @@ func CalcSourceID(source []byte) SourceID {
 	return hash
 }
 
+var base32Lower = base32.NewEncoding("abcdefghijklmnopqrstuvwxyz234567").WithPadding(base32.NoPadding)
+
 func (s SourceID) String() string {
-	return strings.ToLower(base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(s[:]))
+	var buf [26]byte
+	base32Lower.Encode(buf[:], s[:])
+	return string(buf[:])
 }
 
 // ParseSourceID parses a base32 string returned by [SourceID.String] back into a SourceID.
 func ParseSourceID(str string) (SourceID, error) {
-	bs, err := base32.StdEncoding.WithPadding(base32.NoPadding).DecodeString(strings.ToUpper(str))
+	if len(str) != 26 {
+		return SourceID{}, fmt.Errorf("shaderir: invalid SourceID string: %q", str)
+	}
+	var lower [26]byte
+	for i := range 26 {
+		c := str[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		lower[i] = c
+	}
+	var id SourceID
+	n, err := base32Lower.Decode(id[:], lower[:])
 	if err != nil {
 		return SourceID{}, err
 	}
-	var id SourceID
-	if len(bs) != len(id) {
+	if n != len(id) {
 		return SourceID{}, fmt.Errorf("shaderir: invalid SourceID string: %q", str)
 	}
-	copy(id[:], bs)
 	return id, nil
 }
 
@@ -90,6 +104,10 @@ type Program struct {
 	FragmentSource []byte
 
 	uniformFactors []uint32
+
+	// rayQuery is UsesRayQuery's answer when rayQueryOf is this Program, which MemoizeRayQuery sets; a copy has another address, so it never inherits a stale answer.
+	rayQuery   bool
+	rayQueryOf *Program
 }
 
 type Func struct {

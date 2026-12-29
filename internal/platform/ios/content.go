@@ -78,7 +78,12 @@ func drawContent(_ objc.ID, _ objc.SEL, layer objc.ID, ctx uintptr) {
 			}
 		}
 	}
-	apple.DrawContent(layer, ctx, f, h, v.box, v.layout, v.animated, paint)
+	var clip *apple.TextBackground
+	if vs := v.animated.Apply(*v.viewStyle()); vs.Effects != nil && vs.Effects.BackgroundClipText {
+		clip = &apple.TextBackground{Color: vs.Background, Gradients: vs.Effects.Gradients,
+			Width: float64(v.frame.Size.Width), Height: float64(v.frame.Size.Height)}
+	}
+	apple.DrawContent(layer, ctx, f, h, v.box, v.layout, v.animated, clip, paint)
 }
 
 // redraw draws v's content again: now if some of v can be seen, else once it
@@ -149,8 +154,9 @@ func (v *view) contentNodeInfo() apple.ContentNodeInfo {
 	zooms := v.sc != nil && (v.sc.config.Zooms() || v.sc.zoom != 0)
 	blocksEvict := v.transformBlocksClip() || zooms
 	var at driver.Point
+	var zoom float64
 	if v.sc != nil {
-		at = v.sc.at
+		at, zoom = v.sc.at, v.sc.scale
 	}
 	alive := false
 	root := false
@@ -158,7 +164,8 @@ func (v *view) contentNodeInfo() apple.ContentNodeInfo {
 	if s != nil {
 		alive = int(v.id) < len(s.views) && s.views[v.id] == v
 		root = v.id == s.root || v.sheet != nil || v.headerWrap != 0 || v.pip != nil || s.accessories[v.id] != nil
-		if hidden && s.inSlide(v) {
+		if hidden && v.bar != nil && v.bar.hosted {
+			// It slides off, as it last drew.
 			hidden = false
 		}
 	}
@@ -171,6 +178,7 @@ func (v *view) contentNodeInfo() apple.ContentNodeInfo {
 		Clip:        vs.Clip,
 		Scroll:      v.sc != nil,
 		ScrollAt:    at,
+		Zoom:        zoom,
 		BlocksClip:  blocksEvict,
 		BlocksEvict: blocksEvict,
 	}
@@ -465,21 +473,31 @@ func (v *view) setBackdrop(vs *driver.ViewStyle) {
 	defer v.syncHitTestClass()
 	prev := v.backdropKind
 	next := chooseBackdrop(vs, hasGlass())
+	if next == backdropGlass && v.menuTakesGlass() {
+		next = backdropMenuGlass
+	}
 	plan := planBackdropTransition(prev, next, vs, v.animated.Has(driver.PropBackground))
 	if plan.handoffToOuter {
 		apple.HandoffBackground(v.tintLayer(), v.native.Send(selLayer))
 	}
 	if plan.recreate {
 		if v.backdrop != 0 {
-			apple.MoveBorders(v.native.Send(selLayer), 0)
 			v.backdrop.Send(sel("removeFromSuperview"))
 			v.backdrop, v.backdropLayer, v.tintView = 0, 0, 0
+		}
+		if prev == backdropMenuGlass {
+			v.leaveMenuGlass()
 		}
 		v.backdropKind = backdropNone
 		v.glassInteractive = false
 		v.backdropTint.Reset()
 	}
 	if next == backdropNone {
+		return
+	}
+	if next == backdropMenuGlass {
+		v.backdropKind = next
+		v.fitMenuGlass(vs)
 		return
 	}
 	const flexible = 2 | 16 // width and height
@@ -510,7 +528,6 @@ func (v *view) setBackdrop(vs *driver.ViewStyle) {
 		})
 		b := objc.Send[apple.CGRect](v.native, selBounds)
 		v.fitBackdrop(vs, b.Size.Width, b.Size.Height)
-		apple.MoveBorders(v.native.Send(selLayer), v.borderHost())
 		return
 	}
 	var effect objc.ID
@@ -541,18 +558,4 @@ func (v *view) setBackdrop(vs *driver.ViewStyle) {
 	}
 	b := objc.Send[apple.CGRect](v.native, selBounds)
 	v.fitBackdrop(vs, b.Size.Width, b.Size.Height)
-	apple.MoveBorders(v.native.Send(selLayer), v.borderHost())
-}
-
-// borderHost is the layer v's per-side borders go in, above its backdrop and below its children: the glass's own layer, the tint over a filter backdrop, else the blur's content view, which draws the background; zero, v's own layer, without a backdrop.
-func (v *view) borderHost() objc.ID {
-	switch v.backdropKind {
-	case backdropGlass:
-		return objc.ID(apple.Msg(v.backdrop, selLayer))
-	case backdropFiltered:
-		return objc.ID(apple.Msg(v.tintView, selLayer))
-	case backdropMaterial:
-		return objc.ID(apple.Msg(objc.ID(apple.Msg(v.backdrop, sel("contentView"))), selLayer))
-	}
-	return 0
 }

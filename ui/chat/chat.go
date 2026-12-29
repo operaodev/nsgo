@@ -122,16 +122,21 @@ func chatAuthor(cx *core.Scope, a Author, outgoing bool) core.Node {
 		mark = ui.Avatar{Name: a.Name, Image: a.Image, Size: 28}
 	}
 	mark = core.View{ImportantForAccessibility: core.ImportantNoHideDescendants, Style: core.Style{FlexShrink: core.NoShrink}, Children: []core.Node{mark}}
-	name := core.Text{Content: a.Name, MaxLines: 1, Style: core.Style{FontSize: 13, FontWeight: ui.Semibold, MinWidth: core.Pt(0), FlexShrink: core.Shrink(1), Color: core.ColorText}}
-	children := []core.Node{mark, name}
 	s := core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 8, MinWidth: core.Pt(0), Height: core.Pt(28)}
 	if outgoing {
 		// It follows the bubble in the same message, which has no gap.
-		children = []core.Node{name, mark}
 		s.Margin = core.Edges{Top: 8}
 	}
+	var children []core.Node
 	if a.Name == "" {
 		children = []core.Node{mark}
+	} else {
+		name := core.Text{Content: a.Name, MaxLines: 1, Style: core.Style{FontSize: 13, FontWeight: ui.Semibold, MinWidth: core.Pt(0), FlexShrink: core.Shrink(1), Color: core.ColorText}}
+		if outgoing {
+			children = []core.Node{name, mark}
+		} else {
+			children = []core.Node{mark, name}
+		}
 	}
 	return core.View{Style: s, Children: children}
 }
@@ -176,11 +181,32 @@ func (t Turn) Render(cx *core.Scope) core.Node {
 		return !folded
 	})
 	foldable := func() bool { return status() == Completed && final() && len(steps()) > 0 }
-	var children []core.Node
+	childCap := 3
 	if t.Prompt != nil {
-		prompt := []core.Node{Bubble{Children: []core.Node{core.Func(t.Prompt)}}}
+		childCap++
+	}
+	if t.Reasoning != nil {
+		childCap++
+	}
+	if t.Final != nil {
+		childCap++
+	}
+	if t.Footer != nil {
+		childCap++
+	}
+	if t.Agent.shown() {
+		childCap++
+	}
+	if t.Actions != nil {
+		childCap++
+	}
+	children := make([]core.Node, 0, childCap)
+	if t.Prompt != nil {
+		var prompt []core.Node
 		if t.User.shown() {
-			prompt = append(prompt, chatAuthor(cx, t.User, true))
+			prompt = []core.Node{Bubble{Children: []core.Node{core.Func(t.Prompt)}}, chatAuthor(cx, t.User, true)}
+		} else {
+			prompt = []core.Node{Bubble{Children: []core.Node{core.Func(t.Prompt)}}}
 		}
 		children = append(children, Message{Outgoing: true, Children: prompt})
 	}
@@ -286,6 +312,21 @@ func chatWave(count int, wave func(phase float64) float64) []core.KeyframeStop {
 }
 
 // chatWaveDots are three dots a wave of opacity crosses every 1.2 s.
+var (
+	chatWaveDotStops = func() [3][]core.KeyframeStop {
+		var stops [3][]core.KeyframeStop
+		for i := range 3 {
+			stops[i] = chatWave(24, func(p float64) float64 { return 0.35 + 0.65*max(0, math.Sin((p-float64(i)*0.15)*2*math.Pi)) })
+		}
+		return stops
+	}()
+	chatPulseDotStops = chatWave(12, func(p float64) float64 { return 0.45 + 0.55*(1+math.Sin(p*2*math.Pi))/2 })
+
+	chatColorTextStyle      = core.Style{Color: core.ColorText}
+	chatGroupTextGroupStyle = core.GroupStyle{Name: "chat-group", Hover: &chatColorTextStyle, Focus: &chatColorTextStyle}
+	chatActivityHoverStyle  = core.Style{Background: ui.Alpha(core.ColorText, 0.03)}
+)
+
 func chatWaveDots(cx *core.Scope) core.Node {
 	reduced := ui.ReduceMotion(cx)
 	dots := make([]core.Node, 0, 3)
@@ -294,7 +335,7 @@ func chatWaveDots(cx *core.Scope) core.Node {
 		if !reduced {
 			v := core.NewAnimatedValue(cx, 0.35)
 			cx.StartAnimation(core.AtFrameRate(core.ValueKeyframes(v, core.KeyframeTiming{Duration: 1200 * time.Millisecond, Iterations: core.Forever},
-				chatWave(24, func(p float64) float64 { return 0.35 + 0.65*max(0, math.Sin((p-float64(i)*0.15)*2*math.Pi)) })...), chatWaveRate), nil)
+				chatWaveDotStops[i]...), chatWaveRate), nil)
 			s.Animated = &core.AnimatedStyle{Opacity: v}
 		}
 		dots = append(dots, core.View{Style: s})
@@ -309,7 +350,7 @@ func chatPulseDot(cx *core.Scope) core.Node {
 	if !ui.ReduceMotion(cx) {
 		v := core.NewAnimatedValue(cx, 1)
 		cx.StartAnimation(core.AtFrameRate(core.ValueKeyframes(v, core.KeyframeTiming{Duration: time.Second, Iterations: core.Forever},
-			chatWave(12, func(p float64) float64 { return 0.45 + 0.55*(1+math.Sin(p*2*math.Pi))/2 })...), chatWaveRate), nil)
+			chatPulseDotStops...), chatWaveRate), nil)
 		s.Animated = &core.AnimatedStyle{Opacity: v}
 	}
 	return core.View{Style: s}
@@ -349,7 +390,7 @@ func chatActivityGroup(cx *core.Scope, s func() Step, live func() bool, conversa
 			Style: core.Style{Group: "chat-group", Direction: core.Row, AlignItems: core.AlignCenter, Height: core.Pt(26), Gap: 6, MinWidth: core.Pt(0), FocusVisible: ui.FocusRing(2)},
 			Children: []core.Node{
 				core.Text{ContentFunc: title, MaxLines: 1, Style: core.Style{FontSize: 12.5, FontWeight: ui.Medium, MinWidth: core.Pt(0), FlexShrink: core.Shrink(1),
-					Color: chatSecondary, GroupStyle: &core.GroupStyle{Name: "chat-group", Hover: &core.Style{Color: core.ColorText}, Focus: &core.Style{Color: core.ColorText}}}},
+					Color: chatSecondary, GroupStyle: &chatGroupTextGroupStyle}},
 				core.Icon{SVGFunc: chatDisclosure(open), Style: core.Style{Width: core.Pt(10), Height: core.Pt(10), Color: core.ColorTextMuted}},
 			}},
 		core.Show{When: open, Then: func(cx *core.Scope) core.Node {
@@ -397,6 +438,9 @@ func (r ActivityRow) Render(cx *core.Scope) core.Node {
 		}},
 	}
 	shape := core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Height: core.Pt(28), Padding: core.Symmetric(0, 8), Gap: 8, MinWidth: core.Pt(0)}
+	interactiveShape := shape
+	interactiveShape.Hover = &chatActivityHoverStyle
+	interactiveShape.Focus = &chatActivityHoverStyle
 	return core.View{Style: core.Style{MinWidth: core.Pt(0), CornerRadius: 9, BorderWidth: 1, Overflow: core.Hidden,
 		BorderColor: chatStrongBorder, Background: ui.Mix(core.ColorBackground, core.ColorText, 0.035)}, Children: []core.Node{
 		core.Dynamic(func(cx *core.Scope) core.Node {
@@ -408,7 +452,7 @@ func (r ActivityRow) Render(cx *core.Scope) core.Node {
 					expanded.Update(func(v bool) bool { return !v })
 					r.Conversation.StopFollowing()
 				},
-				Style:    shape.Merge(core.Style{Hover: &core.Style{Background: ui.Alpha(core.ColorText, 0.03)}, Focus: &core.Style{Background: ui.Alpha(core.ColorText, 0.03)}}),
+				Style:    interactiveShape,
 				Children: header}
 		}),
 		core.Show{When: open, Then: func(cx *core.Scope) core.Node { return chatActivityDetail(cx, a) }},

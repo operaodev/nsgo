@@ -214,7 +214,7 @@ func (a *App) shownWith(unsized bool) []*View {
 	}
 	var visit func(v *View, origin driver.Point, scale driver.Points, c clip, placed bool)
 	visit = func(v *View, origin driver.Point, scale driver.Points, c clip, placed bool) {
-		if v.Style.Hidden {
+		if v.hidden() {
 			return
 		}
 		if v.Kind == KindModal {
@@ -276,7 +276,7 @@ func (a *App) shownWith(unsized bool) []*View {
 	for _, v := range append([]*View(nil), out...) {
 		var extra []driver.NodeID
 		if !v.Screen.Equal(ScreenConfig{}) && !v.Screen.HeaderHidden {
-			extra = append(extra, v.Screen.Left, v.Screen.Right, v.Screen.TitleView)
+			extra = append(extra, v.headerViews()...)
 			if v.searchField != nil {
 				out = append(out, v.searchField)
 				if v.searchCancel != nil && (v.searchField.Focused || v.searchField.Text != "") {
@@ -335,7 +335,7 @@ func (a *App) resolveWith(sel *selector, unsized bool) []*View {
 		for _, v := range a.mounted() {
 			hidden := false
 			for p := v; p != nil && !hidden; p = p.Parent {
-				hidden = p.Style.Hidden
+				hidden = p.hidden()
 			}
 			if !hidden {
 				shown = append(shown, v)
@@ -369,7 +369,7 @@ func (a *App) mounted() []*View {
 	// bar; an element taken out of the tree is no root.
 	var loose []*View
 	for _, v := range a.views {
-		ids := []driver.NodeID{v.Screen.Left, v.Screen.Right, v.Screen.TitleView, v.Screen.Header, v.Input.Accessory}
+		ids := append(v.headerViews(), v.Screen.Header, v.Input.Accessory)
 		if v.PictureInPicture.Size != (driver.Size{}) {
 			ids = append(ids, v.ID)
 		}
@@ -591,6 +591,11 @@ func (v *View) disabled(until *View) bool {
 	return false
 }
 
+// inert reports whether v or a view around it lets every touch through, as a page does while another one covers or uncovers it with a motion.
+func (v *View) inert() bool {
+	return v.upTo(func(p *View) bool { return p.Props.PointerEvents == driver.PointerEventsNone }) != nil
+}
+
 // upTo returns v or its nearest ancestor that ok accepts.
 func (v *View) upTo(ok func(*View) bool) *View {
 	for p := v; p != nil; p = p.Parent {
@@ -608,7 +613,7 @@ func (v *View) downTo(ok func(*View) bool) *View {
 		return v
 	}
 	for _, c := range v.Children {
-		if c.Style.Hidden {
+		if c.hidden() {
 			continue
 		}
 		if f := c.downTo(ok); f != nil {
@@ -621,27 +626,39 @@ func (v *View) downTo(ok func(*View) bool) *View {
 // pick resolves selector to the one view its matches lead to through
 // target (several matches leading to one view are one), failing the test
 // when none or several do; what names the view in the message, and a
-// target that reports disabled fails as well.
+// target that reports disabled fails as well. A view no touch reaches
+// counts only when no match leads to another: a text of the same name does
+// not hide the inert field a terminal types into.
 func (a *App) pick(selector, what string, target func(*View) (*View, bool)) *View {
 	a.t.Helper()
 	sel, err := parseSelector(selector)
 	if err != nil {
 		a.t.Fatalf("nsgotest: %v", err)
 	}
-	var out []*View
-	off := 0
+	var out, inert []*View
+	off, inertOff := 0, 0
 	for _, v := range a.resolve(sel) {
 		t, ok := target(v)
-		switch {
-		case t == nil:
-		case !ok:
-			off++
-		case !containsView(out, t):
-			out = append(out, t)
+		if t == nil {
+			continue
 		}
+		to, disabled := &out, &off
+		if t.inert() {
+			to, disabled = &inert, &inertOff
+		}
+		switch {
+		case !ok:
+			*disabled++
+		case !containsView(*to, t):
+			*to = append(*to, t)
+		}
+	}
+	if len(out) == 0 && off == 0 {
+		out, off = inert, inertOff
 	}
 	switch {
 	case len(out) == 1:
+		a.inBar(out[0])
 		return out[0]
 	case len(out) > 1:
 		a.failWithDumpf("nsgotest: %q matches %d %ss: say which (%q), or look inside a view around it (\"id:list >> %s\")",

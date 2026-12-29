@@ -35,6 +35,8 @@ var unlinked = map[string][]string{
 		"golang.org/x/text/language",
 		// YAML links only when an app asks for it.
 		"go.yaml.in/yaml/v3",
+		// The system's proxy serves only an app's own net/http requests.
+		"github.com/nsgo-dev/nsgo/systemproxy",
 		// Device attestation and its server-side App Attest verifier link only when imported.
 		"github.com/nsgo-dev/nsgo/attest", "github.com/nsgo-dev/nsgo/attest/appattest",
 	},
@@ -130,6 +132,9 @@ var serviceSymbols = map[string][]string{
 		"github.com/nsgo-dev/nsgo/core.gateScopes",
 		// A tray icon's clicks, menus and panels, which NewTray sets.
 		"github.com/nsgo-dev/nsgo/core.(*Tray).clicked",
+		// The decoders of core.DecodeImageFrames.
+		"github.com/nsgo-dev/nsgo/internal/imageframes.Parse",
+		"github.com/nsgo-dev/nsgo/internal/imageframes.gifPicture",
 	},
 	"darwin": {
 		"github.com/nsgo-dev/nsgo/internal/platform/macos.(*surface).authSession",
@@ -142,6 +147,7 @@ var serviceSymbols = map[string][]string{
 		"github.com/nsgo-dev/nsgo/internal/platform/apple.(*Audio).Handle",
 		"github.com/nsgo-dev/nsgo/internal/platform/apple.HandleSpeech",
 		"github.com/nsgo-dev/nsgo/internal/platform/apple.(*Sensors).Handle",
+		"github.com/nsgo-dev/nsgo/internal/platform/apple.ConfigureDownloads",
 		"github.com/nsgo-dev/nsgo/internal/platform/apple.generateVideoFrame",
 		"github.com/nsgo-dev/nsgo/internal/platform/apple.imageDecodeHost.ReadRaster",
 	},
@@ -181,6 +187,7 @@ var serviceSymbols = map[string][]string{
 		"github.com/nsgo-dev/nsgo/internal/platform/android.(*surface).trackImages",
 		"github.com/nsgo-dev/nsgo/internal/platform/android.(*surface).stageAudio",
 		"github.com/nsgo-dev/nsgo/internal/platform/android.videoFrameHost.ExtractVideoFrame",
+		"github.com/nsgo-dev/nsgo/internal/platform/android.imageDecodeHost.ReadRaster",
 	},
 	"js": {
 		"github.com/nsgo-dev/nsgo/internal/platform/web.(*surface).authSession",
@@ -252,7 +259,7 @@ func TestUIAppLinks(t *testing.T) {
 				"golang.org/x/text/number",
 			},
 			unlinkedSyms: []string{
-				"github.com/nsgo-dev/nsgo/core.MustParseSVG",
+				"github.com/nsgo-dev/nsgo/core.ParseSVG",
 				"github.com/nsgo-dev/nsgo/internal/cldr.tables",
 			},
 		},
@@ -274,9 +281,10 @@ func TestUIAppLinks(t *testing.T) {
 			},
 			unlinkedSyms: []string{
 				"github.com/nsgo-dev/nsgo/internal/driver.ParseSVG",
-				"github.com/nsgo-dev/nsgo/core.MustParseSVG",
+				"github.com/nsgo-dev/nsgo/core.ParseSVG",
 				"github.com/nsgo-dev/nsgo/internal/cldr.tables",
 				"github.com/nsgo-dev/nsgo/internal/platform/canvas2d.atlasPlayer",
+				"github.com/nsgo-dev/nsgo/internal/platform/canvas2d.atlasPlayer.func1",
 			},
 		},
 		{
@@ -297,9 +305,10 @@ func TestUIAppLinks(t *testing.T) {
 			},
 			unlinkedSyms: []string{
 				"github.com/nsgo-dev/nsgo/internal/driver.ParseSVG",
-				"github.com/nsgo-dev/nsgo/core.MustParseSVG",
+				"github.com/nsgo-dev/nsgo/core.ParseSVG",
 				"github.com/nsgo-dev/nsgo/internal/cldr.tables",
 				"github.com/nsgo-dev/nsgo/internal/platform/canvas2d.atlasPlayer",
+				"github.com/nsgo-dev/nsgo/internal/platform/canvas2d.atlasPlayer.func1",
 			},
 		},
 	} {
@@ -378,6 +387,24 @@ func TestMinimalAppLinks(t *testing.T) {
 	}
 }
 
+func TestMinimalAppLinksNoShaderConstants(t *testing.T) {
+	if _, err := exec.LookPath("go"); err != nil {
+		t.Skip("needs the go command")
+	}
+	t.Parallel()
+	for _, target := range linkTargets {
+		t.Run(target[0]+"_"+target[1], func(t *testing.T) {
+			t.Parallel()
+			_, syms := linkedPackagesAndSymbolsOf(t, moduleRoot+"/testdata/minimal", target[0], target[1], "")
+			for _, sym := range []string{"go/constant.MakeFloat64", "math/big.(*Int).Add"} {
+				if syms[sym] {
+					t.Errorf("an app showing one text links %s", sym)
+				}
+			}
+		})
+	}
+}
+
 func TestNetworkWatchersLinkOnUse(t *testing.T) {
 	t.Parallel()
 	for _, target := range []struct{ os, arch, backend, loader string }{
@@ -423,8 +450,15 @@ func TestWebSVGLinksNoXML(t *testing.T) {
 	if syms["github.com/nsgo-dev/nsgo/internal/driver.parseSVGTree"] {
 		t.Error("web app drawing SVG icons links internal/driver.parseSVGTree")
 	}
-	if !syms["github.com/nsgo-dev/nsgo/internal/driver.ParseSVG"] {
-		t.Error("web app drawing SVG icons does not link internal/driver.ParseSVG")
+	// TestUIAppLinks holds an app without these to linking none of them, which a name nothing links would pass for nothing.
+	for _, sym := range []string{
+		"github.com/nsgo-dev/nsgo/core.ParseSVG",
+		"github.com/nsgo-dev/nsgo/internal/driver.ParseSVG",
+		"github.com/nsgo-dev/nsgo/internal/platform/canvas2d.atlasPlayer.func1",
+	} {
+		if !syms[sym] {
+			t.Errorf("web app drawing SVG icons does not link %s", sym)
+		}
 	}
 	if !syms["github.com/nsgo-dev/nsgo/internal/platform/web.(*surface).canvasImageResolver"] {
 		t.Error("web app drawing SVG icons does not enable canvas image playback")
@@ -447,7 +481,6 @@ func TestAutomationAppLinks(t *testing.T) {
 	}
 }
 
-// TestFeatureAppLinks verifies that an app constructing a shader, canvas, video, web view, native component and GPU view links each backend's implementation for all of them.
 // TestServiceAppLinks checks that each backend links a service's handling when an app calls it, and not otherwise: an app showing one text links none, and, built as nsgo build builds an app of the none channel (nsgo_noupdates), nothing that restarts it.
 func TestServiceAppLinks(t *testing.T) {
 	if _, err := exec.LookPath("go"); err != nil {
@@ -477,6 +510,7 @@ func TestServiceAppLinks(t *testing.T) {
 	}
 }
 
+// TestFeatureAppLinks verifies that an app constructing a shader, canvas, video, web view, native component and GPU view links each backend's implementation for all of them.
 func TestFeatureAppLinks(t *testing.T) {
 	if _, err := exec.LookPath("go"); err != nil {
 		t.Skip("needs the go command")
@@ -915,6 +949,73 @@ func TestIOSPrivateAutomationLookupsAreGated(t *testing.T) {
 	_, watchTest := listFiles("./internal/platform/watchos", "nsgowatch,nsgotest")
 	if !slices.Contains(watchTest, "testhost.go") || !slices.Contains(watchTest, "testsurface.go") || slices.Contains(watchTest, "automation.go") {
 		t.Errorf("watchos test files = %v", watchTest)
+	}
+}
+
+// TestIOSDownloadsLinkOnUse verifies that iOS cold-start download journal
+// restoration (apple.ConfigureDownloads and apple.HandleDownloadEvents, with
+// encoding/json) compiles into internal/platform/ios only when nsgo_nodownloads
+// and tvos are absent, so release builds without download usage and all tvOS
+// builds leave the download host unlinked while apps that use downloads keep
+// cold-start background session reattachment.
+func TestIOSDownloadsLinkOnUse(t *testing.T) {
+	listFiles := func(tags string) (dir string, files []string) {
+		t.Helper()
+		ctx := build.Default
+		ctx.GOOS, ctx.GOARCH, ctx.CgoEnabled = "ios", "arm64", true
+		ctx.BuildTags = nil
+		if tags != "" {
+			ctx.BuildTags = strings.Split(tags, ",")
+		}
+		dir = filepath.Join(moduleRoot, "internal", "platform", "ios")
+		p, err := ctx.ImportDir(dir, 0)
+		if err != nil {
+			t.Fatalf("ImportDir(internal/platform/ios, tags=%q): %v", tags, err)
+		}
+		return p.Dir, p.GoFiles
+	}
+
+	downloadSymbols := []string{"ConfigureDownloads", "HandleDownloadEvents"}
+	for _, tags := range []string{"", "nsgodev"} {
+		dir, files := listFiles(tags)
+		if !slices.Contains(files, "download.go") {
+			t.Errorf("ios tags=%q did not compile download.go", tags)
+		}
+		if slices.Contains(files, "download_off.go") {
+			t.Errorf("ios tags=%q compiled download_off.go", tags)
+		}
+		data, err := os.ReadFile(filepath.Join(dir, "download.go"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		src := string(data)
+		for _, sym := range downloadSymbols {
+			if !strings.Contains(src, "apple."+sym) {
+				t.Errorf("ios tags=%q download.go missing apple.%s", tags, sym)
+			}
+		}
+	}
+
+	for _, tags := range []string{"nsgo_nodownloads", "tvos", "tvos,nsgo_nodownloads"} {
+		dir, files := listFiles(tags)
+		if slices.Contains(files, "download.go") {
+			t.Errorf("ios tags=%q compiled download.go", tags)
+		}
+		if !slices.Contains(files, "download_off.go") {
+			t.Errorf("ios tags=%q did not compile download_off.go", tags)
+		}
+		for _, name := range files {
+			data, err := os.ReadFile(filepath.Join(dir, name))
+			if err != nil {
+				t.Fatal(err)
+			}
+			src := string(data)
+			for _, sym := range downloadSymbols {
+				if strings.Contains(src, sym) {
+					t.Errorf("ios tags=%q file %s references %s", tags, name, sym)
+				}
+			}
+		}
 	}
 }
 

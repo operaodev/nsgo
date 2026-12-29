@@ -3,6 +3,7 @@ package ui
 import (
 	"testing"
 
+	"github.com/nsgo-dev/nsgo/base"
 	"github.com/nsgo-dev/nsgo/core"
 	"github.com/nsgo-dev/nsgo/nsgotest"
 )
@@ -35,5 +36,30 @@ func TestHandleThumbFollowsTouch(t *testing.T) {
 				t.Fatalf("HandleThumbColor(%s) set = %v, want %v", tc.name, got, tc.thumb)
 			}
 		})
+	}
+}
+
+func TestHandleThumbStaysVisibleDuringTouchDragOutsideBand(t *testing.T) {
+	headless(t)
+	app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+		return core.View{Style: core.Style{Width: core.Pt(200), Height: core.Pt(100)}, Children: []core.Node{
+			ResizeHandle{TestID: "edge", Edge: base.HandleTrailing},
+		}}
+	}, nsgotest.Environment(core.Environment{OS: core.OSIOS, Idiom: core.IdiomTablet, Pointer: core.PointerCoarse}))
+	thumb := func() *nsgotest.View { return app.Find("id:edge").Children[1].Children[0] }
+	if got := thumb().Style.Opacity; got > 0.01 {
+		t.Fatalf("idle thumb opacity = %v, want ~0.001", got)
+	}
+	f := app.Touch("id:edge", core.Point{X: 1, Y: 50})
+	if got := thumb().Style.Opacity; got < 0.85 {
+		t.Fatalf("pressed thumb opacity = %v, want ~0.9", got)
+	}
+	f.Move(core.Point{X: -60, Y: 50})
+	if got := thumb().Style.Opacity; got < 0.85 {
+		t.Fatalf("dragging thumb opacity outside band = %v, want ~0.9", got)
+	}
+	f.Lift()
+	if got := thumb().Style.Opacity; got > 0.01 {
+		t.Fatalf("released thumb opacity = %v, want ~0.001", got)
 	}
 }

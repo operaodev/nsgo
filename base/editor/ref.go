@@ -89,6 +89,15 @@ func (e *ed) applyEdits(edits []Edit, recorded bool) {
 		}
 		kept = append(kept, x)
 	}
+	if e.inComposition {
+		head := e.st.r().clamp(e.st.primary().head)
+		for _, x := range kept {
+			if !head.less(x.from) && !x.to.less(head) {
+				e.endCompositionForApp()
+				break
+			}
+		}
+	}
 	run := func() []change {
 		before := slices.Clone(e.st.sels)
 		changes := e.st.buf.apply(kept)
@@ -231,7 +240,7 @@ func (r *Ref) SetScrollOffset(p core.Point) {
 	y := max(min(float32(p.Y), e.contentHeight()-float32(vp.Height)), 0)
 	e.vs.ScrollTo(core.Point{Y: core.Points(y)}, false)
 	e.scrollY.Set(core.Points(y))
-	if !e.p.SoftWrap {
+	if !e.softWrap() {
 		x := max(min(float32(p.X), e.boxWidth()-(float32(vp.Width)-e.gutterWidth())), 0)
 		e.hs.ScrollTo(core.Point{X: core.Points(x)}, false)
 		e.scrollX.Set(core.Points(x))
@@ -361,7 +370,7 @@ func (e *ed) boxOf(x rect) (Bounds, bool) {
 		return Bounds{}, false
 	}
 	sx := float32(e.scrollX.GetUntracked())
-	if e.p.SoftWrap {
+	if e.softWrap() {
 		sx = 0
 	}
 	size := core.Size{Width: core.Points(x.w), Height: core.Points(x.h)}

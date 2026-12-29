@@ -162,6 +162,27 @@ func clampScrollOffset(cur, delta driver.Point, contentSize, boundsSize driver.S
 	return to, canMove
 }
 
+// deviceScrollAxisDelta filters a synthetic physical-device scroll delta for a
+// scroll view: non-zooming NsgoScrollViews accept only drags predominantly
+// along their configured axis and project delta onto that axis so an
+// orthogonal inner scroll view never intercepts a vertical or slightly
+// diagonal ancestor scroll.
+func deviceScrollAxisDelta(delta driver.Point, singleAxis, noScroll, horizontalAxis bool) (driver.Point, bool) {
+	if noScroll || delta == (driver.Point{}) {
+		return driver.Point{}, false
+	}
+	if !singleAxis {
+		return delta, true
+	}
+	if (math.Abs(float64(delta.X)) > math.Abs(float64(delta.Y))) != horizontalAxis {
+		return driver.Point{}, false
+	}
+	if horizontalAxis {
+		return driver.Point{X: delta.X}, true
+	}
+	return driver.Point{Y: delta.Y}, true
+}
+
 // resolveAlertAction validates an alert answer index and returns the button's
 // label and the EventAlert Index that UIAlertController's handler dispatches.
 func resolveAlertAction(actions []driver.AlertAction, index int) (label string, dispatchIndex int, err error) {
@@ -220,8 +241,11 @@ var deviceKeyAliases = map[string]string{
 	"tab": "tab", "space": "space", "right": "right", "left": "left",
 	"down": "down", "up": "up", "delete": "delete",
 	"home": "home", "end": "end", "pageup": "pageup", "pagedown": "pagedown",
+	"insert": "insert", "printscreen": "printscreen",
 	"f1": "f1", "f2": "f2", "f3": "f3", "f4": "f4", "f5": "f5", "f6": "f6",
 	"f7": "f7", "f8": "f8", "f9": "f9", "f10": "f10", "f11": "f11", "f12": "f12",
+	"f13": "f13", "f14": "f14", "f15": "f15", "f16": "f16", "f17": "f17", "f18": "f18",
+	"f19": "f19", "f20": "f20", "f21": "f21", "f22": "f22", "f23": "f23", "f24": "f24",
 }
 
 func normalizeDeviceModifier(part string) (name string, ok bool) {
@@ -247,7 +271,7 @@ func normalizeDeviceSingleKey(part string) (string, bool) {
 	}
 	if len(part) == 1 {
 		c := part[0]
-		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '+' {
+		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || strings.IndexByte("`-=[]\\;',./+", c) >= 0 {
 			return part, true
 		}
 	}

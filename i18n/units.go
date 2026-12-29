@@ -61,24 +61,29 @@ func FormatUnitWith(lang string, n float64, unit string, w Width, o NumberOption
 
 // fillPattern writes a CLDR pattern with {0} and {1} replaced by a and b.
 func fillPattern(p, a, b string) string {
+	i := strings.IndexByte(p, '{')
+	if i < 0 {
+		return p
+	}
 	var s strings.Builder
+	s.Grow(len(p) + len(a) + len(b))
 	for {
-		i := strings.Index(p, "{")
-		if i < 0 || i+2 >= len(p) || p[i+2] != '}' || (p[i+1] != '0' && p[i+1] != '1') {
-			if i < 0 {
-				s.WriteString(p)
-				return s.String()
-			}
+		if i+2 >= len(p) || p[i+2] != '}' || (p[i+1] != '0' && p[i+1] != '1') {
 			s.WriteString(p[:i+1])
 			p = p[i+1:]
-			continue
-		}
-		s.WriteString(p[:i])
-		if p[i+1] == '0' {
-			s.WriteString(a)
 		} else {
-			s.WriteString(b)
+			s.WriteString(p[:i])
+			if p[i+1] == '0' {
+				s.WriteString(a)
+			} else {
+				s.WriteString(b)
+			}
+			p = p[i+3:]
 		}
-		p = p[i+3:]
+		i = strings.IndexByte(p, '{')
+		if i < 0 {
+			s.WriteString(p)
+			return s.String()
+		}
 	}
 }

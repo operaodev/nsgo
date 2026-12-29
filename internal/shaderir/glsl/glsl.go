@@ -22,11 +22,41 @@ import (
 	"go/constant"
 	"go/token"
 	"math"
-	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/nsgo-dev/nsgo/internal/shaderir"
 )
+
+const tabIndent = "\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t"
+
+func indentTabs(n int) string {
+	if n <= len(tabIndent) {
+		return tabIndent[:n]
+	}
+	return strings.Repeat("\t", n)
+}
+
+func collapseBlankLines(s string) string {
+	if !strings.Contains(s, "\n\n\n") {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	run := 0
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\n' {
+			run++
+			if run <= 2 {
+				b.WriteByte('\n')
+			}
+		} else {
+			run = 0
+			b.WriteByte(s[i])
+		}
+	}
+	return b.String()
+}
 
 type GLSLVersion int
 
@@ -161,8 +191,7 @@ func Compile(p *shaderir.Program, version GLSLVersion, projectionMatrixUniformIn
 	// Vertex func
 	var vslines []string
 	{
-		vslines = append(vslines, strings.Split(VertexPrelude(version), "\n")...)
-		vslines = append(vslines, "", "{{.Structs}}")
+		vslines = append(vslines, VertexPrelude(version), "", "{{.Structs}}")
 		if len(p.Uniforms) > 0 || len(p.Privates) > 0 || p.TextureCount > 0 || len(p.Attributes) > 0 || len(p.Varyings) > 0 {
 			vslines = append(vslines, "")
 			for i, t := range p.Uniforms {
@@ -259,7 +288,7 @@ func Compile(p *shaderir.Program, version GLSLVersion, projectionMatrixUniformIn
 	// Fragment func
 	var fslines []string
 	{
-		fslines = append(fslines, strings.Split(FragmentPrelude(version), "\n")...)
+		fslines = append(fslines, FragmentPrelude(version))
 		fslines = append(fslines, "", "{{.Structs}}")
 		if len(p.Uniforms) > 0 || len(p.Privates) > 0 || p.TextureCount > 0 || len(p.Varyings) > 0 {
 			fslines = append(fslines, "")
@@ -329,9 +358,8 @@ func Compile(p *shaderir.Program, version GLSLVersion, projectionMatrixUniformIn
 		fs = strings.ReplaceAll(fs, "{{.Structs}}", "")
 	}
 
-	nls := regexp.MustCompile(`\n\n+`)
-	vs = nls.ReplaceAllString(vs, "\n\n")
-	fs = nls.ReplaceAllString(fs, "\n\n")
+	vs = collapseBlankLines(vs)
+	fs = collapseBlankLines(fs)
 
 	vs = strings.TrimSpace(vs) + "\n"
 	fs = strings.TrimSpace(fs) + "\n"
@@ -464,15 +492,15 @@ func numberLiteral(v constant.Value, unsigned bool) string {
 	case constant.Int:
 		x, _ := constant.Int64Val(v)
 		if unsigned {
-			return fmt.Sprintf("%du", uint32(x))
+			return strconv.FormatUint(uint64(uint32(x)), 10) + "u"
 		}
-		return fmt.Sprintf("%d", x)
+		return strconv.FormatInt(x, 10)
 	case constant.Float:
 		x, _ := constant.Float64Val(v)
 		if i := math.Floor(x); i == x && math.Abs(x) < 1<<63 {
-			return fmt.Sprintf("%d.0", int64(i))
+			return strconv.FormatInt(int64(i), 10) + ".0"
 		}
-		return fmt.Sprintf("%.10e", x)
+		return strconv.FormatFloat(x, 'e', 10, 64)
 	}
 	return fmt.Sprintf("?(unexpected literal: %s)", v)
 }
@@ -480,14 +508,14 @@ func numberLiteral(v constant.Value, unsigned bool) string {
 // attributeCopyName returns the name of the local variable that holds a copy of an assigned attribute.
 // An attribute itself is read-only in a vertex shader.
 func attributeCopyName(idx int) string {
-	return fmt.Sprintf("a%d", idx)
+	return "a" + strconv.Itoa(idx)
 }
 
 // windowYFlipped returns a GLSL boolean expression that is true when the window coordinates start at the bottom of the destination.
 // The projection matrix's Y scale is negative for such a destination, like OpenGL's default framebuffer.
 // The expression is valid only when c.projectionMatrixUniformIndex is not negative.
 func (c *compileContext) windowYFlipped() string {
-	return fmt.Sprintf("(U%d[1][1] < 0.0)", c.projectionMatrixUniformIndex)
+	return "(U" + strconv.Itoa(c.projectionMatrixUniformIndex) + "[1][1] < 0.0)"
 }
 
 // fragCoord returns a GLSL expression of the fragment position, whose Y counts from the top of the destination.
@@ -497,8 +525,8 @@ func (c *compileContext) fragCoord() string {
 	}
 	// The projection matrix's Y scale is 2/height or -2/height, where height is an integer.
 	// Rounding recovers the exact height from the inexact division.
-	height := fmt.Sprintf("floor(0.5 + 2.0 / abs(U%d[1][1]))", c.projectionMatrixUniformIndex)
-	return fmt.Sprintf("vec4(gl_FragCoord.x, %s ? %s - gl_FragCoord.y : gl_FragCoord.y, gl_FragCoord.zw)", c.windowYFlipped(), height)
+	height := "floor(0.5 + 2.0 / abs(U" + strconv.Itoa(c.projectionMatrixUniformIndex) + "[1][1]))"
+	return "vec4(gl_FragCoord.x, " + c.windowYFlipped() + " ? " + height + " - gl_FragCoord.y : gl_FragCoord.y, gl_FragCoord.zw)"
 }
 
 func (c *compileContext) localVariableName(p *shaderir.Program, topBlock *shaderir.Block, idx int) string {
@@ -511,13 +539,13 @@ func (c *compileContext) localVariableName(p *shaderir.Program, topBlock *shader
 			if c.assignedAttributes[idx] {
 				return attributeCopyName(idx)
 			}
-			return fmt.Sprintf("A%d", idx)
+			return "A" + strconv.Itoa(idx)
 		case idx == na:
 			return "gl_Position"
 		case idx < na+nv+1:
-			return fmt.Sprintf("V%d", idx-na-1)
+			return "V" + strconv.Itoa(idx-na-1)
 		default:
-			return fmt.Sprintf("l%d", idx-(na+nv+1))
+			return "l" + strconv.Itoa(idx-(na+nv+1))
 		}
 	case p.FragmentFunc.Block:
 		nv := len(p.Varyings)
@@ -525,17 +553,17 @@ func (c *compileContext) localVariableName(p *shaderir.Program, topBlock *shader
 		case idx == 0:
 			return c.fragCoord()
 		case idx < nv+1:
-			return fmt.Sprintf("V%d", idx-1)
+			return "V" + strconv.Itoa(idx-1)
 		default:
-			return fmt.Sprintf("l%d", idx-(nv+1))
+			return "l" + strconv.Itoa(idx-(nv+1))
 		}
 	default:
-		return fmt.Sprintf("l%d", idx)
+		return "l" + strconv.Itoa(idx)
 	}
 }
 
 func (c *compileContext) initVariable(p *shaderir.Program, topBlock, block *shaderir.Block, index int, decl bool, level int) []string {
-	idt := strings.Repeat("\t", level+1)
+	idt := indentTabs(level + 1)
 	name := c.localVariableName(p, topBlock, index)
 	t := p.LocalVariableType(topBlock, block, index)
 
@@ -543,20 +571,19 @@ func (c *compileContext) initVariable(p *shaderir.Program, topBlock, block *shad
 	switch t.Main {
 	case shaderir.Array:
 		if decl {
-			lines = append(lines, fmt.Sprintf("%s%s;", idt, c.varDecl(p, &t, name)))
+			lines = append(lines, idt+c.varDecl(p, &t, name)+";")
 		}
 		init := c.varInit(p, &t.Sub[0])
 		for i := range t.Length {
-			lines = append(lines, fmt.Sprintf("%s%s[%d] = %s;", idt, name, i, init))
+			lines = append(lines, idt+name+"["+strconv.Itoa(i)+"] = "+init+";")
 		}
 	case shaderir.None:
 		// The type is None e.g., when the variable is a for-loop counter.
 	default:
 		if decl {
-			lines = append(lines, fmt.Sprintf("%s%s = %s;", idt, c.varDecl(p, &t, name), c.varInit(p, &t)))
-		} else {
-			lines = append(lines, fmt.Sprintf("%s%s = %s;", idt, name, c.varInit(p, &t)))
+			return []string{idt + c.varDecl(p, &t, name) + " = " + c.varInit(p, &t) + ";"}
 		}
+		return []string{idt + name + " = " + c.varInit(p, &t) + ";"}
 	}
 	return lines
 }
@@ -566,7 +593,7 @@ func (c *compileContext) block(p *shaderir.Program, topBlock, block *shaderir.Bl
 		return nil
 	}
 
-	var lines []string
+	lines := make([]string, 0, len(block.LocalVars)+len(block.Stmts))
 	for i := range block.LocalVars {
 		lines = append(lines, c.initVariable(p, topBlock, block, block.LocalVarIndexOffset+i, true, level)...)
 	}
@@ -577,15 +604,15 @@ func (c *compileContext) block(p *shaderir.Program, topBlock, block *shaderir.Bl
 		case shaderir.NumberExpr:
 			return numberLiteral(e.Const, e.Unsigned)
 		case shaderir.UniformVariable:
-			return fmt.Sprintf("U%d", e.Index)
+			return "U" + strconv.Itoa(e.Index)
 		case shaderir.PrivateVariable:
-			return fmt.Sprintf("P%d", e.Index)
+			return "P" + strconv.Itoa(e.Index)
 		case shaderir.TextureVariable:
-			return fmt.Sprintf("T%d", e.Index)
+			return "T" + strconv.Itoa(e.Index)
 		case shaderir.LocalVariable:
 			return c.localVariableName(p, topBlock, e.Index)
 		case shaderir.StructMember:
-			return fmt.Sprintf("M%d", e.Index)
+			return "M" + strconv.Itoa(e.Index)
 		case shaderir.BuiltinFuncExpr:
 			return c.builtinFuncString(e.BuiltinFunc)
 		case shaderir.SwizzlingExpr:
@@ -594,7 +621,7 @@ func (c *compileContext) block(p *shaderir.Program, topBlock, block *shaderir.Bl
 			}
 			return e.Swizzling
 		case shaderir.FunctionExpr:
-			return fmt.Sprintf("F%d", e.Index)
+			return "F" + strconv.Itoa(e.Index)
 		case shaderir.Unary:
 			var op string
 			switch e.Op {
@@ -603,46 +630,47 @@ func (c *compileContext) block(p *shaderir.Program, topBlock, block *shaderir.Bl
 			default:
 				op = fmt.Sprintf("?(unexpected op: %d)", e.Op)
 			}
-			return fmt.Sprintf("%s(%s)", op, expr(&e.Exprs[0]))
+			return op + "(" + expr(&e.Exprs[0]) + ")"
 		case shaderir.Binary:
 			if e.Op == shaderir.ModOp && c.version == GLSLVersionDefault {
 				// '%' is not defined.
-				return fmt.Sprintf("modInt((%s), (%s))", expr(&e.Exprs[0]), expr(&e.Exprs[1]))
+				return "modInt((" + expr(&e.Exprs[0]) + "), (" + expr(&e.Exprs[1]) + "))"
 			}
 			if e.Op == shaderir.AndNot {
-				return fmt.Sprintf("(%s) & ~(%s)", expr(&e.Exprs[0]), expr(&e.Exprs[1]))
+				return "(" + expr(&e.Exprs[0]) + ") & ~(" + expr(&e.Exprs[1]) + ")"
 			}
-			return fmt.Sprintf("(%s) %s (%s)", expr(&e.Exprs[0]), opString(e.Op), expr(&e.Exprs[1]))
+			return "(" + expr(&e.Exprs[0]) + ") " + opString(e.Op) + " (" + expr(&e.Exprs[1]) + ")"
 		case shaderir.Selection:
-			return fmt.Sprintf("(%s) ? (%s) : (%s)", expr(&e.Exprs[0]), expr(&e.Exprs[1]), expr(&e.Exprs[2]))
+			return "(" + expr(&e.Exprs[0]) + ") ? (" + expr(&e.Exprs[1]) + ") : (" + expr(&e.Exprs[2]) + ")"
 		case shaderir.Call:
-			var args []string
-			for _, exp := range e.Exprs[1:] {
-				args = append(args, expr(&exp))
+			args := make([]string, 0, len(e.Exprs)-1)
+			for i := 1; i < len(e.Exprs); i++ {
+				args = append(args, expr(&e.Exprs[i]))
 			}
 			callee := e.Exprs[0]
 			if callee.Type == shaderir.BuiltinFuncExpr {
 				if callee.BuiltinFunc == shaderir.TexelAt {
 					if c.flipRows != "" && e.Exprs[1].Type == shaderir.TextureVariable {
-						return fmt.Sprintf("%s(%s, flipRows(ivec2(floor(%s)), %s[%d]), 0)", expr(&callee), args[0], args[1], c.flipRows, e.Exprs[1].Index)
+						return expr(&callee) + "(" + args[0] + ", flipRows(ivec2(floor(" + args[1] + ")), " + c.flipRows + "[" + strconv.Itoa(e.Exprs[1].Index) + "]), 0)"
 					}
 					// Floor the position so that a negative position is out of the texture.
-					return fmt.Sprintf("%s(%s, ivec2(floor(%s)), 0)", expr(&callee), args[0], args[1])
+					return expr(&callee) + "(" + args[0] + ", ivec2(floor(" + args[1] + ")), 0)"
 				}
 				if callee.BuiltinFunc == shaderir.Min || callee.BuiltinFunc == shaderir.Max {
+					cname := expr(&callee)
 					result := args[0]
 					for i := 1; i < len(args); i++ {
-						result = fmt.Sprintf("%s(%s, %s)", expr(&callee), result, args[i])
+						result = cname + "(" + result + ", " + args[i] + ")"
 					}
 					return result
 				}
 				isDfdy := callee.BuiltinFunc == shaderir.Dfdy || callee.BuiltinFunc == shaderir.DfdyCoarse || callee.BuiltinFunc == shaderir.DfdyFine
 				if isDfdy && c.flipY != "" {
-					return fmt.Sprintf("(%s(%s) * ((%s) ? -1.0 : 1.0))", expr(&callee), args[0], c.flipY)
+					return "(" + expr(&callee) + "(" + args[0] + ") * ((" + c.flipY + ") ? -1.0 : 1.0))"
 				}
 				if isDfdy && c.projectionMatrixUniformIndex >= 0 {
 					// Flipping the window's Y axis negates the derivative.
-					return fmt.Sprintf("(%s(%s) * (%s ? -1.0 : 1.0))", expr(&callee), args[0], c.windowYFlipped())
+					return "(" + expr(&callee) + "(" + args[0] + ") * (" + c.windowYFlipped() + " ? -1.0 : 1.0))"
 				}
 				if callee.BuiltinFunc == shaderir.FrontFacing {
 					if c.library {
@@ -650,27 +678,27 @@ func (c *compileContext) block(p *shaderir.Program, topBlock, block *shaderir.Bl
 					}
 					if c.projectionMatrixUniformIndex >= 0 {
 						// Flipping the window's Y axis reverses the winding.
-						return fmt.Sprintf("(gl_FrontFacing != %s)", c.windowYFlipped())
+						return "(gl_FrontFacing != " + c.windowYFlipped() + ")"
 					}
 					return "gl_FrontFacing"
 				}
 			}
 			// Using parentheses at the callee is illegal.
-			return fmt.Sprintf("%s(%s)", expr(&callee), strings.Join(args, ", "))
+			return expr(&callee) + "(" + strings.Join(args, ", ") + ")"
 		case shaderir.FieldSelector:
-			return fmt.Sprintf("(%s).%s", expr(&e.Exprs[0]), expr(&e.Exprs[1]))
+			return "(" + expr(&e.Exprs[0]) + ")." + expr(&e.Exprs[1])
 		case shaderir.Index:
-			return fmt.Sprintf("(%s)[%s]", expr(&e.Exprs[0]), expr(&e.Exprs[1]))
+			return "(" + expr(&e.Exprs[0]) + ")[" + expr(&e.Exprs[1]) + "]"
 		default:
 			return fmt.Sprintf("?(unexpected expr: %d)", e.Type)
 		}
 	}
 
-	idt := strings.Repeat("\t", level+1)
+	idt := indentTabs(level + 1)
 	for _, s := range block.Stmts {
 		switch s.Type {
 		case shaderir.ExprStmt:
-			lines = append(lines, fmt.Sprintf("%s%s;", idt, expr(&s.Exprs[0])))
+			lines = append(lines, idt+expr(&s.Exprs[0])+";")
 		case shaderir.BlockStmt:
 			lines = append(lines, idt+"{")
 			lines = append(lines, c.block(p, topBlock, s.Blocks[0], level+1)...)
@@ -681,37 +709,41 @@ func (c *compileContext) block(p *shaderir.Program, topBlock, block *shaderir.Bl
 			if !exprContainsCall(&rhs) {
 				if lhs.Type == shaderir.LocalVariable {
 					if t := p.LocalVariableType(topBlock, block, lhs.Index).Deref(); t.Main == shaderir.Array && (len(t.Sub) == 0 || t.Sub[0].Main != shaderir.Array) {
+						ls, rs := expr(&lhs), expr(&rhs)
 						for i := range t.Length {
-							lines = append(lines, fmt.Sprintf("%[1]s%[2]s[%[3]d] = %[4]s[%[3]d];", idt, expr(&lhs), i, expr(&rhs)))
+							idx := strconv.Itoa(i)
+							lines = append(lines, idt+ls+"["+idx+"] = "+rs+"["+idx+"];")
 						}
 						continue
 					}
 				}
 				if lhs.Type == shaderir.PrivateVariable {
 					if t := p.Privates[lhs.Index]; t.Main == shaderir.Array && (len(t.Sub) == 0 || t.Sub[0].Main != shaderir.Array) {
+						ls, rs := expr(&lhs), expr(&rhs)
 						for i := range t.Length {
-							lines = append(lines, fmt.Sprintf("%[1]s%[2]s[%[3]d] = %[4]s[%[3]d];", idt, expr(&lhs), i, expr(&rhs)))
+							idx := strconv.Itoa(i)
+							lines = append(lines, idt+ls+"["+idx+"] = "+rs+"["+idx+"];")
 						}
 						continue
 					}
 				}
 			}
-			lines = append(lines, fmt.Sprintf("%s%s = %s;", idt, expr(&lhs), expr(&rhs)))
+			lines = append(lines, idt+expr(&lhs)+" = "+expr(&rhs)+";")
 		case shaderir.Init:
 			lines = append(lines, c.initVariable(p, topBlock, block, s.InitIndex, false, level)...)
 		case shaderir.If:
-			lines = append(lines, fmt.Sprintf("%sif (%s) {", idt, expr(&s.Exprs[0])))
+			lines = append(lines, idt+"if ("+expr(&s.Exprs[0])+") {")
 			lines = append(lines, c.block(p, topBlock, s.Blocks[0], level+1)...)
 			if len(s.Blocks) > 1 {
-				lines = append(lines, fmt.Sprintf("%s} else {", idt))
+				lines = append(lines, idt+"} else {")
 				lines = append(lines, c.block(p, topBlock, s.Blocks[1], level+1)...)
 			}
-			lines = append(lines, fmt.Sprintf("%s}", idt))
+			lines = append(lines, idt+"}")
 		case shaderir.For:
 			if s.IsForeverLoop() {
-				lines = append(lines, fmt.Sprintf("%sfor (;;) {", idt))
+				lines = append(lines, idt+"for (;;) {")
 				lines = append(lines, c.block(p, topBlock, s.Blocks[0], level+1)...)
-				lines = append(lines, fmt.Sprintf("%s}", idt))
+				lines = append(lines, idt+"}")
 				break
 			}
 			v := c.localVariableName(p, topBlock, s.ForVarIndex)
@@ -720,16 +752,16 @@ func (c *compileContext) block(p *shaderir.Program, topBlock, block *shaderir.Bl
 			case 0:
 				delta = fmt.Sprintf("?(unexpected delta: %v)", s.ForDelta)
 			case 1:
-				delta = fmt.Sprintf("%s++", v)
+				delta = v + "++"
 			case -1:
-				delta = fmt.Sprintf("%s--", v)
+				delta = v + "--"
 			default:
 				d := s.ForDelta
 				if val > 0 {
-					delta = fmt.Sprintf("%s += %s", v, numberLiteral(d, s.ForVarType.Scalar() == shaderir.Uint))
+					delta = v + " += " + numberLiteral(d, s.ForVarType.Scalar() == shaderir.Uint)
 				} else {
 					d = constant.UnaryOp(token.SUB, d, 0)
-					delta = fmt.Sprintf("%s -= %s", v, numberLiteral(d, s.ForVarType.Scalar() == shaderir.Uint))
+					delta = v + " -= " + numberLiteral(d, s.ForVarType.Scalar() == shaderir.Uint)
 				}
 			}
 			var op string
@@ -748,9 +780,9 @@ func (c *compileContext) block(p *shaderir.Program, topBlock, block *shaderir.Bl
 				init, end = constantToNumberLiteral(s.ForInit), constantToNumberLiteral(s.ForEnd)
 			}
 			t0, t1 := typeString(&t)
-			lines = append(lines, fmt.Sprintf("%sfor (%s %s%s = %s; %s %s %s; %s) {", idt, t0, v, t1, init, v, op, end, delta))
+			lines = append(lines, idt+"for ("+t0+" "+v+t1+" = "+init+"; "+v+" "+op+" "+end+"; "+delta+") {")
 			lines = append(lines, c.block(p, topBlock, s.Blocks[0], level+1)...)
-			lines = append(lines, fmt.Sprintf("%s}", idt))
+			lines = append(lines, idt+"}")
 		case shaderir.Continue:
 			lines = append(lines, idt+"continue;")
 		case shaderir.Break:
@@ -758,12 +790,12 @@ func (c *compileContext) block(p *shaderir.Program, topBlock, block *shaderir.Bl
 		case shaderir.Return:
 			switch {
 			case topBlock == p.FragmentFunc.Block:
-				lines = append(lines, fmt.Sprintf("%sfragColor = %s;", idt, expr(&s.Exprs[0])))
+				lines = append(lines, idt+"fragColor = "+expr(&s.Exprs[0])+";")
 				// The 'return' statement is not required so far, as the fragment entry point has only one statement. See the adjustProgram implementation.
 			case len(s.Exprs) == 0:
 				lines = append(lines, idt+"return;")
 			default:
-				lines = append(lines, fmt.Sprintf("%sreturn %s;", idt, expr(&s.Exprs[0])))
+				lines = append(lines, idt+"return "+expr(&s.Exprs[0])+";")
 			}
 		case shaderir.Discard:
 			// 'discard' is invoked only in the fragment shader entry point.

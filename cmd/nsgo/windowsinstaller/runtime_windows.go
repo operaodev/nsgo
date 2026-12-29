@@ -87,7 +87,7 @@ func Run(m Manifest) int {
 			defer func() {
 				installed := ""
 				if removeInstalled {
-					installed = filepath.Join(dir, "Uninstall.exe")
+					installed = retireUninstaller(dir)
 				}
 				removeTemporaryUninstaller(self, installed, m.ID)
 			}()
@@ -114,6 +114,9 @@ func Run(m Manifest) int {
 					return RemoveFiles(dir, m, true)
 				}
 				if err := removeAppData(os.Getenv("APPDATA"), m); err != nil {
+					return err
+				}
+				if err := removeCacheData(os.Getenv("LOCALAPPDATA"), m); err != nil {
 					return err
 				}
 				if err := shortcuts(m, dir, false, true); err != nil {
@@ -156,7 +159,7 @@ func Run(m Manifest) int {
 		desktop := false
 		if !o.silent {
 			var ok bool
-			dir, desktop, ok, err = confirmInstall(shown, dir, w)
+			dir, desktop, ok, err = confirmInstall(shown, m.Name, dir, w)
 			if err != nil {
 				return err
 			}

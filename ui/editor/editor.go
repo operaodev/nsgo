@@ -21,25 +21,59 @@ type Editor editor.Editor
 // Render implements core.Node.
 func (e Editor) Render(cx *core.Scope) core.Node {
 	out := editor.Editor(e)
-	if out.FontSize == 0 {
+	fontSizeFunc, lineHeightFunc := out.FontSizeFunc, out.LineHeightFunc
+	fontSizeField, lineHeightField := out.FontSize, out.LineHeight
+	fontSize := func() core.Points {
+		if fontSizeFunc != nil {
+			if size := fontSizeFunc(); size != 0 {
+				return size
+			}
+		} else if fontSizeField != 0 {
+			return fontSizeField
+		}
+		return ui.TypeCode.FontSize
+	}
+	lineHeight := func() core.Points {
+		if lineHeightFunc != nil {
+			if lh := lineHeightFunc(); lh != 0 {
+				return lh
+			}
+		} else if lineHeightField != 0 {
+			return lineHeightField
+		}
+		return fontSize() * ui.TypeCode.LineHeight / ui.TypeCode.FontSize
+	}
+	if fontSizeFunc != nil {
+		out.FontSize, out.FontSizeFunc = 0, fontSize
+	} else if out.FontSize == 0 {
 		out.FontSize = ui.TypeCode.FontSize
 	}
-	if out.LineHeight == 0 {
+	if lineHeightFunc != nil {
+		out.LineHeight, out.LineHeightFunc = 0, lineHeight
+	} else if fontSizeFunc != nil {
+		out.LineHeight, out.LineHeightFunc = 0, lineHeight
+	} else if out.LineHeight == 0 {
 		out.LineHeight = out.FontSize * ui.TypeCode.LineHeight / ui.TypeCode.FontSize
 	}
+	hasStaticApp := e.StylesFunc == nil && !isZeroEditorStyles(&e.Styles)
 	out.Styles = editor.Styles{}
 	out.StylesFunc = ui.Themed(cx, func() editor.Styles {
-		app := e.Styles
-		if e.StylesFunc != nil {
-			app = e.StylesFunc()
-		}
 		look := Styles(cx)
 		// Inlays are a point smaller than the text, whatever its size.
-		look.Inlay.FontSize = out.FontSize - 1
-		return merge(look, app)
+		look.Inlay.FontSize = fontSize() - 1
+		if e.StylesFunc != nil {
+			return merge(look, e.StylesFunc())
+		}
+		if hasStaticApp {
+			return merge(look, e.Styles)
+		}
+		return look
 	})
 	return out
 }
+
+// completionKindWidth fits the common kinds, up to eight characters such as "function" and "variable", at 11 points in any platform's font, a monospaced one included. It is one width for every row, so labels start on one line.
+const completionKindWidth core.Points = 56
 
 // Styles are Editor's styles where cx is, for an editor.Editor the app
 // styles further. It reads the palette, so read it where ui.Themed does.
@@ -57,6 +91,7 @@ func Styles(cx *core.Scope) editor.Styles {
 		ActiveLine:             core.Style{Background: ui.Alpha(c.Text, 0.04)},
 		Selection:              core.Style{Background: ui.Alpha(c.Accent, 0.22)},
 		Caret:                  core.Style{Background: c.Accent, Width: core.Pt(2)},
+		Composition:            core.Style{TextDecoration: core.TextDecorationUnderline},
 		SearchMatch:            core.Style{Background: core.RGBA(0xfbbf24, 0.25)},
 		CurrentSearchMatch:     core.Style{Background: core.RGBA(0xfbbf24, 0.55)},
 		MatchingBracket:        core.Style{BorderWidth: 1, BorderColor: ui.Alpha(c.Muted, 0.6)},
@@ -75,7 +110,7 @@ func Styles(cx *core.Scope) editor.Styles {
 		SelectedCompletionItem: core.Style{Background: ui.Alpha(c.Accent, 0.16)},
 		CompletionMatch:        core.Style{FontWeight: ui.Semibold, Color: c.Accent},
 		CompletionDetail:       core.Style{Color: c.Muted, FontSize: 12},
-		CompletionKind:         core.Style{Color: c.Faint, FontSize: 11, Width: core.Pt(30)},
+		CompletionKind:         core.Style{Color: c.Faint, FontSize: 11, Width: core.Pt(completionKindWidth)},
 		CompletionDocumentation: menu.Over(core.Style{CornerRadius: 8, BorderWidth: 1, BorderColor: c.Border,
 			Padding: core.Symmetric(6, 8), Color: c.Text, FontSize: 12}),
 		DefinitionLink:   core.Style{Background: c.Accent},
@@ -87,26 +122,67 @@ func Styles(cx *core.Scope) editor.Styles {
 	}
 }
 
+func mergePart(dst *core.Style, over core.Style) {
+	if !over.IsZero() {
+		*dst = dst.Merge(over)
+	}
+}
+
+func isZeroEditorStyles(o *editor.Styles) bool {
+	return o.Gutter.IsZero() && o.LineNumber.IsZero() && o.ActiveLineNumber.IsZero() && o.FoldMarker.IsZero() &&
+		o.Content.IsZero() && o.Line.IsZero() && o.ActiveLine.IsZero() &&
+		o.Selection.IsZero() && o.Caret.IsZero() && o.Composition.IsZero() &&
+		o.SearchMatch.IsZero() && o.CurrentSearchMatch.IsZero() &&
+		o.MatchingBracket.IsZero() && o.IndentGuide.IsZero() && o.FoldPlaceholder.IsZero() &&
+		o.Placeholder.IsZero() &&
+		o.DiagnosticError.IsZero() && o.DiagnosticWarning.IsZero() &&
+		o.DiagnosticInfo.IsZero() && o.DiagnosticHint.IsZero() &&
+		o.UnnecessaryText.IsZero() && o.DeprecatedText.IsZero() &&
+		o.SelectionHandle.IsZero() &&
+		o.CompletionMenu.IsZero() && o.CompletionItem.IsZero() && o.SelectedCompletionItem.IsZero() &&
+		o.CompletionMatch.IsZero() && o.CompletionDetail.IsZero() && o.CompletionKind.IsZero() &&
+		o.CompletionDocumentation.IsZero() &&
+		o.DefinitionLink.IsZero() && o.InlineCompletion.IsZero() && o.Inlay.IsZero() &&
+		o.Whitespace.IsZero() && o.Ruler.IsZero() && o.OverviewRuler.IsZero()
+}
+
 // merge is s with o over it, part by part.
 func merge(s, o editor.Styles) editor.Styles {
-	for _, p := range []struct{ s, o *core.Style }{
-		{&s.Gutter, &o.Gutter}, {&s.LineNumber, &o.LineNumber}, {&s.ActiveLineNumber, &o.ActiveLineNumber}, {&s.FoldMarker, &o.FoldMarker},
-		{&s.Content, &o.Content}, {&s.Line, &o.Line}, {&s.ActiveLine, &o.ActiveLine},
-		{&s.Selection, &o.Selection}, {&s.Caret, &o.Caret}, {&s.Composition, &o.Composition},
-		{&s.SearchMatch, &o.SearchMatch}, {&s.CurrentSearchMatch, &o.CurrentSearchMatch},
-		{&s.MatchingBracket, &o.MatchingBracket}, {&s.IndentGuide, &o.IndentGuide}, {&s.FoldPlaceholder, &o.FoldPlaceholder},
-		{&s.Placeholder, &o.Placeholder},
-		{&s.DiagnosticError, &o.DiagnosticError}, {&s.DiagnosticWarning, &o.DiagnosticWarning},
-		{&s.DiagnosticInfo, &o.DiagnosticInfo}, {&s.DiagnosticHint, &o.DiagnosticHint},
-		{&s.UnnecessaryText, &o.UnnecessaryText}, {&s.DeprecatedText, &o.DeprecatedText},
-		{&s.SelectionHandle, &o.SelectionHandle},
-		{&s.CompletionMenu, &o.CompletionMenu}, {&s.CompletionItem, &o.CompletionItem}, {&s.SelectedCompletionItem, &o.SelectedCompletionItem},
-		{&s.CompletionMatch, &o.CompletionMatch}, {&s.CompletionDetail, &o.CompletionDetail}, {&s.CompletionKind, &o.CompletionKind},
-		{&s.CompletionDocumentation, &o.CompletionDocumentation},
-		{&s.DefinitionLink, &o.DefinitionLink}, {&s.InlineCompletion, &o.InlineCompletion}, {&s.Inlay, &o.Inlay},
-		{&s.Whitespace, &o.Whitespace}, {&s.Ruler, &o.Ruler}, {&s.OverviewRuler, &o.OverviewRuler},
-	} {
-		*p.s = p.s.Merge(*p.o)
-	}
+	mergePart(&s.Gutter, o.Gutter)
+	mergePart(&s.LineNumber, o.LineNumber)
+	mergePart(&s.ActiveLineNumber, o.ActiveLineNumber)
+	mergePart(&s.FoldMarker, o.FoldMarker)
+	mergePart(&s.Content, o.Content)
+	mergePart(&s.Line, o.Line)
+	mergePart(&s.ActiveLine, o.ActiveLine)
+	mergePart(&s.Selection, o.Selection)
+	mergePart(&s.Caret, o.Caret)
+	mergePart(&s.Composition, o.Composition)
+	mergePart(&s.SearchMatch, o.SearchMatch)
+	mergePart(&s.CurrentSearchMatch, o.CurrentSearchMatch)
+	mergePart(&s.MatchingBracket, o.MatchingBracket)
+	mergePart(&s.IndentGuide, o.IndentGuide)
+	mergePart(&s.FoldPlaceholder, o.FoldPlaceholder)
+	mergePart(&s.Placeholder, o.Placeholder)
+	mergePart(&s.DiagnosticError, o.DiagnosticError)
+	mergePart(&s.DiagnosticWarning, o.DiagnosticWarning)
+	mergePart(&s.DiagnosticInfo, o.DiagnosticInfo)
+	mergePart(&s.DiagnosticHint, o.DiagnosticHint)
+	mergePart(&s.UnnecessaryText, o.UnnecessaryText)
+	mergePart(&s.DeprecatedText, o.DeprecatedText)
+	mergePart(&s.SelectionHandle, o.SelectionHandle)
+	mergePart(&s.CompletionMenu, o.CompletionMenu)
+	mergePart(&s.CompletionItem, o.CompletionItem)
+	mergePart(&s.SelectedCompletionItem, o.SelectedCompletionItem)
+	mergePart(&s.CompletionMatch, o.CompletionMatch)
+	mergePart(&s.CompletionDetail, o.CompletionDetail)
+	mergePart(&s.CompletionKind, o.CompletionKind)
+	mergePart(&s.CompletionDocumentation, o.CompletionDocumentation)
+	mergePart(&s.DefinitionLink, o.DefinitionLink)
+	mergePart(&s.InlineCompletion, o.InlineCompletion)
+	mergePart(&s.Inlay, o.Inlay)
+	mergePart(&s.Whitespace, o.Whitespace)
+	mergePart(&s.Ruler, o.Ruler)
+	mergePart(&s.OverviewRuler, o.OverviewRuler)
 	return s
 }

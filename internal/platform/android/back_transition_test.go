@@ -68,6 +68,8 @@ class BackTransitionCheck {
     void replaceStyle(Node n) { if (n.animator != null)`+cancel+` }
     static final int VISIBLE = 0;
     int backBelowVisibility;
+    int visibilityChanges;
+    void visibilityChanged() { visibilityChanges++; }
     void previewBack(Node n) { `+screen+`
     private void placeBack(float t) {}
     float backDrag(float progress) { return progress; }

@@ -2,7 +2,6 @@ package msl
 
 import (
 	"fmt"
-	"regexp"
 	"strings"
 
 	"github.com/nsgo-dev/nsgo/internal/shaderir"
@@ -24,8 +23,7 @@ func Fragment(p *shaderir.Program, name string) string {
 	c := &compileContext{structNames: map[string]string{}, library: true}
 
 	var lines []string
-	lines = append(lines, strings.Split(Prelude(), "\n")...)
-	lines = append(lines, "", "{{.Structs}}")
+	lines = append(lines, Prelude(), "", "{{.Structs}}")
 	if len(lib.Uniforms) > 0 {
 		lines = append(lines, "", "struct Uniforms {")
 		for i, u := range lib.Uniforms {
@@ -85,6 +83,6 @@ func Fragment(p *shaderir.Program, name string) string {
 		st = append(st, "};")
 	}
 	ls = strings.ReplaceAll(ls, "{{.Structs}}", strings.Join(st, "\n"))
-	ls = regexp.MustCompile(`\n\n+`).ReplaceAllString(ls, "\n\n")
+	ls = collapseBlankLines(ls)
 	return strings.TrimSpace(ls) + "\n"
 }

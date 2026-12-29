@@ -39,6 +39,7 @@ type Link struct {
 type link struct {
 	url    string
 	path   string // local file, opened through Scope.OpenFile
+	found  bool   // path was found in the text, not in a program's hyperlink
 	line   int
 	column int
 	spans  []linkSpan
@@ -160,6 +161,7 @@ func linkAtDirectory(term *vt.Terminal, col, row int, dir string, allow func(str
 		return link{}
 	}
 	var uri, path string
+	var found bool
 	var line, column int
 	start, end := i, i+1
 	if uri = term.Hyperlink(ref); uri != "" {
@@ -178,6 +180,7 @@ func linkAtDirectory(term *vt.Terminal, col, row int, dir string, allow func(str
 	}
 	if uri == "" && dir != "" {
 		start, end, path, line, column = findPath(text, i, dir)
+		found = true
 	} else if strings.HasPrefix(strings.ToLower(uri), "file:") && dir != "" {
 		path = existingPath(uri, dir)
 	}
@@ -190,8 +193,10 @@ func linkAtDirectory(term *vt.Terminal, col, row int, dir string, allow func(str
 	} else if uri == "" || !allow(uri) {
 		return link{}
 	}
+	// One row past the viewport's shows while it is scrolled between rows.
 	_, rows := term.Size()
-	return link{url: uri, path: path, line: line, column: column, spans: linkSpans(term, cells[start:end], y-row, rows)}
+	rows++
+	return link{url: uri, path: path, found: found, line: line, column: column, spans: linkSpans(term, cells[start:end], y-row, rows)}
 }
 
 // wrappedText returns the text of the line that screen row y is a row of,
@@ -388,9 +393,42 @@ func existingPath(raw, dir string) string {
 		}
 	}
 	path = filepath.Clean(path)
+	if runtime.GOOS == "windows" && !windowsNames(path) {
+		return ""
+	}
 	info, err := os.Stat(path)
 	if err != nil || !info.IsDir() && !info.Mode().IsRegular() {
 		return ""
 	}
 	return path
 }
+
+// windowsNames reports whether each name in a clean path of Windows is one a
+// file can have there. Windows drops the dots and spaces a name ends with, so
+// "file.go." at the end of a sentence would open file.go, and takes some names
+// for devices, which looking for a file would reach. It reads neither into a
+// path after \\?\, which is as it is written.
+func windowsNames(path string) bool {
+	if rest, ok := strings.CutPrefix(path, `\\?\`); ok {
+		return len(rest) > 1 && rest[1] == ':'
+	}
+	if strings.HasPrefix(path, `\\.\`) {
+		return false
+	}
+	for name := range strings.SplitSeq(path, `\`) {
+		if strings.HasSuffix(name, ".") || strings.HasSuffix(name, " ") {
+			return false
+		}
+		// An extension or a stream does not make a device's name a file's on
+		// every version of Windows.
+		if i := strings.IndexAny(name, ".:"); i >= 0 {
+			name = name[:i]
+		}
+		if windowsDevice.MatchString(strings.TrimRight(name, " ")) {
+			return false
+		}
+	}
+	return true
+}
+
+var windowsDevice = regexp.MustCompile(`(?i)^(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[0-9¹²³])$`)

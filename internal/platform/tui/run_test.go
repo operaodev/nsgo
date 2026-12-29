@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/gdamore/tcell/v3"
+	"github.com/gdamore/tcell/v3/color"
 	"github.com/gdamore/tcell/v3/vt"
 	"github.com/nsgo-dev/nsgo/core"
 	"github.com/nsgo-dev/nsgo/internal/driver"
@@ -585,5 +586,88 @@ func TestRunScreenBareCtrlCCopiesSelectionBeforeAppShortcut(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("runScreen did not quit on Ctrl+Q")
+	}
+}
+
+func TestSurfacePaintForwardsUnderlineStylesAndDiffUpdates(t *testing.T) {
+	for _, tc := range []struct {
+		style driver.TextDecorationStyle
+		want  tcell.UnderlineStyle
+	}{
+		{0, tcell.UnderlineStyleSolid},
+		{driver.DecorationSolid, tcell.UnderlineStyleSolid},
+		{driver.DecorationDouble, tcell.UnderlineStyleDouble},
+		{driver.DecorationDotted, tcell.UnderlineStyleDotted},
+		{driver.DecorationDashed, tcell.UnderlineStyleDashed},
+		{driver.DecorationWavy, tcell.UnderlineStyleCurly},
+		{driver.DecorationZigzag, tcell.UnderlineStyleCurly},
+	} {
+		st := cellStyle(&cell{underline: true, underlineStyle: tc.style, underlineColor: driver.RGB(0x112233), strike: true})
+		if !st.HasUnderline() || !st.HasStrikeThrough() || st.GetUnderlineStyle() != tc.want ||
+			st.GetUnderlineColor() != color.NewRGBColor(0x11, 0x22, 0x33) {
+			t.Fatalf("cellStyle(%v) = (ul=%v, style=%v, col=%v, strike=%v)",
+				tc.style, st.HasUnderline(), st.GetUnderlineStyle(), st.GetUnderlineColor(), st.HasStrikeThrough())
+		}
+	}
+	none := cellStyle(&cell{underlineStyle: driver.DecorationZigzag, underlineColor: driver.RGB(0x112233)})
+	if none.HasUnderline() || none.GetUnderlineStyle() != tcell.UnderlineStyleNone {
+		t.Fatalf("non-underlined cellStyle = %v", none.GetUnderlineStyle())
+	}
+
+	scr := newSpyScreen(t, "")
+	defer scr.Fini()
+	w := newSurface(scr)
+	w.width, w.height = 20, 2
+	w.tree.width, w.tree.height = 20, 2
+
+	mountDecorated := func(decStyle driver.TextDecorationStyle, decColor driver.Color) {
+		st := driver.TextStyle{
+			Color:           driver.RGB(0xffffff),
+			Decoration:      driver.TextDecorationUnderline,
+			DecorationStyle: decStyle,
+			DecorationColor: decColor,
+		}
+		at := &driver.AttributedText{Text: "hi", Style: st}
+		layout := (textEngine{}).Prepare(at).Layout(driver.Size{Width: 160, Height: 16})
+		w.tree.apply(&driver.MountBatch{Root: 1, Items: []driver.MountItem{
+			{Kind: driver.ItemCreate, ID: 1, View: driver.KindText},
+			{Kind: driver.ItemFrame, ID: 1, Frame: driver.Bounds{Size: driver.Size{Width: 160, Height: 16}}},
+			{Kind: driver.ItemText, ID: 1, Text: &driver.TextContent{
+				Text:    "hi",
+				Style:   st,
+				Layout:  layout,
+				Content: driver.Bounds{Size: driver.Size{Width: 160, Height: 16}},
+			}},
+		}})
+		w.paint()
+	}
+
+	mountDecorated(driver.DecorationZigzag, driver.RGB(0xff2244))
+	str, st, _ := scr.Get(0, 0)
+	if str != "h" || st.GetUnderlineStyle() != tcell.UnderlineStyleCurly || st.GetUnderlineColor() != color.NewRGBColor(0xff, 0x22, 0x44) {
+		t.Fatalf("zigzag screen cell = (%q, style=%v, ulColor=%v), want curly #ff2244",
+			str, st.GetUnderlineStyle(), st.GetUnderlineColor())
+	}
+
+	// Updating only DecorationStyle/DecorationColor on the same text invalidates w.previous cell equality and repaints the screen cell.
+	st2 := driver.TextStyle{
+		Color:           driver.RGB(0xffffff),
+		Decoration:      driver.TextDecorationUnderline,
+		DecorationStyle: driver.DecorationDotted,
+	}
+	at2 := &driver.AttributedText{Text: "hi", Style: st2}
+	w.tree.apply(&driver.MountBatch{Root: 1, Items: []driver.MountItem{
+		{Kind: driver.ItemText, ID: 1, Text: &driver.TextContent{
+			Text:    "hi",
+			Style:   st2,
+			Layout:  (textEngine{}).Prepare(at2).Layout(driver.Size{Width: 160, Height: 16}),
+			Content: driver.Bounds{Size: driver.Size{Width: 160, Height: 16}},
+		}},
+	}})
+	w.paint()
+	_, stAfter, _ := scr.Get(0, 0)
+	if stAfter.GetUnderlineStyle() != tcell.UnderlineStyleDotted || stAfter.GetUnderlineColor() != color.Default {
+		t.Fatalf("dotted screen cell after diff update = (style=%v, ulColor=%v), want dotted default color",
+			stAfter.GetUnderlineStyle(), stAfter.GetUnderlineColor())
 	}
 }

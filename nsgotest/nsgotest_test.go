@@ -285,6 +285,59 @@ func TestEndlessTransitionsHoldAStepForTheLimit(t *testing.T) {
 	if took := app.Clock.Now().Sub(began); took < settleLimit || took > settleLimit+2*driver.FrameInterval {
 		t.Fatalf("the step took %v of the clock, want the %v limit", took, settleLimit)
 	}
+	// Known not to end, they do not hold the next step before it acts as well.
+	began = app.Clock.Now()
+	app.Hover("id:pulse")
+	if took := app.Clock.Now().Sub(began); took > settleLimit+2*driver.FrameInterval {
+		t.Fatalf("the step after took %v of the clock, want the %v limit", took, settleLimit)
+	}
+}
+
+// A transition started between steps ends before the next step acts, in an app that also moves and asks for frames without end.
+func TestAStepEndsTransitionsStartedBetweenStepsFirst(t *testing.T) {
+	for _, manual := range []bool{false, true} {
+		var faded *core.Signal[bool]
+		ended, endedAtHover := false, false
+		opts := []Option{}
+		if manual {
+			opts = append(opts, ManualFrames())
+		}
+		app := Start(t, func(cx *core.Scope) core.Node {
+			faded = core.NewSignal(cx, false)
+			var frame func()
+			frame = func() { cx.RequestAnimationFrame(func(time.Time) { frame() }) }
+			frame()
+			spin := core.Style{Animation: core.KeyframeAnimation{Keyframes: core.KeyframesSpin, Duration: time.Second}}
+			return core.View{Children: []core.Node{
+				core.View{Style: spin},
+				core.View{TestID: "other", Style: core.Style{Width: core.Pt(40), Height: core.Pt(40)}, OnMouseEnter: func(core.MouseEvent) { endedAtHover = ended }},
+				core.View{OnTransitionEnd: func() { ended = true }, StyleFunc: fading(faded, 0, 200*time.Millisecond)},
+			}}
+		}, opts...)
+		for _, change := range []func(){
+			func() { app.Post(func() { faded.Set(true) }) },
+			func() { faded.Set(false) },
+		} {
+			ended, endedAtHover = false, false
+			change()
+			began := app.Clock.Now()
+			app.Hover("id:other")
+			took := app.Clock.Now().Sub(began)
+			if manual {
+				if ended || took != 0 {
+					t.Fatalf("with ManualFrames a step took %v of the clock (transition ended: %v), want none", took, ended)
+				}
+				break
+			}
+			if !endedAtHover {
+				t.Fatal("the step acted before the transition ended")
+			}
+			if took > 200*time.Millisecond+3*driver.FrameInterval {
+				t.Fatalf("the step took %v of the clock for a 200ms transition", took)
+			}
+			app.HoverOut()
+		}
+	}
 }
 
 // A view removed while its transition runs holds the step no longer.
@@ -792,12 +845,14 @@ func TestWebCommandsRecordAppActions(t *testing.T) {
 		ref.InjectJavaScript("document.title")
 		ref.SendInput(input)
 		ref.Load(source)
+		ref.TrustCertificate("localhost", []byte{1})
 	})
 	app.Settle()
 	commands := app.Find("id:web").WebCommands
 	want := []WebCommandKind{
 		WebReload, WebGoBack, WebGoForward, WebStopLoading,
 		WebPostMessage, WebInjectJavaScript, WebSendInput, WebLoad,
+		WebTrustCertificate,
 	}
 	if len(commands) != len(want) {
 		t.Fatalf("recorded %d commands, want %d", len(commands), len(want))
@@ -859,6 +914,38 @@ func TestRevealAndTrashAnswerAsTheTestSays(t *testing.T) {
 	if len(app.TrashedFiles) != 3 {
 		t.Fatalf("recorded %q", app.TrashedFiles)
 	}
+}
+
+// The model keeps whether the app starts at login as the system does: the app's own wish, the user's in the system's settings, and a refusal the app only sees by asking.
+func TestLaunchAtLoginAnswersAsTheSystemHasIt(t *testing.T) {
+	var cx *core.Scope
+	app := Start(t, func(c *core.Scope) core.Node { cx = c; return core.View{} }, Environment(core.Environment{OS: core.OSMacOS, Idiom: core.IdiomDesktop}))
+	expect := func(want bool) {
+		t.Helper()
+		answers := 0
+		desktop.LaunchAtLogin(cx, func(on bool) {
+			answers++
+			if on != want {
+				t.Errorf("starts at login = %v, want %v", on, want)
+			}
+		})
+		app.Settle()
+		if answers != 1 || app.LaunchAtLogin != want {
+			t.Fatalf("%d answers, App.LaunchAtLogin = %v, want one and %v", answers, app.LaunchAtLogin, want)
+		}
+	}
+	set := func(on bool) {
+		desktop.SetLaunchAtLogin(cx, on)
+		app.Settle()
+	}
+	expect(false)
+	set(true)
+	expect(true)
+	app.LaunchAtLogin = false
+	expect(false)
+	app.RefuseLaunchAtLogin = true
+	set(true)
+	expect(false)
 }
 
 // With a desktop environment the main view shows in the main window, whose close CloseWindow asks for: its handlers run newest first, and it closes unless one cancels.
@@ -1554,6 +1641,46 @@ func TestOneWindowsEnvironment(t *testing.T) {
 	a.ChooseMenu("Window", "Minimize")
 	if !main.Minimized() || main.Lifecycle() != core.LifecycleBackground || settings.Minimized() || settings.Lifecycle() != core.LifecycleActive {
 		t.Fatalf("Minimize left the main window minimized %v and %v, Settings minimized %v and %v; want the main window alone in the background", main.Minimized(), main.Lifecycle(), settings.Minimized(), settings.Lifecycle())
+	}
+}
+
+// A window's BlurWindow reports the whole app inactive, its own scope and every window, as the desktops report the app's focus, and FocusWindow active again, a minimized window kept in the background and a window's own environment kept (#5379).
+func TestBlurWindowReportsEveryWindowInactive(t *testing.T) {
+	if Target() != "" {
+		t.Skip("checks the headless model")
+	}
+	var app, main, settings *core.Env
+	a := StartApp(t, func(cx *core.Scope) {
+		app = cx.Env()
+		desktop.OpenWindow(cx, desktop.WindowOptions{Width: 200, Height: 100, Title: "Settings"}, func(cx *core.Scope) core.Node {
+			settings = cx.Env()
+			return core.Text{Content: "settings"}
+		})
+		cx.SetMainView(func(cx *core.Scope) core.Node {
+			main = cx.Env()
+			return core.Text{Content: "main", TestID: "main"}
+		})
+	}, Environment(core.Environment{OS: core.OSMacOS}))
+	a.Find("id:main")
+	a.SetWindowEnvironment("Settings", func(env *core.Environment) { env.Dark = true })
+
+	a.Surface("title:Settings").BlurWindow()
+	if app.Lifecycle() != core.LifecycleInactive || main.Lifecycle() != core.LifecycleInactive || settings.Lifecycle() != core.LifecycleInactive || !settings.Dark() {
+		t.Fatalf("after BlurWindow: app %v, main %v, settings %v, settings dark %v; want all inactive, Settings still dark", app.Lifecycle(), main.Lifecycle(), settings.Lifecycle(), settings.Dark())
+	}
+	a.FocusWindow()
+	if app.Lifecycle() != core.LifecycleActive || main.Lifecycle() != core.LifecycleActive || settings.Lifecycle() != core.LifecycleActive || !settings.Dark() {
+		t.Fatalf("after FocusWindow: app %v, main %v, settings %v, settings dark %v; want all active, Settings still dark", app.Lifecycle(), main.Lifecycle(), settings.Lifecycle(), settings.Dark())
+	}
+
+	a.SetWindowEnvironment("", func(env *core.Environment) { env.Lifecycle, env.Minimized = core.LifecycleBackground, true })
+	a.BlurWindow()
+	if main.Lifecycle() != core.LifecycleBackground || !main.Minimized() || settings.Lifecycle() != core.LifecycleInactive {
+		t.Fatalf("after BlurWindow: main %v, minimized %v, settings %v; want the minimized main window in the background, Settings inactive", main.Lifecycle(), main.Minimized(), settings.Lifecycle())
+	}
+	a.FocusWindow()
+	if main.Lifecycle() != core.LifecycleBackground || !main.Minimized() || settings.Lifecycle() != core.LifecycleActive || app.Lifecycle() != core.LifecycleActive {
+		t.Fatalf("after FocusWindow: main %v, minimized %v, settings %v, app %v; want the minimized main window in the background, the rest active", main.Lifecycle(), main.Minimized(), settings.Lifecycle(), app.Lifecycle())
 	}
 }
 

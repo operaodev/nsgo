@@ -2,6 +2,7 @@ package dev.oneo.nsgo;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.ContextWrapper;
 import android.graphics.Bitmap;
@@ -11,6 +12,11 @@ import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
+import android.text.Editable;
+import android.text.SpannableString;
+import android.text.Spanned;
+import android.text.style.BackgroundColorSpan;
+import android.text.style.UnderlineSpan;
 import android.util.Base64;
 import android.view.ActionMode;
 import android.view.InputDevice;
@@ -27,8 +33,10 @@ import android.view.ViewTreeObserver;
 import android.view.Window;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
+import android.view.inputmethod.BaseInputConnection;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputConnection;
+import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.TextView;
@@ -37,6 +45,7 @@ import java.io.DataInputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Iterator;
 import java.util.List;
 import org.json.JSONArray;
@@ -76,6 +85,9 @@ final class TestAgent {
         }
     }
 
+    /** The steps that reach the views under a point. */
+    private static final List<String> POINTER_STEPS = Arrays.asList("press", "drag", "swipe", "hold-scroll", "scroll", "wheel", "pinch", "motion", "fingers");
+
     private final NsgoView view;
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final HeldKeyAgent heldKeys = new HeldKeyAgent();
@@ -110,11 +122,45 @@ final class TestAgent {
         String op = Protocol.readString(in);
         ui.post(() -> {
             try {
-                run(id, new JSONObject(op));
+                JSONObject step = new JSONObject(op);
+                if (POINTER_STEPS.contains(step.getString("op"))) whenLaidOut(id, () -> runOrFail(id, step));
+                else runOrFail(id, step);
             } catch (Exception e) {
                 view.testReply(id, e.toString(), "");
             }
         });
+    }
+
+    private void runOrFail(int id, JSONObject step) {
+        try {
+            run(id, step);
+        } catch (Exception e) {
+            view.testReply(id, e.toString(), "");
+        }
+    }
+
+    /**
+     * Runs step once the window has laid out the views mounted before it: a batch adds views with no size, which they get in the window's next traversal, and until then a finger or a pointer falls through them. A user only reaches what a traversal has put on screen. Fails the step id when no traversal comes.
+     */
+    private void whenLaidOut(int id, Runnable step) {
+        View root = activity().getWindow().getDecorView();
+        if (root.isLaidOut() && !root.isLayoutRequested()) {
+            step.run();
+            return;
+        }
+        ViewTreeObserver.OnGlobalLayoutListener[] listener = new ViewTreeObserver.OnGlobalLayoutListener[1];
+        Runnable timeout = () -> {
+            root.getViewTreeObserver().removeOnGlobalLayoutListener(listener[0]);
+            view.testReply(id, "the window laid out no views within 5 seconds (attached=" + root.isAttachedToWindow() + ")", "");
+        };
+        // One traversal is enough: an animation that lays out every frame would keep a wait for no pending layout going.
+        listener[0] = () -> {
+            root.getViewTreeObserver().removeOnGlobalLayoutListener(listener[0]);
+            ui.removeCallbacks(timeout);
+            ui.post(step);
+        };
+        root.getViewTreeObserver().addOnGlobalLayoutListener(listener[0]);
+        ui.postDelayed(timeout, 5000);
     }
 
     private Activity activity() {
@@ -201,12 +247,7 @@ final class TestAgent {
         if (match) {
             int[] at = new int[2];
             target.getLocationInWindow(at);
-            float d = view.density(), alpha = target.getAlpha();
-            android.view.ViewParent parent = target.getParent();
-            while (parent instanceof View) {
-                alpha *= ((View) parent).getAlpha();
-                parent = parent.getParent();
-            }
+            float d = view.density(), alpha = shownAlpha(target);
             android.graphics.Rect visible = new android.graphics.Rect();
             target.getGlobalVisibleRect(visible);
             JSONObject m = new JSONObject().put("direction", target.getLayoutDirection())
@@ -215,7 +256,8 @@ final class TestAgent {
                     .put("width", target.getWidth() / d).put("height", target.getHeight() / d)
                     .put("alpha", alpha).put("visible", target.isShown())
                     .put("paddingBottom", target.getPaddingBottom() / d).put("paddingTop", target.getPaddingTop() / d)
-                    .put("important", target.isImportantForAccessibility()).put("virtualViews", virtualViews(target));
+                    .put("important", target.isImportantForAccessibility()).put("virtualViews", virtualViews(target))
+                    .put("spoken", target.createAccessibilityNodeInfo().getContentDescription());
             if (target instanceof android.widget.TextView) {
                 android.widget.TextView text = (android.widget.TextView) target;
                 android.graphics.Typeface font = text.getTypeface();
@@ -234,6 +276,28 @@ final class TestAgent {
             ViewGroup group = (ViewGroup) target;
             for (int i = 0; i < group.getChildCount(); i++) viewMetrics(group.getChildAt(i), query, origin, out);
         }
+    }
+
+    /** How opaque v shows, its parents' alpha included. */
+    private static float shownAlpha(View v) {
+        float alpha = v.getAlpha();
+        for (android.view.ViewParent p = v.getParent(); p instanceof View; p = p.getParent()) alpha *= ((View) p).getAlpha();
+        return alpha;
+    }
+
+    /** The surface point, by ID, of the top left of each of the views ids that shows, for the views the bars place. */
+    private JSONObject placedViews(JSONArray ids) throws JSONException {
+        JSONObject places = new JSONObject();
+        int[] origin = new int[2], at = new int[2];
+        view.getLocationInWindow(origin);
+        float d = view.density();
+        for (int i = 0; i < ids.length(); i++) {
+            View v = view.testView(ids.getInt(i));
+            if (v == null || !v.isShown() || shownAlpha(v) <= 0 || !v.getGlobalVisibleRect(new android.graphics.Rect())) continue;
+            v.getLocationInWindow(at);
+            places.put(Integer.toString(ids.getInt(i)), new JSONObject().put("x", (at[0] - origin[0]) / d).put("y", (at[1] - origin[1]) / d));
+        }
+        return places;
     }
 
     /** Counts the virtual views assistive technology reaches inside v, such as a canvas's nodes. */
@@ -305,6 +369,14 @@ final class TestAgent {
                 finger(id, points, op.getString("op").equals("drag"), stepPts, Math.max(op.optLong("hold", 100), 100));
                 return;
             }
+            case "motion": {
+                motion(op);
+                break;
+            }
+            case "fingers": {
+                fingers(id, op.getJSONArray("frames"));
+                return;
+            }
             case "scroll-ready": {
                 View scroll = scrollAt(view, window(op.getDouble("x"), op.getDouble("y")));
                 view.testReply(id, "", Boolean.toString(scroll != null &&
@@ -339,10 +411,15 @@ final class TestAgent {
             case "scroll": {
                 float[] from = window(op.getDouble("x"), op.getDouble("y"));
                 float d = view.density();
-                float[] to = {from[0] - (float) op.getDouble("dx") * d, from[1] - (float) op.getDouble("dy") * d};
+                float dx = Math.round(op.getDouble("dx") * d), dy = Math.round(op.getDouble("dy") * d);
+                from[0] = Math.round(from[0]);
+                from[1] = Math.round(from[1]);
                 List<float[]> points = new ArrayList<>();
                 points.add(from);
-                points.add(to);
+                // A scroll view that holds the finger itself loses the touch slop, but one that takes it over from a view inside loses the whole move that passes the slop. A first move just past it costs the same on every drag, so ScrollIntoView learns what to add and stops where it should.
+                float first = ViewConfiguration.get(view.getContext()).getScaledTouchSlop() + 1, far = Math.max(Math.abs(dx), Math.abs(dy));
+                if (far > first) points.add(new float[] {from[0] - Math.round(dx * first / far), from[1] - Math.round(dy * first / far)});
+                points.add(new float[] {from[0] - dx, from[1] - dy});
                 finger(id, points, true, 10f, 100);
                 return;
             }
@@ -350,13 +427,16 @@ final class TestAgent {
                 wheel(id, op);
                 return;
             }
+            case "touchpad-swipe": {
+                touchpadSwipe(id, op);
+                return;
+            }
+            case "touchpad-pinch": {
+                touchpadPinch(id, op);
+                return;
+            }
             case "pinch": {
-                // nsgotest's Pinch gives scales; a span from and to, in points, otherwise.
-                JSONArray path = op.optJSONArray("scales");
-                if (path == null) {
-                    pinch(id, op);
-                    return;
-                }
+                JSONArray path = op.getJSONArray("scales");
                 float[] scales = new float[path.length()];
                 for (int i = 0; i < scales.length; i++) scales[i] = (float) path.getDouble(i);
                 pinchScales(id, window(op.getDouble("x"), op.getDouble("y")), scales);
@@ -366,10 +446,10 @@ final class TestAgent {
                 type(op.getString("text"));
                 break;
             case "compose":
-                compose(op.getString("text"), false);
+                compose(op.getString("text"), false, op.optJSONArray("selection"), op.optJSONArray("highlight"));
                 break;
             case "commit":
-                compose(op.getString("text"), true);
+                compose(op.getString("text"), true, null, null);
                 break;
             case "key":
                 key(op.getJSONArray("parts"));
@@ -423,6 +503,12 @@ final class TestAgent {
             case "edit-menu-choose": {
                 ActionMode mode = editMenu(activity().getWindow().getDecorView());
                 if (mode == null) throw new IllegalStateException("no edit menu is open");
+                if (op.has("clip")) {
+                    String failed = Clipboard.setText(view.getContext().getSystemService(ClipboardManager.class),
+                            op.getString("clip"), op.has("html") ? op.getString("html") : null, false);
+                    if (!failed.isEmpty()) throw new IllegalStateException(failed);
+                    mode.invalidate(); // Paste shows with something to paste
+                }
                 Menu menu = mode.getMenu();
                 MenuItem chosen = null;
                 for (int i = 0; i < menu.size(); i++) {
@@ -438,9 +524,54 @@ final class TestAgent {
                 }
                 break;
             }
+            case "magnifier": {
+                // What the text magnifier shows the middle of, in the view's points, and "" while none shows (TextMagnifier.java).
+                android.widget.Magnifier shown = (android.widget.Magnifier) field(field(view, "magnifier"), "magnifier");
+                android.graphics.Point at = shown == null ? null : shown.getSourcePosition();
+                int[] window = new int[2];
+                view.getLocationInWindow(window);
+                view.testReply(id, "", at == null ? "" : new JSONObject()
+                        .put("X", (at.x + shown.getSourceWidth() / 2f - window[0]) / view.getResources().getDisplayMetrics().density)
+                        .put("Y", (at.y + shown.getSourceHeight() / 2f - window[1]) / view.getResources().getDisplayMetrics().density).toString());
+                return;
+            }
+            case "popup-menu": {
+                android.widget.PopupMenu shown = op.optBoolean("close") ? (android.widget.PopupMenu) field(view, "popup") : null;
+                if (shown != null) shown.dismiss();
+                View list = popupList();
+                view.testReply(id, "", list == null ? "" : popupMenu((ViewGroup) list).toString());
+                return;
+            }
+            case "selection-toolbar": {
+                // The titles of the selection's toolbar, "" while none shows, or the choice of one.
+                Object selected = field(view, "selection");
+                ActionMode mode = selected == null ? null : (ActionMode) field(selected, "toolbar");
+                if (mode == null) {
+                    if (op.has("choose")) throw new IllegalStateException("no selection toolbar is open");
+                    view.testReply(id, "", "");
+                    return;
+                }
+                Menu menu = mode.getMenu();
+                JSONArray titles = new JSONArray();
+                MenuItem chosen = null;
+                for (int i = 0; i < menu.size(); i++) {
+                    MenuItem item = menu.getItem(i);
+                    if (!item.isVisible()) continue;
+                    titles.put(item.getTitle());
+                    if (op.optString("choose").contentEquals(item.getTitle())) chosen = item;
+                }
+                if (!op.has("choose")) {
+                    view.testReply(id, "", titles.toString());
+                    return;
+                }
+                if (chosen == null) throw new IllegalStateException("the selection toolbar offers " + titles);
+                menu.performIdentifierAction(chosen.getItemId(), 0);
+                break;
+            }
             case "copy-selection": {
                 Selection selected = (Selection) field(view, "selection");
                 if (selected == null || selected.isEmpty()) throw new IllegalStateException("no native text selection");
+                if (op.optBoolean("all")) selected.selectAll();
                 selected.copy();
                 break;
             }
@@ -500,6 +631,16 @@ final class TestAgent {
                 ui.post(check[0]);
                 return;
             }
+            case "pick-images": {
+                // Prepares the files at paths as the photo picker's images, off the UI thread as a pick does, and answers with EventPick's data.
+                JSONArray paths = op.getJSONArray("paths");
+                List<android.net.Uri> uris = new ArrayList<>();
+                for (int i = 0; i < paths.length(); i++) uris.add(android.net.Uri.fromFile(new java.io.File(paths.getString(i))));
+                Services.Pick pick = new Services.Pick(0, uris.size(), op.optInt("maxDimension"), 0, true);
+                Context context = view.getContext().getApplicationContext();
+                new Thread(() -> view.testReply(id, "", Services.prepare(context, uris, pick, false)), "nsgo-pick").start();
+                return;
+            }
             case "select-tab":
                 view.inputGate.enterScripted();
                 try {
@@ -544,6 +685,9 @@ final class TestAgent {
                 view.testReply(id, "", metrics.toString());
                 return;
             }
+            case "placed-views":
+                view.testReply(id, "", placedViews(op.getJSONArray("ids")).toString());
+                return;
             case "tab-badge":
                 view.testReply(id, "", tabBadge(op.getInt("index")));
                 return;
@@ -616,6 +760,9 @@ final class TestAgent {
                 viewParent.addView(view);
                 viewParent = null;
                 break;
+            case "late-view-safe-area":
+                lateViewSafeArea(id);
+                return;
             case "widget-pin":
                 view.testReply(id, "", Boolean.toString(AppWidgets.pin(activity(),op.getString("kind"))));
                 return;
@@ -629,6 +776,69 @@ final class TestAgent {
                 throw new IllegalArgumentException("unknown step " + op);
         }
         view.testReply(id, "", "");
+    }
+
+    /** The list of the popup menu that shows in a window of its own (NsgoView.popupMenu), or null. */
+    private View popupList() {
+        if (Build.VERSION.SDK_INT < 29) throw new IllegalStateException("needs Android 10");
+        for (View root : android.view.inspector.WindowInspector.getGlobalWindowViews()) {
+            if (root == view.getRootView() || !root.isShown()) continue;
+            View list = descendant(root, android.widget.ListView.class);
+            if (list != null) return list;
+        }
+        return null;
+    }
+
+    private static View descendant(View v, Class<?> type) {
+        if (type.isInstance(v)) return v;
+        if (v instanceof ViewGroup) {
+            ViewGroup group = (ViewGroup) v;
+            for (int i = 0; i < group.getChildCount(); i++) {
+                View found = descendant(group.getChildAt(i), type);
+                if (found != null) return found;
+            }
+        }
+        return null;
+    }
+
+    /** A popup menu's frame, in points of the surface, and its rows as Android draws them. */
+    private JSONObject popupMenu(ViewGroup list) throws Exception {
+        int[] at = new int[2], origin = new int[2];
+        list.getLocationOnScreen(at);
+        view.getLocationOnScreen(origin);
+        float density = view.density();
+        JSONArray rows = new JSONArray();
+        int[] label = new int[2];
+        if (list.getChildCount() > 0 && list.getChildAt(0).findViewById(android.R.id.title) != null) list.getChildAt(0).findViewById(android.R.id.title).getLocationOnScreen(label);
+        for (int i = 0; i < list.getChildCount(); i++) {
+            View row = list.getChildAt(i);
+            View title = row.findViewById(android.R.id.title), divider = row.findViewById(row.getResources().getIdentifier("group_divider", "id", "android"));
+            android.widget.CompoundButton mark = (android.widget.CompoundButton) descendant(row, android.widget.CompoundButton.class);
+            boolean marked = mark != null && mark.getVisibility() == View.VISIBLE;
+            android.widget.ImageView icon = row.findViewById(android.R.id.icon);
+            rows.put(new JSONObject()
+                    .put("Icon", icon == null || icon.getVisibility() != View.VISIBLE || icon.getDrawable() == null ? "" : iconLook(icon.getDrawable(), density))
+                    .put("Label", title instanceof TextView ? ((TextView) title).getText().toString() : "")
+                    .put("Radio", marked && mark instanceof android.widget.RadioButton)
+                    .put("Checkbox", marked && mark instanceof android.widget.CheckBox)
+                    .put("Checked", marked && mark.isChecked())
+                    .put("Divider", divider != null && divider.getVisibility() == View.VISIBLE));
+        }
+        return new JSONObject()
+                .put("X", (at[0] - origin[0]) / density).put("Y", (at[1] - origin[1]) / density)
+                .put("Width", list.getWidth() / density).put("Height", list.getHeight() / density)
+                .put("LabelX", (label[0] - at[0]) / density).put("Rows", rows);
+    }
+
+    /** A menu icon's side in points and the color and opacity of its middle, such as "24 #ff0000 100%". */
+    private static String iconLook(android.graphics.drawable.Drawable icon, float density) {
+        android.graphics.Rect bounds = icon.copyBounds();
+        android.graphics.Bitmap drawn = android.graphics.Bitmap.createBitmap(icon.getIntrinsicWidth(), icon.getIntrinsicHeight(), android.graphics.Bitmap.Config.ARGB_8888);
+        icon.setBounds(0, 0, drawn.getWidth(), drawn.getHeight());
+        icon.draw(new android.graphics.Canvas(drawn));
+        icon.setBounds(bounds);
+        int c = drawn.getPixel(drawn.getWidth() / 2, drawn.getHeight() / 2);
+        return String.format(java.util.Locale.ROOT, "%d #%06x %d%%", Math.round(drawn.getWidth() / density), c & 0xffffff, Math.round(android.graphics.Color.alpha(c) / 2.55f));
     }
 
     /** Returns the edit menu a text field under v has open, or null. */
@@ -681,6 +891,34 @@ final class TestAgent {
         } finally {
             ownsEngine.setBoolean(view, owned);
         }
+    }
+
+    /**
+     * Adds a second view over the app's in its window, long after the window gave out its insets, as a host does behind
+     * its own loading screen, and answers with the safe area both have. The second starts no app.
+     */
+    private void lateViewSafeArea(int id) {
+        NsgoView late = new NsgoView(view.getContext());
+        late.detachFromEngine();
+        ViewGroup parent = (ViewGroup) view.getParent();
+        parent.addView(late, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        whenLaidOut(id, () -> {
+            try {
+                JSONObject safe = new JSONObject().put("late", safeArea(late)).put("shown", safeArea(view));
+                view.testReply(id, "", safe.toString());
+            } catch (Exception e) {
+                view.testReply(id, e.toString(), "");
+            } finally {
+                parent.removeView(late);
+            }
+        });
+    }
+
+    /** The safe area v last took from its window, in pixels. */
+    private static JSONArray safeArea(NsgoView v) throws Exception {
+        JSONArray edges = new JSONArray();
+        for (String edge : new String[] {"safeTop", "safeRight", "safeBottom", "safeLeft"}) edges.put(field(v, edge));
+        return edges;
     }
 
     /** Reads the real native tree, including while its Go graph is detached. */
@@ -761,7 +999,9 @@ final class TestAgent {
         }, at);
     }
 
-    /** Dispatches real ACTION_SCROLL generic motion event(s) from a mouse or touchpad. */
+    /**
+     * Dispatches ACTION_SCROLL generic motion event(s) with a mouse's or a touchpad's source. Android sends a mouse's to the view under the pointer, but a touchpad's to the focused view, as SOURCE_TOUCHPAD is a position, not a place on the screen. Android 14's own touchpad driver sends neither for two fingers: they come as touchpadSwipe sends them.
+     */
     private void wheel(int id, JSONObject op) throws Exception {
         float[] p = window(op.getDouble("x"), op.getDouble("y"));
         boolean touchpad = op.optBoolean("touchpad");
@@ -802,58 +1042,223 @@ final class TestAgent {
         coords[0].setAxisValue(MotionEvent.AXIS_VSCROLL, vscroll);
         MotionEvent e = MotionEvent.obtain(time, time, MotionEvent.ACTION_SCROLL, 1, props, coords,
                 meta, 0, 1f, 1f, 0, 0, source, 0);
-        activity().dispatchGenericMotionEvent(e);
-        e.recycle();
-    }
-
-    /** Dispatches a real two-finger pinch gesture centered at (x, y) from span0 to span1 points. */
-    private void pinch(int id, JSONObject op) throws Exception {
-        float[] center = window(op.getDouble("x"), op.getDouble("y"));
-        float d = view.density();
-        float half0 = (float) op.optDouble("from", 40) * d / 2f;
-        float half1 = (float) op.optDouble("to", 120) * d / 2f;
-        int steps = Math.max(op.optInt("steps", 6), 2);
-        long down = SystemClock.uptimeMillis();
-        touchTwo(down, down, MotionEvent.ACTION_DOWN, 1, center[0] - half0, center[1], center[0] + half0, center[1]);
-        touchTwo(down, down + 16, MotionEvent.ACTION_POINTER_DOWN | (1 << MotionEvent.ACTION_POINTER_INDEX_SHIFT),
-                2, center[0] - half0, center[1], center[0] + half0, center[1]);
-        long at = 32;
-        for (int i = 1; i <= steps; i++) {
-            float half = half0 + (half1 - half0) * i / steps;
-            long time = down + at;
-            ui.postDelayed(() -> touchTwo(down, time, MotionEvent.ACTION_MOVE, 2,
-                    center[0] - half, center[1], center[0] + half, center[1]), at);
-            at += 16;
+        view.inputGate.enterScripted();
+        try {
+            activity().dispatchGenericMotionEvent(e);
+        } finally {
+            view.inputGate.leaveScripted();
+            e.recycle();
         }
-        long up = down + at;
-        ui.postDelayed(() -> {
-            touchTwo(down, up, MotionEvent.ACTION_POINTER_UP | (1 << MotionEvent.ACTION_POINTER_INDEX_SHIFT),
-                    2, center[0] - half1, center[1], center[0] + half1, center[1]);
-            touchTwo(down, up + 16, MotionEvent.ACTION_UP, 1,
-                    center[0] - half1, center[1], center[0] + half1, center[1]);
-            view.testReply(id, "", "");
-        }, at);
     }
 
-    private void touchTwo(long down, long time, int action, int count, float x0, float y0, float x1, float y1) {
-        MotionEvent.PointerProperties[] props = new MotionEvent.PointerProperties[count];
-        MotionEvent.PointerCoords[] coords = new MotionEvent.PointerCoords[count];
-        for (int i = 0; i < count; i++) {
+    /** When the touch the "motion" steps send went down, and when their last event was. */
+    private long motionDown, motionLast;
+
+    /** Dispatches one event of a finger's or a mouse's touch, or of a mouse's hover, with every pointer down at its place. It happens now, or "after" milliseconds after the last one, however long the steps take. */
+    private void motion(JSONObject op) throws JSONException {
+        int action = op.getInt("action");
+        boolean mouse = op.optBoolean("mouse");
+        long now = op.has("after") ? motionLast + op.getLong("after") : SystemClock.uptimeMillis();
+        motionLast = now;
+        if (action == MotionEvent.ACTION_DOWN) motionDown = now;
+        MotionEvent e = pointersEvent(motionDown, now, action | op.optInt("index") << MotionEvent.ACTION_POINTER_INDEX_SHIFT,
+                op.getJSONArray("pointers"), op.optInt("buttons"), mouse);
+        view.inputGate.enterScripted();
+        try {
+            if (action == MotionEvent.ACTION_HOVER_ENTER || action == MotionEvent.ACTION_HOVER_MOVE || action == MotionEvent.ACTION_HOVER_EXIT) {
+                activity().dispatchGenericMotionEvent(e);
+            } else {
+                activity().dispatchTouchEvent(e);
+            }
+        } finally {
+            view.inputGate.leaveScripted();
+            e.recycle();
+        }
+    }
+
+    /** An event of the pointers at, each at its ID, X and Y in points. */
+    private MotionEvent pointersEvent(long down, long time, int action, JSONArray at, int buttons, boolean mouse) throws JSONException {
+        MotionEvent.PointerProperties[] props = new MotionEvent.PointerProperties[at.length()];
+        MotionEvent.PointerCoords[] coords = new MotionEvent.PointerCoords[at.length()];
+        for (int i = 0; i < at.length(); i++) {
+            JSONObject pointer = at.getJSONObject(i);
             props[i] = new MotionEvent.PointerProperties();
-            props[i].id = i;
-            props[i].toolType = MotionEvent.TOOL_TYPE_FINGER;
+            props[i].id = pointer.getInt("ID");
+            props[i].toolType = mouse ? MotionEvent.TOOL_TYPE_MOUSE : MotionEvent.TOOL_TYPE_FINGER;
+            float[] p = window(pointer.getDouble("X"), pointer.getDouble("Y"));
             coords[i] = new MotionEvent.PointerCoords();
-            coords[i].pressure = 1f;
-            coords[i].size = 1f;
+            coords[i].x = p[0];
+            coords[i].y = p[1];
+            coords[i].pressure = coords[i].size = 1;
         }
-        coords[0].x = x0;
-        coords[0].y = y0;
-        if (count > 1) {
-            coords[1].x = x1;
-            coords[1].y = y1;
+        return MotionEvent.obtain(down, time, action, at.length(), props, coords, 0, buttons, 1, 1, 0, 0,
+                mouse ? InputDevice.SOURCE_MOUSE : InputDevice.SOURCE_TOUCHSCREEN, 0);
+    }
+
+    /**
+     * Dispatches a touch of several fingers, a frame every 16 ms: each frame lists the fingers
+     * down with their ids, at most one of them landed or lifted since the last, and the fingers
+     * of the last frame lift in turn.
+     */
+    private void fingers(int id, JSONArray frames) throws JSONException {
+        long down = SystemClock.uptimeMillis();
+        long at = 0;
+        List<MotionEvent> events = new ArrayList<>();
+        JSONArray before = new JSONArray();
+        for (int i = 0; i < frames.length(); i++, at += 16) {
+            JSONArray frame = frames.getJSONArray(i);
+            int landed = missing(frame, before), lifted = missing(before, frame);
+            if (landed >= 0) {
+                events.add(pointersEvent(down, down + at, frame.length() == 1 ? MotionEvent.ACTION_DOWN
+                        : MotionEvent.ACTION_POINTER_DOWN | landed << MotionEvent.ACTION_POINTER_INDEX_SHIFT, frame, 0, false));
+            } else if (lifted >= 0) {
+                events.add(pointersEvent(down, down + at,
+                        MotionEvent.ACTION_POINTER_UP | lifted << MotionEvent.ACTION_POINTER_INDEX_SHIFT, before, 0, false));
+            } else {
+                events.add(pointersEvent(down, down + at, MotionEvent.ACTION_MOVE, frame, 0, false));
+            }
+            before = frame;
         }
-        MotionEvent e = MotionEvent.obtain(down, time, action, count, props, coords,
-                0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0);
+        for (; before.length() > 0; at += 16) {
+            events.add(pointersEvent(down, down + at, before.length() == 1 ? MotionEvent.ACTION_UP : MotionEvent.ACTION_POINTER_UP, before, 0, false));
+            before.remove(0);
+        }
+        for (MotionEvent e : events) {
+            ui.postDelayed(() -> {
+                view.inputGate.enterScripted();
+                try {
+                    activity().dispatchTouchEvent(e);
+                } finally {
+                    view.inputGate.leaveScripted();
+                    e.recycle();
+                }
+            }, e.getEventTime() - down);
+        }
+        ui.postDelayed(() -> view.testReply(id, "", ""), at);
+    }
+
+    /** The index in fingers of one that others has not, or -1. */
+    private static int missing(JSONArray fingers, JSONArray others) throws JSONException {
+        for (int i = 0; i < fingers.length(); i++) {
+            boolean found = false;
+            for (int k = 0; k < others.length(); k++) {
+                found |= others.getJSONObject(k).getInt("ID") == fingers.getJSONObject(i).getInt("ID");
+            }
+            if (!found) return i;
+        }
+        return -1;
+    }
+
+    /**
+     * Scrolls with two fingers on a touchpad as Android's own touchpad driver reports them from API 34: with the pointer at (x, y), a mouse's touch by one finger, classified as a two-finger swipe, that starts at the pointer and goes on by each step's (x, y) points, lifting rest ms after the last. One of no steps is cancelled, as Android 15 stops a fling.
+     */
+    private void touchpadSwipe(int id, JSONObject op) throws Exception {
+        if (Build.VERSION.SDK_INT < 34) {
+            view.testReply(id, "a touchpad's two-finger swipe needs API 34", "");
+            return;
+        }
+        float[] at = window(op.getDouble("x"), op.getDouble("y"));
+        int meta = metaOf(op.optJSONObject("modifiers"));
+        JSONArray steps = op.getJSONArray("steps");
+        long down = SystemClock.uptimeMillis();
+        // The pointer comes to rest where the swipe starts, and Android says it left as the touch begins.
+        swipeEvent(down, down, MotionEvent.ACTION_HOVER_ENTER, at, 0, 0, meta);
+        swipeEvent(down, down, MotionEvent.ACTION_HOVER_EXIT, at, 0, 0, meta);
+        swipeEvent(down, down, MotionEvent.ACTION_DOWN, at, 0, 0, meta);
+        long delay = 0;
+        for (int i = 0; i < steps.length(); i++) {
+            JSONObject s = steps.getJSONObject(i);
+            float dx = (float) s.optDouble("x", 0) * view.density(), dy = (float) s.optDouble("y", 0) * view.density();
+            at = new float[] {at[0] + dx, at[1] + dy};
+            float[] p = at;
+            delay += 16;
+            long time = down + delay;
+            ui.postDelayed(() -> swipeEvent(down, time, MotionEvent.ACTION_MOVE, p, dx, dy, meta), delay);
+        }
+        float[] last = at;
+        delay += Math.max(op.optLong("rest", 0), 1);
+        long up = down + delay;
+        ui.postDelayed(() -> {
+            swipeEvent(down, up, steps.length() == 0 ? MotionEvent.ACTION_CANCEL : MotionEvent.ACTION_UP, last, 0, 0, meta);
+            view.testReply(id, "", "");
+        }, delay);
+    }
+
+    private void swipeEvent(long down, long time, int action, float[] p, float dx, float dy, int meta) {
+        boolean hover = action == MotionEvent.ACTION_HOVER_ENTER || action == MotionEvent.ACTION_HOVER_EXIT;
+        MotionEvent.PointerProperties finger = new MotionEvent.PointerProperties();
+        finger.id = 0;
+        finger.toolType = MotionEvent.TOOL_TYPE_FINGER;
+        MotionEvent.PointerCoords coords = new MotionEvent.PointerCoords();
+        coords.x = p[0];
+        coords.y = p[1];
+        coords.pressure = hover ? 0 : 1;
+        // The distances point the other way from the finger.
+        coords.setAxisValue(MotionEvent.AXIS_GESTURE_SCROLL_X_DISTANCE, -dx);
+        coords.setAxisValue(MotionEvent.AXIS_GESTURE_SCROLL_Y_DISTANCE, -dy);
+        MotionEvent e = MotionEvent.obtain(down, time, action, 1, new MotionEvent.PointerProperties[] {finger},
+                new MotionEvent.PointerCoords[] {coords}, meta, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_MOUSE,
+                view.getDisplay().getDisplayId(), 0,
+                hover ? MotionEvent.CLASSIFICATION_NONE : MotionEvent.CLASSIFICATION_TWO_FINGER_SWIPE);
+        view.inputGate.enterScripted();
+        try {
+            if (hover) activity().dispatchGenericMotionEvent(e);
+            else activity().dispatchTouchEvent(e);
+        } finally {
+            view.inputGate.leaveScripted();
+            e.recycle();
+        }
+    }
+
+    /**
+     * Pinches on a touchpad as Android's own touchpad driver reports it from API 34 (AOSP GestureConverter::handlePinch): a mouse's touch by two fingers, classified as a pinch, that land 200 pixels apart with the pointer at (x, y) in their middle, move to each of scales times that and lift.
+     */
+    private void touchpadPinch(int id, JSONObject op) throws Exception {
+        if (Build.VERSION.SDK_INT < 34) {
+            view.testReply(id, "a touchpad's pinch needs API 34", "");
+            return;
+        }
+        float[] at = window(op.getDouble("x"), op.getDouble("y"));
+        JSONArray scales = op.getJSONArray("scales");
+        int second = 1 << MotionEvent.ACTION_POINTER_INDEX_SHIFT;
+        long down = SystemClock.uptimeMillis();
+        swipeEvent(down, down, MotionEvent.ACTION_HOVER_ENTER, at, 0, 0, 0);
+        swipeEvent(down, down, MotionEvent.ACTION_HOVER_EXIT, at, 0, 0, 0);
+        pinchEvent(down, down, MotionEvent.ACTION_DOWN, 1, at, 1, 1);
+        pinchEvent(down, down, MotionEvent.ACTION_POINTER_DOWN | second, 2, at, 1, 1);
+        long delay = 0;
+        float last = 1;
+        for (int i = 0; i < scales.length(); i++) {
+            float scale = (float) scales.getDouble(i), factor = scale / last;
+            last = scale;
+            delay += 16;
+            long time = down + delay;
+            ui.postDelayed(() -> pinchEvent(down, time, MotionEvent.ACTION_MOVE, 2, at, scale, factor), delay);
+        }
+        float end = last;
+        long up = down + delay + 1;
+        ui.postDelayed(() -> {
+            pinchEvent(down, up, MotionEvent.ACTION_POINTER_UP | second, 2, at, end, 1);
+            pinchEvent(down, up, MotionEvent.ACTION_UP, 1, at, end, 1);
+            view.testReply(id, "", "");
+        }, delay + 1);
+    }
+
+    private void pinchEvent(long down, long time, int action, int count, float[] at, float scale, float factor) {
+        MotionEvent.PointerProperties[] fingers = new MotionEvent.PointerProperties[2];
+        MotionEvent.PointerCoords[] coords = new MotionEvent.PointerCoords[2];
+        for (int i = 0; i < 2; i++) {
+            fingers[i] = new MotionEvent.PointerProperties();
+            fingers[i].id = i;
+            fingers[i].toolType = MotionEvent.TOOL_TYPE_FINGER;
+            coords[i] = new MotionEvent.PointerCoords();
+            coords[i].x = at[0] + (i == 0 ? -100 : 100) * scale;
+            coords[i].y = at[1];
+            coords[i].pressure = 1;
+        }
+        coords[0].setAxisValue(MotionEvent.AXIS_GESTURE_PINCH_SCALE_FACTOR, factor);
+        MotionEvent e = MotionEvent.obtain(down, time, action, count, fingers, coords, 0, 0, 1f, 1f, 0, 0,
+                InputDevice.SOURCE_MOUSE, view.getDisplay().getDisplayId(), 0, MotionEvent.CLASSIFICATION_PINCH);
         view.inputGate.enterScripted();
         try {
             activity().dispatchTouchEvent(e);
@@ -874,7 +1279,7 @@ final class TestAgent {
         return meta;
     }
 
-    /** Two fingers, with their distance relative to where they started, for nsgotest's Pinch. */
+    /** Two fingers, with their distance relative to where they started. */
     private void pinchScales(int id, float[] center, float[] scales) {
         if (scales.length == 0) {
             view.testReply(id, "", "");
@@ -989,9 +1394,11 @@ final class TestAgent {
     /**
      * Composes text in the focused field through its InputConnection, as an
      * input method does, or commits it; composing nothing ends the
-     * composition.
+     * composition. selection is where the input method then puts its
+     * selection in the text, and highlight the part it fills and in which
+     * ARGB color, underlining it all, each null for none.
      */
-    private void compose(String text, boolean commit) {
+    private void compose(String text, boolean commit, JSONArray selection, JSONArray highlight) throws JSONException {
         View f = activity().getCurrentFocus();
         InputConnection ic = f == null ? null : f.onCreateInputConnection(new EditorInfo());
         if (ic == null) throw new IllegalStateException("no field has the keyboard");
@@ -1004,7 +1411,19 @@ final class TestAgent {
                 ic.setComposingText("", 1);
                 ic.finishComposingText();
             } else {
-                ic.setComposingText(text, 1);
+                CharSequence composed = text;
+                if (highlight != null) {
+                    SpannableString styled = new SpannableString(text);
+                    styled.setSpan(new UnderlineSpan(), 0, text.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                    styled.setSpan(new BackgroundColorSpan(highlight.getInt(2)), highlight.getInt(0), highlight.getInt(1), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                    composed = styled;
+                }
+                ic.setComposingText(composed, 1);
+                if (selection != null) {
+                    Editable value = ((EditText) f).getText();
+                    int start = BaseInputConnection.getComposingSpanStart(value);
+                    ic.setSelection(start + selection.getInt(0), start + selection.getInt(1));
+                }
             }
             ic.endBatchEdit();
         } finally {
@@ -1071,8 +1490,26 @@ final class TestAgent {
             case "down": return KeyEvent.KEYCODE_DPAD_DOWN;
             case "home": return KeyEvent.KEYCODE_MOVE_HOME;
             case "end": return KeyEvent.KEYCODE_MOVE_END;
+            case "insert": return KeyEvent.KEYCODE_INSERT;
+            case "pageup": return KeyEvent.KEYCODE_PAGE_UP;
+            case "pagedown": return KeyEvent.KEYCODE_PAGE_DOWN;
+            case "`": return KeyEvent.KEYCODE_GRAVE;
+            case "-": return KeyEvent.KEYCODE_MINUS;
+            case "=": return KeyEvent.KEYCODE_EQUALS;
+            case "[": return KeyEvent.KEYCODE_LEFT_BRACKET;
+            case "]": return KeyEvent.KEYCODE_RIGHT_BRACKET;
+            case "\\": return KeyEvent.KEYCODE_BACKSLASH;
+            case ";": return KeyEvent.KEYCODE_SEMICOLON;
+            case "'": return KeyEvent.KEYCODE_APOSTROPHE;
+            case ",": return KeyEvent.KEYCODE_COMMA;
+            case ".": return KeyEvent.KEYCODE_PERIOD;
+            case "/": return KeyEvent.KEYCODE_SLASH;
+            case "printscreen": throw new IllegalArgumentException("Android takes the printscreen key for its own screenshot: no app hears it");
             default:
-                if (name.matches("f([1-9]|1[0-2])")) return KeyEvent.KEYCODE_F1 + Integer.parseInt(name.substring(1)) - 1;
+                if (name.matches("f([1-9]|1\\d|2[0-4])")) {
+                    int fn = Integer.parseInt(name.substring(1));
+                    return fn <= 12 ? KeyEvent.KEYCODE_F1 + fn - 1 : 326 + fn - 13;
+                }
                 if (name.length() == 1) {
                     char c = name.charAt(0);
                     if (c >= 'a' && c <= 'z') return KeyEvent.KEYCODE_A + (c - 'a');
@@ -1108,12 +1545,14 @@ final class TestAgent {
         // A key with Control is offered to the keymap first, as NsgoView.dispatchKeyEvent offers it before the window's input stage tries it as a shortcut, so a KeyAlways binding takes Control+A before the field selects all. A consumed key is released at once so its consumed state cannot leak into the next test.
         view.inputGate.enterScripted();
         try {
-            if ((meta & KeyEvent.META_CTRL_ON) != 0 && view.keyBindingShortcut(down)) {
-                view.keyBindingShortcut(up);
-                return;
+            if ((meta & KeyEvent.META_CTRL_ON) != 0 && !view.capturesHardwareKey(down)) {
+                if (view.keyBindingShortcut(down)) {
+                    view.keyBindingShortcut(up);
+                    return;
+                }
+                if (a.dispatchKeyShortcutEvent(down)) return;
             }
-            if ((meta & KeyEvent.META_CTRL_ON) != 0 && a.dispatchKeyShortcutEvent(down)) return;
-            a.dispatchKeyEvent(down);
+            if (!a.dispatchKeyEvent(down)) view.searchFocus(down);
             a.dispatchKeyEvent(up);
         } finally {
             view.inputGate.leaveScripted();

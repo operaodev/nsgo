@@ -24,7 +24,7 @@ type (
 	WindowClosing = core.WindowClosing
 	// ShutdownMode says when the app ends by itself.
 	ShutdownMode = core.ShutdownMode
-	// QuitRequest is a user or system request to quit. Forced reports a system session ending.
+	// QuitRequest is a user or system request to quit, or a request to restart. Forced reports a system session ending; Restart reports a restart after it quits.
 	QuitRequest = core.QuitRequest
 	// Tray is a tray icon: in the macOS menu bar, or a Linux StatusNotifierItem.
 	Tray = core.Tray
@@ -144,10 +144,11 @@ func MainWindow(cx *core.Scope) *Window { return cx.MainWindow() }
 
 // OnReopen runs fn when the user opens the app again while it runs: by
 // clicking it in the Dock or launching it a second time. Without a
-// handler the main window shows and takes the focus.
+// handler the main window shows and takes the focus. A login item with
+// nothing to open leaves the running app alone.
 func OnReopen(cx *core.Scope, fn func()) { cx.OnReopen(fn) }
 
-// OnQuitRequest runs fn when the user chooses Quit, when closing a window would end the desktop app (after OnClosing), when the system ends the session, or when NSGo's Windows setup or uninstaller closes the app. Handlers run newest first and may cancel or defer a user quit. Check QuitRequest.Forced before asking the user for a decision. core.Scope.Quit and Restart quit without asking.
+// OnQuitRequest runs fn when the user chooses Quit, when closing a window would end the desktop app (after OnClosing), when the system ends the session, when NSGo's Windows setup or uninstaller closes the app, or when desktop.RequestRestart or an update asks to restart. Handlers run newest first and may cancel or defer a user quit or restart. Check QuitRequest.Forced and QuitRequest.Restart before asking the user for a decision. core.Scope.Quit and Restart quit without asking.
 //
 //	desktop.OnQuitRequest(cx, func(q *desktop.QuitRequest) {
 //		if q.Forced() || !dirty.Get() {
@@ -179,7 +180,7 @@ func OnOpenLinks(cx *core.Scope, fn func(links []string)) { cx.OnOpenLinks(fn) }
 // OnLaunchData runs fn with each app-defined launch payload produced by nsgo.LaunchData, both on first launch and when a second desktop launch hands off to the running instance on macOS, Windows and Linux. Payloads that arrive before any handler wait for the first one registered. On a second launch carrying a non-empty payload, OnLaunchData runs before OnOpenFiles and OnOpenLinks and suppresses the default OnReopen so the app owns the requested action (such as opening a tab or window without an extra blank window). Other targets ignore it.
 func OnLaunchData(cx *core.Scope, fn func(data []byte)) { cx.OnLaunchData(fn) }
 
-// NewTray adds a tray icon, which cx keeps: an image, or a view that draws it and may change, a panel its primary click shows under it, and a menu its secondary click shows. Title shows beside either image or view on macOS. Read Tray.ClickBounds in OnClick or Menu to place a custom panel with Window.ShowAt where bounds are available. Read Tray.Visible to show another indicator while macOS's menu bar has no room for the icon, as behind a MacBook's notch.
+// NewTray adds a tray icon, which cx keeps: an image, or a view that draws it and may change, a panel its primary click shows under it, and a menu its secondary click shows. Title shows beside either image or view on macOS. Read Tray.ClickBounds in OnClick or Menu to place a custom panel with Window.ShowAt where bounds are available. Read Tray.Visible to show another indicator while the menu bar of macOS 26 or earlier has no room for the icon, as behind a MacBook's notch.
 func NewTray(cx *core.Scope, opts TrayOptions) *Tray { return cx.NewTray(opts) }
 
 const (
@@ -193,7 +194,7 @@ const (
 	HotKeyUnsupported = core.HotKeyUnsupported
 )
 
-// RegisterHotKey runs fn when key, in core.Scope.OnKey's form such as "alt+space", is pressed whichever app has the focus, while the current owner lives. The handle's State is Pending until the platform answers, then Registered, Taken or Unsupported, and Pending again while a change to the app's shortcuts registers them anew. Global shortcuts work on macOS, on Linux and, for an app run with nsgo.Run(App), on Windows; elsewhere, nsgo.NewView's hosts included, the handle is Unsupported. Linux uses X11 passive grabs, and its compositor's global-shortcut portal on Wayland, where the shortcut is Registered once the user accepts the binding, and Taken when the binding leaves it out.
+// RegisterHotKey runs fn when key, a single stroke in core.Scope.OnKey's form such as "alt+space", is pressed whichever app has the focus, while the current owner lives. The handle's State is Pending until the platform answers, then Registered, Taken or Unsupported, and Pending again while a change to the app's shortcuts registers them anew. A malformed stroke or a sequence is Unsupported immediately. Global shortcuts work on macOS, on Linux and, for an app run with nsgo.Run(App), on Windows; elsewhere, nsgo.NewView's hosts included, the handle is Unsupported. Linux uses X11 passive grabs, and its compositor's global-shortcut portal on Wayland, where the shortcut is Registered once the user accepts the binding, and Taken when the binding leaves it out.
 func RegisterHotKey(cx *core.Scope, key string, fn func()) *HotKey { return cx.RegisterHotKey(key, fn) }
 
 // SetDockVisible shows the app in the Dock and the app switcher, or
@@ -232,8 +233,9 @@ func ClearRecentFiles(cx *core.Scope) { cx.ClearRecentFiles() }
 // dev, and in a view a host embeds, it only quits.
 func Restart(cx *core.Scope) { cx.Restart() }
 
-// RequestRestart asks the OnQuitRequest handlers before restarting. A
-// canceled request leaves the app running; a deferred one waits for its answer.
+// RequestRestart asks the OnQuitRequest handlers before restarting, with
+// QuitRequest.Restart true. A canceled request leaves the app running; a
+// deferred one waits for its answer.
 func RequestRestart(cx *core.Scope) {
 	if IsAvailable(cx) {
 		cx.RequestRestart()

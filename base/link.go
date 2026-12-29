@@ -18,6 +18,8 @@ const (
 // Link is content that goes somewhere when pressed, with the link role and
 // no look of its own. In a Toolbar it is one of its items.
 type Link struct {
+	// Current marks the link as the current page (core.AccessibilityCurrentPage) while it returns true.
+	Current func() bool
 	// Invalid is core.View.Invalid, for accessibility and aria-invalid styles.
 	Invalid func() bool
 	// Href is where it goes, a URL or a path of the app's, shown only by
@@ -46,14 +48,17 @@ type Link struct {
 	StyleFunc func() core.Style
 	Children  []core.Node
 	Label     string
+	LabelFunc func() string
 	Hint      string
+	HintFunc  func() string
 	TestID    string
 	// HitSlop and HitSlopFunc are how far outside it presses count.
 	HitSlop     core.Edges
 	HitSlopFunc func() core.Edges
-	// OnLayout and Tooltip are its view's, as a core.View's.
-	OnLayout func(core.Bounds)
-	Tooltip  core.Node
+	// OnLayout, OnFocusIn, OnFocusOut and Tooltip are its view's, as a core.View's.
+	OnLayout              func(core.Bounds)
+	OnFocusIn, OnFocusOut func()
+	Tooltip               core.Node
 }
 
 // Render implements core.Node.
@@ -78,9 +83,19 @@ func (l Link) Render(cx *core.Scope) core.Node {
 			return l.Title
 		})
 	}
-	v := core.View{Class: l.Class, Style: l.Style, StyleFunc: l.StyleFunc, Role: core.RoleLink, Label: l.Label, Hint: l.Hint, TestID: l.TestID, OnLayout: l.OnLayout, Tooltip: tip,
-		Web:     core.WebViewProps{Href: l.Href, HrefFunc: l.HrefFunc},
-		HitSlop: l.HitSlop, HitSlopFunc: l.HitSlopFunc, Disabled: l.Disabled, Invalid: l.Invalid, Children: l.Children,
+	var current func() core.AccessibilityCurrent
+	if l.Current != nil {
+		current = func() core.AccessibilityCurrent {
+			if l.Current() {
+				return core.AccessibilityCurrentPage
+			}
+			return core.AccessibilityCurrentNone
+		}
+	}
+	v := core.View{Class: l.Class, Style: l.Style, StyleFunc: l.StyleFunc, Role: core.RoleLink, Label: l.Label, LabelFunc: l.LabelFunc, Hint: l.Hint, HintFunc: l.HintFunc, TestID: l.TestID, OnLayout: l.OnLayout, OnFocusIn: l.OnFocusIn, OnFocusOut: l.OnFocusOut, Tooltip: tip,
+		Web:                  core.WebViewProps{Href: l.Href, HrefFunc: l.HrefFunc},
+		AccessibilityCurrent: current,
+		HitSlop:              l.HitSlop, HitSlopFunc: l.HitSlopFunc, Disabled: l.Disabled, Invalid: l.Invalid, Children: l.Children,
 		OnPress: func(e core.PressEvent) {
 			if to := href(); to != "" {
 				if l.OnOpen != nil {

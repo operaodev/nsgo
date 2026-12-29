@@ -100,6 +100,20 @@ ui.Button{
 }
 ```
 
+## The system's proxy
+
+`net/http` reads proxies only from the environment, which apps started from an icon seldom have. `systemproxy.ForRequest`, from `github.com/nsgo-dev/nsgo/systemproxy`, answers with the proxy of the system's settings on macOS, iOS, Windows, Linux and Android:
+
+```go
+transport := http.DefaultTransport.(*http.Transport).Clone()
+transport.Proxy = systemproxy.ForRequest
+client := &http.Client{Transport: transport}
+```
+
+- The settings' exceptions, hosts a PAC file sends `DIRECT`, and loopback addresses are reached directly.
+- A change of the settings holds for the next request.
+- On desktops `HTTPS_PROXY` and `HTTP_PROXY` win where they are set. On the web the browser applies its own proxy.
+
 ## Network state
 
 `cx.Env().Network()` says whether the device is `Online` and whether the connection is `Expensive`. `cx.OnNetworkChange` hears changes. Being online does not mean a given server answers.

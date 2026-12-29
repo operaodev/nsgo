@@ -41,8 +41,15 @@ type (
 	GlassEffect = driver.GlassEffect
 	// Keyframes are a keyframe animation's steps.
 	Keyframes = driver.Keyframes
-	// KeyframeAnimation runs Keyframes over a view on the platform.
+	// KeyframeAnimation runs Keyframes over a view on the platform. Its
+	// Fill says what the view shows during Delay and after the last of
+	// its Iterations: its own style by default (FillNone), the last step
+	// with FillForwards, the first step during Delay with FillBackwards,
+	// or both with FillBoth.
 	KeyframeAnimation = driver.KeyframeAnimation
+	// KeyframeFill is what a keyframe animation's view shows outside its
+	// iterations, as CSS's animation-fill-mode.
+	KeyframeFill = driver.KeyframeFill
 	// Keyframe is one resolved step of a keyframe animation.
 	Keyframe = driver.Keyframe
 	// KeyframeStep is one stop of a custom Keyframes set.
@@ -146,6 +153,19 @@ const (
 	GlassClear   = driver.GlassClear
 )
 
+const (
+	// FillNone shows the view's own style during Delay and after the last
+	// iteration.
+	FillNone = driver.FillNone
+	// FillForwards keeps the last step after the last iteration.
+	FillForwards = driver.FillForwards
+	// FillBackwards shows the first step during Delay.
+	FillBackwards = driver.FillBackwards
+	// FillBoth shows the first step during Delay and keeps the last after
+	// the last iteration.
+	FillBoth = driver.FillBoth
+)
+
 var (
 	KeyframesSpin   = driver.KeyframesSpin
 	KeyframesPing   = driver.KeyframesPing
@@ -157,9 +177,7 @@ var (
 // KeyframeAnimation.Keyframes.
 func CustomKeyframes(steps ...KeyframeStep) Keyframes { return driver.CustomKeyframes(steps...) }
 
-// The intrinsic sizes, for Width, Height and their limits: the narrowest a
-// box gets without overflowing (its longest word), the widest its content
-// asks for (no wrapping), and that up to the space it has.
+// The intrinsic sizes, for Width, Height, FlexBasis and a flex item's MinWidth and MinHeight: the narrowest a box gets without overflowing (its longest word), the widest its content asks for (no wrapping), and that up to the space it has.
 var (
 	MinContent = driver.MinContent
 	MaxContent = driver.MaxContent
@@ -203,10 +221,8 @@ var (
 // "muted-foreground").
 func ThemeColor(name string) Color { return driver.ThemeColor(name) }
 
-// Transparent is a color that draws nothing but, unlike 0, is set: a
-// border Transparent colors draws none, where one left 0 draws in the
-// text color.
-const Transparent Color = 0x00000100
+// Transparent is a color that draws nothing but, unlike 0, is set: a border Transparent colors draws none, where one left 0 draws in the text color.
+const Transparent Color = driver.Transparent
 
 // SetColor returns c as a style field takes a color the app set:
 // Transparent when c is fully transparent black, 0, which would leave the
@@ -279,7 +295,8 @@ func Saturate(f float32) Filter { return Filter{Kind: FilterSaturate, Amount: f}
 func Sepia(f float32) Filter { return Filter{Kind: FilterSepia, Amount: f} }
 
 // DropShadow draws a shadow of what the view draws, in its shape rather
-// than its box's: offset, blur radius and color.
+// than its box's: offset, blur radius and color. As a box shadow's, the
+// blur's standard deviation is half its radius.
 func DropShadow(offset Point, blur Points, c Color) Filter {
 	return Filter{Kind: FilterDropShadow, Shadow: BoxShadow{Offset: offset, Blur: blur, Color: c}}
 }

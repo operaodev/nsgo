@@ -24,7 +24,7 @@ func (n damageTestNode) AnimatedNodeID() uint32 { return uint32(n) }
 // encoded operation byte stream that CanvasNode holds and patches.
 func encodedDrawingOps(d *driver.Drawing) []byte {
 	var w writer
-	writeDrawing(&w, d)
+	writeDrawing(&w, d, true)
 	n := int(binary.BigEndian.Uint32(w.buf[:4]))
 	out := make([]byte, n)
 	copy(out, w.buf[4:4+n])
@@ -35,7 +35,7 @@ func encodedDrawingOps(d *driver.Drawing) []byte {
 func applyDrawingChange(d *driver.Drawing, op int, arg driver.DrawArg, num float64, col driver.Color) *driver.Drawing {
 	ops := append([]driver.DrawOp(nil), d.Ops...)
 	ops[op] = driver.DrawSlot{Op: op, Arg: arg}.Set(ops[op], num, col)
-	return &driver.Drawing{Ops: ops, Slots: d.Slots, Nodes: d.Nodes, Images: d.Images, Sprites: d.Sprites, Vertices: d.Vertices}
+	return d.WithOps(ops)
 }
 
 // TestAndroidCanvasDamageMatchesDriver compiles CanvasDamage.java and
@@ -75,8 +75,8 @@ func TestAndroidCanvasDamageMatchesDriver(t *testing.T) {
 			afterOps := append([]driver.DrawOp(nil), a.CanvasOps(1, smp.Drawing)...)
 			cases = append(cases, damageCase{
 				name:   "split_" + smp.Name,
-				before: &driver.Drawing{Ops: beforeOps},
-				after:  &driver.Drawing{Ops: afterOps},
+				before: smp.Drawing.WithOps(beforeOps),
+				after:  smp.Drawing.WithOps(afterOps),
 			})
 		} else {
 			a.Apply([]driver.AnimationOp{{Kind: driver.AnimCreateValue, Node: 1, Value: 120}})
@@ -86,8 +86,8 @@ func TestAndroidCanvasDamageMatchesDriver(t *testing.T) {
 			afterOps := append([]driver.DrawOp(nil), a.CanvasOps(1, smp.Drawing)...)
 			cases = append(cases, damageCase{
 				name:   "split_" + smp.Name,
-				before: &driver.Drawing{Ops: beforeOps},
-				after:  &driver.Drawing{Ops: afterOps},
+				before: smp.Drawing.WithOps(beforeOps),
+				after:  smp.Drawing.WithOps(afterOps),
 			})
 		}
 	}
@@ -268,6 +268,28 @@ func TestAndroidCanvasDamageMatchesDriver(t *testing.T) {
 			name:   "clear_rect",
 			before: d,
 			after:  applyDrawingChange(d, 0, driver.ArgX, 40, 0),
+		})
+	}
+
+	// 10b. DrawFillText and DrawStrokeText with Font.Language, Axes and Features.
+	{
+		font := driver.Font{
+			Family:   "sans-serif",
+			Language: "ja",
+			Size:     24,
+			Weight:   500,
+			Axes:     map[string]float32{"wght": 500},
+			Features: map[string]int{"tnum": 1},
+		}
+		d := driver.NewDrawing(nil).
+			SetFillColor(driver.RGB(0x112233)).
+			FillText("骨直。", 10, 40, font).
+			SetStrokeColor(driver.RGB(0x445566)).
+			StrokeText("骨直。", 10, 80, driver.Font{Size: 24, Language: "zh-Hans"})
+		cases = append(cases, damageCase{
+			name:   "text_with_language_moved",
+			before: d,
+			after:  applyDrawingChange(d, 1, driver.ArgX, 30, 0),
 		})
 	}
 
@@ -497,9 +519,9 @@ func TestAndroidCanvasPartialReplayMatchesFull(t *testing.T) {
 				}},
 			})
 			a.BindCanvas(1, smp.Drawing.Slots)
-			before := encodedDrawingOps(&driver.Drawing{Ops: append([]driver.DrawOp(nil), a.CanvasOps(1, smp.Drawing)...)})
+			before := encodedDrawingOps(smp.Drawing.WithOps(append([]driver.DrawOp(nil), a.CanvasOps(1, smp.Drawing)...)))
 			a.Apply([]driver.AnimationOp{{Kind: driver.AnimSet, Node: 2, Value: 1}})
-			after := encodedDrawingOps(&driver.Drawing{Ops: append([]driver.DrawOp(nil), a.CanvasOps(1, smp.Drawing)...)})
+			after := encodedDrawingOps(smp.Drawing.WithOps(append([]driver.DrawOp(nil), a.CanvasOps(1, smp.Drawing)...)))
 			cases = append(cases, replayCase{
 				name:   smp.Name,
 				width:  smp.Width,
@@ -510,9 +532,9 @@ func TestAndroidCanvasPartialReplayMatchesFull(t *testing.T) {
 		} else {
 			a.Apply([]driver.AnimationOp{{Kind: driver.AnimCreateValue, Node: 1, Value: 120}})
 			a.BindCanvas(1, smp.Drawing.Slots)
-			before := encodedDrawingOps(&driver.Drawing{Ops: append([]driver.DrawOp(nil), a.CanvasOps(1, smp.Drawing)...)})
+			before := encodedDrawingOps(smp.Drawing.WithOps(append([]driver.DrawOp(nil), a.CanvasOps(1, smp.Drawing)...)))
 			a.Apply([]driver.AnimationOp{{Kind: driver.AnimSet, Node: 1, Value: 60}})
-			after := encodedDrawingOps(&driver.Drawing{Ops: append([]driver.DrawOp(nil), a.CanvasOps(1, smp.Drawing)...)})
+			after := encodedDrawingOps(smp.Drawing.WithOps(append([]driver.DrawOp(nil), a.CanvasOps(1, smp.Drawing)...)))
 			cases = append(cases, replayCase{
 				name:   smp.Name,
 				width:  smp.Width,
@@ -535,9 +557,9 @@ func TestAndroidCanvasPartialReplayMatchesFull(t *testing.T) {
 		a := driver.NewAnimator(nil)
 		a.Apply([]driver.AnimationOp{{Kind: driver.AnimCreateValue, Node: 1, Value: 120}})
 		a.BindCanvas(1, d.Slots)
-		before := encodedDrawingOps(&driver.Drawing{Ops: append([]driver.DrawOp(nil), a.CanvasOps(1, d)...)})
+		before := encodedDrawingOps(d.WithOps(append([]driver.DrawOp(nil), a.CanvasOps(1, d)...)))
 		a.Apply([]driver.AnimationOp{{Kind: driver.AnimSet, Node: 1, Value: 60}})
-		after := encodedDrawingOps(&driver.Drawing{Ops: append([]driver.DrawOp(nil), a.CanvasOps(1, d)...)})
+		after := encodedDrawingOps(d.WithOps(append([]driver.DrawOp(nil), a.CanvasOps(1, d)...)))
 		cases = append(cases, replayCase{
 			name:   "default_state",
 			width:  160,
@@ -699,7 +721,11 @@ public class PartialReplayDriver {
                     int tl = b.getInt(); b.position(b.position() + tl);
                     b.getFloat(); b.getFloat();
                     int fl = b.getInt(); b.position(b.position() + fl);
-                    b.getFloat(); b.getShort(); b.get(); b.get();
+                    b.getFloat(); b.getShort();
+                    int flags = b.get() & 0xff; b.get();
+                    if ((flags & 2) != 0) { int l = b.getInt(); b.position(b.position() + l); }
+                    if ((flags & 4) != 0) { int l = b.getInt(); b.position(b.position() + l); }
+                    if ((flags & 16) != 0) { int l = b.getInt(); b.position(b.position() + l); }
                     break;
                 }
                 default:

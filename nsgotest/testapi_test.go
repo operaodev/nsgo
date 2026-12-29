@@ -177,6 +177,53 @@ func TestAListsStickyCellsPin(t *testing.T) {
 	}
 }
 
+// A Sticky view that is not a direct child of its scroll view pins headless too: its frame, a query of what it holds and a press at the edge it sticks to all follow it, while the view around it stays where the layout put it.
+func TestANestedStickyViewPins(t *testing.T) {
+	var pressed []string
+	press := func(name string) func(core.PressEvent) {
+		return func(core.PressEvent) { pressed = append(pressed, name) }
+	}
+	app := Start(t, func(*core.Scope) core.Node {
+		return core.View{Style: core.Style{Height: core.Pt(300)}, Children: []core.Node{core.Scroll{
+			TestID: "scroll", Style: core.Style{Height: core.Pt(200), Width: core.Pt(200)},
+			Children: []core.Node{core.View{TestID: "page", Children: []core.Node{
+				core.View{TestID: "body", Style: core.Style{Height: core.Pt(600)}, OnPress: press("body")},
+				core.View{TestID: "bar", Style: core.Style{Position: core.Sticky, Bottom: core.Pt(0), Height: core.Pt(40)}, OnPress: press("bar"),
+					Children: []core.Node{core.Text{TestID: "go", Content: "Go"}}},
+			}}},
+		}}}
+	})
+	scroll := app.Find("id:scroll").WindowFrame()
+	page := app.Find("id:page").WindowFrame().Origin.Y
+	inside := app.Find("id:go").WindowFrame().Origin.Y - app.Find("id:bar").WindowFrame().Origin.Y
+	var offset core.Points
+	for _, by := range []core.Points{0, 150, 290} {
+		if by > 0 {
+			app.Scroll("id:scroll", by)
+			offset += by
+		}
+		bar := app.Find("id:bar")
+		if got, want := bar.WindowFrame().Origin.Y, scroll.Origin.Y+160; got != want {
+			t.Errorf("at offset %v the bar is at %v, want the scroll view's bottom edge %v", offset, got, want)
+		}
+		if got, want := app.Find("id:go").WindowFrame().Origin.Y, scroll.Origin.Y+160+inside; got != want {
+			t.Errorf("at offset %v the bar's text is at %v, want %v", offset, got, want)
+		}
+		if got, want := app.Find("id:page").WindowFrame().Origin.Y, page-offset; got != want {
+			t.Errorf("at offset %v the view around the bar is at %v, want %v", offset, got, want)
+		}
+		if !slices.Contains(app.Texts(), "Go") {
+			t.Errorf("at offset %v the bar's text is not on screen: %q", offset, app.Texts())
+		}
+		pressed = nil
+		app.PressAt("id:scroll", driver.Point{X: 100, Y: 180})
+		app.PressAt("id:scroll", driver.Point{X: 100, Y: 100})
+		if want := []string{"bar", "body"}; !slices.Equal(pressed, want) {
+			t.Errorf("at offset %v presses reached %v, want %v", offset, pressed, want)
+		}
+	}
+}
+
 // A span's TestID names its characters: id: and a bare selector find the span by it across every text in scope, whichever text comes first, before a bare selector falls back to text.
 func TestSpansAreFoundByTestIDBeforeText(t *testing.T) {
 	red, blue := core.RGB(0xff0000), core.RGB(0x0000ff)
@@ -211,9 +258,9 @@ func TestSpansAreFoundByTestIDBeforeText(t *testing.T) {
 	}
 }
 
-// Shift+F10 opens a focused field's context menu on Windows and Linux, as their fields do, at the field's bottom-start corner; macOS has no such key.
-func TestShiftF10OpensAFocusedFieldsContextMenu(t *testing.T) {
-	for system, want := range map[core.OS]int{core.OSWindows: 1, core.OSLinux: 1, core.OSMacOS: 0} {
+// Shift+F10 on Windows and Linux and Control+Return on macOS open a focused field's context menu, as their fields do, at the field's bottom-start corner.
+func TestKeyOpensAFocusedFieldsContextMenu(t *testing.T) {
+	for system, keys := range map[core.OS][2]string{core.OSWindows: {"shift+f10", "ctrl+enter"}, core.OSLinux: {"shift+f10", "ctrl+enter"}, core.OSMacOS: {"ctrl+enter", "shift+f10"}} {
 		t.Run(string(system), func(t *testing.T) {
 			var menus []core.ContextMenuEvent
 			app := Start(t, func(*core.Scope) core.Node {
@@ -221,16 +268,18 @@ func TestShiftF10OpensAFocusedFieldsContextMenu(t *testing.T) {
 					OnContextMenu: func(e core.ContextMenuEvent) { menus = append(menus, e) }}}}
 			}, Environment(driver.Environment{OS: system, Idiom: core.IdiomDesktop}))
 			app.Focus("id:field")
-			app.Key("shift+f10")
-			if len(menus) != want {
-				t.Fatalf("Shift+F10 opened %d context menus, want %d", len(menus), want)
+			app.Key(keys[0])
+			if len(menus) != 1 {
+				t.Fatalf("%s opened %d context menus, want 1", keys[0], len(menus))
 			}
-			if want == 1 && (menus[0].Position != core.Point{Y: 30} || !menus[0].Modifiers.Shift) {
-				t.Errorf("the menu opened with %+v, want at the field's bottom-start with Shift", menus[0])
+			if e := menus[0]; e.Position != (core.Point{Y: 30}) || !e.Modifiers.Shift && !e.Modifiers.Control {
+				t.Errorf("the menu opened with %+v, want at the field's bottom-start with the key's modifier", e)
 			}
-			app.Key("f10")
-			if len(menus) != want {
-				t.Errorf("F10 alone opened a context menu")
+			for _, key := range []string{"f10", "enter", keys[1]} {
+				app.Key(key)
+				if len(menus) != 1 {
+					t.Errorf("%s opened a context menu", key)
+				}
 			}
 		})
 	}

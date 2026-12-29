@@ -9,12 +9,25 @@ import (
 	"github.com/nsgo-dev/nsgo/internal/platform/field"
 )
 
-// Windowless RichEdit (msftedit.dll) COM GUID strings from textserv.h.
+// Windowless RichEdit (msftedit.dll) COM GUID strings from textserv.h and tom.h.
 const (
 	iidTextServicesStr  = "8d33f740-cf58-11ce-a89d-00aa006cadc5"
 	iidTextServices2Str = "8d33f741-cf58-11ce-a89d-00aa006cadc5"
 	iidTextHostStr      = "13e670f4-1a5a-11cf-abeb-00aa00b65ea1"
 	iidTextHost2Str     = "13e670f5-1a5a-11cf-abeb-00aa00b65ea1"
+	iidTextDocumentStr  = "8cc497c0-a1df-11ce-8098-00aa0047be5d"
+)
+
+// TOM vtable slots (tom.h) for suspending undo and retargeting LCID on ranges.
+const (
+	tdUndo          = 22 // ITextDocument::Undo
+	tdRange         = 24 // ITextDocument::Range
+	trSetText       = 8  // ITextRange::SetText
+	trGetFont       = 18 // ITextRange::GetFont
+	tfSetLanguageID = 35 // ITextFont::SetLanguageID
+
+	tomSuspend uint32 = 0xFF676985 // int32(-9999995)
+	tomResume  uint32 = 0xFF676986 // int32(-9999994)
 )
 
 // Vtable slot indexes for ITextServices / ITextServices2 (textserv.h).
@@ -201,6 +214,9 @@ const (
 	emSetCharFormat   uint32 = wmUser + 68
 	emSetEventMask    uint32 = wmUser + 69
 	emSetParaFormat   uint32 = wmUser + 71
+	emRequestResize   uint32 = wmUser + 65
+	emSetZoom         uint32 = wmUser + 225
+	emSetOLECallback  uint32 = wmUser + 70
 	emRedo            uint32 = wmUser + 84
 	emCanRedo         uint32 = wmUser + 85
 	emStopGroupTyping uint32 = wmUser + 88
@@ -249,6 +265,7 @@ const (
 
 	// Language options (EM_SETLANGOPTIONS / IMF_*).
 	imfAutoFont          uint32 = 0x0002
+	imfUIFonts           uint32 = 0x0020
 	imfIMECancelComplete uint32 = 0x0004
 	imfSpellChecking     uint32 = 0x0800
 	imfIMEUIIntegration  uint32 = 0x2000
@@ -260,6 +277,7 @@ const (
 	cfmStrikeOut uint32 = 0x00000008
 	cfmSpacing   uint32 = 0x00200000
 	cfmWeight    uint32 = 0x00400000
+	cfmLCID      uint32 = 0x02000000
 	cfmCharSet   uint32 = 0x08000000
 	cfmFace      uint32 = 0x20000000
 	cfmColor     uint32 = 0x40000000
@@ -271,9 +289,10 @@ const (
 	cfeStrikeOut uint32 = 0x00000008
 	cfeAutoColor uint32 = 0x40000000
 
-	scfDefault   uintptr = 0x0000
-	scfSelection uintptr = 0x0001
-	scfAll       uintptr = 0x0004
+	scfDefault    uintptr = 0x0000
+	scfSelection  uintptr = 0x0001
+	scfAll        uintptr = 0x0004
+	scfNoKBUpdate uintptr = 0x0020
 
 	// PARAFORMAT2 masks, effects, alignment, and line spacing rules.
 	pfmAlignment   uint32 = 0x00000008
@@ -324,7 +343,9 @@ const (
 	sysColorHighlightText int32 = 14
 	sysColorGrayText      int32 = 17
 
-	// Default character set (DEFAULT_CHARSET).
+	// Character sets (ANSI_CHARSET keeps RichEdit's IMF_DUALFONT from
+	// substituting Calibri for typed ASCII runs on CJK-capable UI faces).
+	ansiCharSet    byte = 0
 	defaultCharSet byte = 1
 )
 
@@ -449,6 +470,24 @@ func dipsToTwips(d float64) int32 {
 	return int32(math.Round(d * 15))
 }
 
+// zoomRatio is an EM_SETZOOM: RichEdit lays its text out num/den as large.
+type zoomRatio struct{ num, den int32 }
+
+// richEditZoom returns the zoom that has RichEdit, which lays out at the scale the process started with, lay out a font of size twips at a window's scale.
+//
+// RichEdit rounds the zoomed size to twips, and that, to whole pixels, to measure its lines by. Where this rounds down a size that is half a pixel over, such as 13 points at 150%, the lines are too short for the glyphs, whose descenders it then cuts, so such a size gets the next twip.
+func richEditZoom(size int32, scale, started float64) zoomRatio {
+	z := zoomRatio{int32(math.Round(scale * 96)), int32(math.Round(started * 96))}
+	if z.num == z.den || size <= 0 {
+		return z
+	}
+	zoomed := math.Round(float64(size) * float64(z.num) / float64(z.den))
+	if math.Ceil(zoomed*started/15-0.5) < math.Floor(float64(size)*scale/15+0.5) {
+		return zoomRatio{int32(zoomed) + 1, size}
+	}
+	return z
+}
+
 // dipsToHimetric converts DIPs (1/96 inch) to HIMETRIC (1/2540 inch).
 func dipsToHimetric(d float64) int32 {
 	if d <= 0 {
@@ -466,25 +505,24 @@ func richEditSingleLineYOffset(boxHeight, lineHeight float32) float32 {
 }
 
 // richEditYOffset returns the vertical offset in DIPs applied when drawing and
-// hit-testing RichEdit so its first line's baseline matches core.Text
-// (multiline) or the centered DirectWrite line box (single-line). RichEdit's
-// exact line spacing (rule 4) places glyphs at the top of the line without
-// half-leading, and some font families also get a positive top inset (line0Top)
-// on line 0 inside msftedit.dll (#3261).
+// hit-testing a RichEdit in plain text mode. A single line is centered in its
+// box as DirectWrite centers it, with half of what lineHeight leaves of the
+// font's height above it. Some font families get a positive top inset
+// (line0Top) on line 0 inside msftedit.dll, which it cancels (#3261).
 func richEditYOffset(multiline bool, boxHeight, lineHeight, fontHeight, line0Top float32) float32 {
-	var halfLeading float32
-	if lineHeight > 0 && fontHeight > 0 {
-		halfLeading = (lineHeight - fontHeight) / 2
+	if multiline {
+		return -line0Top
 	}
-	var center float32
-	if !multiline {
-		lh := lineHeight
-		if lh <= 0 {
-			lh = fontHeight
-		}
-		center = richEditSingleLineYOffset(boxHeight, lh)
+	if lineHeight <= 0 {
+		return richEditSingleLineYOffset(boxHeight, fontHeight) - line0Top
 	}
-	return center + halfLeading - line0Top
+	return richEditSingleLineYOffset(boxHeight, lineHeight) + (lineHeight-fontHeight)/2 - line0Top
+}
+
+// richTextYOffset returns the offset for an editor in rich text mode, whose lines are lineHeight tall with everything the font leaves of it above the glyphs, where a Text has half of it. RichEdit rounds the font's descent up to a pixel.
+func richTextYOffset(lineHeight, fontHeight, descent, scale, line0Top float32) float32 {
+	rounded := float32(math.Ceil(float64(descent*scale))) / scale
+	return (fontHeight-lineHeight)/2 + rounded - descent - line0Top
 }
 
 // richEditClientHeight returns the virtual client height in DIPs needed so
@@ -495,6 +533,16 @@ func richEditClientHeight(boxHeight, yOffset float32) float32 {
 		return boxHeight - yOffset
 	}
 	return boxHeight
+}
+
+// richEditRich reports whether cfg's editor is in rich text mode, the only one in which RichEdit lays lines out at a LineHeight. Its text stays plain all the same: NSGo pastes, copies and handles the formatting shortcuts itself, plainTextCallback has drags carry text alone, and readsAsRTF finds text that RichEdit would take for RTF.
+func richEditRich(cfg driver.InputConfig) bool {
+	return cfg.Multiline && cfg.Style.LineHeight > 0
+}
+
+// readsAsRTF reports whether RichEdit in rich text mode would read text as RTF.
+func readsAsRTF(text string) bool {
+	return strings.HasPrefix(text, `{\rtf`) || strings.HasPrefix(text, `{\urtf`)
 }
 
 // richEditMasked reports whether cfg masks text with password bullets. Multiline fields ignore Masked, matching the other NSGo backends.
@@ -509,10 +557,13 @@ func richEditEditable(cfg driver.InputConfig) bool {
 
 // richEditPropertyBits computes the ITextHost::TxGetPropertyBits value for cfg.
 func richEditPropertyBits(cfg driver.InputConfig) uint32 {
-	// Plain-text mode (TXTBIT_RICHTEXT omitted) keeps editing plain text while enabling Direct2D/DirectWrite rendering, selection hiding when inactive, and saving the selection across focus transitions.
-	bits := txtBitD2DDWrite | txtBitHideSelection | txtBitSaveSelection | txtBitAllowBeep
+	// Plain text mode (TXTBIT_RICHTEXT omitted), or rich text mode kept to plain text (richEditRich), keeps editing plain text while enabling Direct2D/DirectWrite rendering, selection hiding when inactive, and saving the selection across focus transitions.
+	bits := txtBitD2DDWrite | txtBitHideSelection | txtBitSaveSelection
 	if cfg.Multiline {
 		bits |= txtBitMultiline | txtBitWordWrap
+	}
+	if richEditRich(cfg) {
+		bits |= txtBitRichText
 	}
 	if !richEditEditable(cfg) {
 		bits |= txtBitReadOnly
@@ -555,6 +606,9 @@ func richEditEditStyleEx(cfg driver.InputConfig) (style, mask uint32) {
 // richEditLangOptions returns the EM_SETLANGOPTIONS flags for cfg. Spell checking (IMF_SPELLCHECKING) is enabled on editable, unmasked fields unless NoAutoCorrect or HideCaret is set.
 func richEditLangOptions(cfg driver.InputConfig) uint32 {
 	opts := imfAutoFont | imfIMECancelComplete | imfIMEUIIntegration
+	if richEditRich(cfg) {
+		opts |= imfUIFonts // the fallback fonts of plain text mode
+	}
 	if richEditEditable(cfg) && !richEditMasked(cfg) && !cfg.NoAutoCorrect && !cfg.HideCaret {
 		opts |= imfSpellChecking
 	}
@@ -620,8 +674,11 @@ func richEditPasswordChar(cfg driver.InputConfig) uint16 {
 	return 0
 }
 
-// buildCharFormat2W builds the default CHARFORMAT2W from cfg and the resolved Windows font family name.
-func buildCharFormat2W(cfg driver.InputConfig, faceName string) charFormat2W {
+// buildCharFormat2W builds the default CHARFORMAT2W from cfg, the resolved
+// Windows font family name, and an optional Win32 LCID (0 when unset).
+// It uses ANSI_CHARSET so RichEdit's IMF_DUALFONT does not switch typed ASCII
+// runs on CJK-capable UI faces (such as Microsoft YaHei UI) to Calibri.
+func buildCharFormat2W(cfg driver.InputConfig, faceName string, lcid uint32) charFormat2W {
 	s := cfg.Style
 	size := max(float64(s.Font.Size), 1)
 	weight := uint16(400)
@@ -641,15 +698,20 @@ func buildCharFormat2W(cfg driver.InputConfig, faceName string) charFormat2W {
 	if s.Decoration&driver.TextDecorationLineThrough != 0 {
 		effects |= cfeStrikeOut
 	}
+	mask := cfmFace | cfmSize | cfmWeight | cfmBold | cfmItalic | cfmUnderline | cfmStrikeOut | cfmColor | cfmCharSet | cfmSpacing
+	if lcid != 0 {
+		mask |= cfmLCID
+	}
 	cf := charFormat2W{
 		cbSize:    116, // sizeof(CHARFORMAT2W)
-		mask:      cfmFace | cfmSize | cfmWeight | cfmBold | cfmItalic | cfmUnderline | cfmStrikeOut | cfmColor | cfmCharSet | cfmSpacing,
+		mask:      mask,
 		effects:   effects,
 		yHeight:   dipsToTwips(size),
 		textColor: colorToColorRef(s.Color),
-		charSet:   defaultCharSet,
+		charSet:   ansiCharSet,
 		weight:    weight,
 		spacing:   int16(dipsToTwips(float64(s.LetterSpacing))),
+		lcid:      lcid,
 	}
 	if faceName != "" {
 		u := utf16.Encode([]rune(faceName))
@@ -659,6 +721,63 @@ func buildCharFormat2W(cfg driver.InputConfig, faceName string) charFormat2W {
 		copy(cf.faceName[:], u)
 	}
 	return cf
+}
+
+// buildLCIDFormats returns the CHARFORMAT2W payloads for applying lcid to
+// existing runs (allCF: CFM_LCID only, keeping bound CJK charsets intact) and
+// to SCF_DEFAULT (defCF: CFM_LCID | CFM_CHARSET with ANSI_CHARSET, applied
+// second so RichEdit does not rewrite SCF_DEFAULT to a CJK charset and switch
+// typed ASCII runs to Calibri).
+func buildLCIDFormats(lcid uint32) (allCF, defCF charFormat2W) {
+	allCF = charFormat2W{
+		cbSize: 116,
+		mask:   cfmLCID,
+		lcid:   lcid,
+	}
+	defCF = charFormat2W{
+		cbSize:  116,
+		mask:    cfmLCID | cfmCharSet,
+		charSet: ansiCharSet,
+		lcid:    lcid,
+	}
+	return allCF, defCF
+}
+
+// richEditTypedRun is a contiguous slice of typed text routed to RichEdit
+// either as WM_CHAR messages (ansi == true, <= U+00FF) or as an undoable
+// EM_REPLACESEL (ansi == false, > U+00FF).
+type richEditTypedRun struct {
+	text string
+	ansi bool
+}
+
+// splitRichEditTypedRuns splits typed text into runs of characters covered by
+// RichEdit's ANSI default format (<= U+00FF, sent via WM_CHAR) and non-ANSI
+// runs (> U+00FF, sent via EM_REPLACESEL so RichEdit font-binds CJK and other
+// scripts and inserts surrogate pairs together).
+func splitRichEditTypedRuns(text string) []richEditTypedRun {
+	if text == "" {
+		return nil
+	}
+	var runs []richEditTypedRun
+	start := 0
+	var curANSI bool
+	first := true
+	for i, r := range text {
+		isANSI := r <= 0xFF
+		if first {
+			curANSI = isANSI
+			first = false
+			continue
+		}
+		if isANSI != curANSI {
+			runs = append(runs, richEditTypedRun{text: text[start:i], ansi: curANSI})
+			start = i
+			curANSI = isANSI
+		}
+	}
+	runs = append(runs, richEditTypedRun{text: text[start:], ansi: curANSI})
+	return runs
 }
 
 // buildParaFormat2 builds the default PARAFORMAT2 from cfg.
@@ -851,4 +970,74 @@ func richEditLayoutWidth(cfg driver.InputConfig, w float32) float32 {
 		return max(w, compositionBoxSinkWidth)
 	}
 	return w
+}
+
+// richEditMarginCursor reports whether RichEdit's TxSetCursor / TxSetCursor2
+// arguments represent its internal selection-bar reverse-arrow cursor: a
+// private non-zero cursor handle with isText == false that is neither the
+// standard arrow (shown over an active selection) nor the I-beam.
+func richEditMarginCursor(hcur uintptr, isText bool, arrow, ibeam uintptr) bool {
+	return !isText && hcur != 0 && hcur != arrow && hcur != ibeam
+}
+
+// richEditCursorHandle resolves the cursor handle a plain-text RichEdit host
+// applies: text regions and RichEdit's selection-bar margin use the I-beam,
+// while an explicit arrow over an active selection is preserved.
+func richEditCursorHandle(hcur uintptr, isText bool, arrow, ibeam uintptr) uintptr {
+	if isText || richEditMarginCursor(hcur, isText, arrow, ibeam) {
+		return ibeam
+	}
+	return hcur
+}
+
+// clampRichEditPressX maps a horizontal press coordinate px (in RichEdit's
+// client pixels, for a client rect of [0, width)) out of RichEdit's leading
+// selection-bar margin onto the line's leading edge, reporting whether px fell
+// in that leading margin (or leading padding outside [0, width)).
+func clampRichEditPressX(px, width int32, rtlPara bool, isMargin func(x int32) bool) (clamped int32, inMargin bool) {
+	if width <= 0 {
+		return px, false
+	}
+	if rtlPara {
+		if px < 0 {
+			return px, false
+		}
+		qx := min(px, width-1)
+		if !isMargin(qx) {
+			return qx, px >= width
+		}
+		if qx <= 0 || isMargin(0) {
+			return 0, true
+		}
+		lo, hi := int32(0), qx
+		for lo+1 < hi {
+			mid := lo + (hi-lo)/2
+			if isMargin(mid) {
+				hi = mid
+			} else {
+				lo = mid
+			}
+		}
+		return lo, true
+	}
+	if px >= width {
+		return px, false
+	}
+	qx := max(px, 0)
+	if !isMargin(qx) {
+		return qx, px < 0
+	}
+	if qx >= width-1 || isMargin(width-1) {
+		return width, true
+	}
+	lo, hi := qx, width-1
+	for lo+1 < hi {
+		mid := lo + (hi-lo)/2
+		if isMargin(mid) {
+			lo = mid
+		} else {
+			hi = mid
+		}
+	}
+	return hi, true
 }

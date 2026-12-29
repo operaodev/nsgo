@@ -91,10 +91,12 @@ func TestKeysReportTheirPhysicalPosition(t *testing.T) {
 	if want := []core.KeyEvent{{Key: "shift", Code: "ShiftRight"}, {Key: w, Code: "KeyW"}}; !slices.Equal(ups, want) {
 		t.Fatalf("the keys came up as %+v, want %+v", ups, want)
 	}
-	app.KeyCode("ArrowLeft")
-	downs, ups = r.take()
-	if want := []core.KeyEvent{{Key: "left", Code: "ArrowLeft"}}; !slices.Equal(downs, want) || !slices.Equal(ups, want) {
-		t.Fatalf("ArrowLeft went down as %+v and came up as %+v, want %+v", downs, ups, want)
+	for code, name := range map[string]string{"ArrowLeft": "left", "Insert": "insert"} {
+		app.KeyCode(code)
+		downs, ups = r.take()
+		if want := []core.KeyEvent{{Key: name, Code: code}}; !slices.Equal(downs, want) || !slices.Equal(ups, want) {
+			t.Fatalf("%s went down as %+v and came up as %+v, want %+v", code, downs, ups, want)
+		}
 	}
 }
 

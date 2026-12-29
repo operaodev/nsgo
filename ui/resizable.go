@@ -16,6 +16,7 @@ func (g ResizablePanelGroup) Render(cx *core.Scope) core.Node {
 	out := base.ResizablePanelGroup(g)
 	out.HandleStyle = core.Style{Background: core.ColorBorder}.Merge(g.HandleStyle)
 	out.HandleThumbStyle = handleThumbStyled(cx).Merge(g.HandleThumbStyle)
+	out.HandleLabel, out.HandleLabelFunc = textPair(g.HandleLabel, g.HandleLabelFunc)
 	return out
 }
 

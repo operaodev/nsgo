@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	goruntime "runtime"
 	"slices"
 	"testing"
 	"time"
@@ -96,6 +97,7 @@ func TestWebViewConfiguresLoadsAndReports(t *testing.T) {
 			Incognito:                           true,
 			PinchZoom:                           true,
 			Mobile:                              true,
+			RunInBackground:                     true,
 			MutedFunc:                           muted.Get,
 			UserAgentSuffix:                     "TestBrowser/1.0",
 			Ref:                                 &ref,
@@ -121,7 +123,7 @@ func TestWebViewConfiguresLoadsAndReports(t *testing.T) {
 	if n := h.find("web"); n.kind != driver.KindWeb {
 		t.Fatalf("kind %v, want KindWeb", n.kind)
 	}
-	if cfg == nil || cfg.Source.Src != "https://example.com" || cfg.InjectedJavaScriptBeforeContent != "before" || cfg.InjectedJavaScript != "1" || cfg.Headers["X-Test"] != "one" || cfg.UserAgentSuffix != "TestBrowser/1.0" || !cfg.Incognito || !cfg.PinchZoom || !cfg.Mobile || !cfg.Muted {
+	if cfg == nil || cfg.Source.Src != "https://example.com" || cfg.InjectedJavaScriptBeforeContent != "before" || cfg.InjectedJavaScript != "1" || cfg.Headers["X-Test"] != "one" || cfg.UserAgentSuffix != "TestBrowser/1.0" || !cfg.Incognito || !cfg.PinchZoom || !cfg.Mobile || !cfg.RunInBackground || !cfg.Muted {
 		t.Fatalf("config %+v", cfg)
 	}
 	if !mask.Has(driver.EventLoad) || !mask.Has(driver.EventMessage) || mask.Has(driver.EventLoadStart) {
@@ -330,6 +332,35 @@ func TestWebErrorCarriesFailure(t *testing.T) {
 	}
 }
 
+func TestTrustCertificateSendsWhatTheErrorCarried(t *testing.T) {
+	var ref Ref
+	var got *WebError
+	h := newHost(t, Size{Width: 100, Height: 100}, func(*Scope) Node {
+		return WebView{Ref: &ref, OnError: func(err error) { got = err.(*WebError) }, TestID: "web"}
+	})
+	h.commit()
+	h.tree.Dispatch(driver.Event{Kind: driver.EventError, ID: h.find("web").id, Text: "not trusted",
+		Data: &driver.WebFailure{Certificate: []byte{1, 2}}})
+	if got == nil || !slices.Equal(got.Certificate, []byte{1, 2}) {
+		t.Fatalf("error %#v, want the refused certificate", got)
+	}
+	ref.TrustCertificate("", got.Certificate)
+	ref.TrustCertificate("localhost", nil)
+	if b := h.commit(); len(b.Items) != 0 {
+		t.Fatalf("trusting nothing sent %v", b.Items)
+	}
+	ref.TrustCertificate("[FE80::1]", got.Certificate)
+	b := h.commit()
+	if len(b.Items) != 1 || b.Items[0].WebCommand != driver.WebTrustCertificate {
+		t.Fatalf("sent %v, want one certificate to trust", b.Items)
+	}
+	var trusted driver.WebTrusted
+	trusted.Add(*b.Items[0].Payload.(*driver.WebTrust))
+	if !trusted.Accepts("fe80::1", []byte{1, 2}) || trusted.Accepts("fe80::1", []byte{1, 3}) || trusted.Accepts("fe80::2", []byte{1, 2}) || trusted.Accepts("fe80::2", nil) {
+		t.Fatalf("%v accepts more or less than the certificate of its host", trusted)
+	}
+}
+
 func TestSendInputUsesEnvironmentCapability(t *testing.T) {
 	var ref Ref
 	h := newHost(t, Size{Width: 100, Height: 100}, func(*Scope) Node {
@@ -498,7 +529,7 @@ func TestWebViewDownloadConfigAndDispatch(t *testing.T) {
 	newDownloadHost := func(restricted bool, onDownload func(WebDownload)) *host {
 		h := &host{t: t, clock: NewManualClock(time.Unix(0, 0))}
 		h.root = testRoot(RootOptions{
-			Post:         func(fn func()) { h.posts = append(h.posts, fn) },
+			Post:         h.post,
 			Clock:        h.clock,
 			Report:       func(err error) { h.errs = append(h.errs, err) },
 			RequestFrame: func() { h.frameWanted = true },
@@ -566,6 +597,195 @@ func TestWebViewDownloadConfigAndDispatch(t *testing.T) {
 	}
 }
 
+func TestWebViewDownloadStart(t *testing.T) {
+	dataDir := t.TempDir()
+	destDir := t.TempDir()
+	destPath := filepath.Join(destDir, "custom.pdf")
+
+	newHost := func(restricted bool, onStart func(WebDownloadRequest, func(string)), onDownload func(WebDownload)) (*host, *Signal[bool]) {
+		h := &host{t: t, clock: NewManualClock(time.Unix(0, 0))}
+		h.root = testRoot(RootOptions{
+			Post:         h.post,
+			Clock:        h.clock,
+			Report:       func(err error) { h.errs = append(h.errs, err) },
+			RequestFrame: func() { h.frameWanted = true },
+			DataDir:      dataDir,
+		})
+		h.tree = NewTree(h.root, ApproxTextEngine{})
+		h.tree.Resize(Size{Width: 100, Height: 100}, Geometry{})
+		var show *Signal[bool]
+		h.tree.Mount(func(cx *Scope) Node {
+			show = NewSignal(cx, true)
+			if restricted {
+				cx.ProvideAccess(hostsAccess{hosts: []string{"example.com"}})
+			}
+			return Show{When: show.Get, Then: func(cx *Scope) Node {
+				return WebView{
+					TestID:          "web",
+					Source:          WebSrc("https://example.com/"),
+					OnDownloadStart: onStart,
+					OnDownload:      onDownload,
+				}
+			}}
+		})
+		return h, show
+	}
+
+	decisions := func(batch *driver.MountBatch) []driver.WebDownloadDecision {
+		if batch == nil {
+			return nil
+		}
+		var out []driver.WebDownloadDecision
+		for _, it := range batch.Items {
+			if it.Kind == driver.ItemWebCommand && it.WebCommand == driver.WebDecideDownload {
+				if d, ok := it.Data().(*driver.WebDownloadDecision); ok && d != nil {
+					out = append(out, *d)
+				}
+			}
+		}
+		return out
+	}
+
+	// Restricted views clear both DownloadStart and DownloadDir.
+	t.Run("restricted clears DownloadStart", func(t *testing.T) {
+		h, _ := newHost(true, func(_ WebDownloadRequest, decide func(string)) { decide(destPath) }, func(WebDownload) {})
+		id := h.find("web").id
+		var cfg *driver.WebConfig
+		for _, it := range h.commit().Items {
+			if it.ID == id && it.Kind == driver.ItemWeb {
+				cfg = it.Web()
+			}
+		}
+		if cfg == nil || cfg.DownloadStart || cfg.DownloadDir != "" {
+			t.Fatalf("restricted cfg = %+v, want DownloadStart=false DownloadDir=\"\"", cfg)
+		}
+	})
+
+	// OnDownloadStart sets DownloadStart=true and leaves DownloadDir empty (fail-safe on backends without intercept).
+	t.Run("sync decision and duplicate decide is no-op", func(t *testing.T) {
+		var gotReq WebDownloadRequest
+		h, _ := newHost(false, func(req WebDownloadRequest, decide func(string)) {
+			gotReq = req
+			decide(destPath)
+			decide(filepath.Join(destDir, "second.pdf")) // no-op
+			decide("")                                   // no-op
+		}, nil)
+		id := h.find("web").id
+		var cfg *driver.WebConfig
+		for _, it := range h.commit().Items {
+			if it.ID == id && it.Kind == driver.ItemWeb {
+				cfg = it.Web()
+			}
+		}
+		if cfg == nil || !cfg.DownloadStart || cfg.DownloadDir != "" {
+			t.Fatalf("cfg = %+v, want DownloadStart=true DownloadDir=\"\"", cfg)
+		}
+		req := WebDownloadRequest{ID: "dl-sync", URL: "https://example.com/r.pdf", SuggestedFilename: "r.pdf", MIMEType: "application/pdf", TotalBytes: 42}
+		h.tree.Dispatch(driver.Event{Kind: driver.EventWebDownloadStart, ID: id, Data: &req})
+		if gotReq != req {
+			t.Fatalf("gotReq = %+v, want %+v", gotReq, req)
+		}
+		got := decisions(h.commit())
+		if len(got) != 1 || got[0] != (driver.WebDownloadDecision{ID: "dl-sync", Path: destPath}) {
+			t.Fatalf("decisions = %+v, want single decision for %q", got, destPath)
+		}
+	})
+
+	// Async decision posts onto the engine goroutine and settles once.
+	t.Run("async decision and cancel", func(t *testing.T) {
+		var savedDecide func(string)
+		h, _ := newHost(false, func(_ WebDownloadRequest, decide func(string)) {
+			savedDecide = decide
+		}, nil)
+		h.commit()
+		id := h.find("web").id
+		h.tree.Dispatch(driver.Event{Kind: driver.EventWebDownloadStart, ID: id, Data: &WebDownloadRequest{ID: "dl-async", URL: "https://example.com/a.bin", SuggestedFilename: "a.bin"}})
+		if got := decisions(h.commit()); len(got) != 0 {
+			t.Fatalf("premature decisions = %+v", got)
+		}
+		savedDecide("")
+		savedDecide(destPath) // second call must be ignored
+		h.drain()
+		got := decisions(h.commit())
+		if len(got) != 1 || got[0] != (driver.WebDownloadDecision{ID: "dl-async", Path: ""}) {
+			t.Fatalf("decisions = %+v, want cancel", got)
+		}
+	})
+
+	// Relative paths are rejected safely as cancellations.
+	t.Run("relative path cancels", func(t *testing.T) {
+		h, _ := newHost(false, func(_ WebDownloadRequest, decide func(string)) {
+			decide("relative/file.txt")
+		}, nil)
+		h.commit()
+		id := h.find("web").id
+		h.tree.Dispatch(driver.Event{Kind: driver.EventWebDownloadStart, ID: id, Data: &WebDownloadRequest{ID: "dl-rel"}})
+		got := decisions(h.commit())
+		if len(got) != 1 || got[0].Path != "" {
+			t.Fatalf("decisions = %+v, want cancel for relative path", got)
+		}
+	})
+
+	// Panic inside OnDownloadStart immediately cancels the download.
+	t.Run("panic cancels download", func(t *testing.T) {
+		h, _ := newHost(false, func(_ WebDownloadRequest, _ func(string)) {
+			panic("boom")
+		}, nil)
+		h.commit()
+		id := h.find("web").id
+		h.tree.Dispatch(driver.Event{Kind: driver.EventWebDownloadStart, ID: id, Data: &WebDownloadRequest{ID: "dl-panic"}})
+		got := decisions(h.commit())
+		if len(got) != 1 || got[0] != (driver.WebDownloadDecision{ID: "dl-panic", Path: ""}) {
+			t.Fatalf("decisions after panic = %+v, want cancel", got)
+		}
+	})
+
+	// Unmounting the WebView retires pending decisions; calling decide later is a no-op.
+	t.Run("unmount retires pending decision", func(t *testing.T) {
+		var savedDecide func(string)
+		h, show := newHost(false, func(_ WebDownloadRequest, decide func(string)) {
+			savedDecide = decide
+		}, nil)
+		h.commit()
+		id := h.find("web").id
+		h.tree.Dispatch(driver.Event{Kind: driver.EventWebDownloadStart, ID: id, Data: &WebDownloadRequest{ID: "dl-unmount"}})
+		show.Set(false)
+		h.commit()
+		savedDecide(destPath)
+		h.drain()
+		if got := decisions(h.commit()); len(got) != 0 {
+			t.Fatalf("decisions after unmount = %+v, want none", got)
+		}
+	})
+
+	// Abandoning decide without calling it cancels via GC cleanup.
+	t.Run("abandoned decide cancels on GC", func(t *testing.T) {
+		h, _ := newHost(false, func(_ WebDownloadRequest, _ func(string)) {
+			// Intentionally drop decide without calling it.
+		}, nil)
+		h.commit()
+		id := h.find("web").id
+		h.tree.Dispatch(driver.Event{Kind: driver.EventWebDownloadStart, ID: id, Data: &WebDownloadRequest{ID: "dl-abandon"}})
+		h.commit()
+		deadline := time.Now().Add(2 * time.Second)
+		var got []driver.WebDownloadDecision
+		for time.Now().Before(deadline) {
+			goruntime.GC()
+			time.Sleep(10 * time.Millisecond)
+			h.drain()
+			if batch := h.commit(); batch != nil {
+				got = append(got, decisions(batch)...)
+				if len(got) > 0 {
+					break
+				}
+			}
+		}
+		if len(got) != 1 || got[0] != (driver.WebDownloadDecision{ID: "dl-abandon", Path: ""}) {
+			t.Fatalf("abandoned decide decisions = %+v, want cancel", got)
+		}
+	})
+}
+
 func extractEvalMarker(t *testing.T, batch *driver.MountBatch) string {
 	t.Helper()
 	if batch == nil {
@@ -578,7 +798,7 @@ func extractEvalMarker(t *testing.T, batch *driver.MountBatch) string {
 			}
 		}
 	}
-	t.Fatalf("no WebEvaluateScript command in batch %+v", batch.Items)
+	t.Fatalf("no WebEvaluateScripts command in batch %+v", batch.Items)
 	return ""
 }
 

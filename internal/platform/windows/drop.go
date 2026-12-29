@@ -2,11 +2,11 @@
 
 package windows
 
-// Files and values dropped from this app or other apps: while views take
-// dropped files or desktop value drags, the window is an OLE drop target,
+// Files, values and text dropped from this app or other apps: while views take
+// dropped files or desktop value drags, or text fields show, the window is an OLE drop target,
 // an IDropTarget implemented in Go. Entering checks whether the drag carries
 // files (CF_HDROP) or an NSGo value drag (in-process session lookup or the
-// registered dev.nsgo.drag-value clipboard format); entering and moving
+// registered dev.nsgo.drag-value clipboard format), or else text (textdrop.go); entering and moving
 // convert the screen point to the client's and find the destination by the
 // window's own hit testing, bounded by the newest modal. The answers come
 // from the mounted views at once, never from the engine. OLE needs the thread
@@ -99,6 +99,9 @@ type dropTarget struct {
 	valueOp        int
 	valueLocal     driver.Point
 	valuePage      driver.Point
+	// text is the drag of text in progress, and keys the pointer's buttons and modifiers in OLE's last call (MK_*).
+	text textDrag
+	keys uintptr
 	// helper is an optional Shell IDropTargetHelper for visual drag images.
 	helper      *comObject
 	helperTried bool
@@ -203,6 +206,7 @@ func dropLeave(t *dropTarget) uintptr {
 	t.setTarget(nil)
 	t.setValueTarget(nil, 0, "", nil, 0, driver.DragOperationNone, driver.Point{}, driver.Point{})
 	t.clearValueDrag()
+	t.endText()
 	if t.helper != nil {
 		t.helper.call(dropTargetHelperLeave)
 	}
@@ -222,6 +226,7 @@ func (t *dropTarget) enter(data *comObject, at point, effect *uint32) uintptr {
 	t.clearValueDrag()
 
 	f := hdropFormat()
+	t.endText()
 	t.offered = data != nil && data.call(dataQueryGetData, uintptr(unsafe.Pointer(&f))) == sOK
 	if !t.offered && data != nil {
 		if sid, val, offered, inProc, ok := resolveWinValueDrag(data, allowed); ok {
@@ -230,6 +235,8 @@ func (t *dropTarget) enter(data *comObject, at point, effect *uint32) uintptr {
 			t.valueSessionID = sid
 			t.valueActions = offered
 			t.valueInProcess = inProc
+		} else {
+			t.enterText(data)
 		}
 	}
 	t.overNoHelper(at, effect)
@@ -310,6 +317,10 @@ func (t *dropTarget) overNoHelper(at point, effect *uint32) {
 		*effect = oleDropEffects(act)
 		return
 	}
+	if t.text.data != nil {
+		t.overText(at, effect)
+		return
+	}
 	*effect = dropEffectNone
 	t.setTarget(nil)
 	t.setValueTarget(nil, 0, "", nil, 0, driver.DragOperationNone, driver.Point{}, driver.Point{})
@@ -337,6 +348,8 @@ func (t *dropTarget) drop(data *comObject, at point, effect *uint32) uintptr {
 		}
 		t.offered = false
 		t.setTarget(nil)
+	} else if t.text.data != nil && data != nil && effect != nil {
+		t.dropText(data, at, effect)
 	} else if t.valueDrag != nil || data != nil {
 		var (
 			sid     uint64
@@ -518,7 +531,7 @@ func fileURL(path string) string {
 
 // dropTargetAt returns the view files dropped at p (client points) go to:
 // the view under p, or its nearest ancestor, that takes them and is
-// enabled, within the newest modal.
+// enabled, within the newest modal or above it.
 func (w *window) dropTargetAt(p driver.Point) *view {
 	root := w.view(w.root)
 	if root == nil {
@@ -530,7 +543,7 @@ func (w *window) dropTargetAt(p driver.Point) *view {
 			if v.viewProps().Disabled {
 				return nil
 			}
-			if isAncestor(scope, v) {
+			if reaches(scope, v) {
 				return v
 			}
 			return nil
@@ -543,8 +556,8 @@ func (w *window) dropTargetAt(p driver.Point) *view {
 }
 
 // valueDropDestination returns the innermost enabled view under client point
-// at accepting valueType and offered actions, bounded by the newest modal,
-// along with its negotiated single action and local/page coordinates.
+// at accepting valueType and offered actions, within the newest modal or above
+// it, along with its negotiated single action and local/page coordinates.
 func (w *window) valueDropDestination(at driver.Point, valueType string, offered driver.DragActions) (dest *view, action driver.DragActions, local, page driver.Point) {
 	if valueType == "" || offered == 0 {
 		return nil, 0, driver.Point{}, driver.Point{}
@@ -557,18 +570,17 @@ func (w *window) valueDropDestination(at driver.Point, valueType string, offered
 	if scope == nil {
 		return nil, 0, driver.Point{}, driver.Point{}
 	}
-	hitPt := at
-	page = at
-	if scope != root {
-		if scope.parent != nil {
-			hitPt = scope.parent.contentPoint(scope.parent.surfacePoint(at))
-		}
-		page = scope.surfacePoint(at)
-	}
-	for v := pick(scope, hitPt); v != nil; v = v.parent {
+	for v := pick(root, at); v != nil; v = v.parent {
 		if act, ok := driver.MatchesValueDrop(v.viewProps(), valueType, offered); ok {
 			if v.viewProps().Disabled {
 				return nil, 0, driver.Point{}, driver.Point{}
+			}
+			if !reaches(scope, v) {
+				return nil, 0, driver.Point{}, driver.Point{}
+			}
+			page = at
+			if scope != root && isAncestor(scope, v) {
+				page = scope.surfacePoint(at)
 			}
 			return v, act, v.surfacePoint(at), page
 		}
@@ -618,9 +630,13 @@ func (w *window) valueDropProps(v *view) {
 func (w *window) dropGone(v *view) {
 	delete(w.drops, v)
 	delete(w.valueDrops, v)
+	delete(w.textDrops, v)
 	if t := w.drop; t != nil {
 		if t.target == v {
 			t.target = nil
+		}
+		if t.text.field != nil && t.text.field == v.field {
+			t.leaveText()
 		}
 		if t.valueTarget == v {
 			t.valueTarget = nil
@@ -675,10 +691,10 @@ func (w *window) uninitOLE() {
 	}
 }
 
-// updateDrop registers the window as a drop target while views take file or
-// value drops, and revokes it when none does.
+// updateDrop registers the window as a drop target while it has text fields or
+// views that take file or value drops, and revokes it when it has none.
 func (w *window) updateDrop() {
-	needsDrop := len(w.drops) > 0 || len(w.valueDrops) > 0
+	needsDrop := len(w.drops) > 0 || len(w.valueDrops) > 0 || len(w.textDrops) > 0
 	switch {
 	case needsDrop && w.drop == nil:
 		if !w.ensureOLE() {
@@ -703,6 +719,7 @@ func (w *window) revokeDrop() {
 		t.setTarget(nil)
 		t.setValueTarget(nil, 0, "", nil, 0, driver.DragOperationNone, driver.Point{}, driver.Point{})
 		t.clearValueDrag()
+		t.endText()
 		if t.helper != nil {
 			h := t.helper
 			t.helper = nil

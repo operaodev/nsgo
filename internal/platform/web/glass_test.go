@@ -1,4 +1,4 @@
-//go:build js && wasm
+//go:build js && wasm && !nsgo_noglass
 
 package web
 
@@ -549,5 +549,121 @@ func TestGlassOverlayOrderAndTeardown(t *testing.T) {
 	}
 	if s.glass.gl != nil {
 		t.Fatal("WebGL glass renderer was not released on teardown")
+	}
+}
+
+func TestGlassAncestorClipClampsBackdrop(t *testing.T) {
+	if !htmlInCanvasSupported() {
+		t.Skip("browser does not support HTML-in-Canvas")
+	}
+	s := glassTestSurface(t, 300, 200, 2)
+
+	rootStyle := driver.DefaultViewStyle
+	rootStyle.Background = driver.RGB(0x0000ff)
+	redHeader := driver.DefaultViewStyle
+	redHeader.Background = driver.RGB(0xff0000)
+	greenFooter := driver.DefaultViewStyle
+	greenFooter.Background = driver.RGB(0x00ff00)
+	blueBackdrop := driver.DefaultViewStyle
+	blueBackdrop.Background = driver.RGB(0x0000ff)
+
+	borderedClip := driver.DefaultViewStyle
+	borderedClip.Clip = true
+	borderedClip.BorderWidth = 6
+	borderedClip.BorderColor = driver.RGB(0xff0000)
+	borderedClip.Background = driver.RGB(0x0000ff)
+
+	glassStyle := driver.DefaultViewStyle
+	glassStyle.Glass = driver.GlassClear
+	glassStyle.CornerRadius = 16
+
+	scrollCfg := driver.ScrollConfig{}
+
+	s.mount(&driver.MountBatch{Root: 1, Items: []driver.MountItem{
+		{Kind: driver.ItemCreate, ID: 1, View: driver.KindView},
+		{Kind: driver.ItemFrame, ID: 1, Frame: driver.Bounds{Size: driver.Size{Width: 300, Height: 200}}},
+		{Kind: driver.ItemViewStyle, ID: 1, ViewStyle: &rootStyle},
+		// Bright red header above the scroll container (y=0..60).
+		{Kind: driver.ItemCreate, ID: 2, View: driver.KindView},
+		{Kind: driver.ItemInsert, ID: 2, Parent: 1},
+		{Kind: driver.ItemFrame, ID: 2, Frame: driver.Bounds{Size: driver.Size{Width: 300, Height: 60}}},
+		{Kind: driver.ItemViewStyle, ID: 2, ViewStyle: &redHeader},
+		// Bright green footer below the scroll container (y=160..200).
+		{Kind: driver.ItemCreate, ID: 3, View: driver.KindView},
+		{Kind: driver.ItemInsert, ID: 3, Parent: 1},
+		{Kind: driver.ItemFrame, ID: 3, Frame: driver.Bounds{Origin: driver.Point{X: 0, Y: 160}, Size: driver.Size{Width: 300, Height: 40}}},
+		{Kind: driver.ItemViewStyle, ID: 3, ViewStyle: &greenFooter},
+		// Scroll container at y=60..160 (height 100, content height 400).
+		{Kind: driver.ItemCreate, ID: 4, View: driver.KindScroll},
+		{Kind: driver.ItemInsert, ID: 4, Parent: 1},
+		{Kind: driver.ItemFrame, ID: 4, Frame: driver.Bounds{Origin: driver.Point{X: 0, Y: 60}, Size: driver.Size{Width: 180, Height: 100}}},
+		{Kind: driver.ItemScrollContent, ID: 4, Size: driver.Size{Width: 180, Height: 400}},
+		{Kind: driver.ItemScrollConfig, ID: 4, Payload: &scrollCfg},
+		// Pure blue backdrop filling the scroll content.
+		{Kind: driver.ItemCreate, ID: 5, View: driver.KindView},
+		{Kind: driver.ItemInsert, ID: 5, Parent: 4},
+		{Kind: driver.ItemFrame, ID: 5, Frame: driver.Bounds{Size: driver.Size{Width: 180, Height: 400}}},
+		{Kind: driver.ItemViewStyle, ID: 5, ViewStyle: &blueBackdrop},
+		// Tall glass card (140x120, bezel 36 -> lens displacement up to 57.6pt) at content y=20..140.
+		{Kind: driver.ItemCreate, ID: 6, View: driver.KindView},
+		{Kind: driver.ItemInsert, ID: 6, Parent: 4},
+		{Kind: driver.ItemFrame, ID: 6, Frame: driver.Bounds{Origin: driver.Point{X: 20, Y: 20}, Size: driver.Size{Width: 140, Height: 120}}},
+		{Kind: driver.ItemViewStyle, ID: 6, ViewStyle: &glassStyle},
+		// Bordered overflow:hidden container on the right (x=190..290, y=60..160) with a 6pt red border and blue interior.
+		{Kind: driver.ItemCreate, ID: 7, View: driver.KindView},
+		{Kind: driver.ItemInsert, ID: 7, Parent: 1},
+		{Kind: driver.ItemFrame, ID: 7, Frame: driver.Bounds{Origin: driver.Point{X: 190, Y: 60}, Size: driver.Size{Width: 100, Height: 100}}},
+		{Kind: driver.ItemViewStyle, ID: 7, ViewStyle: &borderedClip},
+		// Glass card clipped across the top border of container 7 (y=-94..26 inside padding box -> visible y=66..86).
+		{Kind: driver.ItemCreate, ID: 8, View: driver.KindView},
+		{Kind: driver.ItemInsert, ID: 8, Parent: 7},
+		{Kind: driver.ItemFrame, ID: 8, Frame: driver.Bounds{Origin: driver.Point{X: 10, Y: -88}, Size: driver.Size{Width: 80, Height: 120}}},
+		{Kind: driver.ItemViewStyle, ID: 8, ViewStyle: &glassStyle},
+	}})
+
+	waitGlassPaint(t, s, 0)
+
+	// Scroll view 4 to scrollTop=125 so glass card 6 sits at stage y = 60 + 20 - 125 = -45..75:
+	// only its bottom 15pt (stage y=60..75, inside its bottom bezel) shows inside the scroll clip.
+	// Without ancestor-clip backdrop clamping, the bottom bezel lens refracts ~45pt upward into the red header (y=0..60)
+	// and blurs red across the visible strip.
+	beforeTopClip := s.glass.paintCount
+	s.view(4).el.Set("scrollTop", 125)
+	s.requestGlassPaint()
+	waitGlassPaint(t, s, beforeTopClip)
+
+	for _, y := range []float64{63, 68, 72} {
+		px := stagePixelAt(s, 90, y)
+		if px[0] > 60 || px[2] < 180 {
+			t.Errorf("top-clipped glass in scroll at (90, %v) = %v, want pure blue backdrop without red header bleed", y, px)
+		}
+	}
+
+	// Position card 6 at content y=205..325 with scrollTop=120 so stage y = 60 + 205 - 120 = 145..265:
+	// only its top 15pt (stage y=145..160, inside its top bezel) shows right above the green footer (y=160..200).
+	beforeBottomClip := s.glass.paintCount
+	s.mount(&driver.MountBatch{Items: []driver.MountItem{
+		{Kind: driver.ItemFrame, ID: 6, Frame: driver.Bounds{Origin: driver.Point{X: 20, Y: 205}, Size: driver.Size{Width: 140, Height: 120}}},
+	}})
+	s.view(4).el.Set("scrollTop", 120)
+	s.requestGlassPaint()
+	waitGlassPaint(t, s, beforeBottomClip)
+
+	for _, y := range []float64{148, 153, 157} {
+		px := stagePixelAt(s, 90, y)
+		if px[1] > 60 || px[2] < 180 {
+			t.Errorf("bottom-clipped glass in scroll at (90, %v) = %v, want pure blue backdrop without green footer bleed", y, px)
+		}
+	}
+
+	// Verify bordered overflow:hidden container 7 keeps its 6pt red top border (y=60..66) intact
+	// and never leaks that red border into clipped glass card 8 just inside the padding box (y=70..82).
+	borderPx := stagePixelAt(s, 240, 63)
+	if borderPx[0] < 240 || borderPx[2] > 20 {
+		t.Errorf("ancestor container top border pixel at (240, 63) = %v, want intact red border", borderPx)
+	}
+	insideBorderGlass := stagePixelAt(s, 240, 74)
+	if insideBorderGlass[0] > 60 || insideBorderGlass[2] < 180 {
+		t.Errorf("glass inside bordered overflow:hidden at (240, 74) = %v, want blue backdrop without red border bleed", insideBorderGlass)
 	}
 }

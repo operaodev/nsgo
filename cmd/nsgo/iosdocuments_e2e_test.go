@@ -32,7 +32,7 @@ func TestIOSDocumentTypesEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	udid, err := bootSimulator(ctx, iOS, os.Getenv("NSGO_SIMULATOR_DEVICE"))
+	udid, err := bootSimulator(ctx, iOS, iOS.device, os.Getenv("NSGO_SIMULATOR_DEVICE"))
 	if err != nil {
 		t.Fatal(err)
 	}

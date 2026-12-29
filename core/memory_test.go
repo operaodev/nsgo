@@ -15,8 +15,9 @@ func TestNodeStructSizes(t *testing.T) {
 	if got := unsafe.Sizeof(textNode{}); got > 480 {
 		t.Errorf("core.textNode size = %d B, want <= 480 B", got)
 	}
-	if got := unsafe.Sizeof(layout.State{}); got > 480 {
-		t.Errorf("layout.State size = %d B, want <= 480 B", got)
+	// The asked pointer replaced a leaf's four inline answers in stateExtra, which containers with an extra paid for too: a view with a text takes less in all, though State left the 480-byte size class.
+	if got := unsafe.Sizeof(layout.State{}); got > 488 {
+		t.Errorf("layout.State size = %d B, want <= 488 B", got)
 	}
 }
 

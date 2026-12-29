@@ -113,6 +113,31 @@ func TestDrawnTrayTracksItsView(t *testing.T) {
 			t.Skip("the shell accepted the icon but exposes no notification rectangle in this session")
 		}
 	})
+	t.Run("AddedByItsDrawing", func(t *testing.T) {
+		// The shell refused the first add, as while Explorer is busy at login, and takes the one the view's drawing makes.
+		var added, unseen bool
+		onMain(t, hwnd, func(w *window) {
+			tr := w.trays[id]
+			data := w.trayData(tr.cfg, tr.icon)
+			data.Size = uint32(unsafe.Sizeof(data))
+			shellNotifyIcon.Call(nimDelete, uintptr(unsafe.Pointer(&data)))
+			tr.added = false
+			w.reportTrayUnseen(tr, true)
+			for _, child := range windows {
+				if child.hostWindow == w && child.kind == driver.SurfaceTrayIcon {
+					child.drawTray()
+				}
+			}
+			added, unseen = tr.added, tr.unseen
+			changed = tr.icon
+		})
+		if !added {
+			t.Skip("this Windows desktop has no notification-area host")
+		}
+		if unseen {
+			t.Error("the app was not told that the icon can be seen again")
+		}
+	})
 	ctl.cx.Post(ctl.tray.Remove)
 	nativeTrayWait(t, "removal of the icon and its attached surface", func() bool {
 		var gone bool
@@ -181,8 +206,8 @@ func TestDrawnTrayRefreshesAfterImageLoad(t *testing.T) {
 }
 
 // TestIconFromPNGRefusesOversizedPNGWithoutDecoding keeps a header-only PNG
-// claiming 9000x9000 (81M pixels, past imagedecode.MaxBitmapPixels) from
-// allocating its claimed 324MiB bitmap before the decode fails.
+// claiming 11000x11000 (121M pixels, past imagedecode.MaxBitmapPixels) from
+// allocating its claimed 462MiB bitmap before the decode fails.
 func TestIconFromPNGRefusesOversizedPNGWithoutDecoding(t *testing.T) {
 	var stream bytes.Buffer
 	zw := zlib.NewWriter(&stream)
@@ -204,8 +229,8 @@ func TestIconFromPNGRefusesOversizedPNGWithoutDecoding(t *testing.T) {
 		return out.Bytes()
 	}
 	ihdr := make([]byte, 13)
-	binary.BigEndian.PutUint32(ihdr[0:4], 9000)
-	binary.BigEndian.PutUint32(ihdr[4:8], 9000)
+	binary.BigEndian.PutUint32(ihdr[0:4], 11000)
+	binary.BigEndian.PutUint32(ihdr[4:8], 11000)
 	ihdr[8] = 8
 	ihdr[9] = 6
 	var data bytes.Buffer

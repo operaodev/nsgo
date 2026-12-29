@@ -11,6 +11,7 @@ import (
 // AccordionItem is one section of an Accordion.
 type AccordionItem struct {
 	Text     string
+	TextFunc func() string
 	Content  core.Node
 	Disabled func() bool
 	TestID   string
@@ -56,11 +57,12 @@ func (a Accordion) Render(cx *core.Scope) core.Node {
 	sections := make([]core.Node, 0, len(a.Items))
 	for i, item := range a.Items {
 		turn := disclosureArrow(cx, func() bool { return a.Open != nil && a.Open(i) })
+		label, labelFunc := textPair(item.Text, item.TextFunc)
 		section := base.AccordionItem{Value: strconv.Itoa(i), Disabled: item.Disabled, TestID: item.TestID,
 			Children: []core.Node{
-				base.AccordionHeader{Children: []core.Node{base.AccordionTrigger{Label: item.Text, Style: face,
-					Children: []core.Node{line(item.Text, TypeLabel.Merge(core.Style{FlexGrow: 1, FlexShrink: core.Shrink(1)}), 0), turn}}}},
-				base.AccordionPanel{Label: item.Text, Reveal: reveal,
+				base.AccordionHeader{Children: []core.Node{base.AccordionTrigger{Label: label, LabelFunc: labelFunc, Style: face,
+					Children: []core.Node{textLine(item.Text, item.TextFunc, TypeLabel.Merge(core.Style{FlexGrow: 1, FlexShrink: core.Shrink(1)}), 0), turn}}}},
+				base.AccordionPanel{Label: label, LabelFunc: labelFunc, Reveal: reveal,
 					Children: []core.Node{core.View{Style: core.Style{Padding: core.Edges{Left: 12, Right: 12, Bottom: 12}, Gap: 8}, Children: []core.Node{item.Content}}}},
 			}}
 		if i > 0 {

@@ -243,3 +243,52 @@ func TestDirectoryMediaURI(t *testing.T) {
 		t.Errorf("empty Directory MediaURI = %v, want ErrNotExist", err)
 	}
 }
+
+// TestFolderFSUnknownSize tells a file whose size the platform does not know from an empty one, wherever an fs.FS says a size.
+func TestFolderFSUnknownSize(t *testing.T) {
+	const contents = "a file of unknown size"
+	src := &listing{dirs: map[string][]FolderEntry{".": {
+		{Name: "empty", Handle: ""},
+		{Name: "odd", Size: -5, Handle: contents},
+		{Name: "sized", Size: int64(len(contents)), Handle: contents},
+		{Name: "sub", Dir: true, Size: -1, Handle: "sub"},
+		{Name: "unknown", Size: -1, Handle: contents},
+	}}}
+	d := Directory{FS: FolderFS(src, FolderEntry{Size: -1, Handle: "."})}
+	want := map[string]int64{".": 0, "empty": 0, "odd": -1, "sized": int64(len(contents)), "sub": 0, "unknown": -1}
+	entries, err := d.ReadDir(".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if info, err := e.Info(); err != nil || info.Size() != want[e.Name()] {
+			t.Errorf("the entry %s has the size %d, %v, want %d", e.Name(), info.Size(), err, want[e.Name()])
+		}
+	}
+	for name, size := range want {
+		if info, err := d.Stat(name); err != nil || info.Size() != size {
+			t.Errorf("Stat(%s) has the size %d, %v, want %d", name, info.Size(), err, size)
+		}
+		f, err := d.Open(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info, err := f.Stat(); err != nil || info.Size() != size {
+			t.Errorf("the open %s has the size %d, %v, want %d", name, info.Size(), err, size)
+		}
+		f.Close()
+	}
+	// fs.ReadFile sizes its buffer by Size, and panics below -1.
+	for _, name := range []string{"odd", "unknown"} {
+		if b, err := fs.ReadFile(d, name); err != nil || string(b) != contents {
+			t.Errorf("ReadFile(%s) = %q, %v", name, b, err)
+		}
+	}
+	dst := t.TempDir()
+	if err := os.CopyFS(dst, d); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := os.ReadFile(path.Join(dst, "unknown")); err != nil || string(b) != contents {
+		t.Errorf("the copy of unknown = %q, %v", b, err)
+	}
+}

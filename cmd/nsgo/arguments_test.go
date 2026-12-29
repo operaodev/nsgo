@@ -61,7 +61,9 @@ func TestCommandsRefuseTrailingArguments(t *testing.T) {
 		{[]string{"dev", "first", "second", "--", "app"}, "takes one path"},
 		{[]string{"dev", "-preview", "pkg", "--", "app"}, "-preview takes no app arguments"},
 		{[]string{"mcp", "first", "second"}, "takes one path"},
-		{[]string{"check", "first", "second"}, "takes one path"},
+		{[]string{"check", "missing-app", "--", "second"}, `check: takes paths before its flags, not "second" after them`},
+		{[]string{"check", "missing-app", "-bogus"}, `check: takes paths before its flags, not "-bogus" after them`},
+		{[]string{"check", "missing-app", "--"}, `check: takes paths before its flags, not "--" after them`},
 		{[]string{"doctor", "extra"}, "takes no positional arguments"},
 		{[]string{"keygen", "extra"}, "takes no positional arguments"},
 		{[]string{"certify", "-key", "k"}, "run nsgo tsx certify"},
@@ -128,6 +130,28 @@ func TestTestArgumentsKeepGoTestFlags(t *testing.T) {
 		{[]string{"--", "-failfast"}, nil, []string{"-failfast"}},
 		{[]string{"app", "--", "-v"}, []string{"app"}, []string{"-v"}},
 		{[]string{"--", "-v"}, nil, []string{"-v"}},
+		// The first -- goes wherever it stands after the patterns, so go test reads the flags on both sides of it (#6253).
+		{[]string{"-run", "TestOne", "app", "--", "-count=3"}, []string{"app"}, []string{"-count=3"}},
+		{[]string{"app", "-run", "TestOne", "--", "-count=3"}, []string{"app"}, []string{"-run", "TestOne", "-count=3"}},
+		{[]string{"app", "./b", "-v", "-run=TestOne", "--", "-count", "3"}, []string{"app", "./b"}, []string{"-v", "-run=TestOne", "-count", "3"}},
+		{[]string{"-target", "web", "app", "-short", "--", "-count=3"}, []string{"app"}, []string{"-short", "-count=3"}},
+		{[]string{"app", "-update", "--", "-count=3"}, []string{"app"}, []string{"-update", "-count=3"}},
+		{[]string{"app", "-run", "TestOne", "--"}, []string{"app"}, []string{"-run", "TestOne"}},
+		// A second -- and what follows it are the test binary's.
+		{[]string{"app", "-run", "TestOne", "--", "-count=3", "--", "y"}, []string{"app"}, []string{"-run", "TestOne", "-count=3", "--", "y"}},
+		{[]string{"app", "--", "-count=3", "--", "y"}, []string{"app"}, []string{"-count=3", "--", "y"}},
+		{[]string{"app", "--", "--", "y"}, []string{"app"}, []string{"--", "y"}},
+		{[]string{"--", "--", "y"}, nil, []string{"--", "y"}},
+		{[]string{"--", "-count=3", "--", "y"}, nil, []string{"-count=3", "--", "y"}},
+		{[]string{"-run", "TestOne", "--", "-count=3", "--", "y"}, nil, []string{"-count=3", "--", "y"}},
+		// So is everything after -args, on either side of the first --.
+		{[]string{"app", "-run", "TestOne", "-args", "--", "y"}, []string{"app"}, []string{"-run", "TestOne", "-args", "--", "y"}},
+		{[]string{"app", "--args", "--", "-count=3"}, []string{"app"}, []string{"--args", "--", "-count=3"}},
+		{[]string{"app", "-run", "TestOne", "--", "-args", "--", "y"}, []string{"app"}, []string{"-run", "TestOne", "-args", "--", "y"}},
+		// A flag that takes a value takes -- or -args as one, as go test's do.
+		{[]string{"app", "-run", "--", "-count=3"}, []string{"app"}, []string{"-run", "--", "-count=3"}},
+		{[]string{"app", "-test.run", "--", "--", "-count=3"}, []string{"app"}, []string{"-test.run", "--", "-count=3"}},
+		{[]string{"app", "-run", "-args", "--", "-count=3"}, []string{"app"}, []string{"-run", "-args", "-count=3"}},
 	} {
 		fs := flag.NewFlagSet("test", flag.ContinueOnError)
 		fs.SetOutput(io.Discard)
@@ -140,10 +164,81 @@ func TestTestArgumentsKeepGoTestFlags(t *testing.T) {
 		fs.Bool("v", false, "")
 		fs.String("ldflags", "", "")
 		if err := parseCommand(fs, tc.args, -1); err != nil {
-			t.Fatal(err)
+			t.Fatalf("%q: %v", tc.args, err)
 		}
 		if patterns, rest := splitTestArgs(fs.Args()); !slices.Equal(patterns, tc.patterns) || !slices.Equal(rest, tc.rest) {
 			t.Errorf("%q: patterns=%q flags=%q, want %q %q", tc.args, patterns, rest, tc.patterns, tc.rest)
+		}
+	}
+}
+
+// The first -- need not follow the package directly: the flags after it reach go test and a target run, NSGo's own are still refused there, and what follows -args or a second -- reaches the test binary (#6253).
+func TestSeparatorAfterGoTestFlags(t *testing.T) {
+	var o testOptions
+	fs := testFlagSet(&o)
+	if err := parseCommand(fs, []string{"app", "-run", "TestOne", "--", "-junit=report.xml"}, -1); err == nil || !strings.Contains(err.Error(), "flags go before the directory") {
+		t.Errorf("-junit after --: %v, want it refused", err)
+	}
+	fs = testFlagSet(&o)
+	if err := parseCommand(fs, []string{"-target", "web", "app", "-short", "--", "-count=3"}, -1); err != nil {
+		t.Fatal(err)
+	}
+	_, rest := splitTestArgs(fs.Args())
+	if f, err := parseTargetTestFlags(rest); err != nil || f.count != 3 || !slices.Contains(f.args, "-test.short=true") {
+		t.Errorf("target flags of %q = %+v, %v, want -short and a count of 3", rest, f, err)
+	}
+
+	if testing.Short() {
+		t.Skip("runs the test command")
+	}
+	dir := t.TempDir()
+	writeFiles(t, dir, map[string]string{
+		"go.mod": "module separatorfixture\n\ngo 1.26\n",
+		"args_test.go": `package fixture
+
+import (
+	"flag"
+	"fmt"
+	"os"
+	"testing"
+)
+
+var _ = flag.Bool("json", false, "")
+
+func TestOne(t *testing.T) { fmt.Printf("args=%q\n", os.Args) }
+
+func TestTwo(t *testing.T) { fmt.Println("ran TestTwo") }
+`,
+	})
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		args []string
+		runs int
+		last string // how the test binary's arguments end
+	}{
+		{[]string{"-v", "-run", "TestOne", ".", "--", "-count=3"}, 3, ""},
+		{[]string{"-v", ".", "-run", "TestOne", "--", "-count=3"}, 3, ""},
+		{[]string{"-v", ".", "-run", "TestOne", "-args", "--", "y"}, 1, `"--" "y"]`},
+		{[]string{"-v", ".", "-run", "TestOne", "--", "-count=2", "--", "y"}, 2, `"--" "y"]`},
+		{[]string{"-v", ".", "-run", "TestOne", "--", "-args", "-json"}, 1, `"-json"]`},
+	} {
+		cmd := exec.CommandContext(t.Context(), exe, append([]string{"-test.run=^TestCLIProcess$", "--", "test"}, tc.args...)...)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(), "GOWORK=off", "GOFLAGS="+goFlagsWith(), "NSGO_CLI_PROCESS=1")
+		b, err := cmd.CombinedOutput()
+		out := string(b)
+		if err != nil {
+			t.Errorf("nsgo test %q: %v\n%s", tc.args, err, out)
+			continue
+		}
+		if n := strings.Count(out, "args=["); n != tc.runs || strings.Contains(out, "ran TestTwo") {
+			t.Errorf("nsgo test %q ran TestOne %d times, want %d and no other test:\n%s", tc.args, n, tc.runs, out)
+		}
+		if tc.last != "" && strings.Count(out, tc.last) != tc.runs {
+			t.Errorf("nsgo test %q: the test binary's arguments do not end in %s:\n%s", tc.args, tc.last, out)
 		}
 	}
 }
@@ -510,6 +605,58 @@ func TestTestCommandRegistersFailFast(t *testing.T) {
 		}
 		if patterns, rest := splitTestArgs(fs.Args()); !slices.Equal(patterns, tc.patterns) || !slices.Equal(rest, tc.rest) {
 			t.Fatalf("%q: patterns=%q flags=%q, want %q %q", tc.args, patterns, rest, tc.patterns, tc.rest)
+		}
+	}
+}
+
+// -race, -count and -cover parse before the packages and reach go test ahead of the flags after them, and stay go test's after the packages; the help, also printed for a go test flag before the packages, shows how to pass the others (#5915).
+func TestTestCommandForwardsGoTestFlags(t *testing.T) {
+	var o testOptions
+	fs := testFlagSet(&o)
+	if err := parseCommand(fs, []string{"-race", "-count", "3", "-cover=false", "./pkg", "--", "-shuffle=on"}, -1); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"-race=true", "-count=3", "-cover=false"}; !slices.Equal(o.goFlags, want) {
+		t.Fatalf("goFlags = %q, want %q", o.goFlags, want)
+	}
+	if patterns, rest := splitTestArgs(fs.Args()); !slices.Equal(patterns, []string{"./pkg"}) || !slices.Equal(rest, []string{"-shuffle=on"}) {
+		t.Fatalf("patterns=%q flags=%q, want ./pkg and -shuffle=on", patterns, rest)
+	}
+	for _, tc := range []struct{ args, rest []string }{
+		{[]string{"./pkg", "-race", "-count=2"}, []string{"-race", "-count=2"}},
+		{[]string{"./pkg", "-cover", "-count", "2"}, []string{"-cover", "-count", "2"}},
+		{[]string{"--", "-race"}, []string{"-race"}},
+	} {
+		var o testOptions
+		fs := testFlagSet(&o)
+		if err := parseCommand(fs, tc.args, -1); err != nil {
+			t.Fatalf("%q: %v", tc.args, err)
+		}
+		if _, rest := splitTestArgs(fs.Args()); len(o.goFlags) != 0 || !slices.Equal(rest, tc.rest) {
+			t.Fatalf("%q: goFlags=%q forwarded=%q, want %q forwarded", tc.args, o.goFlags, rest, tc.rest)
+		}
+	}
+	// A count is the only one of them a target run takes.
+	if f, err := parseTargetTestFlags(o.goFlags[1:2]); err != nil || !slices.Equal(f.args, []string{"-test.count=3"}) {
+		t.Fatalf("target -count: %+v, %v", f, err)
+	}
+	if _, err := parseTargetTestFlags(o.goFlags[:1]); err == nil {
+		t.Fatal("a target run took -race")
+	}
+
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{{"test", "-h"}, {"test", "-shuffle=on", "./pkg"}} {
+		cmd := exec.Command(exe, append([]string{"-test.run=^TestCLIProcess$", "--"}, args...)...)
+		cmd.Dir = t.TempDir()
+		cmd.Env = append(os.Environ(), "NSGO_CLI_PROCESS=1", "NSGO_DELEGATED=1")
+		out, _ := cmd.CombinedOutput()
+		for _, want := range []string{"usage: nsgo test [flags] [packages... | dir | entry] [-- go test flags]", "nsgo test ./pkg -- -coverprofile=cover.out -shuffle=on", "-race"} {
+			if !strings.Contains(string(out), want) {
+				t.Errorf("%q: output lacks %q:\n%s", args, want, out)
+			}
 		}
 	}
 }

@@ -14,6 +14,7 @@ import android.view.View;
 import android.widget.FrameLayout;
 
 import java.util.function.Consumer;
+import java.util.function.Predicate;
 
 /**
  * Outer frame of a scroll node: holds the scroll view (VScroll, HScroll or
@@ -27,11 +28,36 @@ import java.util.function.Consumer;
  * to the unblurred translucent gradient scrim and hairline.
  */
 final class ScrollEdges extends FrameLayout {
-    /** A touch going down where the clip path cuts the view away reaches neither it nor its children. */
+    Predicate<android.view.MotionEvent> touchAllowed;
+    /** core.PointerEvents on this scroll view node. */
+    int pointerEvents;
+
+    /** A touch going down where pointerEvents refuses it, the clip path cuts the view away, or a front sibling occludes it reaches neither it nor its children. */
     @Override
     public boolean dispatchTouchEvent(android.view.MotionEvent e) {
-        if (e.getActionMasked() == android.view.MotionEvent.ACTION_DOWN && Box.cutsOut(this, e.getX(), e.getY())) return false;
+        int action = e.getActionMasked();
+        // A touch it has still ends once the view takes no more.
+        if (pointerEvents == Protocol.POINTER_EVENTS_NONE && action != android.view.MotionEvent.ACTION_CANCEL) return false;
+        if (touchAllowed != null && !touchAllowed.test(e)) return false;
+        if (action == android.view.MotionEvent.ACTION_DOWN || action == android.view.MotionEvent.ACTION_POINTER_DOWN) {
+            int idx = e.getActionIndex();
+            if (Box.cutsOut(this, e.getX(idx), e.getY(idx))) return false;
+        }
         return super.dispatchTouchEvent(e);
+    }
+
+    @Override
+    public boolean onInterceptTouchEvent(android.view.MotionEvent e) {
+        if (pointerEvents == Protocol.POINTER_EVENTS_BOX_ONLY) return true;
+        return super.onInterceptTouchEvent(e);
+    }
+
+    @Override
+    public boolean onTouchEvent(android.view.MotionEvent e) {
+        if (pointerEvents == Protocol.POINTER_EVENTS_NONE || pointerEvents == Protocol.POINTER_EVENTS_BOX_NONE) {
+            return false;
+        }
+        return super.onTouchEvent(e);
     }
 
     private final float density;
@@ -78,9 +104,7 @@ final class ScrollEdges extends FrameLayout {
 
     private void drawDecorated(Canvas canvas) {
         // Box keeps the outer shadows and outline outside the content clip.
-        int save = Box.begin(canvas, this);
-        drawContent(canvas);
-        Box.end(canvas, this, save);
+        Box.decorate(canvas, this, this::drawContent);
     }
 
     private void drawContent(Canvas canvas) {

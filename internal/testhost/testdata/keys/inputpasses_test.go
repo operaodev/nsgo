@@ -12,9 +12,9 @@ import (
 // around it that hears keys, before its own Tab, and keeps typing.
 func TestAFieldPassesTabAndFunctionKeysAround(t *testing.T) {
 	switch nsgotest.Target() {
-	case "", "macos", "windows", "linux", "web", "tui":
+	case "", "macos", "windows", "linux", "web", "tui", "ios", "ios_simulator", "android":
 	default:
-		t.Skip("hardware keys around a field on mobile are not reported yet")
+		t.Skip("target has no hardware keyboard around a field")
 	}
 	var heard, ups []string
 	var text string

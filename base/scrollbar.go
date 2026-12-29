@@ -72,6 +72,7 @@ type Scrollbar struct {
 	// ThumbStyleFunc is the thumb's style following what it reads.
 	ThumbStyleFunc func() core.Style
 	Label          string
+	LabelFunc      func() string
 	TestID         string
 }
 
@@ -538,7 +539,7 @@ func (s Scrollbar) Render(cx *core.Scope) core.Node {
 	if horizontal {
 		base.Direction = core.Row
 	}
-	return core.View{Class: s.Class, Style: base.Merge(s.Style), Label: s.Label, TestID: s.TestID, NoFocus: true,
+	return core.View{Class: s.Class, Style: base.Merge(s.Style), Label: s.Label, LabelFunc: s.LabelFunc, TestID: s.TestID, NoFocus: true,
 		StyleFunc: func() core.Style {
 			out := core.Style{PointerEvents: core.PointerEventsNone}
 			if takes() {
@@ -572,6 +573,7 @@ type ScrollbarLook struct {
 	ThumbStyle     core.Style
 	ThumbStyleFunc func() core.Style
 	Label          string
+	LabelFunc      func() string
 }
 
 // ScrollbarTheme draws built-in bars in place of the platform's indicator,
@@ -597,7 +599,7 @@ func (t *ScrollbarTheme) Scrollbar(_ *core.Scope, target *core.Ref, horizontal b
 	return Scrollbar{Scroll: func() *core.Ref { return target }, Horizontal: horizontal,
 		Mode: func() ScrollbarMode { return t.Mode }, Motion: func() ScrollbarMotion { return t.Motion },
 		MinThumbLength: func() core.Points { return t.MinThumbLength },
-		Class:          look.Class, Style: look.Style, ThumbClass: look.ThumbClass, ThumbStyle: look.ThumbStyle, ThumbStyleFunc: look.ThumbStyleFunc, Label: look.Label}
+		Class:          look.Class, Style: look.Style, ThumbClass: look.ThumbClass, ThumbStyle: look.ThumbStyle, ThumbStyleFunc: look.ThumbStyleFunc, Label: look.Label, LabelFunc: look.LabelFunc}
 }
 
 // SetScrollbarTheme draws the bar of every scroll view, list and multiline input that shows its indicator with a Scrollbar of theme; nil gives them the platform's back. A view with a Bar of its own keeps it.

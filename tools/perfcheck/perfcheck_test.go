@@ -1113,4 +1113,17 @@ perf mark -
 			t.Errorf("markdown output missing phase isolation indicator:\n%s", md.String())
 		}
 	})
+
+	t.Run("pty spinner bare carriage returns do not corrupt mark lines", func(t *testing.T) {
+		ptyLog := "\r  ⠋ Running tests 1s\r      2026/12/27 03:02:50 nsgo: perf mark DataTable ticking\r  ⠙ Running tests 2s\n" +
+			"      2026/12/27 03:02:51 nsgo: perf fps 60 (max 60) frame 0.35ms p50 0.35ms p95 0.64ms p99 0.88ms max 0.88ms interval p50 16.67ms p95 16.68ms p99 16.69ms jitter p95 0.02ms dropped 0% commits 30/s app 0.20ms core 1.80ms items 8 latency 0.02ms p95 0.04ms engine 8% passes 30/s gc 0.20/s pause p95 0.03ms p99 0.03ms text round trip 0.25ms p95 0.45ms phase 1\r  ⠹ Running tests 3s\n" +
+			"      2026/12/27 03:02:52 nsgo: perf mark -\r\n"
+		rep, err := ingestNSGoFPSLog([]byte(ptyLog), "android-emulator-60hz", "datatable-tick", "DataTable ticking", 60)
+		if err != nil {
+			t.Fatalf("ingestNSGoFPSLog with PTY spinner CRs: %v", err)
+		}
+		if rep.SampleCount != 1 {
+			t.Fatalf("SampleCount = %d, want 1", rep.SampleCount)
+		}
+	})
 }

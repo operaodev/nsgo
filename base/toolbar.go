@@ -24,10 +24,12 @@ type Toolbar struct {
 	StyleFunc func() core.Style
 	Children  []core.Node
 	Label     string
+	LabelFunc func() string
 	TestID    string
-	// OnLayout and Tooltip are its view's, as a core.View's.
-	OnLayout func(core.Bounds)
-	Tooltip  core.Node
+	// OnLayout, OnFocusIn, OnFocusOut and Tooltip are its view's, as a core.View's.
+	OnLayout              func(core.Bounds)
+	OnFocusIn, OnFocusOut func()
+	Tooltip               core.Node
 }
 
 // axisStyle lays children out along a.
@@ -43,7 +45,7 @@ func (t Toolbar) Render(cx *core.Scope) core.Node {
 	group := newRoving(cx, true)
 	group.toolbar, group.axis, group.hasAxis = true, t.Axis, true
 	barKey.Provide(cx, &bar{roving: group, disabled: t.Disabled, axis: t.Axis, toolbar: true, menu: new(*popup)})
-	return core.View{Class: t.Class, Style: axisStyle(t.Axis, t.Style), StyleFunc: t.StyleFunc, Role: core.RoleToolbar, Label: t.Label, TestID: t.TestID, OnLayout: t.OnLayout, Tooltip: t.Tooltip,
+	return core.View{Class: t.Class, Style: axisStyle(t.Axis, t.Style), StyleFunc: t.StyleFunc, Role: core.RoleToolbar, Label: t.Label, LabelFunc: t.LabelFunc, TestID: t.TestID, OnLayout: t.OnLayout, OnFocusIn: t.OnFocusIn, OnFocusOut: t.OnFocusOut, Tooltip: t.Tooltip,
 		Children: append(slices.Clip(t.Children), group.keys())}
 }
 
@@ -58,10 +60,12 @@ type ToolbarGroup struct {
 	StyleFunc func() core.Style
 	Children  []core.Node
 	Label     string
+	LabelFunc func() string
 	TestID    string
-	// OnLayout and Tooltip are its view's, as a core.View's.
-	OnLayout func(core.Bounds)
-	Tooltip  core.Node
+	// OnLayout, OnFocusIn, OnFocusOut and Tooltip are its view's, as a core.View's.
+	OnLayout              func(core.Bounds)
+	OnFocusIn, OnFocusOut func()
+	Tooltip               core.Node
 }
 
 // Render implements core.Node.
@@ -73,7 +77,7 @@ func (t ToolbarGroup) Render(cx *core.Scope) core.Node {
 			style = axisStyle(outer.axis, style)
 		}
 	}
-	return core.View{Class: t.Class, Style: style, StyleFunc: t.StyleFunc, Role: core.RoleGroup, Label: t.Label, TestID: t.TestID, OnLayout: t.OnLayout, Tooltip: t.Tooltip,
+	return core.View{Class: t.Class, Style: style, StyleFunc: t.StyleFunc, Role: core.RoleGroup, Label: t.Label, LabelFunc: t.LabelFunc, TestID: t.TestID, OnLayout: t.OnLayout, OnFocusIn: t.OnFocusIn, OnFocusOut: t.OnFocusOut, Tooltip: t.Tooltip,
 		Children: t.Children}
 }
 

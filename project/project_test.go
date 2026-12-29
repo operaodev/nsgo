@@ -21,6 +21,19 @@ func writeYAML(t *testing.T, dir, content string) {
 	}
 }
 
+func writeFiles(t *testing.T, dir string, files map[string]string) {
+	t.Helper()
+	for name, content := range files {
+		full := filepath.Join(dir, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func testPublicKey(t *testing.T) string {
 	t.Helper()
 	key, err := updatekey.Generate(updatekey.Ed25519)
@@ -39,7 +52,7 @@ func TestLoadMissingFile(t *testing.T) {
 
 func TestWindowsRemoveOnUninstall(t *testing.T) {
 	dir := t.TempDir()
-	writeYAML(t, dir, "name: App\nwindows:\n  remove_on_uninstall: [engine, cache/pages]\n")
+	writeYAML(t, dir, "name: App\nwindows:\n  remove_on_uninstall: [engine, cache/pages]\n  remove_cache_on_uninstall: [games, WebView2]\n")
 	cfg, err := project.Load(dir)
 	if err != nil {
 		t.Fatal(err)
@@ -47,11 +60,57 @@ func TestWindowsRemoveOnUninstall(t *testing.T) {
 	if got := cfg.Windows.RemoveOnUninstall; !slices.Equal(got, []string{"engine", "cache/pages"}) {
 		t.Fatalf("remove_on_uninstall = %q", got)
 	}
-	for _, name := range []string{"", ".", "..", "../other", "/other", "a/../b", "a//b", "a/", "a/./b", `a\b`, "C:/other", "a:b", "*.db", "a?", "foo./bar", "foo /bar", "NUL.txt", "a/com1"} {
-		writeYAML(t, dir, "name: App\nwindows:\n  remove_on_uninstall: ['"+name+"']\n")
-		if _, err := project.Load(dir); err == nil || !strings.Contains(err.Error(), "windows.remove_on_uninstall") {
-			t.Errorf("remove_on_uninstall %q returned %v", name, err)
+	if got := cfg.Windows.RemoveCacheOnUninstall; !slices.Equal(got, []string{"games", "WebView2"}) {
+		t.Fatalf("remove_cache_on_uninstall = %q", got)
+	}
+	for _, field := range []string{"remove_on_uninstall", "remove_cache_on_uninstall"} {
+		for _, name := range []string{"", ".", "..", "../other", "/other", "a/../b", "a//b", "a/", "a/./b", `a\b`, "C:/other", "a:b", "*.db", "a?", "foo./bar", "foo /bar", "NUL.txt", "a/com1", "CONIN$", "CONOUT$.log", "COM¹", "a/lpt³.dat"} {
+			writeYAML(t, dir, "name: App\nwindows:\n  "+field+": ['"+name+"']\n")
+			if _, err := project.Load(dir); err == nil || !strings.Contains(err.Error(), "windows."+field) {
+				t.Errorf("%s %q returned %v", field, name, err)
+			}
 		}
+	}
+}
+
+func TestWindowsStoreValidation(t *testing.T) {
+	dir := t.TempDir()
+	writeYAML(t, dir, "name: App\nwindows:\n  store:\n    identity: 12345Acme.App-1\n    publisher: CN=Example\n    publisher_name: Example\n")
+	if _, err := project.Load(dir); err != nil {
+		t.Fatalf("valid windows.store failed: %v", err)
+	}
+	for _, id := range []string{
+		"ab",
+		strings.Repeat("a", 51),
+		".app",
+		"app.",
+		"app..name",
+		"app_name",
+		"CON",
+		"prn",
+		"AUX",
+		"nul",
+		"com1",
+		"LPT9",
+		"CON.App",
+		"App.NUL",
+		"xn--example",
+		"app.xn--foo",
+	} {
+		writeYAML(t, dir, "name: App\nwindows:\n  store:\n    identity: '"+id+"'\n")
+		if _, err := project.Load(dir); err == nil || !strings.Contains(err.Error(), "windows.store.identity") {
+			t.Errorf("windows.store.identity %q returned %v", id, err)
+		}
+	}
+	for _, pub := range []string{"Example", "=Example", "CN=", "CN=" + strings.Repeat("a", 8190)} {
+		writeYAML(t, dir, "name: App\nwindows:\n  store:\n    publisher: '"+pub+"'\n")
+		if _, err := project.Load(dir); err == nil || !strings.Contains(err.Error(), "windows.store.publisher") {
+			t.Errorf("windows.store.publisher %q returned %v", pub, err)
+		}
+	}
+	writeYAML(t, dir, "name: App\nwindows:\n  store:\n    publisher_name: '"+strings.Repeat("a", 257)+"'\n")
+	if _, err := project.Load(dir); err == nil || !strings.Contains(err.Error(), "windows.store.publisher_name") {
+		t.Errorf("overlong publisher_name returned %v", err)
 	}
 }
 
@@ -85,6 +144,21 @@ func TestLoadWebCompress(t *testing.T) {
 			}
 		} else if err != nil || cfg.Web.Compress != compress {
 			t.Fatalf("web.compress %q: config = %v, error = %v", compress, cfg, err)
+		}
+	}
+}
+
+func TestLoadWebBrotliQuality(t *testing.T) {
+	dir := t.TempDir()
+	for value, want := range map[string]int{"1": 1, "11": 11, "0": 0, "12": -1, "-1": -1, "best": -1} {
+		writeYAML(t, dir, "name: My Game\nweb:\n  brotli_quality: "+value+"\n")
+		cfg, err := project.Load(dir)
+		if want < 0 {
+			if err == nil || !strings.Contains(err.Error(), "brotli_quality") && value != "best" {
+				t.Errorf("web.brotli_quality %s: error = %v, want one naming it", value, err)
+			}
+		} else if err != nil || cfg.Web.BrotliQuality != want {
+			t.Errorf("web.brotli_quality %s: config = %+v, error = %v", value, cfg, err)
 		}
 	}
 }
@@ -1530,5 +1604,160 @@ func TestAndroidIconBackgroundColorErrorNamesKey(t *testing.T) {
 				t.Fatalf("Load error = %q, want prefix %q", err.Error(), "nsgo.yaml: "+tc.want)
 			}
 		})
+	}
+}
+
+func TestLoadSVGIcons(t *testing.T) {
+	const sampleSVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" fill="#c00"/></svg>`
+
+	t.Run("explicit icon.svg and per-target SVG icons", func(t *testing.T) {
+		dir := t.TempDir()
+		writeFiles(t, dir, map[string]string{
+			"assets/logo.svg":    sampleSVG,
+			"assets/win.svg":     sampleSVG,
+			"assets/linux.svg":   sampleSVG,
+			"assets/tv.svg":      sampleSVG,
+			"assets/watch.svg":   sampleSVG,
+			"assets/android.svg": sampleSVG,
+			"assets/dev.svg":     sampleSVG,
+			"assets/dmg.svg":     sampleSVG,
+			"assets/setup.svg":   sampleSVG,
+			"assets/doc.svg":     sampleSVG,
+		})
+		writeYAML(t, dir, `name: Demo
+icon:
+  svg: assets/logo.svg
+  windows: assets/win.svg
+  linux: assets/linux.svg
+  tvos: assets/tv.svg
+  watchos: assets/watch.svg
+  android:
+    png: assets/android.svg
+dev:
+  icon:
+    svg: assets/dev.svg
+macos:
+  dmg_icon: assets/dmg.svg
+windows:
+  installer_icon: assets/setup.svg
+file_types:
+  - name: Doc
+    extensions: [doc]
+    icon: assets/doc.svg
+`)
+		cfg, err := project.Load(dir)
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		if got, want := cfg.Icon.SVG, filepath.Join(dir, "assets", "logo.svg"); got != want {
+			t.Errorf("Icon.SVG = %q, want %q", got, want)
+		}
+		if cfg.Icon.PNG != "" {
+			t.Errorf("Icon.PNG = %q, want empty", cfg.Icon.PNG)
+		}
+		if got, want := cfg.Dev.Icon.SVG, filepath.Join(dir, "assets", "dev.svg"); got != want {
+			t.Errorf("Dev.Icon.SVG = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("auto-discovers assets/Icon.svg when Icon.png is absent", func(t *testing.T) {
+		dir := t.TempDir()
+		writeFiles(t, dir, map[string]string{"assets/Icon.svg": sampleSVG})
+		writeYAML(t, dir, "name: Demo\n")
+		cfg, err := project.Load(dir)
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		if got, want := cfg.Icon.SVG, filepath.Join(dir, "assets", "Icon.svg"); got != want {
+			t.Errorf("Icon.SVG = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("rejects setting both png and svg", func(t *testing.T) {
+		dir := t.TempDir()
+		writeFiles(t, dir, map[string]string{
+			"assets/Icon.png": "png",
+			"assets/Icon.svg": sampleSVG,
+		})
+		writeYAML(t, dir, "name: Demo\nicon:\n  png: assets/Icon.png\n  svg: assets/Icon.svg\n")
+		if _, err := project.Load(dir); err == nil || !strings.Contains(err.Error(), "set png or svg, not both") {
+			t.Fatalf("Load error = %v, want conflict error", err)
+		}
+	})
+
+	t.Run("rejects non-svg extension in icon.svg", func(t *testing.T) {
+		dir := t.TempDir()
+		writeFiles(t, dir, map[string]string{"assets/Icon.png": "png"})
+		writeYAML(t, dir, "name: Demo\nicon:\n  svg: assets/Icon.png\n")
+		if _, err := project.Load(dir); err == nil || !strings.Contains(err.Error(), "is not an .svg") {
+			t.Fatalf("Load error = %v, want .svg error", err)
+		}
+	})
+}
+
+func TestLoadDevIgnore(t *testing.T) {
+	root := t.TempDir()
+	appDir := filepath.Join(root, "app")
+	if err := os.MkdirAll(appDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	absPath := filepath.Join(root, "external")
+	writeYAML(t, appDir, "name: Demo\ndev:\n  ignore:\n    - ../shared\n    - "+absPath+"\n")
+	cfg, err := project.Load(appDir)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	want := []string{filepath.Join(root, "shared"), absPath}
+	if !slices.Equal(cfg.Dev.Ignore, want) {
+		t.Fatalf("Dev.Ignore = %q, want %q", cfg.Dev.Ignore, want)
+	}
+
+	writeYAML(t, appDir, "name: Demo\ndev:\n  ignore:\n    - \"  \"\n")
+	if _, err := project.Load(appDir); err == nil || !strings.Contains(err.Error(), "dev.ignore entry 1 is empty") {
+		t.Fatalf("empty dev.ignore error = %v", err)
+	}
+}
+
+func TestLoadResources(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "app")
+	for _, name := range []string{"app/resources", "shared/resources"} {
+		if err := os.MkdirAll(filepath.Join(root, filepath.FromSlash(name)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(root, "file.txt"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	writeYAML(t, dir, "name: App\nresources: [resources, ../shared/resources/]\n")
+	cfg, err := project.Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{filepath.Join(dir, "resources"), filepath.Join(root, "shared", "resources")}; !slices.Equal(cfg.Resources, want) {
+		t.Fatalf("resources = %q, want %q", cfg.Resources, want)
+	}
+	writeYAML(t, dir, "name: App\n")
+	if cfg, err := project.Load(dir); err != nil || cfg.Resources != nil {
+		t.Fatalf("resources left out = %q, %v; want nil", cfg.Resources, err)
+	}
+
+	refused := map[string]string{
+		"[]":            "resources is empty",
+		"['']":          "blank entry",
+		"[.]":           "holds the project itself",
+		"[..]":          "holds the project itself",
+		"[../missing]":  `"../missing"`,
+		"[../file.txt]": "must be a directory",
+		"[../shared/resources, ../shared/x/../resources]": "twice",
+	}
+	if err := os.Symlink(filepath.Join(root, "shared"), filepath.Join(root, "linked")); err == nil {
+		refused["[../linked]"] = "symbolic link"
+	}
+	for list, want := range refused {
+		writeYAML(t, dir, "name: App\nresources: "+list+"\n")
+		if _, err := project.Load(dir); err == nil || !strings.HasPrefix(err.Error(), "nsgo.yaml: resources ") || !strings.Contains(err.Error(), want) {
+			t.Errorf("Load with resources: %s = %v, want %s", list, err, want)
+		}
 	}
 }

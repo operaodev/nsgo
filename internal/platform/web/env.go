@@ -140,16 +140,19 @@ func (s *surface) watchChanges() {
 		})
 		w.tzTimer = g.Call("setInterval", w.tzTick, timeZoneCheckIntervalMS)
 	}
-	// A page that loses the focus or hides hears no key or mouse button come up, so every held one comes up then.
+	// A page that loses the focus or hides hears no key, mouse button or drag release, so held ones end then.
 	w.listeners.on(g, "blur", func(js.Value) {
 		s.aux.Cancel()
 		s.releaseKeys(driver.Modifiers{}, true)
 		s.releaseMouseButtons()
+		s.cancelPan()
 	})
 	w.listeners.on(s.doc, "visibilitychange", func(js.Value) {
 		if s.doc.Get("visibilityState").String() == "hidden" {
+			s.aux.Cancel()
 			s.releaseKeys(driver.Modifiers{}, true)
 			s.releaseMouseButtons()
+			s.cancelPan()
 		}
 	})
 	w.listeners.on(s.doc, "fullscreenchange", func(js.Value) { s.updateEnv() })
@@ -158,8 +161,10 @@ func (s *surface) watchChanges() {
 	// in its back-forward cache to show again, where it may also discard
 	// it unheard: the OnQuit handlers run then too, kept for the next.
 	w.listeners.on(g, "pagehide", func(e js.Value) {
+		s.aux.Cancel()
 		s.releaseKeys(driver.Modifiers{}, true)
 		s.releaseMouseButtons()
+		s.cancelPan()
 		s.stopHapticPattern()
 		if e.Get("persisted").Bool() {
 			if s.engine != nil {
@@ -225,9 +230,13 @@ func (s *surface) watchClose() {
 func (s *surface) quit(fn func()) {
 	if s.indexedStorage != nil {
 		go fn()
-	} else {
-		fn()
+		return
 	}
+	// The engine may be waiting on a GPU frame's fence, which only the event loop this callback holds completes.
+	if gpus.Load() != nil {
+		defer s.holdGPUWaits()()
+	}
+	fn()
 }
 
 // watchRatio follows the pixel ratio from ratio on, as a resolution
@@ -272,8 +281,18 @@ func (s *surface) applyEnvChange(env driver.Environment) {
 	}
 	repaint := env.PixelRatio != s.env.PixelRatio
 	darkChanged := env.Dark != s.env.Dark
+	wasReduced := s.motionReduced()
 	s.env = env
+	motionChanged := s.motionReduced() != wasReduced
 	for _, v := range s.views {
+		if motionChanged && v != nil {
+			if vs := v.viewStyle(); vs.Animation.Active() {
+				s.setKeyframes(v, vs.Animation)
+			}
+			if v.viewStyle().Transition.Duration > 0 {
+				s.setLook(v)
+			}
+		}
 		if repaint && v != nil && v.kind == driver.KindCanvas {
 			if ch := canvases.Load(); ch != nil {
 				ch.paint(s, v)
@@ -439,6 +458,7 @@ func (s *surface) environment() driver.Environment {
 		Speak:                speakAvailable(),
 		Gamepads:             nav.Get("getGamepads").Type() == js.TypeFunction,
 		Audio:                webAudioAvailable(),
+		NowPlaying:           webNowPlayingAvailable(g),
 		// AudioBufferSourceNode.start(when) schedules on the output context's clock.
 		AudioSchedule:         webAudioAvailable(),
 		CanLockPointer:        webCanLockPointer(s.doc),
@@ -467,6 +487,7 @@ func (s *surface) environment() driver.Environment {
 		FontScale:               float32(length("width") / 16),
 		PixelRatio:              float32(g.Get("devicePixelRatio").Float()),
 		OS:                      driver.OSWeb,
+		TreeOrder:               true,
 		AccessibilityDocuments:  true,
 		CanSetPageHead:          s.whole,
 		HasWebView:              true,
@@ -494,6 +515,7 @@ func (s *surface) environment() driver.Environment {
 		}
 	}
 	env.Displays, env.DisplayID = s.displaySnapshot()
+	s.canvasShaders(&env)
 	if w.desktop.Get("matches").Bool() {
 		env.Idiom = driver.IdiomDesktop
 	}

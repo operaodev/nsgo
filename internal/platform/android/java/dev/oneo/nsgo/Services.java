@@ -25,7 +25,6 @@ import android.provider.DocumentsContract;
 import android.provider.MediaStore;
 import android.provider.OpenableColumns;
 import android.util.Base64;
-import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
 import java.io.File;
@@ -126,7 +125,7 @@ final class Services {
                 if (mime == null || !mime.startsWith("image/")) continue;
                 try {
                     byte[] bytes = read(context.getContentResolver(), uri);
-                    Bitmap bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.length);
+                    Bitmap bitmap = Upright.turn(BitmapFactory.decodeByteArray(bytes, 0, bytes.length), bytes);
                     if (bitmap == null) {
                         out.setLength(0);
                         out.append("error\tno decoder reads its ").append(mime);
@@ -152,48 +151,22 @@ final class Services {
         data[0] = out.toString();
     }
 
-    /** The text this runtime last put on the clipboard with setClipboardText and its clip's timestamp, so an expiry clears only that, and whether an expiry waits for the window's focus to check it; on the UI thread. */
-    private static String clipboardText;
-    private static long clipboardStamp;
-    private static boolean clipboardClearPending;
-
     /**
-     * Puts text on the clipboard. A sensitive one carries ClipDescription.EXTRA_IS_SENSITIVE, by its key as Android's docs ask before Android 13, so the system's copy preview and keyboards' clipboard suggestions hide it.
+     * Puts text on the clipboard, with its HTML unless null, and returns "" once
+     * ClipboardManager.setPrimaryClip accepts it or why it failed.
      */
-    static void setClipboardText(ClipboardManager cm, String text, boolean sensitive) {
-        if (cm == null) return;
-        ClipData clip = ClipData.newPlainText("", text);
-        if (sensitive) {
-            PersistableBundle extras = new PersistableBundle();
-            extras.putBoolean("android.content.extra.IS_SENSITIVE", true);
-            clip.getDescription().setExtras(extras);
-        }
-        cm.setPrimaryClip(clip);
-        ClipDescription d = cm.getPrimaryClipDescription();
-        clipboardText = text;
-        clipboardStamp = d == null ? 0 : d.getTimestamp();
-        clipboardClearPending = false;
+    static String setClipboardText(ClipboardManager cm, String text, String html, boolean sensitive) {
+        return Clipboard.setText(cm, text, html, sensitive);
     }
 
-    /**
-     * Empties the clipboard if it still holds the clip setClipboardText put there for text. The description's timestamp tells a later copy apart without reading the clip, which would show Android's paste notice. Since Android 10 an app without input focus gets no description, as when the user switched to another app to paste the text, so the clear waits for the window to regain focus (retryClipboardClear).
-     */
+    /** Empties the clipboard if it still holds the clip setClipboardText put there for text. */
     static void clearClipboardText(ClipboardManager cm, String text) {
-        if (cm == null || text.isEmpty() || !text.equals(clipboardText) || clipboardStamp == 0) return;
-        ClipDescription d = cm.getPrimaryClipDescription();
-        if (d == null) {
-            clipboardClearPending = true;
-            return;
-        }
-        if (d.getTimestamp() == clipboardStamp) cm.clearPrimaryClip();
-        clipboardText = null;
-        clipboardStamp = 0;
-        clipboardClearPending = false;
+        Clipboard.clearText(cm, text);
     }
 
     /** Carries out an expiry clearClipboardText left waiting for the window's focus, which it has again. */
     static void retryClipboardClear(ClipboardManager cm) {
-        if (clipboardClearPending) clearClipboardText(cm, clipboardText);
+        Clipboard.retryClear(cm);
     }
 
     /**
@@ -202,7 +175,7 @@ final class Services {
      * pasting it read.
      */
     static void setClipboardImage(Context context, ClipboardManager cm, byte[] bytes) {
-        Bitmap bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.length);
+        Bitmap bitmap = Upright.turn(BitmapFactory.decodeByteArray(bytes, 0, bytes.length), bytes);
         if (bitmap == null || cm == null) return;
         File dir = new File(context.getCacheDir(), CLIP_DIR);
         dir.mkdirs();
@@ -220,10 +193,12 @@ final class Services {
         } catch (IOException e) {
             return;
         }
-        cm.setPrimaryClip(ClipData.newUri(context.getContentResolver(), "Image", uri));
-        clipboardText = null;
-        clipboardStamp = 0;
-        clipboardClearPending = false;
+        try {
+            cm.setPrimaryClip(ClipData.newUri(context.getContentResolver(), "Image", uri));
+        } catch (RuntimeException e) {
+            return;
+        }
+        Clipboard.forgetText();
     }
 
     /** Opens url in the app that handles it; false when none does. */
@@ -548,11 +523,12 @@ final class Services {
     }
 
     /**
-     * Starts the documents UI for the files of the media types given, or
-     * any file for none; it needs no permission. It reports false when no
-     * activity can pick.
+     * Starts the documents UI for the files of the media types given, each
+     * followed by its extensions (FileTypes), or any file for none; it needs
+     * no permission. It reports false when no activity can pick.
      */
-    static boolean startFiles(Activity activity, int limit, String[] types) {
+    static boolean startFiles(Activity activity, int limit, String[] offered) {
+        String[] types = FileTypes.resolve(offered, android.webkit.MimeTypeMap.getSingleton()::getMimeTypeFromExtension);
         Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
         intent.addCategory(Intent.CATEGORY_OPENABLE);
         intent.setType(types.length == 1 ? types[0] : "*/*");
@@ -966,22 +942,24 @@ final class Services {
         }
     }
 
+    /** Makes a directory of its own in the cache's FILES_DIR. */
+    private static File filesDir(Context context, String prefix) throws IOException {
+        File base = new File(context.getCacheDir(), FILES_DIR);
+        if (!base.isDirectory() && !base.mkdirs()) throw new IOException("cannot make " + base);
+        return java.nio.file.Files.createTempDirectory(base.toPath(), prefix).toFile();
+    }
+
     /** Streams documents into a private cache directory with their display names. */
     static List<CachedFile> copyToCache(Context context, List<Uri> uris, String prefix) throws IOException {
         ContentResolver resolver = context.getContentResolver();
-        File base = new File(context.getCacheDir(), FILES_DIR);
-        if (!base.isDirectory() && !base.mkdirs()) throw new IOException("cannot make " + base);
-        File dir = java.nio.file.Files.createTempDirectory(base.toPath(), prefix).toFile();
+        File dir = filesDir(context, prefix);
         List<CachedFile> files = new ArrayList<>();
         try {
             for (Uri uri : uris) {
                 String name = displayName(resolver, uri);
                 File to = new File(dir, name);
                 for (int n = 2; to.exists(); n++) to = new File(dir, n + " " + name);
-                try (InputStream in = resolver.openInputStream(uri); OutputStream o = new FileOutputStream(to)) {
-                    if (in == null) throw new IOException("no stream for " + uri);
-                    copy(in, o);
-                }
+                copy(resolver, uri, to);
                 String mime = resolver.getType(uri);
                 files.add(new CachedFile(name,
                         mime == null ? "" : Protocol.sanitizeField(mime.toLowerCase(java.util.Locale.ROOT)),
@@ -994,27 +972,85 @@ final class Services {
         return files;
     }
 
+    /**
+     * Copies what another app dropped into a directory of its own in the cache, on a worker thread while the drop's
+     * permissions last, and returns the copies' paths. What cannot be read, such as a folder, is left out.
+     */
+    static List<String> copyDropped(Context context, List<Uri> uris) {
+        List<String> paths = new ArrayList<>();
+        ContentResolver resolver = context.getContentResolver();
+        File dir = null;
+        for (Uri uri : uris) {
+            File to = null;
+            try {
+                if (!IncomingShare.granted(context, uri)) continue;
+                if (dir == null) dir = filesDir(context, "drop");
+                String mime = resolver.getType(uri);
+                String name = Protocol.fileName(rawName(resolver, uri),
+                        mime == null ? null : android.webkit.MimeTypeMap.getSingleton().getExtensionFromMimeType(mime));
+                to = new File(dir, name);
+                for (int n = 2; to.exists(); n++) to = new File(dir, n + " " + name);
+                copy(resolver, uri, to);
+                paths.add(to.getAbsolutePath());
+            } catch (IOException | RuntimeException e) {
+                android.util.Log.w("NsgoFileDrop", "cannot read a dropped file", e);
+                if (to != null) to.delete();
+            }
+        }
+        if (dir != null && paths.isEmpty()) remove(dir);
+        return paths;
+    }
+
+    /** Deletes what copyDropped copied. */
+    static void discardDropped(List<String> paths) {
+        for (String path : paths) {
+            File file = new File(path);
+            file.delete();
+            // Fails until the last one is deleted.
+            file.getParentFile().delete();
+        }
+    }
+
     /** A document's name as the user saw it, safe as a file name. */
     private static String displayName(ContentResolver resolver, Uri uri) {
+        String name = rawName(resolver, uri);
+        if (name != null) name = Protocol.sanitizeField(name.replace('/', '_').replace('\0', '_')).trim();
+        return name == null || name.isEmpty() || name.equals(".") || name.equals("..") ? "file" : name;
+    }
+
+    /** A document's name as its provider gives it, or the URI's last segment. */
+    private static String rawName(ContentResolver resolver, Uri uri) {
         String name = null;
         try (Cursor c = resolver.query(uri, new String[] {OpenableColumns.DISPLAY_NAME}, null, null, null)) {
             if (c != null && c.moveToFirst() && !c.isNull(0)) name = c.getString(0);
         } catch (RuntimeException e) {
             // A provider without the column leaves the URI's last segment.
         }
-        if (name == null) name = uri.getLastPathSegment();
-        if (name != null) name = Protocol.sanitizeField(name.replace('/', '_').replace('\0', '_')).trim();
-        return name == null || name.isEmpty() || name.equals(".") || name.equals("..") ? "file" : name;
+        return name == null ? uri.getLastPathSegment() : name;
     }
 
     /**
-     * Copies the file at from into the document the user created,
-     * streaming it; a copy that fails deletes the document, which holds
-     * only part of the file.
+     * Opens a save source: a content:// URI through ContentResolver so large
+     * SAF documents stream directly without staging, or a local file path.
+     */
+    private static InputStream openSource(Context context, String from) throws IOException {
+        if (from.startsWith("content://")) {
+            Uri uri = contentURI(from);
+            InputStream in = context.getContentResolver().openInputStream(uri);
+            if (in == null) throw new IOException("no stream for " + uri);
+            return in;
+        }
+        return new FileInputStream(from);
+    }
+
+    /**
+     * Copies the file or content URI at from into the document the user
+     * created, streaming it; a copy that fails deletes the document, which
+     * holds only part of the file.
      */
     static void save(Context context, String from, Uri to) throws IOException {
         ContentResolver resolver = context.getContentResolver();
-        try (InputStream in = new java.io.FileInputStream(from); OutputStream o = resolver.openOutputStream(to, "w")) {
+        try (InputStream in = openSource(context, from); OutputStream o = resolver.openOutputStream(to, "w")) {
             if (o == null) throw new IOException("no stream for " + to);
             copy(in, o);
         } catch (IOException | RuntimeException e) {
@@ -1060,6 +1096,55 @@ final class Services {
         return created;
     }
 
+    static Uri saveVideo(Context context, String from, String name, String mime) throws IOException {
+        ContentResolver resolver = context.getContentResolver();
+        try (InputStream in = openSaveInput(resolver, from)) {
+            ContentValues values = new ContentValues();
+            values.put(MediaStore.Video.Media.DISPLAY_NAME, name);
+            values.put(MediaStore.Video.Media.MIME_TYPE, mime);
+            if (Build.VERSION.SDK_INT >= 29) {
+                values.put(MediaStore.Video.Media.RELATIVE_PATH, Environment.DIRECTORY_MOVIES);
+                values.put(MediaStore.Video.Media.IS_PENDING, 1);
+            } else {
+                File folder = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES);
+                if (!folder.isDirectory() && !folder.mkdirs()) throw new IOException("could not create Movies folder");
+                File file = File.createTempFile("nsgo-", "-" + name, folder);
+                values.put(MediaStore.Video.Media.DATA, file.getAbsolutePath());
+                file.delete();
+            }
+            Uri created = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values);
+            if (created == null) throw new IOException("the media store could not create the video");
+            try (OutputStream out = resolver.openOutputStream(created, "w")) {
+                if (out == null) throw new IOException("the media store could not open the video");
+                copy(in, out);
+            } catch (IOException | RuntimeException e) {
+                try { resolver.delete(created, null, null); } catch (RuntimeException ignored) {}
+                throw e;
+            }
+            if (Build.VERSION.SDK_INT >= 29) {
+                values.clear();
+                values.put(MediaStore.Video.Media.IS_PENDING, 0);
+                try {
+                    if (resolver.update(created, values, null, null) != 1) throw new IOException("the media store could not publish the video");
+                } catch (IOException | RuntimeException e) {
+                    try { resolver.delete(created, null, null); } catch (RuntimeException ignored) {}
+                    throw e;
+                }
+            }
+            return created;
+        }
+    }
+
+    private static InputStream openSaveInput(ContentResolver resolver, String from) throws IOException {
+        if (from.startsWith("content://")) {
+            Uri source = contentURI(from);
+            InputStream in = resolver.openInputStream(source);
+            if (in == null) throw new IOException("no stream for " + from);
+            return in;
+        }
+        return new FileInputStream(from);
+    }
+
     /** Creates and writes the approved name under the user's directory grant. */
     static Uri createSave(Context context, Documents d, Uri tree) throws IOException {
         ContentResolver resolver = context.getContentResolver();
@@ -1086,6 +1171,13 @@ final class Services {
         }
     }
 
+    private static void copy(ContentResolver resolver, Uri uri, File to) throws IOException {
+        try (InputStream in = resolver.openInputStream(uri); OutputStream out = new FileOutputStream(to)) {
+            if (in == null) throw new IOException("no stream for " + uri);
+            copy(in, out);
+        }
+    }
+
     private static void copy(InputStream in, OutputStream out) throws IOException {
         byte[] buf = new byte[1 << 16];
         for (int n; (n = in.read(buf)) > 0; ) out.write(buf, 0, n);
@@ -1100,15 +1192,27 @@ final class Services {
     /**
      * Reads and prepares the images picked as the pick asks, as Go's
      * PickRequest.Encoding decides: lines of the name, type, width,
-     * height, modification time in milliseconds (0: unknown) and bytes in
-     * base64.
+     * height, modification time in milliseconds (0: unknown) and the file
+     * in a new directory of the cache that holds its bytes, which the Go
+     * process reads and removes. The bytes never enter the Java heap, whose
+     * limit a few photos reach, unless inline asks for them, for a Go
+     * process on another machine.
      */
-    static String prepare(Context context, List<Uri> uris, Pick p) {
+    static String prepare(Context context, List<Uri> uris, Pick p, boolean inline) {
         ContentResolver resolver = context.getContentResolver();
         StringBuilder out = new StringBuilder();
-        for (Uri uri : uris) {
+        File dir;
+        try {
+            dir = filesDir(context, "pick");
+        } catch (IOException e) {
+            return ""; // no room to read the images into
+        }
+        for (int i = 0; i < uris.size(); i++) {
+            Uri uri = uris.get(i);
+            File file = new File(dir, "image" + i);
+            int record = out.length();
             try {
-                byte[] bytes = read(resolver, uri);
+                copy(resolver, uri, file);
                 String mime = resolver.getType(uri);
                 if (mime == null) mime = "";
                 mime = Protocol.sanitizeField(mime.toLowerCase(java.util.Locale.ROOT));
@@ -1126,9 +1230,16 @@ final class Services {
                 }
                 BitmapFactory.Options bounds = new BitmapFactory.Options();
                 bounds.inJustDecodeBounds = true;
-                BitmapFactory.decodeByteArray(bytes, 0, bytes.length, bounds);
+                BitmapFactory.decodeFile(file.getPath(), bounds);
                 int w = bounds.outWidth, h = bounds.outHeight;
-                if (turned(bytes)) {
+                int left; // what ImageDecoder does not turn
+                boolean turned;
+                try (Exif.Source header = new Exif.Source(() -> new FileInputStream(file))) {
+                    int orientation = Exif.orientation(header);
+                    left = Upright.leftByImageDecoder(header, orientation);
+                    turned = Exif.quarter(orientation) || orientation == 1 && turned(file);
+                }
+                if (turned) {
                     int t = w;
                     w = h;
                     h = t;
@@ -1139,7 +1250,7 @@ final class Services {
                 boolean encode = scale || !p.current && foreign || p.quality > 0 && jpeg;
                 if (encode) {
                     final int max = p.maxDimension;
-                    Bitmap bitmap = ImageDecoder.decodeBitmap(ImageDecoder.createSource(ByteBuffer.wrap(bytes)),
+                    Bitmap bitmap = ImageDecoder.decodeBitmap(ImageDecoder.createSource(file),
                             (decoder, info, source) -> {
                                 decoder.setAllocator(ImageDecoder.ALLOCATOR_SOFTWARE);
                                 int iw = info.getSize().getWidth(), ih = info.getSize().getHeight();
@@ -1149,28 +1260,41 @@ final class Services {
                                             Math.max(1, Math.round((float) ih * max / longer)));
                                 }
                             });
-                    ByteArrayOutputStream b = new ByteArrayOutputStream();
-                    boolean asPNG = png && scale;
-                    float quality = p.quality > 0 ? Math.min(p.quality, 1f) : 0.9f;
-                    bitmap.compress(asPNG ? Bitmap.CompressFormat.PNG : Bitmap.CompressFormat.JPEG,
-                            Math.round(quality * 100), b);
-                    bytes = b.toByteArray();
-                    mime = asPNG ? "image/png" : "image/jpeg";
-                    w = bitmap.getWidth();
-                    h = bitmap.getHeight();
+                    bitmap = Upright.turn(bitmap, left);
+                    try {
+                        boolean asPNG = png && scale;
+                        float quality = p.quality > 0 ? Math.min(p.quality, 1f) : 0.9f;
+                        try (OutputStream o = new FileOutputStream(file)) {
+                            if (!bitmap.compress(asPNG ? Bitmap.CompressFormat.PNG : Bitmap.CompressFormat.JPEG,
+                                    Math.round(quality * 100), o)) throw new IOException("cannot write " + file);
+                        }
+                        mime = asPNG ? "image/png" : "image/jpeg";
+                        w = bitmap.getWidth();
+                        h = bitmap.getHeight();
+                    } finally {
+                        bitmap.recycle();
+                    }
                 }
-                Protocol.appendPickedImage(out, name, mime, w, h, modified, bytes);
-            } catch (IOException | RuntimeException e) {
-                // An image that cannot be read or decoded is left out.
+                String content = "file:" + file.getPath();
+                if (inline) {
+                    content = Base64.encodeToString(java.nio.file.Files.readAllBytes(file.toPath()), Base64.NO_WRAP);
+                    file.delete();
+                }
+                Protocol.appendPickedImage(out, name, mime, w, h, modified, content);
+            } catch (IOException | RuntimeException | OutOfMemoryError e) {
+                // An image that cannot be read or decoded is left out, as is one whose pixels ImageDecoder finds no memory for.
+                out.setLength(record);
+                file.delete();
             }
         }
+        dir.delete(); // only when no image is left in it
         return out.toString();
     }
 
-    /** Whether an image's EXIF orientation turns it a quarter. */
-    private static boolean turned(byte[] bytes) {
+    /** Whether the EXIF orientation of an image Upright does not read, such as a HEIC, turns it a quarter. */
+    private static boolean turned(File file) {
         try {
-            int o = new ExifInterface(new ByteArrayInputStream(bytes))
+            int o = new ExifInterface(file.getPath())
                     .getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL);
             return o >= ExifInterface.ORIENTATION_TRANSPOSE && o <= ExifInterface.ORIENTATION_ROTATE_270;
         } catch (IOException | RuntimeException e) {

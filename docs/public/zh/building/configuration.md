@@ -17,7 +17,7 @@ build:
   targets: [macos, windows, linux, ios, android_arm64, web]
 ```
 
-`nsgo` 拒绝未知的键，所以拼写错误会报错。`apple.info` 这样的自由映射保持开放。Go 工具可以用 `github.com/nsgo-dev/nsgo/project` 的 `project.Load(dir)` 读取这个文件。
+`nsgo` 拒绝未知的键，所以拼写错误会报错。`apple.info` 这样的自由映射保持开放。`apple.info` 拒绝由 NSGo 自己写入的键，比如 `UIDeviceFamily`，并指出应改用的设置。Go 工具可以用 `github.com/nsgo-dev/nsgo/project` 的 `project.Load(dir)` 读取这个文件。
 
 ## 目标
 
@@ -125,6 +125,7 @@ build_number: 1         # CFBundleVersion 和 Android 的 versionCode；省略�
 # copyright: © 2026 Example  # Windows 可执行文件的详细信息和安装程序，以及 macOS 的“关于”面板
 # appearance: dark      # 无论系统设置如何，都使用 light 或 dark
 # single_instance: strict  # 用于两个进程绝不能共用的数据：开发构建也会获取单实例锁，已有副本运行时直接退出；拿不到锁时应用不会启动；nsgo dev 重新加载时先停止旧进程再启动新进程
+# resources: [resources, ../shared/resources]  # 要打包的目录，取代默认的 resources/（files.md#内置资源）
 # i18n: { dir: locales, source: en, coverage: warn }  # coverage: off 关闭依赖文案的翻译覆盖率警告
 icon:
   apple: assets/AppIcon.icon  # macOS、iOS 和 watchOS，或仅用于 macOS 的 .icns
@@ -158,6 +159,7 @@ build:
 # apple: { sign_in_with_apple: true }  # 「通过 Apple 登录」的授权，用于 iOS、tvOS 和 Mac App Store 构建
 # apple: { purchases: true }  # App 内购买所经由的 StoreKit 库，放进 macOS、iOS 和 tvOS 包
 # apple: { privacy: { accessed_apis: { NSPrivacyAccessedAPICategoryDiskSpace: [E174.1] }, tracking: false } }  # 向 PrivacyInfo.xcprivacy 添加应用使用的 API 和跟踪声明
+# apple: { devices: [iphone] }  # iOS App 及其扩展和 App Clip 支持的设备；省略时 iphone 和 ipad 都支持
 # apple: { requires_full_screen: false }  # 让 iPad 在分屏、侧拉和台前调度中运行 App，支持全部四种方向
 # apple: { orientations: [portrait, landscape_left] }  # 全屏 App 在 iPad 上支持的方向
 # apple: { multiple_scenes: true }  # 允许在 iPad 上打开 App 的多个窗口，每个窗口显示主视图并有各自的状态
@@ -171,6 +173,7 @@ build:
 # android: { allow_backup: false }  # 不让应用的数据进入 Android 的备份和设备间迁移（android:allowBackup="false" 和数据提取规则）
 # android: { min_sdk: 30 }  # APK、App Bundle 和开发宿主可安装的最低 API 级别（minSdkVersion），从默认的 28 到 target_sdk
 # android: { screen_orientation: landscape }  # 启动 activity 从冷启动起的 android:screenOrientation，取 Android 的值，如 portrait、sensorLandscape 或 fullUser
+# harmonyos: { min_sdk: 23, orientation: landscape }  # HAP 的最低 API 版本（compatibleSdkVersion，20 到 26）和 EntryAbility 冷启动方向，如 portrait 或 auto_rotation_landscape
 # macos: { entitlements: { com.apple.security.hypervisor: true } }  # 在 nsgo dev、nsgo test -target macos 和 nsgo build（临时签名、Developer ID 和 Mac App Store）中应用的 macOS 授权（见“签名与公证”）
 # windows: { command_line: true }  # 添加 <name>.com 控制台伴侣，把参数和标准流转给 <name>.exe；store 构建不含
 # windows: { publisher: Example Ltd }  # Windows 可执行文件的详细信息、安装程序和卸载项显示的发布者；省略时为 windows.store.publisher_name
@@ -179,6 +182,7 @@ build:
 # windows: { portable: true }  # 另外单独发布可执行文件，它在用户放置的位置自行更新；包里不能有其他文件
 # linux: { maintainer: "Jane Doe <jane@example.com>" }  # Linux 软件包的维护者，省略时为应用名
 # linux: { categories: [Office, Dictionary] }  # 应用桌面入口的 freedesktop 菜单分类，至少有一个 Office、Utility、Game 这样的主分类，否则菜单把它归到“其他”；自定义分类以 X- 开头
+# linux: { desktop: { DBusActivatable: "true", Implements: org.freedesktop.Terminal1, X-TerminalArgExec: "-e" } }  # 写进各种 Linux 软件包 .desktop 文件的额外 freedesktop 键；NSGo 自己管理的键会被拒绝，没有 D-Bus 服务的包不写 D-Bus 激活：见安装程序
 # linux: { depends: { deb: [gstreamer1.0-plugins-good], arch: [gst-plugins-good] }, recommends: { deb: [gstreamer1.0-libav], arch: ["gst-libav: H.264 and AAC video"] } }  # .deb 和 Arch 软件包在 GTK 4 和 WebKitGTK 6 之外还依赖和推荐的包，按 dpkg 或 pacman 的写法填写
 # release: { github: me/hello }  # 安装脚本和自动更新从其 Releases 安装的 GitHub 仓库，省略时取 Git 远程 origin 的；tag_prefix 默认为 v
 # updates: { key: <公钥> }  # 应用按平台和渠道更新的方式，见“自动更新”

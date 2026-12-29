@@ -53,4 +53,4 @@ ui.List{
 
 ## Caricamento e scorrimento
 
-`OnLoadMore` scatta vicino alla fine. `Ref` scorre con `ScrollToIndex` e `ScrollToEnd`. Altro in [Liste e scorrimento](../lists.md).
+`OnLoadMore` scatta vicino alla fine. `OnRefresh` e `Refreshing` aggiungono il trascina per aggiornare. `Ref` scorre con `ScrollToIndex` e `ScrollToEnd`. Altro in [Liste e scorrimento](../lists.md).

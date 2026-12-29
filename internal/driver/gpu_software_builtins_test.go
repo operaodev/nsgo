@@ -118,3 +118,45 @@ func TestUnsupportedBuiltinIsReported(t *testing.T) {
 		}
 	}
 }
+
+// Converting a runtime bool to u32, i32, f32, or a numeric vector produces 1 for true and 0 for false (#6785).
+func TestSoftwareDeviceConvertsBoolToNumericScalarsAndVectors(t *testing.T) {
+	vm := &irVM{}
+	boolTrue := shaderir.Expr{Type: shaderir.NumberExpr, Const: constant.MakeBool(true)}
+	boolFalse := shaderir.Expr{Type: shaderir.NumberExpr, Const: constant.MakeBool(false)}
+
+	if got := vm.evalExpr(callExpr(shaderir.UintF, boolTrue)); got.u[0] != 1 {
+		t.Errorf("u32(true) = %d, want 1", got.u[0])
+	}
+	if got := vm.evalExpr(callExpr(shaderir.UintF, boolFalse)); got.u[0] != 0 {
+		t.Errorf("u32(false) = %d, want 0", got.u[0])
+	}
+	if got := vm.evalExpr(callExpr(shaderir.IntF, boolTrue)); got.i[0] != 1 {
+		t.Errorf("i32(true) = %d, want 1", got.i[0])
+	}
+	if got := vm.evalExpr(callExpr(shaderir.IntF, boolFalse)); got.i[0] != 0 {
+		t.Errorf("i32(false) = %d, want 0", got.i[0])
+	}
+	if got := vm.evalExpr(callExpr(shaderir.FloatF, boolTrue)); got.f[0] != 1 {
+		t.Errorf("f32(true) = %v, want 1", got.f[0])
+	}
+	if got := vm.evalExpr(callExpr(shaderir.FloatF, boolFalse)); got.f[0] != 0 {
+		t.Errorf("f32(false) = %v, want 0", got.f[0])
+	}
+
+	if got := vm.evalExpr(callExpr(shaderir.UVec2F, boolTrue, boolFalse)); got.u[0] != 1 || got.u[1] != 0 {
+		t.Errorf("vec2<u32>(true, false) = (%d, %d), want (1, 0)", got.u[0], got.u[1])
+	}
+	if got := vm.evalExpr(callExpr(shaderir.UVec2F, boolTrue)); got.u[0] != 1 || got.u[1] != 1 {
+		t.Errorf("vec2<u32>(true) = (%d, %d), want (1, 1)", got.u[0], got.u[1])
+	}
+	if got := vm.evalExpr(callExpr(shaderir.IVec2F, boolTrue, boolFalse)); got.i[0] != 1 || got.i[1] != 0 {
+		t.Errorf("vec2<i32>(true, false) = (%d, %d), want (1, 0)", got.i[0], got.i[1])
+	}
+	if got := vm.evalExpr(callExpr(shaderir.Vec2F, boolTrue, boolFalse)); got.f[0] != 1 || got.f[1] != 0 {
+		t.Errorf("vec2<f32>(true, false) = (%v, %v), want (1, 0)", got.f[0], got.f[1])
+	}
+	if got := vm.evalExpr(callExpr(shaderir.Vec2F, boolTrue)); got.f[0] != 1 || got.f[1] != 1 {
+		t.Errorf("vec2<f32>(true) = (%v, %v), want (1, 1)", got.f[0], got.f[1])
+	}
+}

@@ -292,12 +292,23 @@ func Supported(cx *core.Scope) bool {
 // begin synchronized capture and playback. Disposing cx closes the session
 // automatically.
 //
+// Call Open with a non-nil cx on cx's graph goroutine, for example from an
+// event handler or inside Scope.Post. A call from another goroutine panics in
+// builds that check ownership. With a nil cx, Open touches no graph and may
+// run on any goroutine.
+//
 // On macOS, iOS, Android, and the web, Open ensures microphone permission is
 // granted (requesting it if needed and returning ErrDenied or
 // ErrNoUsageDescription when refused). Request core.PermissionMicrophone ahead
-// of time when calling Open from the UI goroutine to avoid stalling UI updates
-// while an OS permission sheet is visible.
+// of time to avoid stalling UI updates while an OS permission sheet is visible.
+//
+// Open returns once the devices are open, which can take seconds with a
+// Bluetooth headset. On Linux it returns ErrUnavailable if that takes longer
+// than 8 seconds.
 func Open(cx *core.Scope, cfg Config) (*Session, error) {
+	if driver.ScopeCheckGraph != nil {
+		driver.ScopeCheckGraph(cx)
+	}
 	if cx != nil && cx.Disposed() {
 		return nil, ErrClosed
 	}

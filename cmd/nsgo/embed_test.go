@@ -60,6 +60,70 @@ func TestAppleEmbedSlices(t *testing.T) {
 	}
 }
 
+func TestSelectEmbedSlices(t *testing.T) {
+	for _, tc := range []struct {
+		sys   *appleOS
+		names []string
+		want  string
+	}{
+		{iOS, nil, "device:arm64 simulator:arm64,amd64 catalyst:arm64,amd64"},
+		{iOS, []string{"device"}, "device:arm64"},
+		{iOS, []string{"simulator/arm64", "device"}, "device:arm64 simulator:arm64"},
+		{iOS, []string{"simulator", "simulator/arm64"}, "simulator:arm64,amd64"},
+		{tvOS, []string{"simulator/amd64"}, "simulator:amd64"},
+	} {
+		got, err := selectEmbedSlices(appleEmbedSlices(tc.sys), tc.names)
+		if err != nil {
+			t.Fatalf("selectEmbedSlices(%s, %v): %v", tc.sys.name, tc.names, err)
+		}
+		var parts []string
+		for _, sl := range got {
+			parts = append(parts, sl.name()+":"+strings.Join(sl.archs, ","))
+		}
+		if s := strings.Join(parts, " "); s != tc.want {
+			t.Errorf("selectEmbedSlices(%s, %v) = %q, want %q", tc.sys.name, tc.names, s, tc.want)
+		}
+	}
+	// The selection must not narrow the shared slices.
+	if n := len(iosSlices[1].archs); n != 2 {
+		t.Errorf("iosSlices simulator has %d architectures after selecting, want 2", n)
+	}
+	for _, tc := range []struct {
+		sys  *appleOS
+		name string
+	}{{iOS, "watch"}, {iOS, "device/amd64"}, {tvOS, "catalyst"}} {
+		if _, err := selectEmbedSlices(appleEmbedSlices(tc.sys), []string{tc.name}); err == nil || !strings.Contains(err.Error(), "simulator/arm64") {
+			t.Errorf("selectEmbedSlices(%s, %q) = %v, want an error naming the accepted slices", tc.sys.name, tc.name, err)
+		}
+	}
+}
+
+func TestSlicesNeedAnAppleEmbed(t *testing.T) {
+	for _, tc := range []struct {
+		embed  bool
+		target string
+		want   string
+	}{{false, "ios", "-slices needs -embed"}, {true, "android_arm64", "ios or tvos"}} {
+		p := &project{Name: "Sample", ID: "dev.nsgo.sample", Version: "1.0.0"}
+		p.Build.Targets = []string{tc.target}
+		p.buildEmbed, p.buildSlices = tc.embed, []string{"device"}
+		if err := buildAll(t.Context(), p); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("buildAll(-embed=%v, %s) = %v, want %q", tc.embed, tc.target, err, tc.want)
+		}
+	}
+}
+
+func TestAppleCgoEnvKeepsTheUsersFlags(t *testing.T) {
+	t.Setenv("CGO_CFLAGS", "")
+	t.Setenv("CGO_LDFLAGS", "-L/opt/lib -lanswer")
+	env := appleCgoEnv("clang", "-isysroot SDK")
+	for _, want := range []string{"CGO_ENABLED=1", "CC=clang -isysroot SDK", "CGO_CFLAGS=-isysroot SDK", "CGO_LDFLAGS=-isysroot SDK -L/opt/lib -lanswer"} {
+		if !slices.Contains(env, want) {
+			t.Errorf("appleCgoEnv = %q, missing %q", env, want)
+		}
+	}
+}
+
 func TestWriteTVOSFrameworkBundle(t *testing.T) {
 	for _, tc := range []struct {
 		name     string

@@ -34,6 +34,7 @@ public class View {
     public ActionMode startActionMode(ActionMode.Callback callback, int type) { systemMenus++; return null; }
     public boolean showContextMenu(float x, float y) { systemMenus++; return true; }
     public boolean showContextMenu() { systemMenus++; return true; }
+    public boolean onDragEvent(DragEvent e) { return true; }
     public boolean performLongClick() { return showContextMenu(); }
     public boolean performLongClick(float x, float y) { return showContextMenu(x, y); }
     protected void onDetachedFromWindow() {}
@@ -48,11 +49,14 @@ public class View {
     public void setFocusableInTouchMode(boolean focusable) {}
     public void setImportantForAccessibility(int mode) {}
     public void setImportantForAutofill(int mode) {}
-    public void setAutofillHints(String... hints) {}
+    /** The hints last set, for checks. */
+    public String[] autofillHints;
+    public void setAutofillHints(String... hints) { autofillHints = hints; }
     public int getLeft() { return 0; }
     public int getTop() { return 0; }
     public int getScrollX() { return 0; }
     public int getScrollY() { return 0; }
+    public int getWidth() { return 0; }
     public int getHeight() { return 0; }
     public void scrollTo(int x, int y) {}
     public boolean hasFocus() { return focused; }
@@ -89,6 +93,16 @@ public class View {
     }
 
     protected void onScrollChanged(int l, int t, int oldl, int oldt) {}
+
+    public boolean onKeyDown(int keyCode, KeyEvent event) { return false; }
+    public boolean onKeyUp(int keyCode, KeyEvent event) { return false; }
+
+    public boolean dispatchKeyEvent(KeyEvent event) {
+        if (event == null) return false;
+        return event.getAction() == KeyEvent.ACTION_UP
+                ? onKeyUp(event.getKeyCode(), event)
+                : onKeyDown(event.getKeyCode(), event);
+    }
 
     public boolean post(Runnable action) {
         posted.add(action);

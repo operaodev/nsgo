@@ -54,6 +54,8 @@ func buildEnvironment(env driver.Environment, d deviceData) driver.Environment {
 	env.CanvasBackend = driver.CanvasBackendCanvas2D
 	// The camera picker is the platform's, on every device that has one.
 	env.Camera = true
+	// pasteboard.SystemPasteboard.setData's promise reports whether the write reached the system.
+	env.ClipboardWriteResult = true
 	// ArkWeb hosts core.WebView nodes through ItemWeb and ItemWebCommand.
 	env.HasWebView = true
 	env.HasIsolatedWebDataStore = false

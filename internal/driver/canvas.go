@@ -50,6 +50,13 @@ type Drawing struct {
 	Resolution float32
 	Upscale    ImageSampling
 
+	// Side tables holding rare op payloads referenced by DrawOp.data (1-based;
+	// 0 means none), keeping DrawOp compact (56 bytes).
+	texts     []drawText
+	gradients []*CanvasGradient
+	dashes    []*LineDash
+	spans     []drawSpan
+
 	text    TextEngine        // measures text; nil approximates it
 	metrics *TextMetricsCache // cached TextMetrics and mark widths; lazily created or shared
 	track   *drawTrack
@@ -66,7 +73,12 @@ type Drawing struct {
 	shader        *Shader
 	shaded        bool
 	textRendering TextRendering
-	// saved keeps sampling, shader and textRendering for Restore.
+	// dither marks later painting ops as dithered (SetDither).
+	dither       bool
+	textAlign    TextAlign
+	textAlignSet bool
+	textBaseline TextBaseline
+	// saved keeps the settings above for Restore.
 	saved []savedDrawing
 	// lease counts active platform retains on a pooled drawing (nil for
 	// unpooled drawings). Stored behind a pointer so shallow Drawing copies
@@ -147,6 +159,10 @@ func SnapshotDrawing(d, previous, snapshot *Drawing) *Drawing {
 		Slots:       drawingSnapshotSlice(d.Slots, previous.Slots, snapshot.Slots),
 		Nodes:       drawingSnapshotSlice(d.Nodes, previous.Nodes, snapshot.Nodes),
 		ViewPaints:  drawingSnapshotSlice(d.ViewPaints, previous.ViewPaints, snapshot.ViewPaints),
+		texts:       drawingSnapshotSlice(d.texts, previous.texts, snapshot.texts),
+		gradients:   drawingSnapshotSlice(d.gradients, previous.gradients, snapshot.gradients),
+		dashes:      drawingSnapshotSlice(d.dashes, previous.dashes, snapshot.dashes),
+		spans:       drawingSnapshotSlice(d.spans, previous.spans, snapshot.spans),
 		Resolution:  d.Resolution,
 		Upscale:     d.Upscale,
 		text:        d.text,
@@ -192,17 +208,38 @@ func ReleaseBatchDrawings(b *MountBatch) {
 // internal stacks) so subsequent frames record without heap allocations. A
 // drawing handed to a platform must not be reset while the platform still reads it.
 func (d *Drawing) Reset() {
-	clear(d.Ops)
+	if d.shaded {
+		clear(d.Ops)
+	}
 	d.Ops = d.Ops[:0]
-	clear(d.Images)
-	d.Images = d.Images[:0]
+	if len(d.Images) > 0 {
+		clear(d.Images)
+		d.Images = d.Images[:0]
+	}
 	d.Sprites = d.Sprites[:0]
 	d.Vertices = d.Vertices[:0]
 	d.Slots = d.Slots[:0]
-	clear(d.Nodes)
-	d.Nodes = d.Nodes[:0]
-	clear(d.ViewPaints)
-	d.ViewPaints = d.ViewPaints[:0]
+	if len(d.Nodes) > 0 {
+		clear(d.Nodes)
+		d.Nodes = d.Nodes[:0]
+	}
+	if len(d.ViewPaints) > 0 {
+		clear(d.ViewPaints)
+		d.ViewPaints = d.ViewPaints[:0]
+	}
+	if len(d.texts) > 0 {
+		clear(d.texts)
+		d.texts = d.texts[:0]
+	}
+	if len(d.gradients) > 0 {
+		clear(d.gradients)
+		d.gradients = d.gradients[:0]
+	}
+	if len(d.dashes) > 0 {
+		clear(d.dashes)
+		d.dashes = d.dashes[:0]
+	}
+	d.spans = d.spans[:0]
 	d.Resolution = 0
 	d.Upscale = 0
 	if d.track != nil {
@@ -215,10 +252,18 @@ func (d *Drawing) Reset() {
 	d.shader = nil
 	d.shaded = false
 	d.textRendering = TextRenderingAuto
-	clear(d.saved)
-	d.saved = d.saved[:0]
-	clear(d.fontFamilies)
-	d.fontFamilies = d.fontFamilies[:0]
+	d.dither = false
+	d.textAlign = 0
+	d.textAlignSet = false
+	d.textBaseline = BaselineAlphabetic
+	if len(d.saved) > 0 {
+		clear(d.saved)
+		d.saved = d.saved[:0]
+	}
+	if len(d.fontFamilies) > 0 {
+		clear(d.fontFamilies)
+		d.fontFamilies = d.fontFamilies[:0]
+	}
 	d.usesCurrent = false
 	d.usesPalette = false
 }
@@ -235,6 +280,41 @@ func DrawingUsesCurrentColor(d *Drawing) bool {
 	return d != nil && d.usesCurrent
 }
 
+// DrawingInColor reports whether d paints in several colors that are not all gray, and draws no image. Its pixels need the 8 bits a channel that a Color has: images may have more, while one color alone needs only its coverage, and grays one channel.
+func DrawingInColor(d *Drawing) bool {
+	if d == nil || len(d.Images) > 0 {
+		return false
+	}
+	var first Color
+	seen, several, tinted := false, false, false
+	paint := func(c Color) {
+		c |= 0xff // whatever its alpha
+		if !seen {
+			first, seen = c, true
+		}
+		several = several || c != first
+		tinted = tinted || uint8(c>>8) != uint8(c>>16) || uint8(c>>8) != uint8(c>>24)
+	}
+	for i := range d.Ops {
+		switch op := &d.Ops[i]; op.Kind {
+		case DrawShader:
+			return true
+		case DrawFillColor, DrawStrokeColor, DrawShadow:
+			paint(op.Color)
+		case DrawFillGradient, DrawStrokeGradient:
+			if g := d.OpGradient(op); g != nil {
+				for _, stop := range g.Stops {
+					paint(stop.Color)
+				}
+			}
+		}
+		if several && tinted {
+			return true
+		}
+	}
+	return false
+}
+
 // DrawingUsesPalette reports whether d recorded any deferred Color expression
 // depending on the active theme Palette.
 func DrawingUsesPalette(d *Drawing) bool {
@@ -247,29 +327,12 @@ func (d *Drawing) noteColor(c Color) {
 	}
 	if ColorUsesPalette(c) {
 		d.usesPalette = true
-		if colorUsesCurrent(c) {
+		if ColorUsesCurrent(c) {
 			d.usesCurrent = true
 		}
 	} else {
 		d.usesCurrent = true
 	}
-}
-
-func colorUsesCurrent(c Color) bool {
-	id := uint32(c >> 32)
-	if id == 0 || (id >= deferredRoleBase && id < deferredRoleBase+deferredRoleCount) {
-		return false
-	}
-	v := deferredValue(id)
-	switch v.kind {
-	case deferredCurrent:
-		return true
-	case deferredSetAlpha:
-		return colorUsesCurrent(v.a)
-	case deferredMix, deferredOver:
-		return colorUsesCurrent(v.a) || colorUsesCurrent(v.b)
-	}
-	return false
 }
 
 // DrawingFontFamilies returns the distinct raw Font.Family strings drawn or
@@ -295,26 +358,334 @@ type savedDrawing struct {
 	colorSpace    ImageColorSpace
 	shader        *Shader
 	textRendering TextRendering
+	dither        bool
+	textAlign     TextAlign
+	textAlignSet  bool
+	textBaseline  TextBaseline
+}
+
+func (d *Drawing) currentTextAlign() TextAlign {
+	if !d.textAlignSet {
+		return TextAlignStart
+	}
+	return d.textAlign
+}
+
+// drawText stores the text string and font payload for a DrawFillText or
+// DrawStrokeText op in Drawing.texts.
+type drawText struct {
+	text string
+	font Font
+}
+
+// drawSpan stores the image index and slice range for a DrawVertices or
+// DrawAtlas op in Drawing.spans.
+type drawSpan struct {
+	image int32
+	start int32
+	len   int32
+}
+
+// WithOps returns a shallow copy of d that replaces Ops with ops while
+// sharing all side tables (Images, Sprites, Vertices, text, gradients, dashes, spans).
+func (d *Drawing) WithOps(ops []DrawOp) *Drawing {
+	if d == nil {
+		return &Drawing{Ops: ops}
+	}
+	cp := *d
+	cp.Ops = ops
+	return &cp
+}
+
+// CloneDrawing returns a copy of d with its recorded slices (Ops, Images,
+// Sprites, Vertices, and internal side tables) cloned so later mutations or
+// Reset calls on d do not affect the copy.
+func CloneDrawing(d *Drawing) *Drawing {
+	if d == nil {
+		return nil
+	}
+	cp := *d
+	cp.Ops = slices.Clone(d.Ops)
+	cp.Images = slices.Clone(d.Images)
+	cp.Sprites = slices.Clone(d.Sprites)
+	cp.Vertices = slices.Clone(d.Vertices)
+	cp.texts = slices.Clone(d.texts)
+	cp.gradients = slices.Clone(d.gradients)
+	cp.dashes = slices.Clone(d.dashes)
+	cp.spans = slices.Clone(d.spans)
+	return &cp
+}
+
+// AppendDrawing appends all ops and side-table entries from src into d,
+// remapping side-table indices so every text, gradient, dash, image, atlas,
+// and mesh op from src resolves against d's tables.
+func (d *Drawing) AppendDrawing(src *Drawing) *Drawing {
+	if d == nil || src == nil || len(src.Ops) == 0 {
+		return d
+	}
+	if d == src {
+		src = CloneDrawing(src)
+	}
+	imgOff := int32(len(d.Images))
+	spriteOff := int32(len(d.Sprites))
+	vertOff := int32(len(d.Vertices))
+	textOff := int32(len(d.texts))
+	gradOff := int32(len(d.gradients))
+	dashOff := int32(len(d.dashes))
+	spanOff := int32(len(d.spans))
+
+	d.Images = append(d.Images, src.Images...)
+	d.Sprites = append(d.Sprites, src.Sprites...)
+	d.Vertices = append(d.Vertices, src.Vertices...)
+	d.texts = append(d.texts, src.texts...)
+	d.gradients = append(d.gradients, src.gradients...)
+	d.dashes = append(d.dashes, src.dashes...)
+	for _, sp := range src.spans {
+		if sp.image > 0 {
+			sp.image += imgOff
+		}
+		d.spans = append(d.spans, sp)
+	}
+	// Adjust start offsets in newly appended spans based on op kind.
+	// Spans are 1-to-1 with DrawVertices / DrawAtlas ops; remap their starts below.
+	d.Ops = slices.Grow(d.Ops, len(src.Ops))
+	for _, op := range src.Ops {
+		switch op.Kind {
+		case DrawSave:
+			d.saved = append(d.saved, savedDrawing{d.sampling, d.colorSpace, d.shader, d.textRendering, d.dither, d.textAlign, d.textAlignSet, d.textBaseline})
+		case DrawRestore:
+			if n := len(d.saved); n != 0 {
+				s := d.saved[n-1]
+				d.saved[n-1] = savedDrawing{}
+				d.saved = d.saved[:n-1]
+				d.sampling, d.colorSpace, d.shader, d.textRendering, d.dither, d.textAlign, d.textAlignSet, d.textBaseline = s.sampling, s.colorSpace, s.shader, s.textRendering, s.dither, s.textAlign, s.textAlignSet, s.textBaseline
+			}
+		case DrawTextAlign:
+			d.textAlign = op.TextAlign()
+			d.textAlignSet = true
+		case DrawTextBaseline:
+			d.textBaseline = op.TextBaseline()
+		}
+		if op.data > 0 {
+			switch op.Kind {
+			case DrawImage:
+				op.data += imgOff
+			case DrawFillText, DrawStrokeText:
+				op.data += textOff
+			case DrawFillGradient, DrawStrokeGradient:
+				op.data += gradOff
+			case DrawLineDash:
+				op.data += dashOff
+			case DrawVertices:
+				op.data += spanOff
+				d.spans[op.data-1].start += vertOff
+			case DrawAtlas:
+				op.data += spanOff
+				d.spans[op.data-1].start += spriteOff
+			}
+		}
+		d.Ops = append(d.Ops, op)
+	}
+	d.shaded = d.shaded || src.shaded
+	d.usesCurrent = d.usesCurrent || src.usesCurrent
+	d.usesPalette = d.usesPalette || src.usesPalette
+	return d
+}
+
+// OpEqual reports whether op a in da and op b in db carry identical fields and
+// side-table payloads (comparing gradients, dashes, texts, fonts, and spans by
+// value across distinct drawings).
+func OpEqual(da *Drawing, a *DrawOp, db *Drawing, b *DrawOp) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	ca, cb := *a, *b
+	ca.data, cb.data = 0, 0
+	if ca != cb {
+		return false
+	}
+	switch a.Kind {
+	case DrawFillText, DrawStrokeText:
+		return da.OpText(a) == db.OpText(b) && da.OpFont(a).Equal(db.OpFont(b))
+	case DrawFillGradient, DrawStrokeGradient:
+		return canvasGradientsEqual(da.OpGradient(a), db.OpGradient(b))
+	case DrawLineDash:
+		return lineDashesEqual(da.OpDash(a), db.OpDash(b))
+	case DrawImage:
+		return da.OpImageIndex(a) == db.OpImageIndex(b)
+	case DrawVertices:
+		return da.OpImageIndex(a) == db.OpImageIndex(b) && slices.Equal(da.MeshVertices(a), db.MeshVertices(b))
+	case DrawAtlas:
+		return da.OpImageIndex(a) == db.OpImageIndex(b) && slices.Equal(da.AtlasSprites(a), db.AtlasSprites(b))
+	}
+	return a.data == b.data
+}
+
+func canvasGradientsEqual(a, b *CanvasGradient) bool {
+	if a == b {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return a.Radial == b.Radial &&
+		a.Conic == b.Conic &&
+		a.X1 == b.X1 && a.Y1 == b.Y1 && a.R1 == b.R1 &&
+		a.X2 == b.X2 && a.Y2 == b.Y2 && a.R2 == b.R2 &&
+		a.Angle == b.Angle &&
+		a.Transform == b.Transform &&
+		a.Spread == b.Spread &&
+		slices.Equal(a.Stops, b.Stops)
+}
+
+func lineDashesEqual(a, b *LineDash) bool {
+	if a == b {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return slices.Equal(*a, *b)
+}
+
+// OpText returns the text string drawn by a DrawFillText or DrawStrokeText op.
+func (d *Drawing) OpText(op *DrawOp) string {
+	if d == nil || op == nil || op.data <= 0 || int(op.data) > len(d.texts) {
+		return ""
+	}
+	if op.Kind != DrawFillText && op.Kind != DrawStrokeText {
+		return ""
+	}
+	return d.texts[op.data-1].text
+}
+
+// OpFont returns the font used by a DrawFillText or DrawStrokeText op.
+func (d *Drawing) OpFont(op *DrawOp) Font {
+	if d == nil || op == nil || op.data <= 0 || int(op.data) > len(d.texts) {
+		return Font{}
+	}
+	if op.Kind != DrawFillText && op.Kind != DrawStrokeText {
+		return Font{}
+	}
+	return d.texts[op.data-1].font
+}
+
+// OpGradient returns the gradient for a DrawFillGradient or DrawStrokeGradient op, or nil.
+func (d *Drawing) OpGradient(op *DrawOp) *CanvasGradient {
+	if d == nil || op == nil || op.data <= 0 || int(op.data) > len(d.gradients) {
+		return nil
+	}
+	if op.Kind != DrawFillGradient && op.Kind != DrawStrokeGradient {
+		return nil
+	}
+	return d.gradients[op.data-1]
+}
+
+// OpDash returns the line dash for a DrawLineDash op, or nil for a solid stroke.
+func (d *Drawing) OpDash(op *DrawOp) *LineDash {
+	if d == nil || op == nil || op.Kind != DrawLineDash || op.data <= 0 || int(op.data) > len(d.dashes) {
+		return nil
+	}
+	return d.dashes[op.data-1]
+}
+
+// OpShader returns the shader paint of op.
+func (d *Drawing) OpShader(op *DrawOp) ShaderPaint {
+	if op == nil {
+		return ShaderPaint{}
+	}
+	return op.Shader
+}
+
+// OpImageIndex returns the 1-based index into Drawing.Images for op (0 when none).
+func (d *Drawing) OpImageIndex(op *DrawOp) int32 {
+	if op == nil || op.data <= 0 {
+		return 0
+	}
+	switch op.Kind {
+	case DrawImage:
+		return op.data
+	case DrawVertices, DrawAtlas:
+		if d != nil && int(op.data) <= len(d.spans) {
+			return d.spans[op.data-1].image
+		}
+	}
+	return 0
+}
+
+// AtlasSpriteImageOp builds a DrawImage op for one sprite of a DrawAtlas op,
+// preserving the atlas op's image, sampling, color space, and dither flags.
+func (d *Drawing) AtlasSpriteImageOp(op *DrawOp, sx, sy, sw, sh, x, y, w, h float32, tinted bool, color Color) DrawOp {
+	out := DrawOp{
+		Kind:  DrawImage,
+		X:     x,
+		Y:     y,
+		W:     w,
+		H:     h,
+		X1:    sx,
+		Y1:    sy,
+		X2:    sw,
+		Y2:    sh,
+		Color: color,
+		data:  d.OpImageIndex(op),
+	}
+	if op != nil {
+		out.setSampling(op.Sampling())
+		out.setColorSpace(op.ColorSpace())
+		out.SetDither(op.Dither())
+	}
+	out.setBool(tinted)
+	return out
+}
+
+func (d *Drawing) addText(text string, font Font) int32 {
+	d.texts = append(d.texts, drawText{text: text, font: font})
+	return int32(len(d.texts))
+}
+
+func (d *Drawing) addGradient(g *CanvasGradient) int32 {
+	if g == nil {
+		return 0
+	}
+	if n := len(d.gradients); n > 0 && d.gradients[n-1] == g {
+		return int32(n)
+	}
+	d.gradients = append(d.gradients, g)
+	return int32(len(d.gradients))
+}
+
+func (d *Drawing) addDash(dash *LineDash) int32 {
+	if dash == nil || len(*dash) == 0 {
+		return 0
+	}
+	d.dashes = append(d.dashes, dash)
+	return int32(len(d.dashes))
+}
+
+func (d *Drawing) addSpan(image, start, length int32) int32 {
+	d.spans = append(d.spans, drawSpan{image: image, start: start, len: length})
+	return int32(len(d.spans))
 }
 
 // Image returns the image source op draws, or nil when op has none or its
 // source is empty.
 func (d *Drawing) Image(op *DrawOp) *ImageSource {
-	if d == nil || op == nil || op.ImageIndex <= 0 || int(op.ImageIndex) > len(d.Images) {
+	idx := d.OpImageIndex(op)
+	if d == nil || idx <= 0 || int(idx) > len(d.Images) {
 		return nil
 	}
-	img := &d.Images[op.ImageIndex-1]
+	img := &d.Images[idx-1]
 	if img.Empty() {
 		return nil
 	}
 	return img
 }
 
-// ImageColorSpace returns the effective color space for op: op.ColorSpace when
-// non-zero, otherwise the referenced ImageSource's ColorSpace.
+// ImageColorSpace returns the effective color space for op: op.ColorSpace()
+// when non-zero, otherwise the referenced ImageSource's ColorSpace.
 func (d *Drawing) ImageColorSpace(op *DrawOp) ImageColorSpace {
-	if op != nil && op.ColorSpace != ImageColorSpaceSRGB {
-		return op.ColorSpace
+	if op != nil && op.ColorSpace() != ImageColorSpaceSRGB {
+		return op.ColorSpace()
 	}
 	if src := d.Image(op); src != nil {
 		return src.ColorSpace
@@ -325,11 +696,15 @@ func (d *Drawing) ImageColorSpace(op *DrawOp) ImageColorSpace {
 // AtlasSprites returns the sprite list recorded for a DrawAtlas op, or nil
 // when op has none.
 func (d *Drawing) AtlasSprites(op *DrawOp) AtlasSprites {
-	if d == nil || op == nil || op.SpriteLen <= 0 {
+	if d == nil || op == nil || op.Kind != DrawAtlas || op.data <= 0 || int(op.data) > len(d.spans) {
 		return nil
 	}
-	start := int(op.SpriteStart)
-	end := start + int(op.SpriteLen)
+	sp := d.spans[op.data-1]
+	if sp.len <= 0 {
+		return nil
+	}
+	start := int(sp.start)
+	end := start + int(sp.len)
 	if start < 0 || end < start || end > len(d.Sprites) {
 		return nil
 	}
@@ -339,11 +714,15 @@ func (d *Drawing) AtlasSprites(op *DrawOp) AtlasSprites {
 // MeshVertices returns the triangle vertex list recorded for a DrawVertices
 // op, or nil when op has none.
 func (d *Drawing) MeshVertices(op *DrawOp) []CanvasVertex {
-	if d == nil || op == nil || op.VertexLen <= 0 {
+	if d == nil || op == nil || op.Kind != DrawVertices || op.data <= 0 || int(op.data) > len(d.spans) {
 		return nil
 	}
-	start := int(op.VertexStart)
-	end := start + int(op.VertexLen)
+	sp := d.spans[op.data-1]
+	if sp.len <= 0 {
+		return nil
+	}
+	start := int(sp.start)
+	end := start + int(sp.len)
 	if start < 0 || end < start || end > len(d.Vertices) {
 		return nil
 	}
@@ -497,48 +876,153 @@ func (k DrawKind) UsesPath() bool {
 	return k.BuildsPath() || k == DrawFill || k == DrawStroke || k == DrawClip
 }
 
+const (
+	drawFlagBool        uint8 = 1 << 0 // CCW (DrawArc), EvenOdd (DrawFill/DrawClip), Tinted (DrawImage)
+	drawFlagDither      uint8 = 1 << 1 // Dither (painting ops)
+	drawFlagNearest     uint8 = 1 << 2 // ImageSamplingNearest (image/vertices/atlas ops)
+	drawFlagPreciseText uint8 = 1 << 3 // TextRenderingGeometricPrecision (text ops)
+)
+
 // DrawOp is one operation; Kind says which fields it uses.
 type DrawOp struct {
-	Kind                   DrawKind
-	X, Y, X1, Y1, X2, Y2   float32
-	W, H, R, A, A0, A1, RY float32
-	CCW                    bool
-	Color                  Color
-	Cap                    LineCap
-	Join                   LineJoin
-	Text                   string
-	Font                   Font
-	// EvenOdd fills or clips by the even-odd rule instead of the nonzero
-	// one.
-	EvenOdd   bool
-	Gradient  *CanvasGradient
-	Composite CompositeOp
-	Dash      *LineDash
-	// ImageIndex is a 1-based index into Drawing.Images (0 means no image).
-	ImageIndex int32
-	Sampling   ImageSampling
-	// ColorSpace overrides the source's ColorSpace for image ops when non-zero
-	// (Drawing.SetColorSpace). The zero value defers to ImageSource.ColorSpace.
-	ColorSpace ImageColorSpace
-	// VertexStart and VertexLen select a DrawVertices op's vertices in Drawing.Vertices.
-	VertexStart int32
-	VertexLen   int32
-	// SpriteStart and SpriteLen select a DrawAtlas op's sprites in Drawing.Sprites.
-	SpriteStart int32
-	SpriteLen   int32
-	// Tinted multiplies a DrawImage's source channels by Color before it composites.
-	Tinted bool
 	// Shader shades a DrawShader's rectangle, or the image a DrawImage,
 	// DrawVertices or DrawAtlas draws (SetShader); the zero paint draws it
 	// plain. Its Lanes are the program's own, without the bridge's, and
 	// the drawing's slots bind those its Nodes name, which players ignore.
+	// Placed first so GC pointer scanning stops after byte 8.
 	Shader ShaderPaint
-	// TextAlign and TextBaseline are what a text op was placed with.
-	TextAlign    TextAlign
-	TextBaseline TextBaseline
-	// TextRendering is how a text op places its glyphs
-	// (Drawing.SetTextRendering).
-	TextRendering TextRendering
+	Color  Color
+	// X, Y, X1, Y1, X2, Y2, W, H carry coordinates and scalar arguments:
+	//   - DrawArc: X, Y (center), X1 (R), Y1 (A0), X2 (A1)
+	//   - DrawRoundRect: X, Y, W, H, X1 (R)
+	//   - DrawEllipse: X, Y (center), X1 (R/RX), Y1 (RY)
+	//   - DrawShadow: X, Y (offset), X1 (blur R)
+	//   - DrawRotate, DrawAlpha: X1 (A)
+	X, Y, X1, Y1, X2, Y2, W, H float32
+	// data is a 1-based side-table index on Drawing (0 means none):
+	//   - DrawImage: Drawing.Images
+	//   - DrawVertices, DrawAtlas: Drawing.spans
+	//   - DrawFillText, DrawStrokeText: Drawing.texts
+	//   - DrawFillGradient, DrawStrokeGradient: Drawing.gradients
+	//   - DrawLineDash: Drawing.dashes
+	data int32
+	Kind DrawKind
+	// flags packs per-op booleans and 1-bit enums (drawFlag*).
+	flags uint8
+	// attr packs mutually-exclusive 1-byte enum values: Cap, Join, Composite,
+	// TextAlign, or ColorSpace.
+	attr uint8
+	// attr2 stores TextBaseline.
+	attr2 uint8
+}
+
+// R returns the radius (DrawArc, DrawRoundRect, DrawEllipse X radius) or shadow blur (DrawShadow).
+func (op DrawOp) R() float32 { return op.X1 }
+
+// A returns the rotation angle (DrawRotate) or global alpha (DrawAlpha).
+func (op DrawOp) A() float32 { return op.X1 }
+
+// A0 returns the start angle in radians of a DrawArc op.
+func (op DrawOp) A0() float32 { return op.Y1 }
+
+// A1 returns the end angle in radians of a DrawArc op.
+func (op DrawOp) A1() float32 { return op.X2 }
+
+// RY returns the vertical radius of a DrawEllipse op.
+func (op DrawOp) RY() float32 { return op.Y1 }
+
+// CCW reports whether a DrawArc op sweeps counterclockwise.
+func (op DrawOp) CCW() bool { return op.flags&drawFlagBool != 0 }
+
+// EvenOdd reports whether a DrawFill or DrawClip op uses the even-odd rule.
+func (op DrawOp) EvenOdd() bool { return op.flags&drawFlagBool != 0 }
+
+// Tinted reports whether a DrawImage op multiplies source channels by Color.
+func (op DrawOp) Tinted() bool { return op.flags&drawFlagBool != 0 }
+
+// Dither reports whether a painting op dithers soft ramps.
+func (op DrawOp) Dither() bool { return op.flags&drawFlagDither != 0 }
+
+// Sampling returns the image sampling mode of an image, vertices, or atlas op.
+func (op DrawOp) Sampling() ImageSampling {
+	if op.flags&drawFlagNearest != 0 {
+		return ImageSamplingNearest
+	}
+	return ImageSamplingSmooth
+}
+
+// TextRendering returns the glyph placement mode of a text op.
+func (op DrawOp) TextRendering() TextRendering {
+	if op.flags&drawFlagPreciseText != 0 {
+		return TextRenderingGeometricPrecision
+	}
+	return TextRenderingAuto
+}
+
+// Cap returns the line cap of a DrawLineCap op.
+func (op DrawOp) Cap() LineCap { return LineCap(op.attr) }
+
+// Join returns the line join of a DrawLineJoin op.
+func (op DrawOp) Join() LineJoin { return LineJoin(op.attr) }
+
+// Composite returns the composite operator of a DrawComposite op.
+func (op DrawOp) Composite() CompositeOp { return CompositeOp(op.attr) }
+
+// TextAlign returns the text alignment of a text or DrawTextAlign op.
+func (op DrawOp) TextAlign() TextAlign { return TextAlign(op.attr) }
+
+// ColorSpace returns the color space set for the image of a DrawImage, DrawVertices or DrawAtlas op, and sRGB for any other op, whose attr is a cap, a join or the like.
+func (op DrawOp) ColorSpace() ImageColorSpace {
+	switch op.Kind {
+	case DrawImage, DrawVertices, DrawAtlas:
+		return ImageColorSpace(op.attr)
+	}
+	return ImageColorSpaceSRGB
+}
+
+// TextBaseline returns the text baseline of a text or DrawTextBaseline op.
+func (op DrawOp) TextBaseline() TextBaseline { return TextBaseline(op.attr2) }
+
+func (op *DrawOp) setBool(v bool) {
+	if v {
+		op.flags |= drawFlagBool
+	} else {
+		op.flags &^= drawFlagBool
+	}
+}
+
+// SetDither sets whether op dithers soft ramps.
+func (op *DrawOp) SetDither(v bool) {
+	if v {
+		op.flags |= drawFlagDither
+	} else {
+		op.flags &^= drawFlagDither
+	}
+}
+
+func (op *DrawOp) setSampling(s ImageSampling) {
+	if s == ImageSamplingNearest {
+		op.flags |= drawFlagNearest
+	} else {
+		op.flags &^= drawFlagNearest
+	}
+}
+
+func (op *DrawOp) setTextRendering(r TextRendering) {
+	if r == TextRenderingGeometricPrecision {
+		op.flags |= drawFlagPreciseText
+	} else {
+		op.flags &^= drawFlagPreciseText
+	}
+}
+
+func (op *DrawOp) setColorSpace(cs ImageColorSpace) { op.attr = uint8(cs) }
+
+func drawFlags(b bool) uint8 {
+	if b {
+		return drawFlagBool
+	}
+	return 0
 }
 
 // LineDash is the lengths of a stroke's dashes and gaps in turn, an even
@@ -601,15 +1085,15 @@ func (s DrawSlot) Set(op DrawOp, num float64, col Color) DrawOp {
 	case ArgH:
 		op.H = v
 	case ArgR:
-		op.R = v
+		op.X1 = v
 	case ArgA:
-		op.A = v
+		op.X1 = v
 	case ArgA0:
-		op.A0 = v
+		op.Y1 = v
 	case ArgA1:
-		op.A1 = v
+		op.X2 = v
 	case ArgRY:
-		op.RY = v
+		op.Y1 = v
 	case ArgColor:
 		op.Color = col
 	case ArgLane:
@@ -656,6 +1140,10 @@ type CanvasNode struct {
 	Expanded  ExpandedState
 	Checked   CheckedState
 	Busy      bool
+	// Orientation is the axis the node runs along, as a vertical slider's
+	// track, reported as a view's AccessibilityOrientation is. The zero
+	// value reports none.
+	Orientation AccessibilityOrientation
 	// Live marks text or values that assistive technology should announce
 	// as they change.
 	Live LiveRegion
@@ -771,6 +1259,7 @@ func CanvasNodeViewProps(n CanvasNode) ViewProps {
 		Indeterminate: n.Checked == CheckedMixed,
 		Value:         n.AccessibilityValue(),
 		LiveRegion:    n.Live,
+		Orientation:   n.Orientation,
 	}
 	if acts := n.ActionList(); len(acts) > 0 {
 		p.Actions = &acts
@@ -1145,40 +1634,57 @@ func (d *Drawing) op(o DrawOp) *Drawing {
 	case o.Kind == DrawBeginPath:
 		d.pathAside = false
 	case o.Kind.UsesPath():
-		d.restorePath()
+		if d.pathAside {
+			d.restorePath()
+		}
 	}
 	switch o.Kind {
 	case DrawFillColor, DrawStrokeColor, DrawShadow:
 		d.noteColor(o.Color)
 	case DrawImage:
-		if o.Tinted {
+		if o.Tinted() {
 			d.noteColor(o.Color)
 		}
+		if o.data > 0 {
+			o.setSampling(d.sampling)
+			o.setColorSpace(d.colorSpace)
+			if d.shader != nil {
+				o.Shader = ShaderPaint{d.shader}
+			}
+		}
 	case DrawFillGradient, DrawStrokeGradient:
-		if o.Gradient != nil {
-			for i := range o.Gradient.Stops {
-				d.noteColor(o.Gradient.Stops[i].Color)
+		if g := d.OpGradient(&o); g != nil {
+			for i := range g.Stops {
+				d.noteColor(g.Stops[i].Color)
 			}
 		}
 	case DrawAtlas:
-		for i := int(o.SpriteStart); i < int(o.SpriteStart+o.SpriteLen); i++ {
-			d.noteColor(d.Sprites[i].Color)
+		for _, sp := range d.AtlasSprites(&o) {
+			d.noteColor(sp.Color)
+		}
+		if d.OpImageIndex(&o) > 0 {
+			o.setSampling(d.sampling)
+			o.setColorSpace(d.colorSpace)
+			if d.shader != nil {
+				o.Shader = ShaderPaint{d.shader}
+			}
 		}
 	case DrawVertices:
-		for i := int(o.VertexStart); i < int(o.VertexStart+o.VertexLen); i++ {
-			d.noteColor(d.Vertices[i].Color)
+		for _, v := range d.MeshVertices(&o) {
+			d.noteColor(v.Color)
+		}
+		if d.OpImageIndex(&o) > 0 {
+			o.setSampling(d.sampling)
+			o.setColorSpace(d.colorSpace)
+			if d.shader != nil {
+				o.Shader = ShaderPaint{d.shader}
+			}
 		}
 	case DrawFillText, DrawStrokeText:
-		o.TextRendering = d.textRendering
-		d.recordFontFamily(o.Font.Family)
+		o.setTextRendering(d.textRendering)
+		d.recordFontFamily(d.OpFont(&o).Family)
 	}
-	if o.ImageIndex > 0 {
-		o.Sampling = d.sampling
-		o.ColorSpace = d.colorSpace
-		if d.shader != nil {
-			o.Shader = ShaderPaint{d.shader}
-		}
-	}
+	o.SetDither(d.dither && o.Kind.Paints())
 	d.noBind = false
 	d.Ops = append(d.Ops, o)
 	if o.Shader.s != nil {
@@ -1187,9 +1693,29 @@ func (d *Drawing) op(o DrawOp) *Drawing {
 	return d
 }
 
+// pathOp records a pure path op that carries no colors, images, gradients,
+// shaders, or text, bypassing the general op switch while preserving
+// pathAside restoration and Bind semantics.
+func (d *Drawing) pathOp(o DrawOp) *Drawing {
+	if d.pathAside {
+		d.restorePath()
+	}
+	d.noBind = false
+	d.Ops = append(d.Ops, o)
+	return d
+}
+
+// stateOp records a state-only op that never touches the current path, never
+// paints, and carries no colors, images, gradients, shaders, or text.
+func (d *Drawing) stateOp(o DrawOp) *Drawing {
+	d.noBind = false
+	d.Ops = append(d.Ops, o)
+	return d
+}
+
 func (d *Drawing) Save() *Drawing {
-	d.saved = append(d.saved, savedDrawing{d.sampling, d.colorSpace, d.shader, d.textRendering})
-	return d.op(DrawOp{Kind: DrawSave})
+	d.saved = append(d.saved, savedDrawing{d.sampling, d.colorSpace, d.shader, d.textRendering, d.dither, d.textAlign, d.textAlignSet, d.textBaseline})
+	return d.stateOp(DrawOp{Kind: DrawSave})
 }
 
 func (d *Drawing) Restore() *Drawing {
@@ -1197,9 +1723,9 @@ func (d *Drawing) Restore() *Drawing {
 		s := d.saved[n-1]
 		d.saved[n-1] = savedDrawing{}
 		d.saved = d.saved[:n-1]
-		d.sampling, d.colorSpace, d.shader, d.textRendering = s.sampling, s.colorSpace, s.shader, s.textRendering
+		d.sampling, d.colorSpace, d.shader, d.textRendering, d.dither, d.textAlign, d.textAlignSet, d.textBaseline = s.sampling, s.colorSpace, s.shader, s.textRendering, s.dither, s.textAlign, s.textAlignSet, s.textBaseline
 	}
-	return d.op(DrawOp{Kind: DrawRestore})
+	return d.stateOp(DrawOp{Kind: DrawRestore})
 }
 
 // SetImageSmoothing selects how subsequent image draws scale raster images.
@@ -1222,58 +1748,89 @@ func (d *Drawing) SetColorSpace(cs ImageColorSpace) *Drawing {
 }
 
 func (d *Drawing) Translate(x, y float32) *Drawing {
-	return d.op(DrawOp{Kind: DrawTranslate, X: x, Y: y})
+	return d.stateOp(DrawOp{Kind: DrawTranslate, X: x, Y: y})
 }
 
-func (d *Drawing) Scale(x, y float32) *Drawing { return d.op(DrawOp{Kind: DrawScale, X: x, Y: y}) }
+func (d *Drawing) Scale(x, y float32) *Drawing { return d.stateOp(DrawOp{Kind: DrawScale, X: x, Y: y}) }
 
-func (d *Drawing) Rotate(radians float32) *Drawing { return d.op(DrawOp{Kind: DrawRotate, A: radians}) }
+func (d *Drawing) Rotate(radians float32) *Drawing {
+	return d.stateOp(DrawOp{Kind: DrawRotate, X1: radians})
+}
 
 // Transform multiplies the transform by the matrix that maps (x, y) to
 // (a*x + c*y + e, b*x + d*y + f), as the web's transform.
 func (d *Drawing) Transform(a, b, c, dd, e, f float32) *Drawing {
-	return d.op(DrawOp{Kind: DrawTransform, X1: a, Y1: b, X2: c, Y2: dd, X: e, Y: f})
+	return d.stateOp(DrawOp{Kind: DrawTransform, X1: a, Y1: b, X2: c, Y2: dd, X: e, Y: f})
 }
 
 // SetTransform replaces the transform with that matrix, as the web's
 // setTransform.
 func (d *Drawing) SetTransform(a, b, c, dd, e, f float32) *Drawing {
-	return d.op(DrawOp{Kind: DrawSetTransform, X1: a, Y1: b, X2: c, Y2: dd, X: e, Y: f})
+	return d.stateOp(DrawOp{Kind: DrawSetTransform, X1: a, Y1: b, X2: c, Y2: dd, X: e, Y: f})
 }
 
 // ResetTransform goes back to the canvas's own coordinates.
 func (d *Drawing) ResetTransform() *Drawing { return d.SetTransform(1, 0, 0, 1, 0, 0) }
 
-func (d *Drawing) BeginPath() *Drawing { return d.op(DrawOp{Kind: DrawBeginPath}) }
+func (d *Drawing) BeginPath() *Drawing {
+	d.pathAside = false
+	d.noBind = false
+	d.Ops = append(d.Ops, DrawOp{Kind: DrawBeginPath})
+	return d
+}
 
-func (d *Drawing) MoveTo(x, y float32) *Drawing { return d.op(DrawOp{Kind: DrawMoveTo, X: x, Y: y}) }
+func (d *Drawing) MoveTo(x, y float32) *Drawing {
+	return d.pathOp(DrawOp{Kind: DrawMoveTo, X: x, Y: y})
+}
 
-func (d *Drawing) LineTo(x, y float32) *Drawing { return d.op(DrawOp{Kind: DrawLineTo, X: x, Y: y}) }
+func (d *Drawing) LineTo(x, y float32) *Drawing {
+	return d.pathOp(DrawOp{Kind: DrawLineTo, X: x, Y: y})
+}
 
-func (d *Drawing) ClosePath() *Drawing { return d.op(DrawOp{Kind: DrawClosePath}) }
+func (d *Drawing) ClosePath() *Drawing { return d.pathOp(DrawOp{Kind: DrawClosePath}) }
 
 // Fill fills the current path by the nonzero rule.
-func (d *Drawing) Fill() *Drawing { return d.op(DrawOp{Kind: DrawFill}) }
+func (d *Drawing) Fill() *Drawing {
+	var flags uint8
+	if d.dither {
+		flags = drawFlagDither
+	}
+	return d.pathOp(DrawOp{Kind: DrawFill, flags: flags})
+}
 
 // FillEvenOdd fills the current path by the even-odd rule.
-func (d *Drawing) FillEvenOdd() *Drawing { return d.op(DrawOp{Kind: DrawFill, EvenOdd: true}) }
+func (d *Drawing) FillEvenOdd() *Drawing {
+	flags := drawFlagBool
+	if d.dither {
+		flags |= drawFlagDither
+	}
+	return d.pathOp(DrawOp{Kind: DrawFill, flags: flags})
+}
 
-func (d *Drawing) Stroke() *Drawing { return d.op(DrawOp{Kind: DrawStroke}) }
+func (d *Drawing) Stroke() *Drawing {
+	var flags uint8
+	if d.dither {
+		flags = drawFlagDither
+	}
+	return d.pathOp(DrawOp{Kind: DrawStroke, flags: flags})
+}
 
 // Clip clips later drawing to the current path, by the nonzero rule.
-func (d *Drawing) Clip() *Drawing { return d.op(DrawOp{Kind: DrawClip}) }
+func (d *Drawing) Clip() *Drawing { return d.pathOp(DrawOp{Kind: DrawClip}) }
 
 // ClipEvenOdd clips by the even-odd rule.
-func (d *Drawing) ClipEvenOdd() *Drawing { return d.op(DrawOp{Kind: DrawClip, EvenOdd: true}) }
+func (d *Drawing) ClipEvenOdd() *Drawing {
+	return d.pathOp(DrawOp{Kind: DrawClip, flags: drawFlagBool})
+}
 
 // QuadTo adds a quadratic curve through control point (cx, cy).
 func (d *Drawing) QuadTo(cx, cy, x, y float32) *Drawing {
-	return d.op(DrawOp{Kind: DrawQuadTo, X1: cx, Y1: cy, X: x, Y: y})
+	return d.pathOp(DrawOp{Kind: DrawQuadTo, X1: cx, Y1: cy, X: x, Y: y})
 }
 
 // CubicTo adds a cubic curve through control points 1 and 2.
 func (d *Drawing) CubicTo(x1, y1, x2, y2, x, y float32) *Drawing {
-	return d.op(DrawOp{Kind: DrawCubicTo, X1: x1, Y1: y1, X2: x2, Y2: y2, X: x, Y: y})
+	return d.pathOp(DrawOp{Kind: DrawCubicTo, X1: x1, Y1: y1, X2: x2, Y2: y2, X: x, Y: y})
 }
 
 // Arc adds an arc of radius r around (x, y) from angle a0 to a1, joined
@@ -1283,7 +1840,7 @@ func (d *Drawing) Arc(x, y, r, a0, a1 float32, ccw bool) *Drawing {
 		d.noBind = true
 		return d
 	}
-	return d.op(DrawOp{Kind: DrawArc, X: x, Y: y, R: r, A0: a0, A1: a1, CCW: ccw})
+	return d.pathOp(DrawOp{Kind: DrawArc, X: x, Y: y, X1: r, Y1: a0, X2: a1, flags: drawFlags(ccw)})
 }
 
 // ArcTo adds an arc of radius r touching the line from the current point
@@ -1327,12 +1884,12 @@ func (d *Drawing) EllipseArc(x, y, rx, ry, rotation, a0, a1 float32, ccw bool) *
 }
 
 func (d *Drawing) Rect(x, y, w, h float32) *Drawing {
-	return d.op(DrawOp{Kind: DrawRect, X: x, Y: y, W: w, H: h})
+	return d.pathOp(DrawOp{Kind: DrawRect, X: x, Y: y, W: w, H: h})
 }
 
 // RoundRect adds a rectangle with corners of radius r.
 func (d *Drawing) RoundRect(x, y, w, h, r float32) *Drawing {
-	return d.op(DrawOp{Kind: DrawRoundRect, X: x, Y: y, W: w, H: h, R: r})
+	return d.pathOp(DrawOp{Kind: DrawRoundRect, X: x, Y: y, W: w, H: h, X1: r})
 }
 
 // RoundRectCorners adds a rectangle with a radius for each corner, from
@@ -1352,12 +1909,12 @@ func (d *Drawing) Ellipse(x, y, rx, ry float32) *Drawing {
 		d.noBind = true
 		return d
 	}
-	return d.op(DrawOp{Kind: DrawEllipse, X: x, Y: y, R: rx, RY: ry})
+	return d.pathOp(DrawOp{Kind: DrawEllipse, X: x, Y: y, X1: rx, Y1: ry})
 }
 
 // FillPath fills p by rule, leaving the current path as it is.
 func (d *Drawing) FillPath(p *Path, rule FillRule) *Drawing {
-	return d.withPath(p, DrawOp{Kind: DrawFill, EvenOdd: rule == EvenOdd})
+	return d.withPath(p, DrawOp{Kind: DrawFill, flags: drawFlags(rule == EvenOdd)})
 }
 
 // StrokePath strokes p, leaving the current path as it is.
@@ -1366,7 +1923,7 @@ func (d *Drawing) StrokePath(p *Path) *Drawing { return d.withPath(p, DrawOp{Kin
 // ClipPath clips later drawing to p by rule, leaving the current path as
 // it is.
 func (d *Drawing) ClipPath(p *Path, rule FillRule) *Drawing {
-	return d.withPath(p, DrawOp{Kind: DrawClip, EvenOdd: rule == EvenOdd})
+	return d.withPath(p, DrawOp{Kind: DrawClip, flags: drawFlags(rule == EvenOdd)})
 }
 
 // withPath runs use on p as the path. The current path stays the track's
@@ -1380,6 +1937,7 @@ func (d *Drawing) withPath(p *Path, use DrawOp) *Drawing {
 	if p != nil {
 		d.Ops = append(d.Ops, p.ops...)
 	}
+	use.SetDither(d.dither && use.Kind.Paints())
 	d.Ops = append(d.Ops, use, DrawOp{Kind: DrawBeginPath})
 	// The track skips them: a path's ops change neither the transform
 	// nor the current path.
@@ -1419,10 +1977,18 @@ func (d *Drawing) restorePath() {
 	d.Restore()
 }
 
-func (d *Drawing) SetFillColor(c Color) *Drawing { return d.op(DrawOp{Kind: DrawFillColor, Color: c}) }
+func (d *Drawing) SetFillColor(c Color) *Drawing {
+	if c.IsDeferred() {
+		d.noteColor(c)
+	}
+	return d.stateOp(DrawOp{Kind: DrawFillColor, Color: c})
+}
 
 func (d *Drawing) SetStrokeColor(c Color) *Drawing {
-	return d.op(DrawOp{Kind: DrawStrokeColor, Color: c})
+	if c.IsDeferred() {
+		d.noteColor(c)
+	}
+	return d.stateOp(DrawOp{Kind: DrawStrokeColor, Color: c})
 }
 
 // FillFromView fills with the canvas view's Fill style, inherited as CSS
@@ -1474,13 +2040,13 @@ func (d *Drawing) FillBackgroundFromView(area Bounds) *Drawing {
 // SetFillGradient fills with g until the next SetFillColor.
 func (d *Drawing) SetFillGradient(g *CanvasGradient) *Drawing {
 	d.SetFillColor(g.first())
-	return d.op(DrawOp{Kind: DrawFillGradient, Gradient: g})
+	return d.op(DrawOp{Kind: DrawFillGradient, data: d.addGradient(g)})
 }
 
 // SetStrokeGradient strokes with g until the next SetStrokeColor.
 func (d *Drawing) SetStrokeGradient(g *CanvasGradient) *Drawing {
 	d.SetStrokeColor(g.first())
-	return d.op(DrawOp{Kind: DrawStrokeGradient, Gradient: g})
+	return d.op(DrawOp{Kind: DrawStrokeGradient, data: d.addGradient(g)})
 }
 
 func (g *CanvasGradient) first() Color {
@@ -1490,16 +2056,22 @@ func (g *CanvasGradient) first() Color {
 	return g.Stops[0].Color
 }
 
-func (d *Drawing) SetLineWidth(w float32) *Drawing { return d.op(DrawOp{Kind: DrawLineWidth, W: w}) }
+func (d *Drawing) SetLineWidth(w float32) *Drawing {
+	return d.stateOp(DrawOp{Kind: DrawLineWidth, W: w})
+}
 
-func (d *Drawing) SetLineCap(c LineCap) *Drawing { return d.op(DrawOp{Kind: DrawLineCap, Cap: c}) }
+func (d *Drawing) SetLineCap(c LineCap) *Drawing {
+	return d.stateOp(DrawOp{Kind: DrawLineCap, attr: uint8(c)})
+}
 
-func (d *Drawing) SetLineJoin(j LineJoin) *Drawing { return d.op(DrawOp{Kind: DrawLineJoin, Join: j}) }
+func (d *Drawing) SetLineJoin(j LineJoin) *Drawing {
+	return d.stateOp(DrawOp{Kind: DrawLineJoin, attr: uint8(j)})
+}
 
 // SetMiterLimit sets how far miter joins reach, in line widths; 10 by
 // default.
 func (d *Drawing) SetMiterLimit(limit float32) *Drawing {
-	return d.op(DrawOp{Kind: DrawMiterLimit, W: limit})
+	return d.stateOp(DrawOp{Kind: DrawMiterLimit, W: limit})
 }
 
 // SetLineDash dashes strokes with lengths of dash and gap in turn, an odd
@@ -1510,41 +2082,51 @@ func (d *Drawing) SetLineDash(lengths ...float32) *Drawing {
 			return d
 		}
 	}
+	if len(lengths) == 0 {
+		return d.stateOp(DrawOp{Kind: DrawLineDash})
+	}
 	dash := LineDash(slices.Clone(lengths))
 	if len(dash)%2 == 1 {
 		dash = append(dash, dash...)
 	}
-	return d.op(DrawOp{Kind: DrawLineDash, Dash: &dash})
+	return d.stateOp(DrawOp{Kind: DrawLineDash, data: d.addDash(&dash)})
 }
 
 // SetLineDashOffset starts the dashes offset into their pattern.
 func (d *Drawing) SetLineDashOffset(offset float32) *Drawing {
-	return d.op(DrawOp{Kind: DrawLineDashOffset, W: offset})
+	return d.stateOp(DrawOp{Kind: DrawLineDashOffset, W: offset})
 }
 
 // SetAlpha sets the global alpha applied to later drawing until the next
 // SetAlpha or Restore, as the web's globalAlpha: calling it again replaces
 // the current alpha rather than multiplying it. Alpha starts at 1, and Save
 // and Restore keep this setting.
-func (d *Drawing) SetAlpha(alpha float32) *Drawing { return d.op(DrawOp{Kind: DrawAlpha, A: alpha}) }
+func (d *Drawing) SetAlpha(alpha float32) *Drawing {
+	return d.stateOp(DrawOp{Kind: DrawAlpha, X1: alpha})
+}
 
 // SetComposite sets how later drawing mixes with the canvas.
 func (d *Drawing) SetComposite(c CompositeOp) *Drawing {
-	return d.op(DrawOp{Kind: DrawComposite, Composite: c})
+	return d.stateOp(DrawOp{Kind: DrawComposite, attr: uint8(c)})
 }
 
 // SetShadow shadows later drawing in color, offset by dx, dy and blurred
 // by blur (twice the Gaussian's deviation), in the canvas's own points
 // whatever the transform. A transparent color draws none.
 func (d *Drawing) SetShadow(color Color, dx, dy, blur float32) *Drawing {
-	return d.op(DrawOp{Kind: DrawShadow, Color: color, X: dx, Y: dy, R: max(blur, 0)})
+	if color.IsDeferred() {
+		d.noteColor(color)
+	}
+	return d.stateOp(DrawOp{Kind: DrawShadow, Color: color, X: dx, Y: dy, X1: max(blur, 0)})
 }
 
 // SetTextAlign sets where later texts sit along the point they are drawn
 // at: start and left put it at their left end, end and right at their
 // right end, center at their middle.
 func (d *Drawing) SetTextAlign(a TextAlign) *Drawing {
-	return d.op(DrawOp{Kind: DrawTextAlign, TextAlign: a})
+	d.textAlign = a
+	d.textAlignSet = true
+	return d.stateOp(DrawOp{Kind: DrawTextAlign, attr: uint8(a)})
 }
 
 // SetTextRendering sets how later texts' glyphs are placed, as the web's
@@ -1557,10 +2139,21 @@ func (d *Drawing) SetTextRendering(r TextRendering) *Drawing {
 	return d
 }
 
+// SetDither sets whether later shadows, gradients and shader paints are
+// dithered: a fixed pattern of less than one color level hides the steps of
+// wide, faint ramps. Solid colors stay exact. It is off by default, which
+// leaves gradients as the platform draws them. Save and Restore keep this
+// setting.
+func (d *Drawing) SetDither(on bool) *Drawing {
+	d.dither = on
+	return d
+}
+
 // SetTextBaseline sets which line of later texts the point they are
 // drawn at sits on.
 func (d *Drawing) SetTextBaseline(b TextBaseline) *Drawing {
-	return d.op(DrawOp{Kind: DrawTextBaseline, TextBaseline: b})
+	d.textBaseline = b
+	return d.stateOp(DrawOp{Kind: DrawTextBaseline, attr2: uint8(b)})
 }
 
 // FillText draws text at (x, y), placed by the text alignment and
@@ -1577,19 +2170,18 @@ func (d *Drawing) StrokeText(text string, x, y float32, font Font) *Drawing {
 
 func (d *Drawing) drawText(kind DrawKind, text string, x, y float32, font Font) *Drawing {
 	font = drawFont(font)
-	op := DrawOp{Kind: kind, Text: text, X: x, Y: y, Font: font}
-	t := d.tracked()
-	op.TextAlign, op.TextBaseline = t.st.align, t.st.baseline
-	if op.TextAlign == TextAlignCenter || op.TextAlign == TextAlignEnd || op.TextAlign == TextAlignRight ||
-		op.TextBaseline != BaselineAlphabetic {
+	align, baseline := d.currentTextAlign(), d.textBaseline
+	op := DrawOp{Kind: kind, X: x, Y: y, data: d.addText(text, font), attr: uint8(align), attr2: uint8(baseline)}
+	if align == TextAlignCenter || align == TextAlignEnd || align == TextAlignRight ||
+		baseline != BaselineAlphabetic {
 		m := d.TextMetrics(text, font)
-		switch op.TextAlign {
+		switch align {
 		case TextAlignCenter:
 			op.X1 = -m.Width / 2
 		case TextAlignEnd, TextAlignRight:
 			op.X1 = -m.Width
 		}
-		switch op.TextBaseline {
+		switch baseline {
 		case BaselineTop:
 			op.Y1 = m.Ascent
 		case BaselineHanging:
@@ -1811,12 +2403,26 @@ func (c *TextMetricsCache) firstLine(engine TextEngine, text string, font Font) 
 // FillRect fills a rectangle with the fill paint, leaving the current
 // path as it is.
 func (d *Drawing) FillRect(x, y, w, h float32) *Drawing {
-	return d.FillPath(new(Path).Rect(x, y, w, h), NonZero)
+	return d.withRect(x, y, w, h, DrawOp{Kind: DrawFill})
 }
 
 // StrokeRect strokes a rectangle, leaving the current path as it is.
 func (d *Drawing) StrokeRect(x, y, w, h float32) *Drawing {
-	return d.StrokePath(new(Path).Rect(x, y, w, h))
+	return d.withRect(x, y, w, h, DrawOp{Kind: DrawStroke})
+}
+
+// withRect records use on the rectangle x, y, w, h as the path, leaving
+// the current path as withPath does.
+func (d *Drawing) withRect(x, y, w, h float32, use DrawOp) *Drawing {
+	t := d.tracked()
+	d.noBind = false
+	use.SetDither(d.dither && use.Kind.Paints())
+	d.Ops = append(d.Ops, DrawOp{Kind: DrawBeginPath}, DrawOp{Kind: DrawRect, X: x, Y: y, W: w, H: h}, use, DrawOp{Kind: DrawBeginPath})
+	// The track skips them: a path's ops change neither the transform
+	// nor the current path.
+	t.at = len(d.Ops)
+	d.pathAside = len(t.pathOps) > 0
+	return d
 }
 
 // Clear makes a rectangle transparent.
@@ -1826,7 +2432,7 @@ func (d *Drawing) Clear(x, y, w, h float32) *Drawing {
 
 // DrawImage draws img at (x, y) at its natural size.
 func (d *Drawing) DrawImage(img ImageSource, x, y float32) *Drawing {
-	return d.op(DrawOp{Kind: DrawImage, ImageIndex: d.addImage(img), X: x, Y: y})
+	return d.op(DrawOp{Kind: DrawImage, data: d.addImage(img), X: x, Y: y})
 }
 
 // DrawImageIn draws img stretched into the rectangle x, y, w, h.
@@ -1834,7 +2440,7 @@ func (d *Drawing) DrawImageIn(img ImageSource, x, y, w, h float32) *Drawing {
 	if w == 0 && h == 0 {
 		return d
 	}
-	return d.op(DrawOp{Kind: DrawImage, ImageIndex: d.addImage(img), X: x, Y: y, W: w, H: h})
+	return d.op(DrawOp{Kind: DrawImage, data: d.addImage(img), X: x, Y: y, W: w, H: h})
 }
 
 // DrawImageFrom draws the part sx, sy, sw, sh of img, in its own points,
@@ -1843,7 +2449,7 @@ func (d *Drawing) DrawImageFrom(img ImageSource, sx, sy, sw, sh, x, y, w, h floa
 	if w == 0 && h == 0 || sw == 0 && sh == 0 {
 		return d
 	}
-	return d.op(DrawOp{Kind: DrawImage, ImageIndex: d.addImage(img), X1: sx, Y1: sy, X2: sw, Y2: sh, X: x, Y: y, W: w, H: h})
+	return d.op(DrawOp{Kind: DrawImage, data: d.addImage(img), X1: sx, Y1: sy, X2: sw, Y2: sh, X: x, Y: y, W: w, H: h})
 }
 
 // DrawSVG draws svg at (x, y) at its intrinsic size, respecting its
@@ -1875,6 +2481,12 @@ func (d *Drawing) DrawSVGIn(svg *SVG, x, y, w, h float32) *Drawing {
 	color := t.st.fill
 	before := len(d.Ops)
 	svg.drawAtHooked(d, x, y, w, h, color)
+	if d.dither {
+		for i := range d.Ops[before:] {
+			op := &d.Ops[before+i]
+			op.SetDither(op.Kind.Paints())
+		}
+	}
 	if svg.modifiesPath() {
 		d.Ops = append(d.Ops, DrawOp{Kind: DrawBeginPath})
 	}
@@ -1891,7 +2503,7 @@ func (d *Drawing) DrawSVGIn(svg *SVG, x, y, w, h float32) *Drawing {
 // DrawTintedImage draws img at its natural size, multiplying each image
 // channel by tint's corresponding sRGB or opacity channel before compositing.
 func (d *Drawing) DrawTintedImage(img ImageSource, tint Color, x, y float32) *Drawing {
-	return d.op(DrawOp{Kind: DrawImage, ImageIndex: d.addImage(img), Tinted: true, Color: tint, X: x, Y: y})
+	return d.op(DrawOp{Kind: DrawImage, data: d.addImage(img), flags: drawFlagBool, Color: tint, X: x, Y: y})
 }
 
 // DrawTintedImageIn draws img into a rectangle with the same tint as DrawTintedImage.
@@ -1899,7 +2511,7 @@ func (d *Drawing) DrawTintedImageIn(img ImageSource, tint Color, x, y, w, h floa
 	if w == 0 && h == 0 {
 		return d
 	}
-	return d.op(DrawOp{Kind: DrawImage, ImageIndex: d.addImage(img), Tinted: true, Color: tint, X: x, Y: y, W: w, H: h})
+	return d.op(DrawOp{Kind: DrawImage, data: d.addImage(img), flags: drawFlagBool, Color: tint, X: x, Y: y, W: w, H: h})
 }
 
 // DrawTintedImageFrom draws a part of img with the same tint as DrawTintedImage.
@@ -1907,7 +2519,7 @@ func (d *Drawing) DrawTintedImageFrom(img ImageSource, tint Color, sx, sy, sw, s
 	if w == 0 && h == 0 || sw == 0 && sh == 0 {
 		return d
 	}
-	return d.op(DrawOp{Kind: DrawImage, ImageIndex: d.addImage(img), Tinted: true, Color: tint,
+	return d.op(DrawOp{Kind: DrawImage, data: d.addImage(img), flags: drawFlagBool, Color: tint,
 		X1: sx, Y1: sy, X2: sw, Y2: sh, X: x, Y: y, W: w, H: h})
 }
 
@@ -2090,7 +2702,9 @@ func PaintDrawing(d *Drawing, p *PaintStyle, current Color, pal ColorLookup) *Dr
 	}
 	out := &Drawing{Ops: slices.Clone(d.Ops), Images: d.Images, Sprites: d.Sprites, Vertices: d.Vertices,
 		Slots: d.Slots, Nodes: d.Nodes, ViewPaints: d.ViewPaints,
+		texts: d.texts, gradients: d.gradients, dashes: d.dashes, spans: d.spans,
 		Resolution: d.Resolution, Upscale: d.Upscale, text: d.text, shaded: d.shaded, lease: d.lease}
+	dashesCloned := false
 	for _, v := range d.ViewPaints {
 		if v.Op >= len(out.Ops) {
 			continue
@@ -2115,24 +2729,44 @@ func PaintDrawing(d *Drawing, p *PaintStyle, current Color, pal ColorLookup) *Dr
 				op.W = float32(p.StrokeWidth)
 			}
 		case ViewStrokeDash:
-			op.Dash = strokeDash(p.StrokeDash)
+			dash := strokeDash(p.StrokeDash)
+			if dash == nil {
+				op.data = 0
+			} else {
+				if !dashesCloned {
+					out.dashes = slices.Clone(d.dashes)
+					dashesCloned = true
+				}
+				op.data = out.addDash(dash)
+			}
 		}
 	}
+	gradsCloned := false
 	if DrawingHasDeferredColors(d) {
-		var lastSrc, lastDst *CanvasGradient
 		for i := range out.Ops {
 			op := &out.Ops[i]
 			if op.Color.IsDeferred() {
 				op.Color = ResolveColor(op.Color, current, pal)
 			}
-			if g := op.Gradient; g != nil {
-				if g == lastSrc {
-					op.Gradient = lastDst
-				} else {
-					resolved := resolveCanvasGradient(g, current, pal)
-					op.Gradient = resolved
-					lastSrc, lastDst = g, resolved
+		}
+		var lastSrc, lastDst *CanvasGradient
+		for i, g := range d.gradients {
+			if g == nil {
+				continue
+			}
+			var resolved *CanvasGradient
+			if g == lastSrc {
+				resolved = lastDst
+			} else {
+				resolved = resolveCanvasGradient(g, current, pal)
+				lastSrc, lastDst = g, resolved
+			}
+			if resolved != g {
+				if !gradsCloned {
+					out.gradients = slices.Clone(d.gradients)
+					gradsCloned = true
 				}
+				out.gradients[i] = resolved
 			}
 		}
 		var sprites []AtlasSprite
@@ -2161,7 +2795,10 @@ func PaintDrawing(d *Drawing, p *PaintStyle, current Color, pal ColorLookup) *Dr
 		}
 	}
 	if d.HasBackground() {
-		out.Ops, out.Slots = backgroundFills(out.Ops, d.Slots, d.ViewPaints, p)
+		if !gradsCloned && len(p.Gradients) > 0 {
+			out.gradients = slices.Clone(out.gradients)
+		}
+		out.Ops, out.Slots = backgroundFills(out, out.Ops, d.Slots, d.ViewPaints, p)
 	}
 	return out
 }
@@ -2185,7 +2822,7 @@ func resolveCanvasGradient(g *CanvasGradient, current Color, pal ColorLookup) *C
 // backgroundFills replaces each background fill of ops with fills of p's
 // background, its color first and the gradients over it, the first on
 // top, and moves slots past them along.
-func backgroundFills(ops []DrawOp, slots []DrawSlot, paints []ViewPaint, p *PaintStyle) ([]DrawOp, []DrawSlot) {
+func backgroundFills(d *Drawing, ops []DrawOp, slots []DrawSlot, paints []ViewPaint, p *PaintStyle) ([]DrawOp, []DrawSlot) {
 	out := make([]DrawOp, 0, len(ops)+2*len(p.Gradients))
 	areas := map[int]Bounds{}
 	for _, v := range paints {
@@ -2207,7 +2844,7 @@ func backgroundFills(ops []DrawOp, slots []DrawSlot, paints []ViewPaint, p *Pain
 		}
 		for g := len(p.Gradients) - 1; g >= 0; g-- {
 			if cg, ok := backgroundGradient(&p.Gradients[g], area); ok {
-				out = append(out, DrawOp{Kind: DrawFillColor, Color: cg.first()}, DrawOp{Kind: DrawFillGradient, Gradient: cg}, op)
+				out = append(out, DrawOp{Kind: DrawFillColor, Color: cg.first()}, DrawOp{Kind: DrawFillGradient, data: d.addGradient(cg)}, op)
 			}
 		}
 	}
@@ -2252,14 +2889,15 @@ func strokeDash(dashes []Points) *LineDash {
 		}
 		sum += l
 	}
-	dash := LineDash{}
-	if sum > 0 {
-		for _, l := range dashes {
-			dash = append(dash, float32(l))
-		}
-		if len(dash)%2 == 1 {
-			dash = append(dash, dash...)
-		}
+	if sum <= 0 {
+		return nil
+	}
+	dash := make(LineDash, 0, len(dashes))
+	for _, l := range dashes {
+		dash = append(dash, float32(l))
+	}
+	if len(dash)%2 == 1 {
+		dash = append(dash, dash...)
 	}
 	return &dash
 }

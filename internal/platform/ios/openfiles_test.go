@@ -3,7 +3,6 @@
 package ios
 
 import (
-	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
@@ -12,6 +11,7 @@ import (
 
 	"github.com/ebitengine/purego/objc"
 	"github.com/nsgo-dev/nsgo/core"
+	"github.com/nsgo-dev/nsgo/internal/driver"
 	"github.com/nsgo-dev/nsgo/internal/platform/apple"
 	"github.com/nsgo-dev/nsgo/nsgotest"
 )
@@ -243,11 +243,7 @@ func TestSystemDocumentOpenInRoutesToRegisteredApp(t *testing.T) {
 	if which != "cold" && which != "warm" && which != "link" {
 		t.Skip("needs the owned iOS document receiver and NSGO_IOS_DOCUMENT_CASE=cold, warm or link")
 	}
-	ready := make(chan *core.Scope, 1)
-	app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
-		ready <- cx
-		return core.Text{Content: "Send a system document"}
-	})
+	app := nsgotest.Start(t, func(*core.Scope) core.Node { return core.Text{Content: "Send a system document"} })
 	app.WaitFor("text:Send a system document", 5*time.Second)
 	for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(20 * time.Millisecond) {
 		active := false
@@ -262,12 +258,10 @@ func TestSystemDocumentOpenInRoutesToRegisteredApp(t *testing.T) {
 			t.Fatal("the document sender did not become active")
 		}
 	}
-	cx := <-ready
 	if which == "link" {
 		opened := make(chan bool, 1)
-		cx.Post(func() {
-			cx.OpenURL("nsgo1385documents://separate-link", func(ok bool) { opened <- ok })
-		})
+		// Through the backend: the test host answers the app's own OpenURL and OpenFile.
+		onMainSync(func() { openSystemURL("nsgo1385documents://separate-link", func(ok bool) { opened <- ok }) })
 		select {
 		case ok := <-opened:
 			if !ok {
@@ -283,23 +277,7 @@ func TestSystemDocumentOpenInRoutesToRegisteredApp(t *testing.T) {
 	if err := os.WriteFile(source, []byte("NSGo system document "+which+"\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	shown := make(chan error, 1)
-	cx.Post(func() {
-		cx.OpenFile(core.SharedFile{Path: source}, func(opened bool, err error) {
-			if err == nil && !opened {
-				err = fmt.Errorf("UIKit has no app for the registered document")
-			}
-			shown <- err
-		})
-	})
-	select {
-	case err := <-shown:
-		if err != nil {
-			t.Fatal(err)
-		}
-	case <-time.After(30 * time.Second):
-		t.Fatal("UIKit did not present Open In")
-	}
+	onMainSync(func() { runner.openFile(driver.SharedFile{Path: source, Name: name}, 0) })
 	sent := make(chan string, 1)
 	action := sel("openDocumentWithDefaultApplication")
 	var (
@@ -307,7 +285,7 @@ func TestSystemDocumentOpenInRoutesToRegisteredApp(t *testing.T) {
 		delegate    objc.ID
 		unavailable bool
 	)
-	// cx.OpenFile reports the Open In sheet once UIKit starts presenting it, which takes about a second more on a hosted runner. Dismissing it before then missed it: the sheet showed after the dismissal, stayed over this app, and the handoff below never reached the receiver (#4765).
+	// openFile returns once UIKit starts presenting the Open In sheet, which takes about a second more on a hosted runner. Dismissing it before then missed it: the sheet showed after the dismissal, stayed over this app, and the handoff below never reached the receiver (#4765).
 	waitOpenInSheet(t, true)
 	onMainSync(func() {
 		controller = runner.opening
@@ -365,58 +343,59 @@ func TestSystemDocumentOpenInRoutesToRegisteredApp(t *testing.T) {
 	// completion callback dispatches back to the main queue, causing deadlocks
 	// on slower runners (#4397).
 	// Handing the document over brings the receiver to the front and sends this app to the background, where iOS suspends it within seconds unless it holds a background task. On a slow simulator the handoff outlasts that, the suspended test never returns and the run ends with no exit code (#4397), so the wait runs in one, as an app finishing work after it leaves the screen would.
-	withBackgroundTask("nsgo document handoff test", func() {
-		openDone := make(chan struct{})
-		go func() {
-			defer close(openDone)
-			apple.WithPool(func() {
-				controller.Send(action)
-			})
-		}()
-		var (
-			application string
-			gotSent     bool
-			returned    bool
-		)
-		defer func() {
-			if !returned {
-				return
-			}
-			onMainSync(func() {
-				controller.Send(sel("setDelegate:"), objc.ID(0))
-				docSendMu.Lock()
-				delete(docSendChannels, delegate)
-				docSendMu.Unlock()
-				delegate.Send(selRelease)
-				controller.Send(selRelease)
-			})
-		}()
-		// The receiver's cold launch is the slow part, and its time follows the host's load, not this code: on a freshly booted 3-core hosted runner, whose load stays in the hundreds for its first half hour, RunningBoard took 52s, 70s and more than 100s to launch the receiver after lsd issued the open, and under a second once the load fell (#4765). Three minutes covers that; a handoff that never completes still fails here.
-		timer := time.NewTimer(3 * time.Minute)
-		defer timer.Stop()
-		for !gotSent || !returned {
-			select {
-			case appID := <-sent:
-				application = appID
-				gotSent = true
-				sent = nil
-			case <-openDone:
-				returned = true
-				openDone = nil
-			case <-timer.C:
-				switch {
-				case !returned && !gotSent:
-					t.Fatal("UIKit's openDocumentWithDefaultApplication did not finish")
-				case !gotSent:
-					t.Fatal("UIKit did not finish sending the file")
-				default:
-					t.Fatalf("UIKit sent the file to %q, but openDocumentWithDefaultApplication did not return", application)
-				}
+	var task *apple.BackgroundTask
+	onMainSync(func() { task = apple.BeginBackgroundTask("nsgo document handoff test", nil) })
+	defer task.End()
+	openDone := make(chan struct{})
+	go func() {
+		defer close(openDone)
+		apple.WithPool(func() {
+			controller.Send(action)
+		})
+	}()
+	var (
+		application string
+		gotSent     bool
+		returned    bool
+	)
+	defer func() {
+		if !returned {
+			return
+		}
+		onMainSync(func() {
+			controller.Send(sel("setDelegate:"), objc.ID(0))
+			docSendMu.Lock()
+			delete(docSendChannels, delegate)
+			docSendMu.Unlock()
+			delegate.Send(selRelease)
+			controller.Send(selRelease)
+		})
+	}()
+	// The receiver's cold launch is the slow part, and its time follows the host's load, not this code: on a freshly booted 3-core hosted runner, whose load stays in the hundreds for its first half hour, RunningBoard took 52s, 70s and more than 100s to launch the receiver after lsd issued the open, and under a second once the load fell (#4765). Three minutes covers that; a handoff that never completes still fails here.
+	timer := time.NewTimer(3 * time.Minute)
+	defer timer.Stop()
+	for !gotSent || !returned {
+		select {
+		case appID := <-sent:
+			application = appID
+			gotSent = true
+			sent = nil
+		case <-openDone:
+			returned = true
+			openDone = nil
+		case <-timer.C:
+			switch {
+			case !returned && !gotSent:
+				t.Fatal("UIKit's openDocumentWithDefaultApplication did not finish")
+			case !gotSent:
+				t.Fatal("UIKit did not finish sending the file")
+			default:
+				t.Fatalf("UIKit sent the file to %q, but openDocumentWithDefaultApplication did not return", application)
 			}
 		}
-		if application != "dev.nsgo.documents1385" {
-			t.Fatalf("UIKit sent the file to %q", application)
-		}
-		t.Logf("UIKit completed sending %s to %s", name, application)
-	})
+	}
+	if application != "dev.nsgo.documents1385" {
+		t.Fatalf("UIKit sent the file to %q", application)
+	}
+	t.Logf("UIKit completed sending %s to %s", name, application)
 }

@@ -92,25 +92,38 @@ var clipboardWrite struct {
 	count int64
 }
 
-// sensitiveClipboardItem is text with the formats Windows reads as a secret's: ExcludeClipboardContentFromMonitorProcessing keeps clipboard monitors and the history from it, and CanIncludeInClipboardHistory and CanUploadToCloudClipboard set to a DWORD 0 keep it out of the history (Win+V) and the cloud clipboard.
-func sensitiveClipboardItem(text string) driver.ClipboardItem {
+// sensitiveClipboardItem is text and its HTML with the formats Windows reads as a secret's: ExcludeClipboardContentFromMonitorProcessing keeps clipboard monitors and the history from it, and CanIncludeInClipboardHistory and CanUploadToCloudClipboard set to a DWORD 0 keep it out of the history (Win+V) and the cloud clipboard.
+func sensitiveClipboardItem(text, html string) driver.ClipboardItem {
 	never := make([]byte, 4)
-	return driver.ClipboardItem{Representations: []driver.ClipboardRepresentation{
-		{Type: "text/plain", Data: []byte(text)},
-		{Type: "ExcludeClipboardContentFromMonitorProcessing"},
-		{Type: "CanIncludeInClipboardHistory", Data: never},
-		{Type: "CanUploadToCloudClipboard", Data: never},
-	}}
+	item := textClipboardItem(text, html)
+	item.Representations = append(item.Representations,
+		driver.ClipboardRepresentation{Type: "ExcludeClipboardContentFromMonitorProcessing"},
+		driver.ClipboardRepresentation{Type: "CanIncludeInClipboardHistory", Data: never},
+		driver.ClipboardRepresentation{Type: "CanUploadToCloudClipboard", Data: never})
+	return item
 }
 
-// writeClipboardText answers an ItemSetClipboard, sensitive or not, and fails when the text did not reach the clipboard. Only a write that happened is recorded: one that failed, as when another app holds the clipboard open, forgets the last, so an expiry never empties what the clipboard holds instead.
-func (w *window) writeClipboardText(text string, sensitive bool) error {
+// textClipboardItem is text and, unless "", its HTML as CF_HTML.
+func textClipboardItem(text, html string) driver.ClipboardItem {
+	item := driver.ClipboardItem{Representations: []driver.ClipboardRepresentation{{Type: "text/plain", Data: []byte(text)}}}
+	if html != "" {
+		item.Representations = append(item.Representations, driver.ClipboardRepresentation{Type: "HTML Format", Data: encodeCFHTML(html)})
+	}
+	return item
+}
+
+// writeClipboardText answers an ItemSetClipboard, with its HTML unless "", sensitive or not, and fails when the text did not reach the clipboard. Only a write that happened is recorded: one that failed, as when another app holds the clipboard open, forgets the last, so an expiry never empties what the clipboard holds instead.
+func (w *window) writeClipboardText(text, html string, sensitive bool) error {
 	clipboardWrite.text = ""
-	if !sensitive {
+	if !sensitive && html == "" {
 		if !w.setClipboard(text) {
 			return errors.New("the clipboard refused the text")
 		}
-	} else if err := w.writeClipboardItems([]driver.ClipboardItem{sensitiveClipboardItem(text)}); err != nil {
+	} else if !sensitive {
+		if err := w.writeClipboardItems([]driver.ClipboardItem{textClipboardItem(text, html)}); err != nil {
+			return err
+		}
+	} else if err := w.writeClipboardItems([]driver.ClipboardItem{sensitiveClipboardItem(text, html)}); err != nil {
 		// A secret is never written without its formats, which would put it in the history.
 		logging.Errorf("nsgo: sensitive clipboard text: %v", err)
 		return err
@@ -124,7 +137,7 @@ func (w *window) clearClipboard(text string) {
 	if text == "" || clipboardWrite.text != text || clipboardWrite.count != clipboardChangeCount() {
 		return
 	}
-	if ok, _, _ := openClipboard.Call(w.hwnd); ok == 0 {
+	if w.openClipboard() != nil {
 		return
 	}
 	defer closeClipboard.Call()
@@ -144,7 +157,7 @@ func clipboardChangeCount() int64 {
 }
 
 func (w *window) readClipboardItems() ([]driver.ClipboardItem, error) {
-	if ok, _, err := openClipboard.Call(w.hwnd); ok == 0 {
+	if err := w.openClipboard(); err != nil {
 		return nil, fmt.Errorf("open clipboard: %w", err)
 	}
 	defer closeClipboard.Call()
@@ -197,7 +210,7 @@ func (w *window) readClipboardItems() ([]driver.ClipboardItem, error) {
 }
 
 func (w *window) clipboardFormats() ([]string, error) {
-	if ok, _, err := openClipboard.Call(w.hwnd); ok == 0 {
+	if err := w.openClipboard(); err != nil {
 		return nil, fmt.Errorf("open clipboard: %w", err)
 	}
 	defer closeClipboard.Call()
@@ -262,7 +275,7 @@ func (w *window) writeClipboardItems(items []driver.ClipboardItem) error {
 		}
 	}
 
-	if ok, _, err := openClipboard.Call(w.hwnd); ok == 0 {
+	if err := w.openClipboard(); err != nil {
 		return fmt.Errorf("open clipboard: %w", err)
 	}
 	defer closeClipboard.Call()
@@ -323,7 +336,7 @@ func expandWindowsClipboardReps(items []driver.ClipboardItem) []driver.Clipboard
 }
 
 func encodeWindowsClipboardText(s string) []byte {
-	units := utf16.Encode([]rune(s))
+	units := utf16.Encode([]rune(clipboardLines(s)))
 	out := make([]byte, (len(units)+1)*2)
 	for i, u := range units {
 		binary.LittleEndian.PutUint16(out[i*2:], u)

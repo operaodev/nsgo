@@ -13,8 +13,7 @@ import (
 
 const (
 	// stallMillis is how often a running clock checks that the frame clock ticks, and how long it goes without a tick before the check ticks in its place.
-	stallMillis    = 100
-	scrollDuration = 300 * time.Millisecond
+	stallMillis = 100
 
 	allProperties = driver.TransitionDrawn
 )
@@ -46,6 +45,24 @@ func (v *view) shownStyle() *driver.ViewStyle {
 	return s
 }
 
+// shownOpacity is shownStyle's opacity.
+func (v *view) shownOpacity() float32 {
+	switch {
+	case v.animated != nil && v.animated.Has(driver.PropOpacity):
+		return v.animated.Opacity
+	case v.transition != nil:
+		return v.transition.shown.Opacity
+	}
+	return v.viewStyle().Opacity
+}
+
+// opacityChanged has syncPickCovers look again once v, whose shown opacity was was, starts or stops being fully transparent: GTK's picking passes through it only then, so the frames of a fade in between leave the covers alone.
+func (w *window) opacityChanged(v *view, was float32) {
+	if len(w.nativeTargets) > 0 && (was <= 0) != (v.shownOpacity() <= 0) {
+		w.pickCoversStale = true
+	}
+}
+
 // setStyle applies v's new style, animating to it when it has a
 // transition.
 func (w *window) setStyle(v *view, s *driver.ViewStyle) {
@@ -58,21 +75,16 @@ func (w *window) setStyle(v *view, s *driver.ViewStyle) {
 	if canTransition {
 		from = *w.styleOf(v)
 	}
+	restart := false
 	if !s.Animation.Equal(v.viewStyle().Animation) || !styled {
-		v.keyframeStart = time.Now()
-		if s.Animation.Active() && !w.motionReduced() {
-			if s.Animation.Iterations <= 0 && !w.viewVisible(v.id) {
-				w.parkHiddenKeyframe(v)
-			} else {
-				delete(w.hiddenKeyframes, v)
-				w.animate(v)
-			}
-		} else {
-			delete(w.hiddenKeyframes, v)
-		}
+		v.keyframeStart, restart = time.Now(), true
+		w.resetKeyframePacer(v, s.Animation)
 	}
-	cursorChanged := !v.cursorSet || v.viewStyle().Cursor != s.Cursor || v.viewStyle().CursorImage != s.CursorImage
+	cursorChanged := v.viewStyle().Cursor != s.Cursor || v.viewStyle().CursorImage != s.CursorImage
 	v.style, v.styled, v.transition = s, true, nil
+	if restart {
+		w.startKeyframes(v)
+	}
 	if cursorChanged {
 		w.setCursor(v)
 	}
@@ -93,6 +105,73 @@ func (w *window) setStyle(v *view, s *driver.ViewStyle) {
 	w.animate(v)
 }
 
+// startKeyframes ticks v's keyframes, or parks endless ones while v is out of view.
+func (w *window) startKeyframes(v *view) {
+	a := v.viewStyle().Animation
+	switch {
+	case !a.Active() || w.motionReduced():
+		delete(w.hiddenKeyframes, v)
+		delete(w.keyframePacers, v)
+	case a.Iterations <= 0 && !w.viewVisible(v.id):
+		w.parkHiddenKeyframe(v)
+	default:
+		delete(w.hiddenKeyframes, v)
+		w.animate(v)
+	}
+}
+
+// reviseKeyframes stops or resumes the views' keyframes after reduced motion changed.
+func (w *window) reviseKeyframes() {
+	reduced := w.motionReduced()
+	for _, v := range w.views {
+		if v != nil && !v.deleted && v.viewStyle().Animation.Active() {
+			if !reduced {
+				w.wakeKeyframePacer(v)
+			}
+			w.startKeyframes(v)
+			w.moved(v)
+			w.changed(v)
+		}
+	}
+}
+
+func (w *window) keyframePacer(v *view) *driver.KeyframePacer {
+	if w.keyframePacers == nil {
+		w.keyframePacers = map[*view]*driver.KeyframePacer{}
+	}
+	p := w.keyframePacers[v]
+	if p == nil {
+		p = &driver.KeyframePacer{}
+		w.keyframePacers[v] = p
+	}
+	return p
+}
+
+func (w *window) resetKeyframePacer(v *view, a driver.KeyframeAnimation) {
+	if driver.KeyframeRate(a) > 0 {
+		w.keyframePacer(v).Reset()
+	} else {
+		delete(w.keyframePacers, v)
+	}
+}
+
+func (w *window) wakeKeyframePacer(v *view) {
+	if driver.KeyframeRate(v.viewStyle().Animation) > 0 {
+		w.keyframePacer(v).Wake(time.Since(v.keyframeStart))
+	} else {
+		delete(w.keyframePacers, v)
+	}
+}
+
+func (w *window) stepKeyframe(v *view, a driver.KeyframeAnimation, elapsed time.Duration) (due, running bool) {
+	if driver.KeyframeRate(a) > 0 {
+		return w.keyframePacer(v).Step(a, elapsed)
+	}
+	delete(w.keyframePacers, v)
+	_, running = a.At(elapsed)
+	return true, running
+}
+
 // scrollAnimated scrolls v to offset over a moment, or at once when the
 // user turned animation effects off.
 func (w *window) scrollAnimated(v *view, offset driver.Point) {
@@ -102,7 +181,8 @@ func (w *window) scrollAnimated(v *view, offset driver.Point) {
 		}
 		return
 	}
-	v.scrolling = &scrollbar.OffsetAnimation{From: v.offset, To: offset, Start: time.Now()}
+	// Within the content, as an offset past it, such as an end the app does not know, would end the way there in a frame or two.
+	v.scrolling = &scrollbar.OffsetAnimation{From: v.offset, To: v.clampOffset(offset, false), Start: time.Now()}
 	w.animate(v)
 }
 
@@ -189,6 +269,7 @@ func (w *window) wakeHiddenKeyframes() {
 		}
 		if w.viewVisible(v.id) {
 			delete(w.hiddenKeyframes, v)
+			w.wakeKeyframePacer(v)
 			w.animate(v)
 		}
 	}
@@ -260,14 +341,19 @@ func (w *window) showAnimated() {
 		if v.animated != nil {
 			prev = *v.animated
 		}
+		was := v.shownOpacity()
 		if vals.Set == 0 {
 			v.animated = nil
 		} else {
 			copy := vals
 			v.animated = &copy
 		}
+		w.opacityChanged(v, was)
 		w.invalidate(v, classifyAnimatedInvalidation(prev, vals, v.viewStyle().BackfaceHidden))
 	})
+	if w.pickCoversStale {
+		w.syncPickCovers()
+	}
 	if ch := canvases.Load(); ch != nil {
 		ch.changedCanvases(w)
 	}
@@ -295,6 +381,7 @@ func tickCallback(widget, clock, data uintptr) int32 {
 		return 0
 	}
 	w.ticked = time.Now()
+	loopWork.checkLate(w.ticked)
 	done := w.measuring(true)
 	w.tick(frameTime(clock), true)
 	done()
@@ -375,6 +462,22 @@ func (v *view) setKeyframeDrawn(drawn bool) bool {
 // step moves v's animations to now and reports whether one goes on.
 func (w *window) step(v *view, now time.Time, displayFrame bool) bool {
 	keep := false
+	if v.barTicking {
+		if w.barDrag != nil && w.barDrag.v == v {
+			v.barShown = now
+		} else if a := scrollbar.IndicatorAlpha(now.Sub(v.barShown)); a != v.barAlpha {
+			v.barAlpha = a
+			w.changed(v)
+		}
+		if v.barAlpha <= 0 {
+			v.barTicking = false
+			if w.barDrag == nil && w.pointerIn {
+				w.updatePointerCursor()
+			}
+		} else {
+			keep = true
+		}
+	}
 	if t := v.transition; t != nil {
 		if t.firstFrame && now.After(t.created) {
 			t.firstFrame = false
@@ -423,26 +526,37 @@ func (w *window) step(v *view, now time.Time, displayFrame bool) bool {
 		if a.Iterations <= 0 && !keep && !w.viewVisible(v.id) {
 			w.parkHiddenKeyframe(v)
 		} else {
-			switch w.keyframeDraw(v) {
-			case keyframeReallocate:
-				w.moved(v)
-			default:
-				w.changed(v)
+			due, running := w.stepKeyframe(v, a, now.Sub(v.keyframeStart))
+			if due {
+				switch w.keyframeDraw(v) {
+				case keyframeReallocate:
+					w.moved(v)
+				default:
+					w.changed(v)
+				}
+				if a.Keyframes.MovesBounds() {
+					w.redrawCanvasesUnder(v)
+				}
+			} else {
+				w.keyframeChanged(v)
 			}
-			if a.Keyframes.MovesBounds() {
-				w.redrawCanvasesUnder(v)
-			}
-			if _, running := a.At(now.Sub(v.keyframeStart)); running {
+			if running {
 				keep = true
 			}
 		}
-	} else if v.setKeyframeDrawn(false) {
-		// The animation stopped or its style left it: v's placement takes the
-		// keyframe again, with one allocation of its parent.
-		w.moved(v)
-		w.redrawCanvasesUnder(v)
+	} else {
+		hadPacer := w.keyframePacers[v] != nil
+		delete(w.keyframePacers, v)
+		if v.setKeyframeDrawn(false) || hadPacer {
+			// The animation stopped or its style left it: v's placement takes the
+			// keyframe again, with one allocation of its parent.
+			w.moved(v)
+			w.redrawCanvasesUnder(v)
+		}
 	}
-	if velocity, ok := v.wheel.Settled(now); ok {
+	if w.wheelGesture && w.wheeled == v {
+		// Fingers resting on the touchpad hold the view, which settles once they lift (wheelEnd).
+	} else if velocity, ok := v.wheel.Settled(now); ok {
 		w.settle(v, velocity)
 	} else if v.wheel.Turning() && v.scrolling == nil {
 		keep = true
@@ -454,25 +568,15 @@ func (w *window) step(v *view, now time.Time, displayFrame bool) bool {
 		}
 	}
 	if s := v.scrolling; s != nil {
-		dur := s.Duration
-		if dur <= 0 {
-			dur = scrollDuration
-		}
-		elapsed := now.Sub(s.Start)
-		if elapsed >= dur {
+		at, done := s.At(now)
+		w.scrollTo(v, at)
+		if done {
 			v.scrolling = nil
-			w.scrollTo(v, s.To)
 			if s.Momentum {
 				w.scrollEvent(v, driver.EventMomentumEnd)
 			}
 			w.restScroll(v)
 		} else {
-			p := float64(elapsed) / float64(dur)
-			at := driver.Point{
-				X: driver.Points(float64(s.From.X) + float64(s.To.X-s.From.X)*p),
-				Y: driver.Points(float64(s.From.Y) + float64(s.To.Y-s.From.Y)*p),
-			}
-			w.scrollTo(v, at)
 			keep = true
 		}
 	}
@@ -531,9 +635,14 @@ func (w *window) tick(at time.Time, fromFrameClock bool) {
 	now := time.Now()
 	live := w.animating[:0]
 	for _, v := range w.animating {
-		if !v.deleted && w.step(v, now, fromFrameClock) {
+		if v.deleted {
+			continue
+		}
+		was := v.shownOpacity()
+		if w.step(v, now, fromFrameClock) {
 			live = append(live, v)
 		}
+		w.opacityChanged(v, was)
 	}
 	clear(w.animating[len(live):])
 	w.animating = live
@@ -554,6 +663,9 @@ func (w *window) tick(at time.Time, fromFrameClock bool) {
 		running = true
 	}
 	if w.stepCaption(now) {
+		running = true
+	}
+	if w.stepSelectionAutoScroll(now) {
 		running = true
 	}
 	if w.frameWanted.Swap(false) && w.engine != nil {

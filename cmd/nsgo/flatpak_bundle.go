@@ -31,24 +31,25 @@ func buildFlatpakBundle(ctx context.Context, p *project, dir, arch string) (stri
 			dest = "share/metainfo/" + p.ID + ".metainfo.xml"
 		case p.ID + ".mime.xml":
 			dest = "share/mime/packages/" + p.ID + ".xml"
+		case p.ID + ".service":
+			dest = "share/" + p.busServicePath()
 		}
 		if dest != "" {
-			exported := e.data
-			if e.name == p.ID+".desktop" {
-				exported = flatpakExportedDesktop(e.data, p.ID, flatpakArch[goArchName(arch)], p.Name)
+			// The desktop entry and the service are exported as they are, as flatpak build-finish does: installing them, Flatpak puts flatpak run before their Exec itself, and refuses an entry that has its file forwarding already.
+			for _, root := range []string{"files/", "export/"} {
+				files = append(files, flatpak.Entry{Name: root + dest, Data: e.data, Mode: 0o644})
 			}
-			files = append(files, flatpak.Entry{Name: "files/" + dest, Data: e.data, Mode: 0o644})
-			files = append(files, flatpak.Entry{Name: "export/" + dest, Data: exported, Mode: 0o644})
 		}
 	}
-	files = append(files, flatpak.Entry{Name: "files/bin/" + p.Name, Link: "../lib/" + p.packageSlug() + "/" + p.Name, Mode: 0o777})
+	stem := p.outputStem()
+	files = append(files, flatpak.Entry{Name: "files/bin/" + stem, Link: "../lib/" + p.packageSlug() + "/" + stem, Mode: 0o777})
 	runtime := p.Linux.FlatpakRuntime
 	if runtime == "" {
 		runtime = flatpakRuntime
 	}
 	// Keyfile lists are semicolon-terminated. The bundle grants the same display/audio/network permissions as the generated builder manifest.
-	metadata := fmt.Sprintf("[Application]\nname=%s\nruntime=org.gnome.Platform/%s/%s\nsdk=org.gnome.Sdk/%s/%s\ncommand=%s\n\n[Context]\nshared=network;ipc;\nsockets=wayland;fallback-x11;pulseaudio;\ndevices=dri;\n", flatpakKeyfileValue(p.ID), flatpakArch[goArchName(arch)], flatpakKeyfileValue(runtime), flatpakArch[goArchName(arch)], flatpakKeyfileValue(runtime), flatpakKeyfileValue(p.Name))
-	if strings.ContainsAny(p.ID+runtime+p.Name, "\x00\r\n") {
+	metadata := fmt.Sprintf("[Application]\nname=%s\nruntime=org.gnome.Platform/%s/%s\nsdk=org.gnome.Sdk/%s/%s\ncommand=%s\n\n[Context]\nshared=network;ipc;\nsockets=wayland;fallback-x11;pulseaudio;\ndevices=dri;\n", flatpakKeyfileValue(p.ID), flatpakArch[goArchName(arch)], flatpakKeyfileValue(runtime), flatpakArch[goArchName(arch)], flatpakKeyfileValue(runtime), flatpakKeyfileValue(stem))
+	if strings.ContainsAny(p.ID+runtime+stem, "\x00\r\n") {
 		return "", fmt.Errorf("Flatpak metadata contains a line break")
 	}
 	data, err := flatpak.Write(flatpak.Bundle{ID: p.ID, Arch: flatpakArch[goArchName(arch)], Branch: "stable", Metadata: metadata, Timestamp: uint64(time.Now().Unix())}, files)
@@ -61,25 +62,4 @@ func buildFlatpakBundle(ctx context.Context, p *project, dir, arch string) (stri
 
 func flatpakKeyfileValue(s string) string {
 	return strings.NewReplacer(`\`, `\\`, " ", `\s`, "\t", `\t`).Replace(s)
-}
-
-// flatpakExportedDesktop points the exported desktop entry's Exec at flatpak run, as flatpak build-finish rewrites it: the host has no command of the app's own, so the entry as written would launch nothing from the desktop's menus. Files and links the entry takes are forwarded into the sandbox.
-func flatpakExportedDesktop(data []byte, id, arch, command string) []byte {
-	lines := strings.Split(strings.TrimSuffix(string(data), "\n"), "\n")
-	for i, line := range lines {
-		rest, ok := strings.CutPrefix(line, "Exec=")
-		if !ok {
-			continue
-		}
-		args := " " + id
-		switch {
-		case strings.HasSuffix(rest, " %U"):
-			args = " --file-forwarding " + id + " @@u %U @@"
-		case strings.HasSuffix(rest, " %F"):
-			args = " --file-forwarding " + id + " @@ %F @@"
-		}
-		quoted := desktopString(`"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`, "`", "\\`", `$`, `\$`, `%`, `%%`).Replace("--command="+command) + `"`)
-		lines[i] = "Exec=/usr/bin/flatpak run --branch=stable --arch=" + arch + " " + quoted + args
-	}
-	return []byte(strings.Join(append(lines, "X-Flatpak="+id), "\n") + "\n")
 }

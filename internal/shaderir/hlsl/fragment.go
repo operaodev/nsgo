@@ -2,7 +2,6 @@ package hlsl
 
 import (
 	"fmt"
-	"regexp"
 	"strings"
 
 	"github.com/nsgo-dev/nsgo/internal/shaderir"
@@ -23,7 +22,7 @@ func Fragment(p *shaderir.Program, name string, cbuffer, texture int) string {
 	c := &compileContext{library: true}
 	offsets := UniformVariableOffsetsInDwords(lib)
 
-	lines := append(strings.Split(utilFuncs, "\n"), "", "{{.Structs}}")
+	lines := []string{utilFuncs, "", "{{.Structs}}"}
 	if len(lib.Uniforms) > 0 {
 		lines = append(lines, "", fmt.Sprintf("cbuffer Uniforms : register(b%d) {", cbuffer))
 		for i, t := range lib.Uniforms {
@@ -65,6 +64,6 @@ func Fragment(p *shaderir.Program, name string, cbuffer, texture int) string {
 	ls := strings.Join(lines, "\n")
 	ls = strings.ReplaceAll(ls, "{{.Structs}}", c.structDecls(lib))
 	ls = strings.ReplaceAll(ls, "{{.FlatPrivHelpers}}", c.flatPrivHelperDecls())
-	ls = regexp.MustCompile(`\n\n+`).ReplaceAllString(ls, "\n\n")
+	ls = collapseBlankLines(ls)
 	return strings.TrimSpace(ls) + "\n"
 }

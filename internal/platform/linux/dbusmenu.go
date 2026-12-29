@@ -4,7 +4,6 @@ package linux
 
 import (
 	"slices"
-	"strings"
 	"unsafe"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
@@ -57,7 +56,7 @@ func (m *dbusMenu) node(id int32) (entry *driver.MenuEntry, children []int32, ok
 }
 
 // itemProperties are the dbusmenu properties the menu's entries have.
-var itemProperties = []string{"type", "label", "enabled", "visible", "children-display", "toggle-type", "toggle-state", "icon-data"}
+var itemProperties = []string{"type", "label", "enabled", "visible", "children-display", "toggle-type", "toggle-state", "icon-name", "icon-data"}
 
 // itemProperty is an entry's property, 0 where it has the default; entry is nil for the root.
 func itemProperty(entry *driver.MenuEntry, parent bool, name string) uintptr {
@@ -94,6 +93,10 @@ func itemProperty(entry *driver.MenuEntry, parent bool, name string) uintptr {
 		if entry.Checkable {
 			return gVariantNewInt32(boolInt(entry.Checked))
 		}
+	case "icon-name":
+		if !entry.Separator && entry.Icon.Empty() && entry.Symbol != "" {
+			return gVariantNewString(cstr(entry.Symbol))
+		}
 	case "icon-data":
 		if !entry.Separator && !entry.Icon.Empty() {
 			if encodePNG, ok := linuxMenuIconPNG.Get(); ok {
@@ -108,9 +111,6 @@ func itemProperty(entry *driver.MenuEntry, parent bool, name string) uintptr {
 	}
 	return 0
 }
-
-// menuLabel escapes a label's underscores, which dbusmenu reads as access keys.
-func menuLabel(label string) string { return strings.ReplaceAll(label, "_", "__") }
 
 // readMethod answers the read operations shared by tray menus and launcher quicklists.
 func (m *dbusMenu) readMethod(method string, params, invocation uintptr) bool {

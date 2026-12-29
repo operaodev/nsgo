@@ -25,6 +25,8 @@ type hoistNode struct {
 	// fixed is a view hoisted while its position is Fixed.
 	fixed  bool
 	placed OverlayPosition
+	// streak marks the presses it last opened on (markOpened).
+	streak uint64
 	// reported is a modal's size and insets when the platform presents
 	// it at a size of its own (EventModalSize); dismissed says the platform closed it, as when a sheet is swiped away; shown and dismissReported keep OnShown and OnDismissed from firing twice; owners is the modal's scope chain at mount, since Scope disposal clears parent links before EventModalDismissed arrives.
 	reported        *Signal[*modalSize]
@@ -32,6 +34,8 @@ type hoistNode struct {
 	shown           bool
 	dismissReported bool
 	owners          []*Scope
+	// focusing is set from a modal showing until focusModal gives it the focus.
+	focusing bool
 	// anchorBounds is an overlay's AnchorBounds, in the surface.
 	anchorBounds *Bounds
 	anchorSample *overlayAnchorSample
@@ -45,6 +49,8 @@ type hoistNode struct {
 	tabAfter NodeID
 	// held is the height a HoldToRoom overlay is held to, 0 for none.
 	held Points
+	// heldWidth is the widest a HoldToRoom overlay may be, 0 while it has not been wider than its room.
+	heldWidth Points
 	// beyond is set while an overlay shows past the window
 	// (ViewProps.BeyondWindow).
 	beyond *beyondState
@@ -79,6 +85,11 @@ func (t *Tree) hold(n *node, height Points, space Size) {
 		return
 	}
 	n.hoist.held = height
+	t.relayHeld(n, space)
+}
+
+// relayHeld lays overlay n out in space again, after what holds it changed.
+func (t *Tree) relayHeld(n *node, space Size) {
 	n.lstyle = nil
 	n.invalidateLayout()
 	t.layoutRoot(n, space, false)
@@ -389,6 +400,11 @@ func (t *Tree) placeFrames() {
 func (t *Tree) hoist(n *node, h *hoistNode) {
 	h.host = t.hostOf(n)
 	n.ownExtra().hoist = h
+	t.markOpened(h)
+	if h.modal != nil || h.topmost() {
+		t.backPlaces = nil
+	}
+	t.invalidatePageOrigins()
 	addHosted(h.host, n)
 	t.addFrame(h.host)
 	t.reorder(h.host)
@@ -397,6 +413,13 @@ func (t *Tree) hoist(n *node, h *hoistNode) {
 	}
 	// The root's layout places it, whatever boundary holds it.
 	t.markLayout(n)
+}
+
+// markOpened marks the presses h opens on, as it mounts and as it opens again on its way out.
+func (t *Tree) markOpened(h *hoistNode) {
+	if h.streak = t.streak.Open(t.rt.clock.Now(), t.reported.DoubleClickInterval); h.streak != 0 {
+		t.streakOpened = true
+	}
 }
 
 // addHosted puts hoisted node n among what host hosts: last, or below the Topmost overlays there when it is none, so they stay on top in the order they came in.
@@ -487,6 +510,9 @@ func (t *Tree) mountOverlay(cx *Scope, parent *node, o Overlay) {
 		cx.renderEffect(func() {
 			if closing := closingFn(); closing != h.closing {
 				h.closing = closing
+				if !closing {
+					t.markOpened(h)
+				}
 				t.pointerStyled, t.pointersMoved = true, true
 				t.mark(n)
 			}
@@ -522,8 +548,20 @@ func (t *Tree) mountModal(cx *Scope, parent *node, m Modal) {
 	}
 	spec := modalSpec(m)
 	t.hoist(n, &hoistNode{modal: &spec, reported: NewSignal[*modalSize](cx, nil), owners: owners})
+	if m.Closing != nil {
+		var was bool
+		cx.renderEffect(func() {
+			closing := m.Closing()
+			if was && !closing {
+				t.markOpened(n.hoist)
+				t.changed = true
+			}
+			was = closing
+		})
+	}
 	// What it covers leaves the keymap (keyActive).
 	t.keysChanged = true
+	t.backPlaces = nil
 	t.setClasses(n, m.Class)
 	t.bindStyle(cx, n, m.Style, m.StyleFunc)
 	role := m.Role
@@ -589,9 +627,9 @@ func (t *Tree) placeHoisted(host *node) {
 			t.setFrame(n, Bounds{Origin: Point{Y: top}, Size: size})
 		} else if n.hoist.fixed {
 			t.layoutRoot(n, size, false)
+			// Layout sized and placed it in the host, as an absolute child of it (layoutStyle).
 			l := n.roundedLayout()
-			box := Size{Width: Points(l.Size.Width), Height: Points(l.Size.Height)}
-			t.setFrame(n, Bounds{Origin: t.onPixel(insetOrigin(n.style, box, size, n.rtl)), Size: box})
+			t.setFrame(n, Bounds{Origin: Point{X: Points(l.Location.X), Y: Points(l.Location.Y)}, Size: Size{Width: Points(l.Size.Width), Height: Points(l.Size.Height)}})
 		} else if t.overlayOps != nil {
 			t.overlayOps.placeOverlay(t, n, host, size)
 		}
@@ -599,8 +637,12 @@ func (t *Tree) placeHoisted(host *node) {
 		// hides it only through the core; so does a sheet swiped away.
 		if hidden := hiddenIn(n) || n.hoist.dismissed; hidden != n.hidden {
 			n.hidden = hidden
+			t.backPlaces = nil
 			if n.kind == driver.KindModal {
 				t.keysChanged = true
+				if !hidden {
+					t.focusModal(n)
+				}
 			}
 			t.mark(n)
 			if !hidden && !n.created {
@@ -608,6 +650,12 @@ func (t *Tree) placeHoisted(host *node) {
 			}
 		}
 		if n.hidden {
+			// Forget the platform's placement while hidden: showing starts
+			// from the anchor-derived request and waits for a fresh report
+			// once it is visible at its real size (#6011).
+			if b := n.hoist.beyond; b != nil {
+				b.placed, b.room, b.roomAt = nil, nil, Bounds{}
+			}
 			t.setFrame(n, Bounds{})
 		}
 		t.syncFrames(n)
@@ -679,6 +727,10 @@ func (t *Tree) modalEvent(n *node, ev driver.Event) {
 	}
 	if ev.Finished && !h.dismissed {
 		h.dismissed = true
+		t.backPlaces = nil
+		if n.kind == driver.KindModal {
+			t.keysChanged = true
+		}
 		t.relayout(n)
 	}
 	if f := h.modal.OnRequestClose; f != nil {
@@ -701,7 +753,8 @@ func displayHiddenIn(n *node) bool {
 // an unplaced holder, or an overlay waiting for its opening position.
 func hiddenIn(n *node) bool {
 	for ; n != nil; n = n.parent {
-		if n.style.Display == DisplayNone || n.parent == nil && n.held != nil {
+		if n.style.Display == DisplayNone || n.parent == nil && n.held != nil ||
+			n.screen != nil && (n.screen.under || n.screen.leaving || n.screen.popped) {
 			return true
 		}
 		if h := n.hoist; h != nil && h.anchorSample != nil && !h.anchorSample.ready {
@@ -774,16 +827,27 @@ func (t *Tree) placeOverlay(n *node, host *node, hostSize Size) {
 		}
 		origin = t.onPixel(origin)
 	} else {
-		safe := t.root.Env().safe.GetUntracked()
-		switch {
-		case host.kind == driver.KindModal || host != t.view && t.modalHost(host).kind == driver.KindModal:
-			safe = Edges{}
-		case host != t.view:
-			// A frame keeps clear of the part of the safe area it covers.
+		env := t.root.Env()
+		safe := env.safe.GetUntracked()
+		keyboard := max(env.keyboard.GetUntracked(), 0)
+		// The keyboard and bottom safe inset both start at the surface edge.
+		safe.Bottom = max(safe.Bottom, keyboard)
+		if host != t.view {
 			hb := t.surfaceBounds(host)
-			safe = Edges{Top: max(safe.Top-hb.Origin.Y, 0), Left: max(safe.Left-hb.Origin.X, 0),
-				Bottom: max(safe.Bottom-(t.size.Height-hb.Origin.Y-hb.Size.Height), 0),
-				Right:  max(safe.Right-(t.size.Width-hb.Origin.X-hb.Size.Width), 0)}
+			if sample := n.hoist.anchorSample; sample != nil {
+				hb.Origin.Y += sample.hostShift.Y
+			}
+			// A modal handles its own safe area. Only count keyboard overlap there.
+			if t.modalHost(host) != t.view {
+				safe = Edges{}
+				if keyboard > 0 {
+					safe.Bottom = max(hb.Origin.Y+h-(t.size.Height-keyboard), 0)
+				}
+			} else {
+				safe = Edges{Top: max(safe.Top-hb.Origin.Y, 0), Left: max(safe.Left-hb.Origin.X, 0),
+					Bottom: max(hb.Origin.Y+h-(t.size.Height-safe.Bottom), 0),
+					Right:  max(safe.Right-(t.size.Width-hb.Origin.X-hb.Size.Width), 0)}
+			}
 		}
 		area := Bounds{
 			Origin: Point{X: safe.Left + o.Margin, Y: safe.Top + o.Margin},
@@ -793,6 +857,21 @@ func (t *Tree) placeOverlay(n *node, host *node, hostSize Size) {
 		if beyond != nil {
 			// The platform's area leaves its system's bars out already.
 			area = beyondArea(beyond, o.Margin)
+		}
+		if o.HoldToRoom || n.hoist.heldWidth > 0 {
+			var width Points
+			if o.HoldToRoom {
+				width = area.Size.Width
+				if beyond != nil && beyond.byPlatform {
+					width = max(space.Width-2*o.Margin, 0)
+				}
+			}
+			if width != n.hoist.heldWidth && (n.hoist.heldWidth > 0 || size.Width > width) {
+				// Once held it stays so: a widest width changes nothing for what is narrower.
+				n.hoist.heldWidth = width
+				t.relayHeld(n, space)
+				size = Size{Width: Points(l.Size.Width), Height: Points(l.Size.Height)}
+			}
 		}
 		rtl := t.root.Env().rtl.GetUntracked()
 		var side Placement
@@ -896,7 +975,10 @@ func (t *Tree) onPixel(p Point) Point {
 	if r <= 0 {
 		r = 1
 	}
-	snap := func(v Points) Points { return Points(math.Floor(float64(v)*r+0.5) / r) }
+	snap := func(v Points) Points {
+		px := float64(v) * r
+		return Points(math.Floor(math.Round(px*64)/64+0.5) / r)
+	}
 	return Point{X: snap(p.X), Y: snap(p.Y)}
 }
 
@@ -1209,22 +1291,6 @@ func (t *Tree) contentBounds(n *node) Bounds {
 	return box
 }
 
-// surfaceBounds returns n's frame in surface points: its native
-// ancestors' frames added, their scroll offsets taken off.
-func (t *Tree) surfaceBounds(n *node) Bounds {
-	b := n.frame
-	for p := n.nativeParent(); p != nil; p = p.nativeParent() {
-		b.Origin.X += p.frame.Origin.X
-		b.Origin.Y += p.frame.Origin.Y
-		if p.scroll != nil {
-			offset := t.visibleScrollOffset(p)
-			b.Origin.X -= offset.X
-			b.Origin.Y -= offset.Y
-		}
-	}
-	return b
-}
-
 // place puts an overlay of size beside anchor inside area, as NSH does:
 // on the side asked unless it does not fit there and the opposite side
 // fits or has more room, aligned along that side, then clamped into area.
@@ -1291,32 +1357,30 @@ func place(anchor Bounds, size Size, area Bounds, side Placement, align Align, o
 	return p, side, room
 }
 
-// back routes Escape or back: the root view's Topmost overlay listening for cancel, else the topmost overlay listening for cancel, in the topmost modal or the root view and then in the frames there, else the topmost modal, else the innermost stack that can pop. A confined owner's overlay listens only while the focus is within that owner (Scope.Confine).
-func (t *Tree) back() {
-	if o := t.topmostCancel(t.view); o != nil {
+// back routes Escape or back: the root view's Topmost overlay listening for cancel, else the topmost overlay listening for cancel, in the topmost modal or the root view and then in the frames there, else the topmost modal, else the innermost stack that can pop, only one in column when that is not nil. isEscape leaves out the listeners that ignore Escape. A confined owner's overlay listens only while the focus is within that owner (Scope.Confine). It reports whether anything took it.
+func (t *Tree) back(isEscape bool, column *node) bool {
+	host, o := t.takesBack()
+	if o != nil {
 		t.within(o.owner, o.h.cancel)
-		return
-	}
-	host := t.view
-	for {
-		top := topModal(host)
-		if top == nil {
-			break
-		}
-		host = top
-	}
-	if o := t.topOverlay(host); o != nil {
-		t.within(o.owner, o.h.cancel)
-		return
-	}
-	if o := t.framedCancel(host); o != nil {
-		t.within(o.owner, o.h.cancel)
-		return
+		return true
 	}
 	if host.kind == driver.KindModal {
+		if len(t.backs) > 0 {
+			places := t.keyPlaces()
+			for _, b := range slices.Backward(t.backs) {
+				if b.owner.Disposed() || (isEscape && b.ignoreEscape) || !places.shows(b.owner, false) || !t.focusWithin(b.within) || !t.backTakes(b) {
+					continue
+				}
+				taken := false
+				t.within(b.owner, func() { taken = b.fn() })
+				if taken {
+					return true
+				}
+			}
+		}
 		if t.nav != nil {
 			if stack := t.nav.innerStack(t, host); stack != nil && t.pop(stack) {
-				return
+				return true
 			}
 		}
 		if f := host.hoist.modal.OnRequestClose; f != nil {
@@ -1326,61 +1390,202 @@ func (t *Tree) back() {
 			// A confined owner's modal covers the window around it, so back takes it away whether or not its owner removes it, as the user expects (Scope.Confine). Deleting its view dismisses it on every platform, which a hidden one is not where the platform presented it; its owner removing it later finds it gone.
 			t.discard(host)
 		}
-		return
+		return true
 	}
 	var places *keyPlaces
 	if len(t.backs) > 0 {
 		places = t.keyPlaces()
 	}
 	for _, b := range slices.Backward(t.backs) {
-		if b.owner.Disposed() || !places.shows(b.owner, true) || !t.focusWithin(b.within) || !t.backTakes(b) {
+		if b.owner.Disposed() || (isEscape && b.ignoreEscape) || !places.shows(b.owner, true) || !t.focusWithin(b.within) || !t.backTakes(b) {
 			continue
 		}
 		taken := false
 		t.within(b.owner, func() { taken = b.fn() })
 		if taken {
-			return
+			return true
 		}
+	}
+	if column == nil {
+		column = host
 	}
 	if t.nav != nil {
-		if stack := t.nav.innerStack(t, host); stack != nil && t.pop(stack) {
-			return
+		if stack := t.nav.innerStack(t, column); stack != nil && t.pop(stack) {
+			return true
 		}
 	}
-	t.commands = append(t.commands, driver.MountItem{Kind: driver.ItemBackUnhandled})
-	t.changed = true
+	return false
+}
+
+// forward routes forward navigation to the newest visible OnForwardPress handler
+// in the topmost modal (or the root view when no modal is open).
+func (t *Tree) forward() bool {
+	if len(t.forwards) == 0 {
+		return false
+	}
+	host, blocked := t.backHost()
+	if blocked {
+		return false
+	}
+	places := t.keyPlaces()
+	inRoot := host.kind != driver.KindModal
+	for _, f := range slices.Backward(t.forwards) {
+		if f.owner.Disposed() || !places.shows(f.owner, inRoot) || !t.focusWithin(f.within) {
+			continue
+		}
+		taken := false
+		t.within(f.owner, func() { taken = f.fn() })
+		if taken {
+			return true
+		}
+	}
+	return false
+}
+
+func (t *Tree) dispatchSwipeNav(ev driver.Event) {
+	if len(t.swipeNavs) == 0 && len(t.activeSwipeNavs) == 0 {
+		return
+	}
+	dir := SwipeNavBack
+	if ev.Index == 1 {
+		dir = SwipeNavForward
+	}
+	out := SwipeNavEvent{
+		Direction: dir,
+		Phase:     ev.Phase,
+		Progress:  ev.Value,
+		Committed: ev.Finished,
+	}
+	host, blocked := t.backHost()
+	var eligible []*swipeNavHandler
+	if !blocked && len(t.swipeNavs) > 0 {
+		places := t.keyPlaces()
+		inRoot := host.kind != driver.KindModal
+		for _, h := range t.swipeNavs {
+			if h.owner.Disposed() || !places.shows(h.owner, inRoot) || !t.focusWithin(h.within) {
+				continue
+			}
+			eligible = append(eligible, h)
+		}
+	}
+	if len(t.activeSwipeNavs) > 0 {
+		cancelEv := SwipeNavEvent{Direction: dir, Phase: GestureCancelled}
+		for _, h := range slices.Clone(t.activeSwipeNavs) {
+			if h.owner.Disposed() || slices.Contains(eligible, h) {
+				continue
+			}
+			t.within(h.owner, func() { h.fn(cancelEv) })
+			t.changed = true
+		}
+	}
+	switch ev.Phase {
+	case GestureBegan:
+		t.swipeNavActive = true
+		t.activeSwipeNavs = eligible
+	case GestureChanged:
+		if t.swipeNavActive {
+			kept := t.activeSwipeNavs[:0]
+			for _, h := range t.activeSwipeNavs {
+				if slices.Contains(eligible, h) {
+					kept = append(kept, h)
+				}
+			}
+			t.activeSwipeNavs = kept
+			eligible = slices.Clone(t.activeSwipeNavs)
+		} else {
+			t.swipeNavActive = true
+			t.activeSwipeNavs = eligible
+		}
+	case GestureEnded, GestureCancelled:
+		if t.swipeNavActive {
+			kept := make([]*swipeNavHandler, 0, len(t.activeSwipeNavs))
+			for _, h := range t.activeSwipeNavs {
+				if slices.Contains(eligible, h) {
+					kept = append(kept, h)
+				}
+			}
+			eligible = kept
+		}
+		t.swipeNavActive = false
+		t.activeSwipeNavs = nil
+	}
+	for _, h := range eligible {
+		if h.owner.Disposed() {
+			continue
+		}
+		t.within(h.owner, func() { h.fn(out) })
+		t.changed = true
+	}
 }
 
 // backHost returns the deepest modal host taking back, or t.view when no modal
 // is open; blocked is true when an overlay listening for cancel takes back
 // ahead of modals, back handlers and stacks.
 func (t *Tree) backHost() (host *node, blocked bool) {
-	if t.topmostCancel(t.view) != nil {
-		return nil, true
-	}
-	host = t.view
-	for top := topModal(host); top != nil; top = topModal(host) {
-		host = top
-	}
-	if t.topOverlay(host) != nil || t.framedCancel(host) != nil {
+	host, overlay := t.takesBack()
+	if overlay != nil {
 		return nil, true
 	}
 	return host, false
 }
 
+// takesBack returns the overlay that hears back first, if any, else the
+// deepest modal shown, or t.view when none is.
+func (t *Tree) takesBack() (host, overlay *node) {
+	if o := t.topmostCancel(t.view); o != nil {
+		return nil, o
+	}
+	host = t.view
+	for top := topModal(host); top != nil; top = topModal(host) {
+		if o := t.cancelAbove(top); o != nil {
+			return nil, o
+		}
+		host = top
+	}
+	if o := t.topOverlay(host); o != nil {
+		return nil, o
+	}
+	return host, t.framedCancel(host)
+}
+
+// cancelAbove returns the last overlay above modal m in its host that listens for cancel, as a sheet the page opens over a dialog does. One that takes no pointer, as the layer toasts hear Escape by, leaves back to the modal.
+func (t *Tree) cancelAbove(m *node) *node {
+	for _, n := range slices.Backward(m.hoist.host.hosted) {
+		if n == m {
+			break
+		}
+		if n.props.PointerEvents != PointerEventsNone && aboveModal(n, m) && t.listensForCancel(n) {
+			return n
+		}
+	}
+	return nil
+}
+
+// aboveModal reports whether hoisted view n shows above modal m of the same host: it came after it, as Topmost overlays always do, and the platform does not present m itself, over all its host holds.
+func aboveModal(n, m *node) bool {
+	if n.hoist == nil || n.hoist.host != m.hoist.host || n.kind == driver.KindModal {
+		return false
+	}
+	return n.hoist.topmost() || m.hoist.reported.GetUntracked() == nil &&
+		slices.Index(n.hoist.host.hosted, n) > slices.Index(m.hoist.host.hosted, m)
+}
+
 // activeBackHandler returns the single Scope.OnBackPress handler that currently
-// owns back, or nil when an overlay, modal or nothing in t.backs takes back.
+// owns back, or nil when an overlay or nothing in t.backs takes back. When a
+// modal is open, only handlers inside the topmost modal (not covered by it)
+// are eligible.
 func (t *Tree) activeBackHandler() *backHandler {
 	host, blocked := t.backHost()
-	if blocked || host.kind == driver.KindModal {
+	if blocked {
 		return nil
 	}
 	if len(t.backs) == 0 {
 		return nil
 	}
+	overModals := host.kind != driver.KindModal
 	places := t.keyPlaces()
 	for _, b := range slices.Backward(t.backs) {
-		if !b.owner.Disposed() && places.shows(b.owner, true) && t.focusWithin(b.within) && t.backTakes(b) {
+		if !b.owner.Disposed() && places.shows(b.owner, overModals) && t.focusWithin(b.within) && t.backTakes(b) {
 			return b
 		}
 	}
@@ -1413,44 +1618,55 @@ func clampBackProgress(v float32) float32 {
 // (Phase == GestureBegan), that handler owns the gesture and receives
 // BackGestureStart while no built-in preview animates. A handler whose
 // BackOptions.Takes says no is passed over, as its fn would be.
-func (t *Tree) backPreview(ev driver.Event) (moving, uncovered, scrim driver.NodeID) {
+func (t *Tree) backPreview(ev driver.Event) (moving, uncovered, scrim, modal driver.NodeID) {
 	if t.backProgress != nil {
 		t.cancelBackProgress()
 	}
-	host, blocked := t.backHost()
-	if blocked {
-		return 0, 0, 0
+	if ov := t.topmostCancel(t.view); ov != nil {
+		return 0, 0, 0, ov.id
 	}
-	if host.kind != driver.KindModal {
-		if b := t.activeBackHandler(); b != nil {
-			if b.onProgress != nil && ev.Phase == driver.GestureBegan {
-				edge := backEdgeFromIndex(ev.Index)
-				progress := clampBackProgress(ev.Value)
-				t.backProgress = b
-				t.backEdge = edge
-				t.within(b.owner, func() {
-					b.onProgress(BackProgress{Edge: edge, Progress: progress, Phase: BackGestureStart})
-				})
-				return 0, 0, 0
-			}
-			return t.handlerPreview(b)
+	host := t.view
+	for top := topModal(host); top != nil; top = topModal(host) {
+		host = top
+	}
+	if ov := t.topOverlay(host); ov != nil {
+		return 0, 0, 0, ov.id
+	}
+	if ov := t.framedCancel(host); ov != nil {
+		return 0, 0, 0, ov.id
+	}
+	if b := t.activeBackHandler(); b != nil {
+		if b.onProgress != nil && ev.Phase == driver.GestureBegan {
+			edge := backEdgeFromIndex(ev.Index)
+			progress := clampBackProgress(ev.Value)
+			t.backProgress = b
+			t.backEdge = edge
+			t.within(b.owner, func() {
+				b.onProgress(BackProgress{Edge: edge, Progress: progress, Phase: BackGestureStart})
+			})
+			return 0, 0, 0, 0
 		}
+		m, u, sc := t.handlerPreview(b)
+		return m, u, sc, 0
 	}
 	var stack *node
 	if t.nav != nil {
 		stack = t.nav.innerStack(t, host)
 	}
 	if stack == nil {
-		return 0, 0, 0
+		if host.kind == driver.KindModal {
+			return 0, 0, 0, host.id
+		}
+		return 0, 0, 0, 0
 	}
 	screens := stack.screens()
 	top := screens[len(screens)-1]
 	if s := top.screen.screen; s.NoPopOnBack || s.NoPopOnSwipe {
-		return 0, 0, 0
+		return 0, 0, 0, 0
 	}
 	t.beginPageGesture(top)
 	t.peek(stack, screens[len(screens)-2])
-	return top.id, 0, 0
+	return top.id, 0, 0, 0
 }
 
 // backProgressed delivers one predictive back progress move to the owning
@@ -1602,10 +1818,10 @@ func (t *Tree) listensForCancel(n *node) bool {
 	return !n.deleted && n.h.cancel != nil && !hiddenIn(n) && (n.hoist == nil || !n.hoist.closing) && t.focusWithin(confinement(n.owner))
 }
 
-// pressOutside reports a press outside overlay n unless it is closing, or the
+// pressOutside reports a press outside overlay n unless it is closing, the press goes on the double click that opened it, or the
 // press landed on its anchor or on what takes presses in a non-closing overlay above it.
 func (t *Tree) pressOutside(n *node, at Point) {
-	if n.h.pressOutside == nil || hiddenIn(n) || n.hoist.closing {
+	if n.h.pressOutside == nil || hiddenIn(n) || n.hoist.closing || t.pressCarried(n) {
 		return
 	}
 	// Its anchor's whole box, what a press on it reaches.

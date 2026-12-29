@@ -107,8 +107,10 @@ func (h *touchHold) handle(cx *core.Scope, e core.TouchEvent, open func(core.Poi
 // or as a sheet as Presentation says: a secondary click opens it, and on
 // touch screens a finger resting 400 ms on the trigger, cancelling any
 // in-progress press on the trigger while shorter taps and scroll views
-// around it go on. Text inputs in the trigger open it in place of the
-// platform's menu, as their OnContextMenu would (core.ProvideInputContextMenu).
+// around it go on. The platform's context menu key (core.View.OnContextMenu)
+// opens it beside the view with the keyboard focus in the trigger and focuses
+// its first item. Text inputs in the trigger open it in place of the platform's
+// menu, as their OnContextMenu would (core.ProvideInputContextMenu).
 type ContextMenu struct {
 	Open         func() bool
 	OnOpenChange func(open bool, reason Reason)
@@ -118,6 +120,13 @@ type ContextMenu struct {
 	// OnPosition reports where the popup went, as Popover's.
 	OnPosition func(core.OverlayPosition)
 	Disabled   bool
+	// NoLongPress disables ContextMenu's built-in touch long-press trigger,
+	// for triggers that handle long presses themselves (such as entering
+	// selection mode on a message row).
+	NoLongPress bool
+	// AnchorAt supplies the page point to anchor the popup when opened
+	// programmatically via Open (rather than via OnContextMenu or long press).
+	AnchorAt func() core.Point
 	// Presentation is a popup at the pointer, or a sheet.
 	Presentation Presentation
 	// NoCloseOnPressOutside keeps a popup context menu open on presses outside;
@@ -126,6 +135,10 @@ type ContextMenu struct {
 	// menu stays open at a time. A menu presented as a sheet still closes on
 	// backdrop presses.
 	NoCloseOnPressOutside bool
+	// ConsumeOutsidePress, when it returns true (and NoCloseOnPressOutside is
+	// false), places a transparent backdrop behind a popup context menu so a
+	// press outside closes the menu and does not reach what is underneath.
+	ConsumeOutsidePress func() bool
 
 	// Offset and Margin place the popup beside the pointer.
 	Offset, Margin core.Points
@@ -146,9 +159,10 @@ type ContextMenu struct {
 	Trigger           core.Node
 	Children          []core.Node
 	TestID            string
-	// OnLayout and Tooltip are its view's, as a core.View's.
-	OnLayout func(core.Bounds)
-	Tooltip  core.Node
+	// OnLayout, OnFocusIn, OnFocusOut and Tooltip are its view's, as a core.View's.
+	OnLayout              func(core.Bounds)
+	OnFocusIn, OnFocusOut func()
+	Tooltip               core.Node
 }
 
 // Render implements core.Node.
@@ -160,21 +174,31 @@ func (m ContextMenu) Render(cx *core.Scope) core.Node {
 	}
 	st := newPopup(cx, m.Open, false, m.OnOpenChange, m.OnOpen, m.OnClose)
 	st.onCancel = m.OnCancel
-	point := core.NewSignal(cx, core.Point{})
+	anchorBounds := core.NewSignal(cx, core.Bounds{})
+	level := newMenuLevel(cx)
+	st.focusBack(cx, nil, level.panel)
 	reset := core.NewSignal(cx, 0)
 	triggerRef := new(core.Ref)
 	env := cx.Env()
 	token := new(int)
 	closeSelf := func() { st.set(false, ReasonPressOutside) }
+	var fromTrigger bool
 	cx.Effect(func() {
 		if st.open() {
-			cx.Untrack(func() { claimActiveContextMenu(env, token, closeSelf) })
+			cx.Untrack(func() {
+				if !fromTrigger {
+					anchorBounds.Set(core.Bounds{})
+				}
+				fromTrigger = false
+				claimActiveContextMenu(env, token, closeSelf)
+			})
 		} else {
 			releaseActiveContextMenu(env, token)
 		}
 	})
 	cx.Cleanup(func() { releaseActiveContextMenu(env, token) })
-	open := func(at core.Point, r Reason) {
+	// open asks for the menu at a place, byKey when a key did, whose menu focuses its first item.
+	open := func(at core.Bounds, r Reason, byKey bool) {
 		if m.Disabled {
 			return
 		}
@@ -183,38 +207,61 @@ func (m ContextMenu) Render(cx *core.Scope) core.Node {
 			triggerRef.CancelPress()
 		}
 		wasOpen := core.Untracked(cx, st.open)
-		point.Set(at)
+		fromTrigger = true
+		level.focusFirst = byKey // a request the app refuses leaves nothing to the next
+		anchorBounds.Set(at)
 		if wasOpen {
 			reset.Set(reset.GetUntracked() + 1)
 		}
 		st.set(true, r)
 	}
+	// ask opens it where the platform's request says: beside a field's text or what a key asked for, else at the pointer.
+	ask := func(e core.ContextMenuEvent) {
+		if m.Disabled {
+			return
+		}
+		at := e.Anchor
+		if at.Size.Width == 0 && at.Size.Height == 0 {
+			at = core.Bounds{Origin: e.PagePosition}
+		}
+		open(at, ReasonContextMenu, e.Keyboard)
+	}
 	var hold touchHold
 	return core.Group{
-		core.View{Ref: triggerRef, Class: m.Class, Style: m.Style, StyleFunc: m.StyleFunc, TestID: m.TestID, OnLayout: m.OnLayout, Tooltip: m.Tooltip,
-			OnContextMenu: func(e core.ContextMenuEvent) { open(e.PagePosition, ReasonContextMenu) },
+		core.View{Ref: triggerRef, Class: m.Class, Style: m.Style, StyleFunc: m.StyleFunc, TestID: m.TestID, OnLayout: m.OnLayout, OnFocusIn: m.OnFocusIn, OnFocusOut: m.OnFocusOut, Tooltip: m.Tooltip,
+			OnContextMenu: ask,
 			// Observed, never claimed: shorter taps and scroll views go on,
 			// while a hold that opens the menu cancels the trigger's press.
+			TouchPassive: true,
 			OnTouch: func(e core.TouchEvent) {
-				if core.Untracked(cx, env.Desktop) {
+				if m.NoLongPress || core.Untracked(cx, env.Desktop) {
 					return
 				}
-				hold.handle(cx, e, func(at core.Point) { open(at, ReasonLongPress) })
+				hold.handle(cx, e, func(at core.Point) { open(core.Bounds{Origin: at}, ReasonLongPress, false) })
 			},
 			Children: []core.Node{core.Func(func(cx *core.Scope) core.Node {
 				// The inputs in the trigger open this menu in place of the platform's.
 				if !m.Disabled {
-					core.ProvideInputContextMenu(cx, func(e core.ContextMenuEvent) { open(e.PagePosition, ReasonContextMenu) })
+					core.ProvideInputContextMenu(cx, ask)
 				}
 				return m.Trigger
 			})}},
-		menuSurface(cx, st, nil, point, menuParts{placement: core.PlaceBottom, align: core.AlignStart, onPosition: m.OnPosition,
+		menuSurface(cx, st, nil, func() core.Bounds {
+			if b := anchorBounds.Get(); b != (core.Bounds{}) {
+				return b
+			}
+			if m.AnchorAt != nil {
+				return core.Bounds{Origin: m.AnchorAt()}
+			}
+			return core.Bounds{}
+		}, menuParts{placement: core.PlaceBottom, align: core.AlignStart, onPosition: m.OnPosition,
 			presentation:          m.Presentation,
 			noCloseOnPressOutside: m.NoCloseOnPressOutside,
+			consumeOutsidePress:   m.ConsumeOutsidePress,
 			reset:                 reset,
 			offset:                m.Offset, margin: m.Margin, popup: parts.Of(m.PopupClass, m.PopupStyle, m.PopupStyleFunc),
 			backdrop: parts.Of(m.BackdropClass, m.BackdropStyle, m.BackdropStyleFunc),
 			starting: parts.Part{Class: m.StartingClass, Style: m.StartingStyle},
-			ending:   parts.Part{Class: m.EndingClass, Style: m.EndingStyle}}, newMenuLevel(cx), m.Children),
+			ending:   parts.Part{Class: m.EndingClass, Style: m.EndingStyle}}, level, m.Children),
 	}
 }

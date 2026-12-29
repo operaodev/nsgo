@@ -17,6 +17,7 @@ This writes a `.hap` to `dist/releases`, and with `hdc` on `PATH`, installs and 
 
 - To use the app's own `id` as the bundle name, put `hvigorw` on `PATH` and set `OHOS_BASE_SDK_HOME` to an OpenHarmony SDK with API 26. Without it, `build.harmonyos_bundles` pads the id, needing no SDK.
 - `harmonyos.permissions` lists what the app asks for, such as `MICROPHONE`.
+- `harmonyos.min_sdk` (20 to 26) raises the HAP's minimum API version (`compatibleSdkVersion`), and `harmonyos.orientation` sets `EntryAbility`'s cold-launch orientation, such as `landscape` or `auto_rotation_landscape`.
 - [The architecture notes](https://github.com/nsgo-dev/nsgo/blob/main/docs/architecture/harmonyos.md) list what ArkUI draws.
 
 ## Signed HAPs

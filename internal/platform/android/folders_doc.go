@@ -114,10 +114,9 @@ func androidURIEncode(s string) string {
 	return b.String()
 }
 
-// documentRef is a document of a tree: its ID, and whether its provider said its size.
+// documentRef is a document of a tree, by its ID.
 type documentRef struct {
-	id    string
-	sized bool
+	id string
 }
 
 func (t tree) List(_ string, e driver.FolderEntry) ([]driver.FolderEntry, error) {
@@ -132,13 +131,10 @@ func (t tree) List(_ string, e driver.FolderEntry) ([]driver.FolderEntry, error)
 	for i := range entries {
 		e := &entries[i]
 		e.Name = r.str()
-		ref := documentRef{id: r.str()}
+		e.Handle = documentRef{id: r.str()}
 		e.Dir = r.byte() != 0
 		// -1 for a size the provider does not say.
 		e.Size = int64(r.u64())
-		ref.sized = e.Size >= 0
-		e.Size = max(e.Size, 0)
-		e.Handle = ref
 		if ms := int64(r.u64()); ms > 0 {
 			e.Modified = time.UnixMilli(ms)
 		}
@@ -148,10 +144,7 @@ func (t tree) List(_ string, e driver.FolderEntry) ([]driver.FolderEntry, error)
 
 func (t tree) Open(_ string, e driver.FolderEntry) (io.ReadSeekCloser, error) {
 	ref := e.Handle.(documentRef)
-	d := &document{tree: t, id: ref.id, size: -1}
-	if ref.sized {
-		d.size = e.Size
-	}
+	d := &document{tree: t, id: ref.id, size: e.Size}
 	if t.bridge.supportsFolderHandles() {
 		r, err := t.bridge.askFolder(folderOpen, func(w *writer) {
 			w.str(t.uri)
@@ -175,7 +168,7 @@ type document struct {
 	mu     sync.Mutex
 	handle uint32
 	off    int64
-	// size is -1 until known.
+	// size is negative until known.
 	size   int64
 	closed bool
 }
@@ -342,7 +335,7 @@ func (t tree) create(dir driver.FolderEntry, name, mime string) (driver.FolderEn
 		return driver.FolderEntry{}, err
 	}
 	id, got := r.str(), r.str()
-	return driver.FolderEntry{Name: got, Dir: mime == mimeDir, Handle: documentRef{id: id, sized: mime != mimeDir}}, nil
+	return driver.FolderEntry{Name: got, Dir: mime == mimeDir, Handle: documentRef{id: id}}, nil
 }
 
 // Create makes an empty file of the type its name's extension says, so a provider that appends the extension of a file's type to its name has none to add.

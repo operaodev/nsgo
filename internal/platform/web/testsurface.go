@@ -192,7 +192,11 @@ func (t *testSurface) Hover(at driver.Point) error {
 	return t.do(with(t.page(at), "op", "hover"))
 }
 
+// Type types text with the browser's key events. While the focused field composes, the text is what the input method commits, as a browser sends no typed character then.
 func (t *testSurface) Type(text string) error {
+	if v := t.s.fieldOf(t.s.doc.Get("activeElement")); v != nil && v.input.fs.Composing() {
+		return t.Commit(text)
+	}
 	return t.do(map[string]any{"op": "type", "text": text})
 }
 
@@ -341,5 +345,30 @@ func (t *testSurface) ChooseMenu(uint32) error { return testhost.ErrNoMenu }
 // ChooseDockMenu implements testhost.Surface: the web has no app icon menu.
 func (t *testSurface) ChooseDockMenu(uint32) error { return testhost.ErrNoMenu }
 
-// ChoosePopup implements testhost.Surface: the core shows no native context menus here.
-func (t *testSurface) ChoosePopup(uint32) error { return testhost.ErrNoMenu }
+// ChoosePopup implements testhost.Surface: it presses the menu's rows down to item id, or Escape for 0.
+func (t *testSurface) ChoosePopup(id uint32) error {
+	p := t.s.popup
+	switch {
+	case p == nil && id == 0:
+		return nil
+	case p == nil:
+		return testhost.ErrNoMenu
+	case id == 0:
+		return t.Key("escape")
+	}
+	path := popupPath(p.entries, id)
+	if path == nil {
+		return fmt.Errorf("the context menu has no enabled item %d", id)
+	}
+	for depth, i := range path {
+		if t.s.popup != p || depth >= len(p.panels) {
+			return fmt.Errorf("the context menu closed before item %d was chosen", id)
+		}
+		r := p.panels[depth].rows[i].el.Call("getBoundingClientRect")
+		x, y := r.Get("left").Float()+r.Get("width").Float()/2, r.Get("top").Float()+r.Get("height").Float()/2
+		if err := t.do(map[string]any{"op": "press", "x": x, "y": y, "hold": 0}); err != nil {
+			return err
+		}
+	}
+	return nil
+}

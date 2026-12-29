@@ -7,13 +7,13 @@ import (
 )
 
 // ErrShortcutsUnavailable is what the dynamic app shortcuts API reports where
-// no host registers shortcuts: a platform without them (such as macOS, tvOS,
-// watchOS, Windows, Linux, the web, HarmonyOS, mini programs or the terminal),
-// an older Android runtime without FEAT_APP_SHORTCUTS, or a call before the
-// backend started.
+// no host registers shortcuts: a platform without them (such as tvOS, watchOS,
+// the web, HarmonyOS, mini programs or the terminal), Linux without an app ID
+// or session D-Bus, Windows without Jump Lists, an older Android runtime
+// without FEAT_APP_SHORTCUTS, or a call before the backend started.
 var ErrShortcutsUnavailable = errors.New("app shortcuts are unavailable")
 
-// AppShortcut is one dynamic app shortcut registered with the system.
+// AppShortcut is one app shortcut registered with the system.
 type AppShortcut struct {
 	ID       string
 	Title    string
@@ -22,9 +22,51 @@ type AppShortcut struct {
 	Link     string
 }
 
+// MergeAppShortcuts combines static shortcuts declared in nsgo.yaml with
+// dynamic shortcuts set via core.SetShortcuts: static entries keep their order,
+// a dynamic entry with the same ID replaces the static entry in place, and
+// remaining dynamic entries follow in order. Passing empty dynamic shortcuts
+// returns a copy of static.
+func MergeAppShortcuts(static, dynamic []AppShortcut) []AppShortcut {
+	if len(static) == 0 && len(dynamic) == 0 {
+		return nil
+	}
+	if len(dynamic) == 0 {
+		out := make([]AppShortcut, len(static))
+		copy(out, static)
+		return out
+	}
+	if len(static) == 0 {
+		out := make([]AppShortcut, len(dynamic))
+		copy(out, dynamic)
+		return out
+	}
+	byID := make(map[string]AppShortcut, len(dynamic))
+	for _, d := range dynamic {
+		byID[d.ID] = d
+	}
+	out := make([]AppShortcut, 0, len(static)+len(dynamic))
+	replaced := make(map[string]bool, len(static))
+	for _, s := range static {
+		if d, ok := byID[s.ID]; ok {
+			out = append(out, d)
+			replaced[s.ID] = true
+			continue
+		}
+		out = append(out, s)
+	}
+	for _, d := range dynamic {
+		if !replaced[d.ID] {
+			out = append(out, d)
+		}
+	}
+	return out
+}
+
 // AppShortcutsHost is how core's dynamic app shortcuts reach the platform
 // outside any surface: UIApplication.shortcutItems on iOS, ShortcutManager on
-// Android, or nsgotest's model.
+// Android, the Dock menu on macOS, Jump Lists on Windows, the Unity launcher
+// quicklist on Linux, or nsgotest's model.
 type AppShortcutsHost struct {
 	// Set replaces the app's dynamic shortcuts with shortcuts (empty clears all
 	// dynamic shortcuts while leaving static shortcuts intact).

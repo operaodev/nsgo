@@ -5,6 +5,7 @@ package gpu
 import (
 	"errors"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
@@ -61,8 +62,14 @@ fn fs_main(@location(0) color: vec4<f32>) -> @location(0) vec4<f32> {
 	if ps.MSLError != nil || ps.HLSLError != nil || ps.GLSLError != nil || ps.GLESError != nil || ps.WGSLError != nil {
 		t.Fatalf("unexpected backend errors: %+v", ps)
 	}
+	if pipelineGLSLEnabled && (!strings.HasPrefix(ps.GLSLVertex, "#version 330 core") || !strings.HasPrefix(ps.GLSLFragment, "#version 330 core")) {
+		t.Errorf("non-storage render shader should stay on GLSL 3.30 core:\nVS:\n%s\nFS:\n%s", ps.GLSLVertex, ps.GLSLFragment)
+	}
+	if pipelineGLESEnabled && (!strings.HasPrefix(ps.GLESVertex, "#version 300 es") || !strings.HasPrefix(ps.GLESFragment, "#version 300 es")) {
+		t.Errorf("non-storage render shader should stay on GLSL ES 3.00:\nVS:\n%s\nFS:\n%s", ps.GLESVertex, ps.GLESFragment)
+	}
 
-	// Storage buffer render shader succeeds on MSL, HLSL, WGSL and reports GLSL/GLES errors.
+	// Storage buffer render shader succeeds on all linked backends, upgrading GLSL to 4.30 core and GLES to 3.10 es.
 	storageMod := MustCompileWGSL(`
 @group(0) @binding(0) var<storage, read> colors: array<vec4<f32>>;
 
@@ -85,24 +92,125 @@ fn fs_main(@location(0) color: vec4<f32>) -> @location(0) vec4<f32> {
 }
 `)
 	sPS, err := TranslateShaderModule(storageMod)
-	if pipelineGLSLEnabled || pipelineGLESEnabled {
-		if err == nil {
-			t.Fatal("TranslateShaderModule(storage) = nil, want GLSL/GLES errors")
-		}
-	} else if err != nil {
+	if err != nil {
 		t.Fatalf("TranslateShaderModule(storage) unexpected error: %v", err)
 	}
 	checkSource("storage MSL", pipelineMSLEnabled, sPS.MSL != "")
 	checkSource("storage HLSL", pipelineHLSLEnabled, sPS.HLSLVertex != "" && sPS.HLSLPixel != "")
+	checkSource("storage GLSL", pipelineGLSLEnabled, sPS.GLSLVertex != "" && sPS.GLSLFragment != "")
+	checkSource("storage GLES", pipelineGLESEnabled, sPS.GLESVertex != "" && sPS.GLESFragment != "")
 	checkSource("storage WGSL", pipelineWGSLEnabled, sPS.WGSL != "")
-	if sPS.MSLError != nil || sPS.HLSLError != nil || sPS.WGSLError != nil {
-		t.Errorf("unexpected errors on MSL/HLSL/WGSL: msl=%v hlsl=%v wgsl=%v", sPS.MSLError, sPS.HLSLError, sPS.WGSLError)
+	if sPS.MSLError != nil || sPS.HLSLError != nil || sPS.GLSLError != nil || sPS.GLESError != nil || sPS.WGSLError != nil {
+		t.Errorf("unexpected storage shader errors: msl=%v hlsl=%v glsl=%v gles=%v wgsl=%v", sPS.MSLError, sPS.HLSLError, sPS.GLSLError, sPS.GLESError, sPS.WGSLError)
 	}
-	if pipelineGLSLEnabled && (sPS.GLSLError == nil || !strings.Contains(sPS.GLSLError.Error(), "GLSL")) {
-		t.Errorf("expected GLSLError naming GLSL, got %v", sPS.GLSLError)
+	if pipelineGLSLEnabled && (!strings.HasPrefix(sPS.GLSLVertex, "#version 430 core") || !strings.HasPrefix(sPS.GLSLFragment, "#version 430 core")) {
+		t.Errorf("storage render shader should use GLSL 4.30 core:\nVS:\n%s\nFS:\n%s", sPS.GLSLVertex, sPS.GLSLFragment)
 	}
-	if pipelineGLESEnabled && (sPS.GLESError == nil || !strings.Contains(sPS.GLESError.Error(), "GLES")) {
-		t.Errorf("expected GLESError naming GLES, got %v", sPS.GLESError)
+	if pipelineGLESEnabled && (!strings.HasPrefix(sPS.GLESVertex, "#version 310 es") || !strings.HasPrefix(sPS.GLESFragment, "#version 310 es")) {
+		t.Errorf("storage render shader should use GLSL ES 3.10:\nVS:\n%s\nFS:\n%s", sPS.GLESVertex, sPS.GLESFragment)
+	}
+
+	// Fragment storage buffer + storage texture render shader populates GLSL 4.30 / GLES 3.10 artifacts and slot metadata.
+	storageFragMod := MustCompileWGSL(`
+@group(0) @binding(0) var<storage, read> palette: array<vec4<f32>>;
+@group(0) @binding(1) var outImg: texture_storage_2d<rgba8unorm, write>;
+
+@vertex
+fn vs_main(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+	return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+}
+
+@fragment
+fn fs_main() -> @location(0) vec4<f32> {
+	let c = palette[0];
+	textureStore(outImg, vec2<i32>(0, 0), c);
+	return c;
+}
+`)
+	art, err := compilePipelineArtifacts(driver.GPUPipelineDesc{
+		Vertex:   driver.GPUShaderStage{IR: storageFragMod.ir},
+		Fragment: driver.GPUShaderStage{IR: storageFragMod.ir},
+	})
+	if err != nil {
+		t.Fatalf("compilePipelineArtifacts(storageFrag) unexpected error: %v", err)
+	}
+	checkSource("storageFrag MSL", pipelineMSLEnabled, art.MSLSource != "")
+	checkSource("storageFrag HLSL", pipelineHLSLEnabled, art.HLSLVertexSource != "")
+	checkSource("storageFrag GLSL", pipelineGLSLEnabled, art.GLSLVertexSource != "" && art.GLSLFragmentSource != "")
+	checkSource("storageFrag GLES", pipelineGLESEnabled, art.GLESVertexSource != "" && art.GLESFragmentSource != "")
+	checkSource("storageFrag WGSL", pipelineWGSLEnabled, art.WGSLSource != "")
+	if pipelineGLSLEnabled {
+		if !strings.HasPrefix(art.GLSLVertexSource, "#version 430 core") || !strings.HasPrefix(art.GLSLFragmentSource, "#version 430 core") {
+			t.Errorf("storageFrag GLSL artifact version mismatch:\nVS:\n%s\nFS:\n%s", art.GLSLVertexSource, art.GLSLFragmentSource)
+		}
+		if len(art.GLSLStorageBuffers) != 1 || art.GLSLStorageBuffers[0].Group != 0 || art.GLSLStorageBuffers[0].Binding != 0 || art.GLSLStorageBuffers[0].Slot != 0 || !art.GLSLStorageBuffers[0].ReadOnly {
+			t.Errorf("GLSLStorageBuffers = %+v", art.GLSLStorageBuffers)
+		}
+		if len(art.GLSLStorageImages) != 1 || art.GLSLStorageImages[0].Group != 0 || art.GLSLStorageImages[0].Binding != 1 || art.GLSLStorageImages[0].Slot != 0 || shaderir.StorageAccess(art.GLSLStorageImages[0].Access) != shaderir.StorageAccessWrite {
+			t.Errorf("GLSLStorageImages = %+v", art.GLSLStorageImages)
+		}
+	}
+	if pipelineGLESEnabled {
+		if !strings.HasPrefix(art.GLESVertexSource, "#version 310 es") || !strings.HasPrefix(art.GLESFragmentSource, "#version 310 es") {
+			t.Errorf("storageFrag GLES artifact version mismatch:\nVS:\n%s\nFS:\n%s", art.GLESVertexSource, art.GLESFragmentSource)
+		}
+		if len(art.GLESStorageBuffers) != 1 || art.GLESStorageBuffers[0].Group != 0 || art.GLESStorageBuffers[0].Binding != 0 || art.GLESStorageBuffers[0].Slot != 0 || !art.GLESStorageBuffers[0].ReadOnly {
+			t.Errorf("GLESStorageBuffers = %+v", art.GLESStorageBuffers)
+		}
+		if len(art.GLESStorageImages) != 1 || art.GLESStorageImages[0].Group != 0 || art.GLESStorageImages[0].Binding != 1 || art.GLESStorageImages[0].Slot != 0 || shaderir.StorageAccess(art.GLESStorageImages[0].Access) != shaderir.StorageAccessWrite {
+			t.Errorf("GLESStorageImages = %+v", art.GLESStorageImages)
+		}
+	}
+
+	// Ray-query shader succeeds on MSL and reports errors on HLSL, GLSL, GLES, and WGSL;
+	// compilePipelineArtifacts still succeeds when at least one backend compiles,
+	// and returns an error when every linked backend rejects it.
+	rayQueryMod := MustCompileWGSL(`
+enable wgpu_ray_query;
+
+@group(0) @binding(0) var scene: acceleration_structure;
+
+@vertex
+fn vs_main(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+	return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+}
+
+@fragment
+fn fs_main() -> @location(0) vec4<f32> {
+	var rq: ray_query;
+	rayQueryInitialize(&rq, scene, RayDesc(0u, 0xffu, 0.01, 100.0, vec3<f32>(0.0), vec3<f32>(0.0, 0.0, -1.0)));
+	rayQueryProceed(&rq);
+	return vec4<f32>(1.0);
+}
+`)
+	rqPS, err := TranslateShaderModule(rayQueryMod)
+	if pipelineHLSLEnabled || pipelineGLSLEnabled || pipelineGLESEnabled || pipelineWGSLEnabled {
+		if err == nil {
+			t.Fatal("TranslateShaderModule(rayQuery) = nil, want backend errors")
+		}
+	} else if err != nil {
+		t.Fatalf("TranslateShaderModule(rayQuery) unexpected error: %v", err)
+	}
+	checkSource("rayQuery MSL", pipelineMSLEnabled, rqPS.MSL != "")
+	if pipelineGLSLEnabled && (rqPS.GLSLError == nil || !strings.Contains(rqPS.GLSLError.Error(), "GLSL")) {
+		t.Errorf("expected GLSLError naming GLSL, got %v", rqPS.GLSLError)
+	}
+	if pipelineGLESEnabled && (rqPS.GLESError == nil || !strings.Contains(rqPS.GLESError.Error(), "GLES")) {
+		t.Errorf("expected GLESError naming GLES, got %v", rqPS.GLESError)
+	}
+	rqArt, err := compilePipelineArtifacts(driver.GPUPipelineDesc{
+		Vertex:   driver.GPUShaderStage{IR: rayQueryMod.ir},
+		Fragment: driver.GPUShaderStage{IR: rayQueryMod.ir},
+	})
+	if pipelineMSLEnabled {
+		if err != nil {
+			t.Fatalf("compilePipelineArtifacts(rayQuery) unexpected error: %v", err)
+		}
+		if rqArt.MSLSource == "" {
+			t.Errorf("artifact MSL: missing expected translated source")
+		}
+	} else if err == nil {
+		t.Fatal("compilePipelineArtifacts(rayQuery) = nil when no ray-query backend is linked, want error")
 	}
 
 	// Kage fragment module translates cleanly when self-contained.
@@ -124,23 +232,6 @@ func Fragment(dst vec4, pos vec2) vec4 {
 	checkSource("kage GLSL", pipelineGLSLEnabled, kPS.GLSLFragment != "")
 	checkSource("kage GLES", pipelineGLESEnabled, kPS.GLESFragment != "")
 	checkSource("kage WGSL", pipelineWGSLEnabled, kPS.WGSL != "")
-
-	// compilePipelineArtifacts still succeeds when at least one backend compiles,
-	// and returns an error instead of empty artifacts when every backend fails.
-	art, err := compilePipelineArtifacts(driver.GPUPipelineDesc{
-		Vertex:   driver.GPUShaderStage{IR: storageMod.ir},
-		Fragment: driver.GPUShaderStage{IR: storageMod.ir},
-	})
-	if pipelineMSLEnabled || pipelineHLSLEnabled || pipelineWGSLEnabled {
-		if err != nil {
-			t.Fatalf("compilePipelineArtifacts(storage) unexpected error: %v", err)
-		}
-		checkSource("artifact MSL", pipelineMSLEnabled, art.MSLSource != "")
-		checkSource("artifact HLSL", pipelineHLSLEnabled, art.HLSLVertexSource != "")
-		checkSource("artifact WGSL", pipelineWGSLEnabled, art.WGSLSource != "")
-	} else if err == nil {
-		t.Fatal("compilePipelineArtifacts(storage) = nil when only GLSL/GLES backends are linked, want error")
-	}
 
 	if _, err := compilePipelineArtifacts(driver.GPUPipelineDesc{
 		Vertex:   driver.GPUShaderStage{IR: &shaderir.Program{}},
@@ -401,6 +492,96 @@ fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
 	}
 }
 
+func TestCompilePipelineArtifactsSeparateStorageModulesAndDiskRoundTrip(t *testing.T) {
+	vsMod := MustCompileWGSL(`
+struct Uniforms {
+	offset: vec2<f32>,
+}
+@group(0) @binding(0) var<uniform> u: Uniforms;
+
+@vertex
+fn vs_main(@location(0) pos: vec2<f32>) -> @builtin(position) vec4<f32> {
+	return vec4<f32>(pos + u.offset, 0.0, 1.0);
+}
+`)
+	fsMod := MustCompileWGSL(`
+@group(0) @binding(1) var<storage, read> palette: array<vec4<f32>>;
+@group(0) @binding(2) var outImg: texture_storage_2d<rgba8unorm, write>;
+
+@fragment
+fn fs_main() -> @location(0) vec4<f32> {
+	let c = palette[0];
+	textureStore(outImg, vec2<i32>(0, 0), c);
+	return c;
+}
+`)
+	dd := driver.GPUPipelineDesc{
+		Label:    "separate-vs-fs-storage",
+		Vertex:   driver.GPUShaderStage{IR: vsMod.ir, EntryPoint: "vs_main"},
+		Fragment: driver.GPUShaderStage{IR: fsMod.ir, EntryPoint: "fs_main"},
+	}
+	art, err := compilePipelineArtifacts(dd)
+	if err != nil {
+		t.Fatalf("compilePipelineArtifacts(separate-storage): %v", err)
+	}
+
+	if pipelineGLSLEnabled {
+		if !strings.HasPrefix(art.GLSLVertexSource, "#version 430 core") || !strings.HasPrefix(art.GLSLFragmentSource, "#version 430 core") {
+			t.Errorf("separate storage GLSL expected #version 430 core:\nVS:\n%s\nFS:\n%s", art.GLSLVertexSource, art.GLSLFragmentSource)
+		}
+		if len(art.GLSLUniformBlocks) != 1 || art.GLSLUniformBlocks[0].Binding != 0 {
+			t.Errorf("GLSLUniformBlocks = %+v", art.GLSLUniformBlocks)
+		}
+		if len(art.GLSLStorageBuffers) != 1 || art.GLSLStorageBuffers[0].Group != 0 || art.GLSLStorageBuffers[0].Binding != 1 || !art.GLSLStorageBuffers[0].ReadOnly {
+			t.Errorf("GLSLStorageBuffers = %+v", art.GLSLStorageBuffers)
+		}
+		if len(art.GLSLStorageImages) != 1 || art.GLSLStorageImages[0].Group != 0 || art.GLSLStorageImages[0].Binding != 2 {
+			t.Errorf("GLSLStorageImages = %+v", art.GLSLStorageImages)
+		}
+	}
+	if pipelineGLESEnabled {
+		if !strings.HasPrefix(art.GLESVertexSource, "#version 310 es") || !strings.HasPrefix(art.GLESFragmentSource, "#version 310 es") {
+			t.Errorf("separate storage GLES expected #version 310 es:\nVS:\n%s\nFS:\n%s", art.GLESVertexSource, art.GLESFragmentSource)
+		}
+		if len(art.GLESStorageBuffers) != 1 || art.GLESStorageBuffers[0].Binding != 1 {
+			t.Errorf("GLESStorageBuffers = %+v", art.GLESStorageBuffers)
+		}
+		if len(art.GLESStorageImages) != 1 || art.GLESStorageImages[0].Binding != 2 {
+			t.Errorf("GLESStorageImages = %+v", art.GLESStorageImages)
+		}
+	}
+
+	dir := t.TempDir()
+	cache1, err := NewPipelineCache(dir)
+	if err != nil {
+		t.Fatalf("NewPipelineCache 1: %v", err)
+	}
+	desc := PipelineDesc{
+		Label:    dd.Label,
+		Vertex:   ShaderStage{Module: vsMod, EntryPoint: "vs_main"},
+		Fragment: ShaderStage{Module: fsMod, EntryPoint: "fs_main"},
+	}
+	key := computePipelineCacheKey(desc, dd)
+	cache1.store(key, desc.Label, art)
+
+	cache2, err := NewPipelineCache(dir)
+	if err != nil {
+		t.Fatalf("NewPipelineCache 2: %v", err)
+	}
+	reloaded, ok := cache2.lookup(key)
+	if !ok {
+		t.Fatalf("reloaded cache missed key %s", key)
+	}
+	if pipelineGLSLEnabled && (len(reloaded.GLSLStorageBuffers) != 1 || reloaded.GLSLStorageBuffers[0] != art.GLSLStorageBuffers[0] ||
+		len(reloaded.GLSLStorageImages) != 1 || reloaded.GLSLStorageImages[0] != art.GLSLStorageImages[0]) {
+		t.Errorf("reloaded GLSL storage slots mismatch: got sb=%+v si=%+v", reloaded.GLSLStorageBuffers, reloaded.GLSLStorageImages)
+	}
+	if pipelineGLESEnabled && (len(reloaded.GLESStorageBuffers) != 1 || reloaded.GLESStorageBuffers[0] != art.GLESStorageBuffers[0] ||
+		len(reloaded.GLESStorageImages) != 1 || reloaded.GLESStorageImages[0] != art.GLESStorageImages[0]) {
+		t.Errorf("reloaded GLES storage slots mismatch: got sb=%+v si=%+v", reloaded.GLESStorageBuffers, reloaded.GLESStorageImages)
+	}
+}
+
 // Two pipelines built from distinct gpu.LoadShaderIR modules with identical entry
 // names, layouts and targets must get distinct cache keys, distinct cached artifacts,
 // and each draw its own shader when a PipelineCache is attached (#3961).
@@ -469,6 +650,7 @@ fn fs_main() -> @location(0) vec4<f32> {
 	}
 	sr := NewSoftwareRenderer(16, 16, FormatUndefined)
 	dev := sr.Device()
+	TranslateLikeHardware(dev)
 	dev.SetPipelineCache(cache)
 
 	redPipe, err := dev.CreatePipeline(nil, PipelineDesc{
@@ -565,6 +747,7 @@ fn fs_main() -> @location(0) vec4<f32> {
 	}
 	sr1 := NewSoftwareRenderer(8, 8, FormatUndefined)
 	dev1 := sr1.Device()
+	TranslateLikeHardware(dev1)
 	dev1.SetPipelineCache(cache1)
 	desc := PipelineDesc{
 		Label:    "versioned",
@@ -587,6 +770,7 @@ fn fs_main() -> @location(0) vec4<f32> {
 	}
 	sr1b := NewSoftwareRenderer(8, 8, FormatUndefined)
 	dev1b := sr1b.Device()
+	TranslateLikeHardware(dev1b)
 	dev1b.SetPipelineCache(cache1b)
 	p1b, err := dev1b.CreatePipeline(nil, desc)
 	if err != nil {
@@ -610,6 +794,7 @@ fn fs_main() -> @location(0) vec4<f32> {
 	}
 	sr2 := NewSoftwareRenderer(8, 8, FormatUndefined)
 	dev2 := sr2.Device()
+	TranslateLikeHardware(dev2)
 	dev2.SetPipelineCache(cache2)
 	p2, err := dev2.CreatePipeline(nil, desc)
 	if err != nil {
@@ -620,5 +805,149 @@ fn fs_main() -> @location(0) vec4<f32> {
 	}
 	if st := cache2.CacheStats(); st.Hits != 0 || st.Misses != 1 || st.Compilations != 1 {
 		t.Fatalf("v2 stats = %+v, want Hits=0 Misses=1 Compilations=1", st)
+	}
+}
+
+const loweringTestWGSL = `
+@vertex
+fn vs_main(@location(0) pos: vec2<f32>) -> @builtin(position) vec4<f32> {
+	return vec4<f32>(pos, 0.0, 1.0);
+}
+
+@fragment
+fn fs_main() -> @location(0) vec4<f32> {
+	return vec4<f32>(1.0, 0.0, 0.0, 1.0);
+}
+`
+
+func loweringTestDesc(mod *ShaderModule) PipelineDesc {
+	return PipelineDesc{
+		Vertex:        ShaderStage{Module: mod, EntryPoint: "vs_main"},
+		Fragment:      ShaderStage{Module: mod, EntryPoint: "fs_main"},
+		VertexBuffers: []VertexBufferLayout{{Stride: 8, Attributes: []VertexAttribute{{Format: VertexFloat32x2}}}},
+		Targets:       []ColorTargetState{{Format: FormatRGBA8Unorm}},
+		Retained:      true,
+	}
+}
+
+// countTranslations counts compilePipelineArtifacts calls until t ends.
+func countTranslations(t *testing.T) *atomic.Int32 {
+	t.Helper()
+	var n atomic.Int32
+	prev := compilePipelineArtifactsHook
+	compilePipelineArtifactsHook = func(dd driver.GPUPipelineDesc) (*driver.GPUPipelineArtifacts, error) {
+		n.Add(1)
+		return compilePipelineArtifacts(dd)
+	}
+	t.Cleanup(func() { compilePipelineArtifactsHook = prev })
+	return &n
+}
+
+func newLoweringTestDevice(api GraphicsAPI, generation uint32, cache *PipelineCache) *Device {
+	d := newDevice(nil, nil, generation, 8, 8, FormatRGBA8Unorm, ColorSpaceDefault, 2, Limits{}, Features{}, nil, AdapterInfo{API: api})
+	d.submitFn = func(f driver.GPUFrame) {
+		if f.OnComplete != nil {
+			f.OnComplete()
+		}
+	}
+	d.SetPipelineCache(cache)
+	return d
+}
+
+// createRestoreLoweringPipelines creates desc's pipeline on dev synchronously and asynchronously, then restores it onto next.
+func createRestoreLoweringPipelines(t *testing.T, dev, next *Device, desc PipelineDesc) {
+	t.Helper()
+	if _, err := dev.CreatePipeline(nil, desc); err != nil {
+		t.Fatalf("CreatePipeline: %v", err)
+	}
+	p := dev.CreatePipelineAsync(nil, desc, nil)
+	<-p.Done()
+	if err := p.Err(); err != nil {
+		t.Fatalf("CreatePipelineAsync: %v", err)
+	}
+	next.restoreRetainedFrom(dev)
+	if !p.Ready() || p.Epoch() != next.generation {
+		t.Fatalf("pipeline not restored onto the next device: ready = %t, epoch = %d", p.Ready(), p.Epoch())
+	}
+}
+
+// A device that runs the IR itself never reads translated sources, so with a cache attached it creates and restores pipelines without running a translator (#6027).
+func TestSoftwareDeviceWithCacheRunsNoTranslator(t *testing.T) {
+	translations := countTranslations(t)
+	cache := NewMemoryPipelineCache()
+	dev := newLoweringTestDevice(APISoftware, 1, cache)
+	next := newLoweringTestDevice(APISoftware, 2, cache)
+
+	createRestoreLoweringPipelines(t, dev, next, loweringTestDesc(MustCompileWGSL(loweringTestWGSL)))
+
+	if n := translations.Load(); n != 0 {
+		t.Fatalf("software device ran the translators %d times, want 0", n)
+	}
+	if st := cache.CacheStats(); st != (PipelineCacheStats{}) {
+		t.Fatalf("software device used the cache: %+v", st)
+	}
+}
+
+// A device that runs native sources translates a pipeline once and reuses the cached artifacts for the async pipeline and for both pipelines restored onto the next device.
+func TestHardwareDeviceCachesPipelineArtifacts(t *testing.T) {
+	translations := countTranslations(t)
+	cache := NewMemoryPipelineCache()
+	dev := newLoweringTestDevice(APIMetal, 1, cache)
+	next := newLoweringTestDevice(APIMetal, 2, cache)
+
+	createRestoreLoweringPipelines(t, dev, next, loweringTestDesc(MustCompileWGSL(loweringTestWGSL)))
+
+	if n := translations.Load(); n != 1 {
+		t.Fatalf("hardware device ran the translators %d times, want 1", n)
+	}
+	if st := cache.CacheStats(); st.Misses != 1 || st.Compilations != 1 || st.Stores != 1 || st.Entries != 1 || st.Hits != 3 {
+		t.Fatalf("cache stats = %+v, want Misses=1 Compilations=1 Stores=1 Entries=1 Hits=3", st)
+	}
+}
+
+func TestCheckPipelineLowering(t *testing.T) {
+	if err := CheckPipelineLowering(loweringTestDesc(MustCompileWGSL(loweringTestWGSL))); err != nil {
+		t.Fatalf("CheckPipelineLowering(valid) = %v", err)
+	}
+	if err := CheckPipelineLowering(PipelineDesc{}); !errors.Is(err, ErrInvalidDescriptor) {
+		t.Fatalf("CheckPipelineLowering(no vertex stage) = %v, want ErrInvalidDescriptor", err)
+	}
+	if err := CheckPipelineLowering(PipelineDesc{Vertex: ShaderStage{Module: untranslatableModule()}}); !errors.Is(err, ErrShaderCompile) {
+		t.Fatalf("CheckPipelineLowering(untranslatable) = %v, want ErrShaderCompile", err)
+	}
+
+	// MSL lowers ray queries and the other backends refuse them. Creating the pipeline on a device with a cache fails only when no linked backend accepts it, while the check reports each backend that refuses it.
+	rayQuery := MustCompileWGSL(`
+enable wgpu_ray_query;
+
+@group(0) @binding(0) var scene: acceleration_structure;
+
+@vertex
+fn vs_main(@location(0) pos: vec2<f32>) -> @builtin(position) vec4<f32> {
+	return vec4<f32>(pos, 0.0, 1.0);
+}
+
+@fragment
+fn fs_main() -> @location(0) vec4<f32> {
+	var rq: ray_query;
+	rayQueryInitialize(&rq, scene, RayDesc(0u, 0xffu, 0.01, 100.0, vec3<f32>(0.0), vec3<f32>(0.0, 0.0, -1.0)));
+	rayQueryProceed(&rq);
+	return vec4<f32>(1.0);
+}
+`)
+	err := CheckPipelineLowering(loweringTestDesc(rayQuery))
+	for _, b := range []struct {
+		name   string
+		linked bool
+	}{{"HLSL", pipelineHLSLEnabled}, {"GLSL", pipelineGLSLEnabled}, {"GLES", pipelineGLESEnabled}, {"WGSL", pipelineWGSLEnabled}} {
+		if b.linked && (err == nil || !strings.Contains(err.Error(), b.name)) {
+			t.Errorf("CheckPipelineLowering(ray query) = %v, want an error naming %s", err, b.name)
+		}
+	}
+	if err != nil && !errors.Is(err, ErrShaderCompile) {
+		t.Errorf("CheckPipelineLowering(ray query) = %v, want ErrShaderCompile", err)
+	}
+	if !pipelineHLSLEnabled && !pipelineGLSLEnabled && !pipelineGLESEnabled && !pipelineWGSLEnabled && pipelineMSLEnabled && err != nil {
+		t.Errorf("CheckPipelineLowering(ray query) with only MSL linked = %v, want nil", err)
 	}
 }

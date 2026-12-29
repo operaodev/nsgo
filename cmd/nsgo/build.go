@@ -24,6 +24,7 @@ import (
 
 	"github.com/nsgo-dev/nsgo/cmd/nsgo/harmony"
 	"github.com/nsgo-dev/nsgo/cmd/nsgo/internal/wasmsplit"
+	"github.com/nsgo-dev/nsgo/internal/brotli"
 )
 
 // buildAll writes one directory per target: <output>/<name>-<version>-<target>.
@@ -41,12 +42,18 @@ func buildAll(ctx context.Context, p *project) error {
 	if err := p.checkSteamTargets(buildTargets); err != nil {
 		return err
 	}
+	if len(p.buildSlices) > 0 && !p.buildEmbed {
+		return errors.New("-slices needs -embed")
+	}
 	if p.buildEmbed {
 		if p.androidChannel != "" {
 			return errors.New("-android-channel cannot be used with -embed")
 		}
 		if buildTargets, err = embedOnly(buildTargets); err != nil {
 			return err
+		}
+		if len(p.buildSlices) > 0 && !slices.Contains(buildTargets, "ios") && !slices.Contains(buildTargets, "tvos") {
+			return errors.New("-slices needs an ios or tvos target")
 		}
 	} else if p.channel() == channelStore {
 		buildTargets = universalStoreTargetsFor(buildTargets, p.androidChannel == "")
@@ -73,6 +80,7 @@ func buildAll(ctx context.Context, p *project) error {
 	}
 	started := time.Now()
 	header(p.Name, p.Version, strings.Join(buildTargets, ", "))
+	warnWebGoVersion(ctx, buildTargets)
 	if slices.ContainsFunc(buildTargets, androidTarget) {
 		warnAndroidRuntimeDrift(ctx, p)
 	}
@@ -93,7 +101,7 @@ func buildAll(ctx context.Context, p *project) error {
 			detail("all leaves out %s", strings.Join(out, " and "))
 		}
 	}
-	if err := p.checkNotarizing(); err != nil {
+	if err := p.checkNotarizing(buildTargets); err != nil {
 		return err
 	}
 	if err := p.checkSigningWindows(buildTargets); err != nil {
@@ -143,7 +151,7 @@ func buildAll(ctx context.Context, p *project) error {
 
 // packageDir is the output directory of one built target.
 func (p *project) packageDir(target string) string {
-	return filepath.Join(p.Build.Output, fmt.Sprintf("%s-%s-%s", p.Name, p.Version, target))
+	return filepath.Join(p.Build.Output, fmt.Sprintf("%s-%s-%s", p.outputStem(), p.Version, target))
 }
 
 // buildPackages builds each target's package into its directory, up to
@@ -603,14 +611,19 @@ func buildTarget(ctx context.Context, p *project, target, dir string) error {
 
 // buildMacUniversal joins the two macOS app builds before the bundle is signed and packaged. Each architecture is built through the normal pipeline first, so resources, widgets and optional libraries keep the same inputs as their single-architecture counterparts.
 func buildMacUniversal(ctx context.Context, p *project, dir string) error {
+	return buildMacUniversalWith(ctx, p, dir, buildMacApp)
+}
+
+// buildMacUniversalWith is buildMacUniversal with the per-architecture build, which tests replace.
+func buildMacUniversalWith(ctx context.Context, p *project, dir string, build func(context.Context, *project, string, string) (string, error)) error {
 	p.noticeArchitectures = []string{"arm64", "amd64"}
 	work, err := os.MkdirTemp(dir, ".universal-")
 	if err != nil {
 		return err
 	}
 	defer os.RemoveAll(work)
-	archCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
+	archCtx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
 	perArchWorkers := compileWorkers(2)
 	if p.buildParallel > 0 {
 		perArchWorkers = max(1, p.buildParallel/2)
@@ -625,22 +638,27 @@ func buildMacUniversal(ctx context.Context, p *project, dir string) error {
 		wg             sync.WaitGroup
 	)
 	wg.Go(func() {
-		arm, armErr = buildMacApp(archCtx, &armP, filepath.Join(work, "arm64"), "arm64")
+		arm, armErr = build(archCtx, &armP, filepath.Join(work, "arm64"), "arm64")
 		if armErr != nil {
-			cancel()
+			cancel(armErr)
 		}
 	})
 	wg.Go(func() {
-		x64, x64Err = buildMacApp(archCtx, &x64P, filepath.Join(work, "x64"), "amd64")
+		x64, x64Err = build(archCtx, &x64P, filepath.Join(work, "x64"), "amd64")
 		if x64Err != nil {
-			cancel()
+			cancel(x64Err)
 		}
 	})
 	wg.Wait()
-	if armErr != nil {
-		return armErr
-	}
-	if x64Err != nil {
+	// The first failure cancels the other build, whose error is then only
+	// the cancellation; report the cause that stopped it.
+	if armErr != nil || x64Err != nil {
+		if cause := context.Cause(archCtx); cause != nil {
+			return cause
+		}
+		if armErr != nil {
+			return armErr
+		}
 		return x64Err
 	}
 	p.thirdPartyNotices = armP.thirdPartyNotices
@@ -662,14 +680,8 @@ func buildMacUniversal(ctx context.Context, p *project, dir string) error {
 		}
 		return releaseMacStorePackage(ctx, p, app, dir, "universal")
 	}
-	if p.Sign.Identity != "" {
-		if err := signMacApp(ctx, p, app); err != nil {
-			return err
-		}
-	} else {
-		if err := signUniversalAdHoc(ctx, p, app); err != nil {
-			return err
-		}
+	if err := signMacApp(ctx, p, app); err != nil {
+		return err
 	}
 	dmg := ""
 	if p.installers("macos") {
@@ -709,37 +721,6 @@ func lipoMacBinaries(ctx context.Context, app, other string) error {
 		}
 		return run(ctx, "lipo", "-create", path, otherPath, "-output", path)
 	})
-}
-
-// signUniversalAdHoc signs the joined bundle ad hoc again without sign.identity, as buildMacApp signed each architecture's, since lipo broke the signatures of what it joined.
-func signUniversalAdHoc(ctx context.Context, p *project, app string) error {
-	warnMacNonStoreFeatures(ctx, p)
-	_, skippedProfile, skippedAdHoc := p.macEntitlements("-")
-	warnSkippedMacEntitlements(ctx, skippedProfile, skippedAdHoc)
-	if appex := macWidgetsAppex(app); len(p.Widgets) > 0 {
-		if err := signMacWidgets(ctx, p, appex, "-"); err != nil {
-			return err
-		}
-	}
-	if err := signMacQuickLooks(ctx, p, app, "-"); err != nil {
-		return err
-	}
-	if err := signMacKeyboard(ctx, p, app, "-"); err != nil {
-		return err
-	}
-	err := filepath.WalkDir(filepath.Join(app, "Contents"), func(path string, entry fs.DirEntry, walkErr error) error {
-		if walkErr != nil || entry.IsDir() || !strings.HasSuffix(path, ".dylib") {
-			return walkErr
-		}
-		return run(ctx, "codesign", "--force", "--sign", "-", path)
-	})
-	if err != nil {
-		return err
-	}
-	if err := p.signMacCommands(ctx, app, adHocSignArgs); err != nil {
-		return err
-	}
-	return p.signMacAppBundleAdHoc(ctx, app)
 }
 
 // adHocSignArgs are codesign's arguments signing path ad hoc.
@@ -979,6 +960,9 @@ func goBuildCommand(ctx context.Context, p *project, out string, env []string, e
 		if !feats.imageDecode {
 			tags = append(tags, "nsgo_noimagedecode")
 		}
+		if !feats.downloads {
+			tags = append(tags, "nsgo_nodownloads")
+		}
 	}
 	if p.Release && !p.devClient && !p.testBinary && len(p.Plugins) == 0 && bundlesGhosttyFile(extra.target, listed) {
 		// The tool stages libghostty-vt beside the executable, which the
@@ -1170,6 +1154,9 @@ type coreFeatureUsage struct {
 	webView         bool
 	glass           bool
 	imageDecode     bool
+	downloads       bool
+	// userAuth is no build tag: the Linux packages of an app that uses it install its polkit policy.
+	userAuth bool
 }
 
 // listedPackagesCoreFeatures scans non-standard NSGo-importing packages in pkgs
@@ -1182,13 +1169,6 @@ func listedPackagesCoreFeatures(pkgs []licensePackage, overlayFiles map[string]s
 		[]byte("SelectionBlock"),
 		[]byte("FormatSelection"),
 		[]byte("TextView"),
-	}
-	twNeedles := [][]byte{
-		[]byte("Class"),
-		[]byte("StyleSheet"),
-		[]byte("Tailwind"),
-		[]byte("FormSection"),
-		[]byte("UnknownClasses"),
 	}
 	curNeedles := [][]byte{
 		[]byte("CursorImage"),
@@ -1222,6 +1202,7 @@ func listedPackagesCoreFeatures(pkgs []licensePackage, overlayFiles map[string]s
 		[]byte("TabShell"),
 		[]byte("Segmented"),
 		[]byte("BusyLabel"),
+		[]byte("FormRow"),
 	}
 	scanNeedles := [][]byte{
 		[]byte("ScanCode"),
@@ -1240,18 +1221,17 @@ func listedPackagesCoreFeatures(pkgs []licensePackage, overlayFiles map[string]s
 	authNeedles := [][]byte{
 		[]byte("AuthSession"),
 	}
+	userAuthNeedles := [][]byte{
+		[]byte("AuthenticateUser"),
+		[]byte("DeviceCredentialAvailable"),
+		[]byte("BiometricAvailability"),
+	}
 	speakNeedles := [][]byte{
 		[]byte("Speak"),
 		[]byte("Voices"),
 	}
 	webViewNeedles := [][]byte{
 		[]byte("WebView"),
-	}
-	glassNeedles := [][]byte{
-		[]byte("Glass"),
-		[]byte("ScrollView"),
-		[]byte("Toast"),
-		[]byte("FloatingConversation"),
 	}
 	imageDecodeNeedles := [][]byte{
 		[]byte("Image"),
@@ -1280,6 +1260,23 @@ func listedPackagesCoreFeatures(pkgs []licensePackage, overlayFiles map[string]s
 		[]byte("Spinner"),
 		[]byte("ProgressRing"),
 		[]byte("Shader"),
+	}
+	downloadNeedles := [][]byte{
+		[]byte(".Download"),
+		[]byte("OnDownloadUpdate"),
+		[]byte("DownloadRequest"),
+		[]byte("DownloadOptions"),
+		[]byte("DownloadTask"),
+		[]byte("DownloadState"),
+		[]byte("DownloadProgress"),
+		[]byte("ErrDownloadUnavailable"),
+		[]byte("DownloadQueued"),
+		[]byte("DownloadRunning"),
+		[]byte("DownloadPaused"),
+		[]byte("DownloadCompleted"),
+		[]byte("DownloadFailed"),
+		[]byte("DownloadCanceled"),
+		[]byte("DownloadInterrupted"),
 	}
 	containsAny := func(data []byte, needles [][]byte) bool {
 		for _, n := range needles {
@@ -1316,9 +1313,9 @@ func listedPackagesCoreFeatures(pkgs []licensePackage, overlayFiles map[string]s
 	allSet := func() bool {
 		return out.selectionFormat && out.tailwind && out.customCursor &&
 			out.shaders && out.kageCompile && out.grid && out.scanCode && out.buttonBusy && out.hostBridge &&
-			out.authSession && out.speak && out.webView && out.glass && out.imageDecode
+			out.authSession && out.speak && out.webView && out.glass && out.imageDecode && out.downloads && out.userAuth
 	}
-	scanFile := func(path string, checkSel, checkTW, checkCur, checkShader, checkKage, importsCore, importsGPU, checkGrid, checkScan, checkBusy, checkHost, checkAuth, checkSpeak, checkWebView, checkGlass, checkImg bool) {
+	scanFile := func(path string, checkSel, checkTW, checkCur, checkShader, checkKage, importsCore, importsGPU, checkGrid, checkScan, checkBusy, checkHost, checkAuth, checkUserAuth, checkSpeak, checkWebView, checkGlass, checkImg, checkDownloads bool) {
 		if (!checkSel || out.selectionFormat) &&
 			(!checkTW || out.tailwind) &&
 			(!checkCur || out.customCursor) &&
@@ -1329,10 +1326,12 @@ func listedPackagesCoreFeatures(pkgs []licensePackage, overlayFiles map[string]s
 			(!checkBusy || out.buttonBusy) &&
 			(!checkHost || out.hostBridge) &&
 			(!checkAuth || out.authSession) &&
+			(!checkUserAuth || out.userAuth) &&
 			(!checkSpeak || out.speak) &&
 			(!checkWebView || out.webView) &&
 			(!checkGlass || out.glass) &&
-			(!checkImg || out.imageDecode) {
+			(!checkImg || out.imageDecode) &&
+			(!checkDownloads || out.downloads) {
 			return
 		}
 		data, err := os.ReadFile(path)
@@ -1367,6 +1366,9 @@ func listedPackagesCoreFeatures(pkgs []licensePackage, overlayFiles map[string]s
 			if checkAuth {
 				out.authSession = true
 			}
+			if checkUserAuth {
+				out.userAuth = true
+			}
 			if checkSpeak {
 				out.speak = true
 			}
@@ -1379,12 +1381,15 @@ func listedPackagesCoreFeatures(pkgs []licensePackage, overlayFiles map[string]s
 			if checkImg {
 				out.imageDecode = true
 			}
+			if checkDownloads {
+				out.downloads = true
+			}
 			return
 		}
 		if checkSel && !out.selectionFormat && containsAny(data, selNeedles) {
 			out.selectionFormat = true
 		}
-		if checkTW && !out.tailwind && containsAny(data, twNeedles) {
+		if checkTW && !out.tailwind && fileUsesTailwind(data) {
 			out.tailwind = true
 		}
 		if checkCur && !out.customCursor && containsAny(data, curNeedles) {
@@ -1411,17 +1416,30 @@ func listedPackagesCoreFeatures(pkgs []licensePackage, overlayFiles map[string]s
 		if checkAuth && !out.authSession && containsAny(data, authNeedles) {
 			out.authSession = true
 		}
+		if checkUserAuth && !out.userAuth && containsAny(data, userAuthNeedles) {
+			out.userAuth = true
+		}
 		if checkSpeak && !out.speak && containsAny(data, speakNeedles) {
 			out.speak = true
 		}
 		if checkWebView && !out.webView && containsAny(data, webViewNeedles) {
 			out.webView = true
 		}
-		if checkGlass && !out.glass && containsAny(data, glassNeedles) {
+		if checkGlass && !out.glass && fileUsesGlass(data) {
 			out.glass = true
 		}
 		if checkImg && !out.imageDecode && containsAny(data, imageDecodeNeedles) {
 			out.imageDecode = true
+		}
+		if checkDownloads && !out.downloads && containsAny(data, downloadNeedles) {
+			out.downloads = true
+		}
+	}
+	// A package whose dependencies import NSGo sets a style's fields through their aliases of its types without importing it. go list puts dependencies first.
+	reachesNSGo := map[string]bool{}
+	for _, pkg := range pkgs {
+		if !pkg.Standard && (importsNSGo(pkg) || slices.ContainsFunc(pkg.Imports, func(imp string) bool { return reachesNSGo[imp] })) {
+			reachesNSGo[pkg.ImportPath] = true
 		}
 	}
 	for _, pkg := range pkgs {
@@ -1440,14 +1458,15 @@ func listedPackagesCoreFeatures(pkgs []licensePackage, overlayFiles map[string]s
 		// packages that do not import NSGo do not decide whether an app uses
 		// optional features. Keep non-dependency root packages (such as testdata
 		// fixtures under internal/) eligible so their own feature usage is scanned.
-		if (pkg.DepOnly && (p == corePath || strings.HasPrefix(p, corePath+"/internal/") || p == nsgoModule || strings.HasPrefix(p, nsgoModule+"/internal/") || isFrameworkLocales(p))) || !importsNSGo(pkg) {
+		if (pkg.DepOnly && (p == corePath || strings.HasPrefix(p, corePath+"/internal/") || p == nsgoModule || strings.HasPrefix(p, nsgoModule+"/internal/") || isFrameworkLocales(p))) || !reachesNSGo[p] {
 			continue
 		}
+		imports := importsNSGo(pkg)
 		// base/textview is imported by ui (for ui.TextView) even when an app never
 		// constructs TextView; skip base/textview itself and ui/textview.go while
 		// still checking every other package for "TextView".
 		inTextView := p == nsgoModule+"/base/textview" || strings.HasPrefix(p, nsgoModule+"/base/textview/")
-		checkSel := !inTextView
+		checkSel := imports && !inTextView
 		// base, ui, desktop, mobile, icons and updater are NSGo's built-in
 		// component/platform/icon packages; they reference optional core
 		// capabilities on behalf of callers, which the needles catch in app
@@ -1458,7 +1477,9 @@ func listedPackagesCoreFeatures(pkgs []licensePackage, overlayFiles map[string]s
 			strings.HasPrefix(p, nsgoModule+"/base/") || strings.HasPrefix(p, nsgoModule+"/ui/") ||
 			strings.HasPrefix(p, nsgoModule+"/desktop/") || strings.HasPrefix(p, nsgoModule+"/mobile/") ||
 			strings.HasPrefix(p, nsgoModule+"/icons/") || strings.HasPrefix(p, nsgoModule+"/updater/")
-		checkTW := !inFramework
+		checkStyles := !inFramework
+		// The rest looks only in packages that import NSGo themselves.
+		inFramework = inFramework || !imports
 		checkCur := !inFramework
 		checkShader := !inFramework
 		checkKage := !inFramework
@@ -1469,10 +1490,11 @@ func listedPackagesCoreFeatures(pkgs []licensePackage, overlayFiles map[string]s
 		checkBusy := !inFramework
 		checkHost := !inFramework
 		checkAuth := !inFramework
+		checkUserAuth := !inFramework
 		checkSpeak := !inFramework
 		checkWebView := !inFramework
-		checkGlass := !inFramework
 		checkImg := !inFramework
+		checkDownloads := !inFramework
 		for _, name := range slices.Concat(pkg.GoFiles, pkg.CgoFiles) {
 			fSel := checkSel
 			if p == nsgoModule+"/ui" && name == "textview.go" {
@@ -1484,14 +1506,14 @@ func listedPackagesCoreFeatures(pkgs []licensePackage, overlayFiles map[string]s
 					path = mapped
 				}
 			}
-			scanFile(path, fSel, checkTW, checkCur, checkShader, checkKage, importsCore, importsGPU, checkGrid, checkScan, checkBusy, checkHost, checkAuth, checkSpeak, checkWebView, checkGlass, checkImg)
+			scanFile(path, fSel, checkStyles, checkCur, checkShader, checkKage, importsCore, importsGPU, checkGrid, checkScan, checkBusy, checkHost, checkAuth, checkUserAuth, checkSpeak, checkWebView, checkStyles, checkImg, checkDownloads)
 		}
 		if !pkg.DepOnly {
 			for name, mapped := range overlayFiles {
 				if !strings.HasSuffix(name, ".go") {
 					continue
 				}
-				scanFile(mapped, checkSel, checkTW, checkCur, checkShader, checkKage, importsCore, importsGPU, checkGrid, checkScan, checkBusy, checkHost, checkAuth, checkSpeak, checkWebView, checkGlass, checkImg)
+				scanFile(mapped, checkSel, checkStyles, checkCur, checkShader, checkKage, importsCore, importsGPU, checkGrid, checkScan, checkBusy, checkHost, checkAuth, checkUserAuth, checkSpeak, checkWebView, checkStyles, checkImg, checkDownloads)
 			}
 		}
 	}
@@ -1727,10 +1749,13 @@ func buildMacApp(ctx context.Context, p *project, dir, arch string) (string, err
 	if err := p.addCommands(ctx, "macos_"+goArchName(arch), filepath.Join(app, "Contents", "MacOS")); err != nil {
 		return "", err
 	}
-	stage(ctx, "signing")
 	if err := addMacLibraries(ctx, p, app, arch); err != nil {
 		return "", err
 	}
+	if p.Release {
+		return app, nil
+	}
+	stage(ctx, "signing")
 	if err := p.signMacCommands(ctx, app, adHocSignArgs); err != nil {
 		return "", err
 	}
@@ -1738,6 +1763,10 @@ func buildMacApp(ctx context.Context, p *project, dir, arch string) (string, err
 }
 
 func compileWindowsExe(ctx context.Context, p *project, dir, arch string) ([]byte, error) {
+	stem := p.outputStem()
+	if err := validateWindowsFileName(stem); err != nil {
+		return nil, fmt.Errorf("windows executable %q: %w", stem+".exe", err)
+	}
 	syso, err := windowsAppObject(ctx, p, arch)
 	if err != nil {
 		return nil, err
@@ -1751,7 +1780,7 @@ func compileWindowsExe(ctx context.Context, p *project, dir, arch string) ([]byt
 	if err != nil {
 		return nil, err
 	}
-	err = goBuildWith(ctx, p, filepath.Join(dir, p.Name+".exe"),
+	err = goBuildWith(ctx, p, filepath.Join(dir, stem+".exe"),
 		env,
 		buildExtra{target: target, files: files}, "-H=windowsgui")
 	return syso, err
@@ -1778,7 +1807,10 @@ func buildWindows(ctx context.Context, p *project, dir, arch string) error {
 	if err := addDesktopLibraries(ctx, p, dir, "windows", arch); err != nil {
 		return err
 	}
-	return p.addCommands(ctx, "windows_"+goArchName(arch), dir)
+	if err := p.addCommands(ctx, "windows_"+goArchName(arch), dir); err != nil {
+		return err
+	}
+	return validateWindowsDir(dir, nil)
 }
 
 // buildLinux writes <dir>/<name> with the resources, icon and the app's commands beside it.
@@ -1787,7 +1819,7 @@ func buildLinux(ctx context.Context, p *project, dir, arch string) error {
 	if err != nil {
 		return err
 	}
-	if err := goBuildWith(ctx, p, filepath.Join(dir, p.Name),
+	if err := goBuildWith(ctx, p, filepath.Join(dir, p.outputStem()),
 		env, buildExtra{target: "linux_" + goArchName(arch)}); err != nil {
 		return err
 	}
@@ -1893,15 +1925,20 @@ func buildHarmonyHAP(ctx context.Context, p *project, dir, site string, code int
 	if mode == "" {
 		mode = "auto"
 	}
+	opts := harmony.Options{
+		Permissions: p.Harmonyos.Permissions,
+		MinSDK:      p.Harmonyos.MinSDK,
+		Orientation: p.Harmonyos.Orientation,
+	}
 	exact := func(output string) (string, error) {
-		hostDir, err := harmony.CompileHost(ctx, p.ID)
+		hostDir, err := harmony.CompileHost(ctx, p.ID, opts)
 		if err != nil {
 			return "", err
 		}
-		return harmony.PackageWithHost(output, site, hostDir, p.Name, p.ID, p.Version, code, p.Harmonyos.Permissions)
+		return harmony.PackageWithHost(output, site, hostDir, p.Name, p.ID, p.Version, code, opts)
 	}
 	padded := func() (string, error) {
-		return harmony.Package(dir, site, p.Name, p.ID, p.Version, code, p.Harmonyos.Permissions)
+		return harmony.Package(dir, site, p.Name, p.ID, p.Version, code, opts)
 	}
 	report := func(name string) {
 		if name != "" {
@@ -2035,13 +2072,24 @@ func buildWeb(ctx context.Context, p *project, dir string, dev bool) error {
 		defer func() { p.site, p.pluginWeb = false, nil }()
 	}
 	lazySpecs, _ := wasmLazySpecs(ctx, p, env, nil)
+	noWOFF := !dev && p.webNeedsNoWOFF(ctx, env)
+	lazyWOFF := !dev && !noWOFF && p.Wasm.Split != "off" && !webHasShippedWOFF(p) && !hasLazyChunkSpec(lazySpecs, woffChunkName)
+	if lazyWOFF {
+		lazySpecs = append(lazySpecs, woffLazyChunkSpec())
+	}
 	wantSplit := shouldSplitWeb(p, lazySpecs)
+	var extra buildExtra
+	if noWOFF {
+		extra.tags = []string{"nsgo_nowoff"}
+	} else if lazyWOFF {
+		extra.tags = []string{"nsgo_lazy_woff"}
+	}
 	if wantSplit {
-		if err := goBuildWith(ctx, p, wasm, env, buildExtra{}, "-s=false"); err != nil {
+		if err := goBuildWith(ctx, p, wasm, env, extra, "-s=false"); err != nil {
 			return err
 		}
 	} else {
-		if err := goBuild(ctx, p, wasm, env); err != nil {
+		if err := goBuildWith(ctx, p, wasm, env, extra); err != nil {
 			return err
 		}
 	}
@@ -2052,12 +2100,17 @@ func buildWeb(ctx context.Context, p *project, dir string, dev bool) error {
 		if err != nil {
 			return err
 		}
+		var loadChunkFuncs []string
+		if lazyWOFF {
+			loadChunkFuncs = []string{"github.com/nsgo-dev/nsgo/internal/driver.ensureWOFFDecoder"}
+		}
 		splitRes, err = wasmsplit.Split(raw, wasmsplit.Options{
 			Mode:            wasmSplitMode(p.Wasm),
 			MaxWasmBytes:    p.Wasm.MaxChunkBytes,
 			ExternalizeData: p.Wasm.ExternalizeData,
 			KeepNames:       dev,
 			LazyChunks:      lazySpecs,
+			LoadChunkFuncs:  loadChunkFuncs,
 		})
 		if err != nil {
 			return err
@@ -2084,6 +2137,9 @@ func buildWeb(ctx context.Context, p *project, dir string, dev bool) error {
 	js, err := os.ReadFile(filepath.Join(goroot, "lib", "wasm", "wasm_exec.js"))
 	if err != nil {
 		return err
+	}
+	if splitRes != nil && (len(splitRes.BootChunks) > 0 || len(splitRes.LazyChunks) > 0) {
+		js = wasmExecWithSplitFallback(js)
 	}
 	img, err := p.iconImage()
 	if err != nil {
@@ -2149,6 +2205,11 @@ func buildWeb(ctx context.Context, p *project, dir string, dev bool) error {
 		}
 		page["Host"] = app.Host
 	}
+	type pendingCompress struct {
+		path  string
+		apply func(wasmCopies)
+	}
+	var toCompress []pendingCompress
 	if dev {
 		if err := copyResources(p, dir); err != nil {
 			return err
@@ -2162,14 +2223,14 @@ func buildWeb(ctx context.Context, p *project, dir string, dev bool) error {
 		if err := os.Rename(wasm, path); err != nil {
 			return err
 		}
-		stage(ctx, "compressing the web module")
-		copies, err := writeWebWasmCopies(path, p.Web.Compress)
-		if err != nil {
-			return err
-		}
-		app.WasmGzip, app.WasmGzipSize = copies.gzipPath, copies.gzipSize
-		app.WasmBrotli, app.WasmBrotliSize = copies.brotliPath, copies.brotliSize
-		cacheCompressed(app.Wasm, app.WasmGzip, app.WasmBrotli, true)
+		toCompress = append(toCompress, pendingCompress{
+			path: path,
+			apply: func(copies wasmCopies) {
+				app.WasmGzip, app.WasmGzipSize = copies.gzipPath, copies.gzipSize
+				app.WasmBrotli, app.WasmBrotliSize = copies.brotliPath, copies.brotliSize
+				cacheCompressed(app.Wasm, app.WasmGzip, app.WasmBrotli, true)
+			},
+		})
 		if app.Resources, err = copyHashedResources(p, dir); err != nil {
 			return err
 		}
@@ -2186,44 +2247,82 @@ func buildWeb(ctx context.Context, p *project, dir string, dev bool) error {
 	}
 	if splitRes != nil && (len(splitRes.BootChunks) > 0 || len(splitRes.LazyChunks) > 0 || len(splitRes.DataChunks) > 0) {
 		chunks := &webWasmChunks{Mode: string(splitRes.Mode), Traps: wasmTrapMap(splitRes.UnloadedTraps)}
-		writeChunkWasm := func(baseName string, raw []byte, precache bool) (webWasmChunkFile, error) {
+		writeChunkWasm := func(baseName string, raw []byte) (string, string, error) {
 			name := baseName
 			if !dev {
 				name = hashedName(baseName, raw)
 			}
 			full := filepath.Join(dir, name)
 			if err := os.WriteFile(full, raw, 0o644); err != nil {
-				return webWasmChunkFile{}, err
+				return "", "", err
 			}
-			entry := webWasmChunkFile{Wasm: name, WasmSize: int64(len(raw))}
-			if !dev {
-				copies, err := writeWebWasmCopies(full, p.Web.Compress)
-				if err != nil {
-					return webWasmChunkFile{}, err
-				}
-				entry.WasmGzip, entry.WasmBrotli = copies.gzipPath, copies.brotliPath
-				cacheCompressed(entry.Wasm, entry.WasmGzip, entry.WasmBrotli, precache)
-			}
-			return entry, nil
+			return name, full, nil
 		}
-		for _, bc := range splitRes.BootChunks {
-			entry, err := writeChunkWasm(bc.Name+".wasm", bc.Bytes, true)
+		chunks.Boot = make([]webWasmChunkFile, len(splitRes.BootChunks))
+		for i, bc := range splitRes.BootChunks {
+			name, full, err := writeChunkWasm(bc.Name+".wasm", bc.Bytes)
 			if err != nil {
 				return err
 			}
-			chunks.Boot = append(chunks.Boot, entry)
+			chunks.Boot[i] = webWasmChunkFile{Wasm: name, WasmSize: int64(len(bc.Bytes))}
+			if !dev {
+				idx := i
+				toCompress = append(toCompress, pendingCompress{
+					path: full,
+					apply: func(copies wasmCopies) {
+						chunks.Boot[idx].WasmGzip, chunks.Boot[idx].WasmBrotli = copies.gzipPath, copies.brotliPath
+						cacheCompressed(chunks.Boot[idx].Wasm, copies.gzipPath, copies.brotliPath, true)
+					},
+				})
+			}
 		}
 		if len(splitRes.LazyChunks) > 0 {
 			chunks.Lazy = make(map[string]webWasmChunkFile, len(splitRes.LazyChunks))
 			for _, lc := range splitRes.LazyChunks {
-				entry, err := writeChunkWasm("chunk-"+lc.Name+".wasm", lc.Bytes, p.Web.Offline.Precaches("chunks/"+lc.Name))
+				name, full, err := writeChunkWasm("chunk-"+lc.Name+".wasm", lc.Bytes)
 				if err != nil {
 					return err
 				}
+				entry := webWasmChunkFile{Wasm: name, WasmSize: int64(len(lc.Bytes))}
+				precache := p.Web.Offline.Precaches("chunks/" + lc.Name)
+				var dictFull string
+				if lazyWOFF && lc.Name == woffChunkName {
+					dictBytes := brotli.DictionaryBytes()
+					dictName := hashedName("woff-dict.bin", dictBytes)
+					dictFull = filepath.Join(dir, dictName)
+					if err := os.WriteFile(dictFull, dictBytes, 0o644); err != nil {
+						return err
+					}
+					entry.Dict = dictName
+				}
 				chunks.Lazy[lc.Name] = entry
+				if !dev {
+					chunkKey := lc.Name
+					toCompress = append(toCompress, pendingCompress{
+						path: full,
+						apply: func(copies wasmCopies) {
+							e := chunks.Lazy[chunkKey]
+							e.WasmGzip, e.WasmBrotli = copies.gzipPath, copies.brotliPath
+							chunks.Lazy[chunkKey] = e
+							cacheCompressed(e.Wasm, copies.gzipPath, copies.brotliPath, precache)
+						},
+					})
+					if dictFull != "" {
+						toCompress = append(toCompress, pendingCompress{
+							path: dictFull,
+							apply: func(copies wasmCopies) {
+								e := chunks.Lazy[chunkKey]
+								e.DictGzip, e.DictBrotli = copies.gzipPath, copies.brotliPath
+								chunks.Lazy[chunkKey] = e
+								cacheCompressed(e.Dict, copies.gzipPath, copies.brotliPath, precache)
+							},
+						})
+					}
+				}
 			}
 		}
-		for _, dc := range splitRes.DataChunks {
+		chunks.Data = make([]webDataChunkFile, len(splitRes.DataChunks))
+		for i, dc := range splitRes.DataChunks {
 			name := dc.Name + ".nsgd"
 			if !dev {
 				name = hashedName(name, dc.Bytes)
@@ -2232,18 +2331,33 @@ func buildWeb(ctx context.Context, p *project, dir string, dev bool) error {
 			if err := os.WriteFile(full, dc.Bytes, 0o644); err != nil {
 				return err
 			}
-			entry := webDataChunkFile{File: name, Size: int64(len(dc.Bytes))}
+			chunks.Data[i] = webDataChunkFile{File: name, Size: int64(len(dc.Bytes))}
 			if !dev {
-				copies, err := writeWebWasmCopies(full, p.Web.Compress)
-				if err != nil {
-					return err
-				}
-				entry.Gzip, entry.Brotli = copies.gzipPath, copies.brotliPath
-				cacheCompressed(entry.File, entry.Gzip, entry.Brotli, true)
+				idx := i
+				toCompress = append(toCompress, pendingCompress{
+					path: full,
+					apply: func(copies wasmCopies) {
+						chunks.Data[idx].Gzip, chunks.Data[idx].Brotli = copies.gzipPath, copies.brotliPath
+						cacheCompressed(chunks.Data[idx].File, copies.gzipPath, copies.brotliPath, true)
+					},
+				})
 			}
-			chunks.Data = append(chunks.Data, entry)
 		}
 		app.WasmChunks = chunks
+	}
+	if len(toCompress) > 0 {
+		stage(ctx, "compressing the web module")
+		paths := make([]string, len(toCompress))
+		for i, item := range toCompress {
+			paths[i] = item.path
+		}
+		allCopies, err := precompressWebFiles(paths, p.Web.Compress, p.Web.BrotliQuality)
+		if err != nil {
+			return err
+		}
+		for i, item := range toCompress {
+			item.apply(allCopies[i])
+		}
 	}
 	switch {
 	case app.WasmGzip != "":
@@ -2648,6 +2762,16 @@ func writePlist(path string, p *project, t *template.Template, extra string) err
 	}
 	plist := out.String()
 	if extra = strings.TrimSpace(extra); extra != "" {
+		// What Config.Validate cannot tell from nsgo.yaml alone, such as the icon's keys and those the catalogs write.
+		written, err := decodePartialPlist(extra)
+		if err != nil {
+			return err
+		}
+		for _, key := range slices.Sorted(maps.Keys(p.Apple.Info)) {
+			if _, ok := written[key]; ok {
+				return fmt.Errorf("nsgo.yaml: apple.info sets %s, which NSGo writes from the project's other settings; leave it out", key)
+			}
+		}
 		end := strings.LastIndex(plist, "</dict>")
 		plist = plist[:end] + "\t" + extra + "\n" + plist[end:]
 	}

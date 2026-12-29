@@ -36,3 +36,25 @@ func keyLabel(key, lang string) string {
 	}
 	return ""
 }
+
+// CurrentState returns what a screen reader without a native current-item
+// attribute announces c as in lang, or "" for AccessibilityCurrentNone.
+func CurrentState(lang string, c core.AccessibilityCurrent) string {
+	msgs := In(lang)
+	switch c {
+	case core.AccessibilityCurrentTrue:
+		return msgs.StateCurrent()
+	case core.AccessibilityCurrentPage:
+		return msgs.StateCurrentPage()
+	case core.AccessibilityCurrentStep:
+		return msgs.StateCurrentStep()
+	case core.AccessibilityCurrentLocation:
+		return msgs.StateCurrentLocation()
+	case core.AccessibilityCurrentDate:
+		return msgs.StateCurrentDate()
+	case core.AccessibilityCurrentTime:
+		return msgs.StateCurrentTime()
+	default:
+		return ""
+	}
+}

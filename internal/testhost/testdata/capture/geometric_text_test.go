@@ -15,63 +15,84 @@ import (
 // grid of cells, each a quarter pixel further right and down than the last,
 // filled, and stroked in the row below, and checks on the screen that its
 // ink follows evenly on both axes and its fill stays on its stroke, where
-// glyphs snapped to the pixel grid would jump.
+// glyphs snapped to the pixel grid would jump — both for plain text and for
+// letters beside a color emoji (#6230, #6649).
 func TestCanvasGeometricTextMovesSmoothly(t *testing.T) {
 	if nsgotest.Target() == "" {
 		t.Skip("run with nsgo test -target")
 	}
 	const (
-		cols, frames = 3, 9 // three columns keep the grid, 120 × 192 pt, on a phone emulator's narrow screen
-		cellW, cellH = 40, 32
+		cols, frames = 3, 9 // three columns keep the grid within a phone emulator's narrow screen
+		cellH        = 32
 		step         = 0.25 // in pixels
 	)
 	font := core.Font{Size: 18}
-	var scale float32
-	app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
-		scale = cx.Env().PixelRatio()
-		return core.View{Style: core.Style{Background: core.RGB(0xffffff), Width: core.Pct(100), Height: core.Pct(100)},
-			Children: []core.Node{core.Canvas{
-				TestID: "text",
-				Style:  core.Style{Width: core.Pt(cols * cellW), Height: core.Pt(2 * frames / cols * cellH)},
-				Draw: func(d *core.Drawing, _ core.Size) {
-					d.SetFillColor(core.RGB(0xffffff)).FillRect(0, 0, cols*cellW, 2*frames/cols*cellH)
-					d.SetTextRendering(core.TextRenderingGeometricPrecision)
-					d.SetFillColor(core.RGB(0)).SetStrokeColor(core.RGB(0)).SetLineWidth(1)
-					for i := range frames {
-						at := float32(i) * step / scale
-						x, y := float32(i%cols*cellW)+6+at, float32(i/cols*2*cellH)+22+at
-						d.FillText("Hg", x, y, font)
-						d.StrokeText("Hg", x, y+cellH, font)
-					}
-				},
-			}}}
-	}, nsgotest.Size(cols*cellW, 2*frames/cols*cellH))
-	app.Settle()
-	origin := app.Find("id:text").Bounds().Origin
-	var failed []string
-	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(50 * time.Millisecond) {
-		failed = checkGeometricText(app.Capture(), origin, scale, cols, frames, cellW, cellH, step)
-		if len(failed) == 0 {
-			return
-		}
-		if time.Now().After(deadline) {
-			break
-		}
-	}
-	for _, f := range failed {
-		t.Error(f)
+	for _, tc := range []struct {
+		name  string
+		text  string
+		cellW int
+	}{
+		{name: "plain", text: "Hg", cellW: 40},
+		{name: "beside-emoji", text: "Hg   \U0001F44D\U0001F3FD", cellW: 76},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var scale float32
+			var inkW int
+			app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+				scale = cx.Env().PixelRatio()
+				return core.View{Style: core.Style{Background: core.RGB(0xffffff), Width: core.Pct(100), Height: core.Pct(100)},
+					Children: []core.Node{core.Canvas{
+						TestID: "text",
+						Style:  core.Style{Width: core.Pt(core.Points(cols * tc.cellW)), Height: core.Pt(2 * frames / cols * cellH)},
+						Draw: func(d *core.Drawing, _ core.Size) {
+							inkW = min(tc.cellW, int(math.Ceil(float64(6+float32(frames)*step/max(scale, 1)+float32(d.MeasureText("Hg", font)))))+3)
+							d.SetFillColor(core.RGB(0xffffff)).FillRect(0, 0, float32(cols*tc.cellW), float32(2*frames/cols*cellH))
+							d.SetTextRendering(core.TextRenderingGeometricPrecision)
+							d.SetStrokeColor(core.RGB(0)).SetLineWidth(1)
+							for i := range frames {
+								at := float32(i) * step / scale
+								cellX, cellY := float32(i%cols*tc.cellW), float32(i/cols*2*cellH)
+								x, y := cellX+6+at, cellY+22+at
+								// Without an emoji font, the emoji draws as boxes wide enough to reach into the next cell, so each cell starts blank.
+								d.SetFillColor(core.RGB(0xffffff)).FillRect(cellX, cellY, float32(tc.cellW), 2*cellH)
+								d.SetFillColor(core.RGB(0)).FillText(tc.text, x, y, font)
+								d.StrokeText("Hg", x, y+cellH, font)
+							}
+						},
+					}}}
+			}, nsgotest.Size(core.Points(cols*tc.cellW), core.Points(2*frames/cols*cellH)))
+			app.Settle()
+			origin := app.Find("id:text").Bounds().Origin
+			var failed []string
+			for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(50 * time.Millisecond) {
+				failed = checkGeometricText(app.Capture(), origin, scale, cols, frames, tc.cellW, inkW, cellH, step)
+				if len(failed) == 0 {
+					return
+				}
+				if time.Now().After(deadline) {
+					break
+				}
+			}
+			for _, f := range failed {
+				t.Error(f)
+			}
+		})
 	}
 }
 
-// checkGeometricText reports the cells of img whose ink does not move by
-// step pixels from the last cell's, or whose stroke moves off its fill.
-func checkGeometricText(img image.Image, origin core.Point, scale float32, cols, frames, cellW, cellH int, step float64) []string {
+// checkGeometricText reports the cells of img whose ink within inkW points does
+// not move by step pixels from the last cell's, or whose stroke moves off its
+// fill.
+func checkGeometricText(img image.Image, origin core.Point, scale float32, cols, frames, cellW, inkW, cellH int, step float64) []string {
 	s := float64(scale)
+	if inkW <= 0 || inkW > cellW {
+		inkW = cellW
+	}
 	centroid := func(cx, cy int) (float64, float64, bool) {
 		x0, y0 := int(math.Round((float64(origin.X)+float64(cx))*s)), int(math.Round((float64(origin.Y)+float64(cy))*s))
 		var sum, sx, sy float64
 		for y := y0; y < y0+int(float64(cellH)*s); y++ {
-			for x := x0; x < x0+int(float64(cellW)*s); x++ {
+			for x := x0; x < x0+int(float64(inkW)*s); x++ {
 				// Premultiplied, so transparent pixels, such as a
 				// window's rounded corners, hold no ink.
 				r, g, b, a := img.At(x, y).RGBA()

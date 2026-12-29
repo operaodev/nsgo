@@ -87,6 +87,35 @@ func TestSubmenuTextFunc(t *testing.T) {
 	})
 }
 
+// TestSubmenuBackFunc follows the label for returning on a sheet while the submenu stays open, and leaves a fixed one as it is (#7220).
+func TestSubmenuBackFunc(t *testing.T) {
+	each(t, func(t *testing.T, e core.Environment) {
+		var back *core.Signal[string]
+		app, _ := start(t, e, func(cx *core.Scope) core.Node {
+			SetAdapt(cx, Adapt{Compact: CompactOn})
+			back = core.NewSignal(cx, "Back")
+			next := MenuItem{Text: "Next", OnSelect: func() { back.Set("Return") }, NoCloseOnSelect: true}
+			return core.View{Style: core.Style{AlignItems: core.AlignStart}, Children: []core.Node{
+				Menu{TestID: "menu", Trigger: Button{Text: "Config"}, Children: []core.Node{
+					Submenu{Text: "Live", BackFunc: back.Get, Children: []core.Node{next}},
+					Submenu{Text: "Fixed", Back: "Home", Children: []core.Node{next}},
+				}},
+			}}
+		})
+		app.Press("menu")
+		app.Press("role:menuitem Live")
+		app.Find("text:Back")
+		app.Press("role:menuitem Next")
+		if !app.Exists("role:menuitem Next") {
+			t.Fatal("the submenu closed as its label for returning changed")
+		}
+		app.Press("text:Return")
+		app.Press("role:menuitem Fixed")
+		app.Press("role:menuitem Next")
+		app.Find("text:Home")
+	})
+}
+
 // TestPopupSurfaceOpaqueElsewhereAndMenuGlassOnMacOS verifies that menus and
 // popovers use an opaque surface outside native macOS and macOS's system menu
 // backdrop material on native macOS.
@@ -102,6 +131,7 @@ func TestPopupSurfaceOpaqueElsewhereAndMenuGlassOnMacOS(t *testing.T) {
 		{"macos simulated", core.Environment{OS: core.OSMacOS, Idiom: core.IdiomDesktop, Locale: "en-US", Simulated: true, PopupMaterials: true}, false},
 		{"windows 11", core.Environment{OS: core.OSWindows, Idiom: core.IdiomDesktop, Locale: "en-US", PopupMaterials: true}, true},
 		{"windows 10", core.Environment{OS: core.OSWindows, Idiom: core.IdiomDesktop, Locale: "en-US"}, false},
+		{"linux with popup materials", core.Environment{OS: core.OSLinux, Idiom: core.IdiomDesktop, Locale: "en-US", PopupMaterials: true}, true},
 		{"linux", core.Environment{OS: core.OSLinux, Idiom: core.IdiomDesktop, Locale: "en-US"}, false},
 		{"web", core.Environment{OS: core.OSWeb, Idiom: core.IdiomDesktop, Locale: "en-US"}, false},
 	}

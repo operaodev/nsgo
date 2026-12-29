@@ -3,7 +3,6 @@ package base
 import (
 	"cmp"
 	"slices"
-	"strings"
 
 	"github.com/nsgo-dev/nsgo/core"
 	"github.com/nsgo-dev/nsgo/internal/logging"
@@ -52,15 +51,44 @@ func (n *treeNode) folder(at int) bool { return n.end > at+1 }
 type treeFlat struct {
 	nodes []treeNode
 	index map[string]int
+	// keys caches boxed node IDs for core.List key synchronization so
+	// repeated expand/collapse toggles do not re-box strings for every row.
+	keys []any
+}
+
+func countTreeItems(items []TreeItem) int {
+	n := len(items)
+	for i := range items {
+		if len(items[i].Children) > 0 {
+			n += countTreeItems(items[i].Children)
+		}
+	}
+	return n
 }
 
 func newTreeFlat(items []TreeItem) *treeFlat {
-	f := &treeFlat{index: map[string]int{}}
+	total := countTreeItems(items)
+	f := &treeFlat{
+		nodes: make([]treeNode, 0, total),
+		index: make(map[string]int, total),
+	}
 	f.push(items, treeRoot, 0)
 	if d := len(f.nodes) - len(f.index); d > 0 {
 		logging.Warnf("Tree: %d item(s) repeat the id of an item before them: ids are unique in a tree, and only the first expands or is selected", d)
 	}
 	return f
+}
+
+func (f *treeFlat) keyAt(n int) any {
+	if f.keys == nil {
+		f.keys = make([]any, len(f.nodes))
+	}
+	if k := f.keys[n]; k != nil {
+		return k
+	}
+	k := any(f.nodes[n].id)
+	f.keys[n] = k
+	return k
 }
 
 func (f *treeFlat) push(items []TreeItem, parent, depth int) {
@@ -106,14 +134,29 @@ func (f *treeFlat) children(n int) []int {
 
 // open is which nodes are expanded, the folders of ids, sorted.
 func (f *treeFlat) open(ids []string) []int {
-	var open []int
+	if len(ids) == 0 {
+		return nil
+	}
+	open := make([]int, 0, len(ids))
+	sorted := true
+	prev := -1
 	for _, id := range ids {
 		if n := f.find(id); f.folder(n) {
+			if n <= prev {
+				sorted = false
+			}
+			prev = n
 			open = append(open, n)
 		}
 	}
-	slices.Sort(open)
-	return slices.Compact(open)
+	if len(open) == 0 {
+		return nil
+	}
+	if !sorted {
+		slices.Sort(open)
+		open = slices.Compact(open)
+	}
+	return open
 }
 
 func (f *treeFlat) entry(n int) TreeEntry {
@@ -124,9 +167,37 @@ func (f *treeFlat) entry(n int) TreeEntry {
 // treeRows are the nodes the expanded items show, in order: a collapsed
 // subtree skipped whole, so they cost the rows shown.
 func treeRows(f *treeFlat, open []int) []int {
-	var rows []int
+	nodes := f.nodes
+	if len(nodes) == 0 {
+		return nil
+	}
+	if len(open) == 0 {
+		count := 0
+		for at := 0; at < len(nodes); at = nodes[at].end {
+			count++
+		}
+		rows := make([]int, 0, count)
+		for at := 0; at < len(nodes); at = nodes[at].end {
+			rows = append(rows, at)
+		}
+		return rows
+	}
+	count := 0
 	next := 0
-	for at := 0; at < len(f.nodes); {
+	for at := 0; at < len(nodes); {
+		count++
+		for next < len(open) && open[next] < at {
+			next++
+		}
+		if next < len(open) && open[next] == at {
+			at++
+		} else {
+			at = nodes[at].end
+		}
+	}
+	rows := make([]int, 0, count)
+	next = 0
+	for at := 0; at < len(nodes); {
 		rows = append(rows, at)
 		for next < len(open) && open[next] < at {
 			next++
@@ -134,7 +205,7 @@ func treeRows(f *treeFlat, open []int) []int {
 		if next < len(open) && open[next] == at {
 			at++
 		} else {
-			at = f.nodes[at].end
+			at = nodes[at].end
 		}
 	}
 	return rows
@@ -153,8 +224,8 @@ func treeRowNear(f *treeFlat, rows []int, n int) int {
 	if r := treeRowOf(rows, n); r >= 0 {
 		return r
 	}
-	for _, a := range f.ancestors(n) {
-		if r := treeRowOf(rows, a); r >= 0 {
+	for p := f.nodes[n].parent; p != treeRoot; p = f.nodes[p].parent {
+		if r := treeRowOf(rows, p); r >= 0 {
 			return r
 		}
 	}
@@ -195,16 +266,11 @@ func treeStep(f *treeFlat, rows []int, from int, s step) int {
 // it and around: the same character typed again moves on to the next label
 // starting with it, more characters keep the node while it still matches.
 func treeTyped(f *treeFlat, rows []int, from int, typed string) int {
-	chars := []rune(typed)
 	count := len(rows)
-	if len(chars) == 0 || count == 0 {
+	if typed == "" || count == 0 {
 		return -1
 	}
-	repeated := !slices.ContainsFunc(chars, func(c rune) bool { return c != chars[0] })
-	prefix := typed
-	if repeated {
-		prefix = string(chars[0])
-	}
+	prefix, repeated := repeatedRunePrefix(typed)
 	start := 0
 	if from >= 0 {
 		if r := treeRowNear(f, rows, from); r >= 0 {
@@ -216,7 +282,7 @@ func treeTyped(f *treeFlat, rows []int, from int, typed string) int {
 	}
 	for k := range count {
 		n := rows[(start+k)%count]
-		if f.enabled(n) && strings.HasPrefix(strings.ToLower(f.nodes[n].label), prefix) {
+		if f.enabled(n) && hasFoldPrefix(f.nodes[n].label, prefix) {
 			return n
 		}
 	}
@@ -271,6 +337,85 @@ func newTreeFollow(cx *core.Scope, node func() int) *treeFollow {
 func (l *treeFollow) of(n int) *core.Signal[int] { return l.lit[n%treeLit] }
 func (l *treeFollow) is(n int) bool              { return l.of(n).Get() == n }
 
+// treeOpenFollow spreads per-node expanded notifications over treeLit shards
+// so expanding or collapsing one folder only wakes rows in its shard instead
+// of every mounted row.
+type treeOpenFollow struct {
+	lit  [treeLit]*core.Signal[int]
+	flat *core.Memo[*treeFlat]
+	open *core.Memo[[]int]
+}
+
+func newTreeOpenFollow(cx *core.Scope, flat *core.Memo[*treeFlat], open *core.Memo[[]int]) *treeOpenFollow {
+	o := &treeOpenFollow{flat: flat, open: open}
+	for i := range o.lit {
+		o.lit[i] = core.NewSignal(cx, 0)
+	}
+	var lastFlat *treeFlat
+	var lastOpen []int
+	initialized := false
+	cx.Effect(func() {
+		nowFlat := flat.Get()
+		nowOpen := open.Get()
+		cx.Untrack(func() {
+			if !initialized {
+				initialized = true
+				lastFlat = nowFlat
+				lastOpen = nowOpen
+				return
+			}
+			var mask uint32
+			if nowFlat != lastFlat {
+				mask = ^uint32(0)
+			} else {
+				i, j := 0, 0
+				for i < len(lastOpen) && j < len(nowOpen) {
+					a, b := lastOpen[i], nowOpen[j]
+					switch {
+					case a == b:
+						i++
+						j++
+					case a < b:
+						mask |= 1 << (uint(a) % treeLit)
+						i++
+					default:
+						mask |= 1 << (uint(b) % treeLit)
+						j++
+					}
+				}
+				for ; i < len(lastOpen); i++ {
+					mask |= 1 << (uint(lastOpen[i]) % treeLit)
+				}
+				for ; j < len(nowOpen); j++ {
+					mask |= 1 << (uint(nowOpen[j]) % treeLit)
+				}
+			}
+			lastFlat = nowFlat
+			lastOpen = nowOpen
+			if mask == 0 {
+				return
+			}
+			cx.Batch(func() {
+				for b := range treeLit {
+					if mask&(1<<uint(b)) != 0 {
+						o.lit[b].Set(o.lit[b].GetUntracked() + 1)
+					}
+				}
+			})
+		})
+	})
+	return o
+}
+
+func (o *treeOpenFollow) is(n int) bool {
+	o.lit[n%treeLit].Get()
+	if !o.flat.GetUntracked().folder(n) {
+		return false
+	}
+	_, ok := slices.BinarySearch(o.open.GetUntracked(), n)
+	return ok
+}
+
 // Tree is items that hold items, virtualized: only the rows in view are
 // made, and the children of a collapsed item never are. The expanded items
 // are Expanded and OnExpandedChange, or its own from DefaultExpanded, the
@@ -298,7 +443,8 @@ type Tree struct {
 	// and collapses, as Collapsible's Reveal does.
 	Reveal bool
 	// Label is what assistive technology calls the tree.
-	Label string
+	Label     string
+	LabelFunc func() string
 	// ListClass and ListStyle are the scrolled rows', whose padding is the content's. ListStyleFunc merges over ListStyle whenever what it reads changes, restyling the rows in place: their scroll offset, the keyboard focus and keys stay.
 	ListClass     string
 	ListStyle     core.Style
@@ -327,15 +473,22 @@ type Tree struct {
 	// OnAction hears Return on a selected leaf, or a double press on any
 	// item, after the press's own events.
 	OnAction func(id string)
+	// OnItemPress hears every press of an enabled item's row, the selected
+	// one too, after the selection and expansion it makes and before a
+	// double press's OnAction: an app opening files on a single press does
+	// so where press.Clicks < 2. The keys never report it, nor does a press
+	// the row's content takes.
+	OnItemPress func(id string, press core.PressEvent)
 	// Ref's Focus and RevealItem are the tree's.
 	Ref       *TreeRef
 	Class     string
 	Style     core.Style
 	StyleFunc func() core.Style
 	TestID    string
-	// OnLayout and Tooltip are its view's, as a core.View's.
-	OnLayout func(core.Bounds)
-	Tooltip  core.Node
+	// OnLayout, OnFocusIn, OnFocusOut and Tooltip are its view's, as a core.View's.
+	OnLayout              func(core.Bounds)
+	OnFocusIn, OnFocusOut func()
+	Tooltip               core.Node
 }
 
 // TreeRow is the item a cell of a Tree shows, as signals.
@@ -409,6 +562,7 @@ func (t Tree) Render(cx *core.Scope) core.Node {
 	})
 	cursor := core.NewMemo(cx, func() int { return treeCursor(flat.Get(), shown.Get(), current.Get()) })
 	litSelected, litCursor := newTreeFollow(cx, current.Get), newTreeFollow(cx, cursor.Get)
+	litOpen := newTreeOpenFollow(cx, flat, open)
 	root, list := new(core.Ref), t.ListRef
 	if list == nil {
 		list = new(core.Ref)
@@ -419,25 +573,24 @@ func (t Tree) Render(cx *core.Scope) core.Node {
 	focused, held := core.NewSignal(cx, false), core.NewSignal(cx, 0)
 	a11y := core.NewSignal(cx, -1)
 	env := cx.Env()
-	first, last, known := 0, 0, false
+	// known: rows show whole, first to last; placed: the list said so.
+	first, last, known, placed := 0, 0, false, false
 	pendingRow := -1
 	pendingID := ""
+	// scrollTo scrolls the least that shows row whole, or its start when
+	// it is taller than the list.
 	scrollTo := func(row int) {
-		if row >= first && row <= last {
+		if known && row >= first && row <= last {
 			return
 		}
-		at := float32(1)
-		if row < first {
-			at = 0
-		}
-		list.ScrollToIndexAt(row, at, 0, false)
+		list.RevealIndex(row, false)
 	}
 	bring := func(row int) {
-		if known {
-			scrollTo(row)
-		} else {
+		if !placed {
+			// The list may not be placed yet: again once it shows rows.
 			pendingRow = row
 		}
+		scrollTo(row)
 	}
 	untrackedFlat := func() *treeFlat { return flat.GetUntracked() }
 	isOpen := func(n int) bool {
@@ -556,7 +709,7 @@ func (t Tree) Render(cx *core.Scope) core.Node {
 			setOpen(n, true)
 			return
 		}
-		for _, c := range f.children(n) {
+		for c := n + 1; c < f.nodes[n].end; c = f.nodes[c].end {
 			if f.enabled(c) {
 				selectNode(c, true)
 				return
@@ -621,11 +774,18 @@ func (t Tree) Render(cx *core.Scope) core.Node {
 		if core.Untracked(cx, func() bool { return is(t.Disabled) }) || !untrackedFlat().enabled(n) {
 			return
 		}
+		id := untrackedFlat().nodes[n].id
 		selectNode(n, false)
+		// The app may change Items in either callback, moving the row: find
+		// the item again.
+		n = untrackedFlat().find(id)
 		setOpen(n, !isOpen(n))
 		takeKeys()
+		if t.OnItemPress != nil {
+			t.OnItemPress(id, e)
+		}
 		if e.Clicks == 2 {
-			act(n)
+			act(untrackedFlat().find(id))
 		}
 	}
 	if t.Ref != nil {
@@ -653,9 +813,9 @@ func (t Tree) Render(cx *core.Scope) core.Node {
 					}
 				}
 			}
-			if (pendingID != "" || len(added) == 0) && treeRowOf(shown.GetUntracked(), n) >= 0 {
+			if row := treeRowOf(shown.GetUntracked(), n); (pendingID != "" || len(added) == 0) && row >= 0 {
 				pendingID = ""
-				bring(treeRowOf(shown.GetUntracked(), n))
+				bring(row)
 			}
 			return true
 		}
@@ -679,7 +839,7 @@ func (t Tree) Render(cx *core.Scope) core.Node {
 		atCursor := func() bool { n := node.Get(); return n >= 0 && litCursor.is(n) }
 		me := new(core.Ref)
 		cx.Effect(func() {
-			if n := node.Get(); n >= 0 && a11y.Get() == n {
+			if a := a11y.Get(); a >= 0 && a == node.Get() {
 				cx.Untrack(func() {
 					me.SetAccessibilityFocus()
 					a11y.Set(-1)
@@ -696,7 +856,7 @@ func (t Tree) Render(cx *core.Scope) core.Node {
 					press(n, e)
 				}
 			}}
-		v.Expanded = func() bool { n := node.Get(); return n >= 0 && flat.Get().folder(n) && slices.Contains(open.Get(), n) }
+		v.Expanded = func() bool { n := node.Get(); return n >= 0 && litOpen.is(n) }
 		v.Expandable = func() bool { return entry.Get().Folder }
 		switch {
 		case t.Row != nil:
@@ -724,18 +884,17 @@ func (t Tree) Render(cx *core.Scope) core.Node {
 		Key: func(i int) any {
 			rows := shown.GetUntracked()
 			if i < len(rows) {
-				return untrackedFlat().nodes[rows[i]].id
+				return untrackedFlat().keyAt(rows[i])
 			}
 			return i
 		},
 		Row:               row,
 		ViewabilityConfig: core.ViewabilityConfig{ItemVisiblePercentThreshold: 99.5},
 		OnViewableItemsChange: func(v core.ViewableItems) {
-			known = len(v.Viewable) > 0
-			if !known {
-				return
+			placed = true
+			if known = len(v.Viewable) > 0; known {
+				first, last = v.Viewable[0].Index, v.Viewable[len(v.Viewable)-1].Index
 			}
-			first, last = v.Viewable[0].Index, v.Viewable[len(v.Viewable)-1].Index
 			if pendingRow >= 0 {
 				r := pendingRow
 				pendingRow = -1
@@ -743,7 +902,7 @@ func (t Tree) Render(cx *core.Scope) core.Node {
 			}
 		}}
 	listStyle := core.Style{FlexGrow: 1, FlexShrink: core.Shrink(1), MinHeight: core.Pt(0)}.Merge(t.ListStyle)
-	return core.View{Ref: root, Class: t.Class, Style: t.Style, StyleFunc: t.StyleFunc, Role: core.RoleTree, Label: t.Label, TestID: t.TestID, OnLayout: t.OnLayout, Tooltip: t.Tooltip,
+	return core.View{Ref: root, Class: t.Class, Style: t.Style, StyleFunc: t.StyleFunc, Role: core.RoleTree, Label: t.Label, LabelFunc: t.LabelFunc, TestID: t.TestID, OnLayout: t.OnLayout, OnFocusIn: t.OnFocusIn, OnFocusOut: t.OnFocusOut, Tooltip: t.Tooltip,
 		Disabled: t.Disabled, Invalid: t.Invalid,
 		Focusable: func() bool { return !is(t.Disabled) },
 		OnFocus: func() {

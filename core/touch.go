@@ -44,7 +44,7 @@ type TouchEvent struct {
 }
 
 // StopPropagation keeps the views after this one on the path from
-// hearing the event.
+// hearing the event or negotiating the touch responder.
 func (e TouchEvent) StopPropagation() {
 	if e.stopped != nil {
 		*e.stopped = true
@@ -265,6 +265,13 @@ func (t *Tree) touched(ev driver.Event) {
 	if down == 0 {
 		s.last, s.about = TouchEvent{}, Touch{}
 	}
+	if r := s.responder; r != nil && e.Phase == TouchStart && !slices.ContainsFunc(e.Touches, func(p Touch) bool { return !p.Changed }) {
+		// Every finger went down just now: the platform lost the end of the
+		// touches r holds, and what these do is not r's to finish.
+		if t.releaseResponder(); r.alive() && r.responder != nil {
+			t.respond(r, r.responder.OnTerminate, e.Touches[0], &e)
+		}
+	}
 	switch {
 	case e.Phase == TouchStart && down == 1:
 		s.gesture = beginGesture(&e)
@@ -296,26 +303,36 @@ func (t *Tree) touched(ev driver.Event) {
 			}
 		}
 	}
-	// Capture from the outermost view in, then bubble out.
+	// Capture from the outermost view in, then bubble out. Stopping
+	// propagation also bounds responder negotiation to the portion of
+	// path already reached (outermost down to stopNode on capture, or
+	// leaf up to stopNode on bubble).
 	stopped := false
-	hear := func(n *node, f func(TouchEvent)) {
+	negotiatePath := path
+	hear := func(n *node, f func(TouchEvent)) bool {
 		if f != nil && n.alive() && !stopped {
 			local := t.localTouches(n, &e)
 			local.stopped = &stopped
 			t.within(n.owner, func() { f(local) })
+			return stopped
+		}
+		return false
+	}
+	for i := len(path) - 1; i >= 0 && !stopped; i-- {
+		if hear(path[i], path[i].h.touchCapture) {
+			negotiatePath = path[i:]
 		}
 	}
-	for _, p := range slices.Backward(path) {
-		hear(p, p.h.touchCapture)
-	}
-	for _, n := range path {
-		hear(n, n.h.touch)
+	for i := 0; i < len(path) && !stopped; i++ {
+		if hear(path[i], path[i].h.touch) {
+			negotiatePath = path[:i+1]
+		}
 	}
 	switch e.Phase {
 	case TouchStart:
-		t.negotiate(false, path, about, &e)
+		t.negotiate(false, negotiatePath, about, &e)
 	case TouchMove:
-		t.negotiate(true, path, about, &e)
+		t.negotiate(true, negotiatePath, about, &e)
 	}
 	r := s.responder
 	if r == nil {
@@ -621,8 +638,10 @@ func (t *Tree) claims(n *node, move, capture bool, about Touch, e *TouchEvent) (
 	return false, false
 }
 
-// grant makes n the responder; the gesture starts again there. It stays
-// pressed, for its Active style, until the touches end.
+// grant makes n the responder; the gesture starts again there. Any pending
+// press on, inside, or enclosing n is cancelled so a drag or touch claim does
+// not also fire OnPress on release, while n itself stays pressed for its
+// Active style until the touches end.
 func (t *Tree) grant(n *node, block bool, about Touch, e *TouchEvent) {
 	if !n.alive() || n.responder == nil {
 		return
@@ -631,6 +650,7 @@ func (t *Tree) grant(n *node, block bool, about Touch, e *TouchEvent) {
 	if s.responder.alive() {
 		t.setState(s.responder, statePressed, false)
 	}
+	t.cancelPress(n)
 	s.responder = n
 	s.gesture = beginGesture(e)
 	t.setState(n, statePressed, true)
@@ -761,6 +781,9 @@ func (t *Tree) dropCancelledPress(ev driver.Event) bool {
 		}
 		return false
 	case driver.EventPressDown:
+		if t.touches.responder != nil {
+			return t.pressCancelled(t.node(ev.ID))
+		}
 		t.touches.cancelled = nil
 		return false
 	case driver.EventInputModality:

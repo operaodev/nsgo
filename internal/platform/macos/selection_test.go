@@ -107,6 +107,46 @@ func (h *selectionHarness) rightClickInSurface(p apple.CGPoint) objc.ID {
 		evRightDown, loc, uint(0), 0.0, objc.Send[int](h.window, sel("windowNumber")), objc.ID(0), 0, 1, float32(1))
 }
 
+func TestTouchResponderBlocksSelection(t *testing.T) {
+	onMain(func() {
+		pool := objc.ID(apple.Class("NSAutoreleasePool")).Send(selNew)
+		defer pool.Send(sel("drain"))
+		h := newSelectionHarness(t, "hello world")
+		defer h.cleanup()
+
+		native := objc.ID(classView).Send(selNew)
+		native.Send(selSetFrame, apple.Rect(300, 0, 100, 200))
+		h.area.native.Send(selAddSubview, native)
+		responder := &view{
+			surface: h.surface, id: 3, kind: driver.KindView, native: native, content: native,
+			up: h.area, style: &driver.DefaultViewStyle, props: &driver.ViewProps{TouchResponder: true},
+		}
+		views[native] = responder
+		defer delete(views, native)
+
+		loc := objc.Send[apple.CGPoint](h.surface.native, sel("convertPoint:toView:"), apple.CGPoint{X: 350, Y: 100}, objc.ID(0))
+		event := objc.ID(apple.Class("NSEvent")).Send(
+			sel("mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:"),
+			evLeftDown, loc, uint(0), 0.0, objc.Send[int](h.window, sel("windowNumber")), objc.ID(0), 0, 1, float32(1))
+		if area, press := h.surface.areaAt(event); area != nil || press != nil {
+			t.Fatalf("areaAt over touch responder = (%v, %v), want (nil, nil)", area, press)
+		}
+		if !driver.TakesPress(responder.kind, responder.events, responder.viewProps()) {
+			t.Fatal("TakesPress over touch responder = false, want true")
+		}
+
+		panel := &view{kind: driver.KindView, props: &driver.ViewProps{TouchResponder: true}}
+		label := &view{kind: driver.KindText, up: panel, selectable: driver.SelectableOn}
+		if label.selects() {
+			t.Fatal("selectable text inside a touch responder selects")
+		}
+		panel.props = &driver.ViewProps{}
+		if !label.selects() {
+			t.Fatal("selectable text outside a touch responder does not select")
+		}
+	})
+}
+
 func TestSelectionGeometryUsesAreaCoordinates(t *testing.T) {
 	onMain(func() {
 		pool := objc.ID(apple.Class("NSAutoreleasePool")).Send(selNew)
@@ -124,6 +164,60 @@ func TestSelectionGeometryUsesAreaCoordinates(t *testing.T) {
 		if before.Range.Size.Width <= 0 || after.Range.Size.Width != 2*before.Range.Size.Width ||
 			before.Focus.Size.Height <= 0 || after.Focus.Size.Height != 2*before.Focus.Size.Height || after.Focus.Size.Width != 0 {
 			t.Fatalf("selection geometry after scaling: %+v, before: %+v", after, before)
+		}
+	})
+}
+
+// TestSelectionMenuOpensOnTheHighlightDrawn holds the selection's menu, and the look-up that shares its box, to where a transform draws the highlight.
+func TestSelectionMenuOpensOnTheHighlightDrawn(t *testing.T) {
+	onMain(func() {
+		pool := objc.ID(apple.Class("NSAutoreleasePool")).Send(selNew)
+		defer pool.Send(sel("drain"))
+		for _, on := range []string{"text", "area"} {
+			func() {
+				h := newSelectionHarness(t, "hello world")
+				defer h.cleanup()
+				v := h.textView
+				size := v.box.Size
+				middle := apple.CGPoint{X: 20 + float64(size.Width)/2, Y: 20 + float64(size.Height)/2}
+				if on == "area" {
+					// Its middle is the window's, so the text's moves from there too.
+					v = h.area
+					middle = apple.CGPoint{X: 200 + 2*(middle.X-200), Y: 100 + 2*(middle.Y-100)}
+					h.area.native.Send(selSetFrame, apple.Rect(150, 60, 400, 200))
+					middle.X, middle.Y = middle.X+150, middle.Y+60
+				}
+				layer := v.native.Send(selLayer)
+				if layer == 0 {
+					v.native.Send(selSetWantsLayer, true)
+					layer = v.native.Send(selLayer)
+				}
+				v.transformed = true
+				apple.SetTransform(layer, driver.Transform{Scale: 2})
+				defer apple.ForgetTransform(layer)
+				h.selectAll()
+
+				// The right end of the text drawn, which its layout does not reach.
+				w, hh := float64(size.Width), float64(size.Height)
+				end := apple.CGPoint{X: middle.X + w - 4, Y: middle.Y}
+				box, ok := h.surface.selecting.rectAt(h.rightClickInSurface(end))
+				if !ok {
+					t.Fatalf("%s: a click at %v is off the highlight", on, end)
+				}
+				if math.Abs(box.Origin.X-(middle.X-w)) > 3 || math.Abs(box.Size.Width-2*w) > 6 || math.Abs(box.Origin.Y+box.Size.Height/2-middle.Y) > hh/2 || math.Abs(box.Size.Height-2*hh) > 6 {
+					t.Errorf("%s: highlight drawn in %v, want %vx%v around %v", on, box, 2*w, 2*hh, middle)
+				}
+				if h.textView.native.Send(sel("menuForEvent:"), h.rightClickInSurface(end)) == 0 {
+					t.Errorf("%s: no menu over the highlight drawn", on)
+				}
+				if f := objc.Send[apple.CGRect](h.surface.selHelper, selFrame); f.Origin != box.Origin || f.Size.Width != box.Size.Width { // its height follows its own text
+					t.Errorf("%s: menu's text at %v, want %v", on, f, box)
+				}
+				off := apple.CGPoint{X: middle.X, Y: middle.Y + hh + 12}
+				if _, ok := h.surface.selecting.rectAt(h.rightClickInSurface(off)); ok {
+					t.Errorf("%s: a click under the text drawn is on the highlight", on)
+				}
+			}()
 		}
 	})
 }

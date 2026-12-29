@@ -645,7 +645,7 @@ func (s *surface) syncGlass() {
 	}
 	for gv := range eligible {
 		for cur := gv.el; cur.Truthy() && !cur.Equal(s.root.el); cur = cur.Get("parentElement") {
-			for sib := cur.Get("nextElementSibling"); sib.Truthy(); sib = sib.Get("nextElementSibling") {
+			for _, sib := range s.followingPaintSiblings(cur) {
 				if hasLayer(sib) || containsGlass(sib) {
 					continue
 				}
@@ -654,19 +654,9 @@ func (s *surface) syncGlass() {
 		}
 	}
 
-	// Sort layers in DOM document order (exact paint order).
+	// Sort layers in visual paint order.
 	slices.SortFunc(layerMap, func(a, b glassLayer) int {
-		if a.el.Equal(b.el) {
-			return 0
-		}
-		pos := a.el.Call("compareDocumentPosition", b.el).Int()
-		if pos&4 != 0 { // DOCUMENT_POSITION_FOLLOWING: b follows a
-			return -1
-		}
-		if pos&2 != 0 { // DOCUMENT_POSITION_PRECEDING: b precedes a
-			return 1
-		}
-		return 0
+		return s.comparePaintOrder(a.el, b.el)
 	})
 
 	// Update drawable attributes cleanly without touching unchanged ones.
@@ -892,36 +882,39 @@ func (s *surface) paintGlassStage() {
 			continue
 		}
 
+		clipL, clipT, clipR, clipB := s.ancestorOverflowBounds(layer.el, s.root.el, sr, pw, ph, dpr)
+		if clipR <= clipL || clipB <= clipT {
+			continue
+		}
+
 		ctx.Call("save")
 		s.clipAncestorOverflows(ctx, layer.el, s.root.el, sr, dpr)
 
 		// Outer box shadows (drawElementImage clips drawables to their border box).
 		drawGlassOuterShadows(ctx, &vs, gx*dpr, gy*dpr, float64(u.Rect[2]), float64(u.Rect[3]), u.Radii, dpr)
 
-		// Snapshot blurred backdrop region behind v from the stage canvas as painted so far (excluding v itself and anything above v).
+		// Snapshot blurred backdrop region behind v from the stage canvas as painted so far (excluding v itself and anything above v), clamped to both the stage and ancestor overflow clips so clipped glass views never sample or blur pixels from outside their scroll/overflow clip.
 		sigma := float64(u.Blur) * dpr
 		pad := math.Min(math.Max(math.Ceil(sigma*2.5), 4), 64)
 		boxLeft, boxTop := gx*dpr, gy*dpr
 		boxRight, boxBottom := boxLeft+float64(u.Rect[2]), boxTop+float64(u.Rect[3])
-		sx := math.Max(0, math.Floor(boxLeft-pad))
-		sy := math.Max(0, math.Floor(boxTop-pad))
-		ex := math.Min(pw, math.Ceil(boxRight+pad))
-		ey := math.Min(ph, math.Ceil(boxBottom+pad))
-		cw, ch := int(ex-sx), int(ey-sy)
-		if cw > 0 && ch > 0 {
-			if g.cropCanvas.Get("width").Int() != cw || g.cropCanvas.Get("height").Int() != ch {
-				g.cropCanvas.Set("width", cw)
-				g.cropCanvas.Set("height", ch)
-			}
-			g.cropCtx.Call("setTransform", 1, 0, 0, 1, 0, 0)
-			g.cropCtx.Call("clearRect", 0, 0, cw, ch)
-			g.cropCtx.Call("drawImage", g.stage, sx, sy, cw, ch, 0, 0, cw, ch)
+		if sx, sy, ex, ey, snapOK := webstyle.ComputeGlassBackdropClip(boxLeft, boxTop, boxRight, boxBottom, pad, clipL, clipT, clipR, clipB, pw, ph); snapOK {
+			cw, ch := int(ex-sx), int(ey-sy)
+			if cw > 0 && ch > 0 {
+				if g.cropCanvas.Get("width").Int() != cw || g.cropCanvas.Get("height").Int() != ch {
+					g.cropCanvas.Set("width", cw)
+					g.cropCanvas.Set("height", ch)
+				}
+				g.cropCtx.Call("setTransform", 1, 0, 0, 1, 0, 0)
+				g.cropCtx.Call("clearRect", 0, 0, cw, ch)
+				g.cropCtx.Call("drawImage", g.stage, sx, sy, cw, ch, 0, 0, cw, ch)
 
-			padX, padY := boxLeft-sx, boxTop-sy
-			if g.gl.render(g.cropCanvas, cw, ch, padX, padY, u, sigma) {
-				alpha := effectiveAncestorAlpha(layer.el, s.root.el) * float64(vs.Opacity)
-				ctx.Set("globalAlpha", math.Max(0, math.Min(1, alpha)))
-				ctx.Call("drawImage", g.gl.canvas, boxLeft, boxTop, float64(u.Rect[2]), float64(u.Rect[3]))
+				padX, padY := boxLeft-sx, boxTop-sy
+				if g.gl.render(g.cropCanvas, cw, ch, padX, padY, u, sigma) {
+					alpha := effectiveAncestorAlpha(layer.el, s.root.el) * float64(vs.Opacity)
+					ctx.Set("globalAlpha", math.Max(0, math.Min(1, alpha)))
+					ctx.Call("drawImage", g.gl.canvas, boxLeft, boxTop, float64(u.Rect[2]), float64(u.Rect[3]))
+				}
 			}
 		}
 
@@ -942,8 +935,13 @@ func layerLayoutOrigin(el, sr js.Value) (x, y float64, ok bool) {
 		return 0, 0, false
 	}
 	opr := op.Call("getBoundingClientRect")
-	x = (opr.Get("left").Float() + op.Get("clientLeft").Float() - sr.Get("left").Float()) + el.Get("offsetLeft").Float()
-	y = (opr.Get("top").Float() + op.Get("clientTop").Float() - sr.Get("top").Float()) + el.Get("offsetTop").Float()
+	var scrollX, scrollY float64
+	if tag := op.Get("tagName").String(); tag != "BODY" && tag != "HTML" {
+		scrollX = op.Get("scrollLeft").Float()
+		scrollY = op.Get("scrollTop").Float()
+	}
+	x = (opr.Get("left").Float() + op.Get("clientLeft").Float() - sr.Get("left").Float() - scrollX) + el.Get("offsetLeft").Float()
+	y = (opr.Get("top").Float() + op.Get("clientTop").Float() - sr.Get("top").Float() - scrollY) + el.Get("offsetTop").Float()
 	return x, y, true
 }
 
@@ -954,10 +952,16 @@ func (s *surface) compositeLayerCanvases(ctx, layerEl, sr js.Value, dpr float64)
 	if n == 0 {
 		return
 	}
+	list := make([]js.Value, n)
+	for i := range n {
+		list[i] = canvases.Index(i)
+	}
+	if n > 1 && s.stackedCount > 0 {
+		slices.SortFunc(list, s.comparePaintOrder)
+	}
 	stage := s.glass.stage
 	stageLeft, stageTop := sr.Get("left").Float(), sr.Get("top").Float()
-	for i := range n {
-		c := canvases.Index(i)
+	for _, c := range list {
 		if !c.Truthy() || c.Equal(stage) || c.Get("width").Int() <= 0 || c.Get("height").Int() <= 0 {
 			continue
 		}
@@ -1026,27 +1030,90 @@ func effectiveAncestorAlpha(el, rootEl js.Value) float64 {
 	return alpha
 }
 
-// clipAncestorOverflows intersects ctx's clip with every ancestor between el and stopEl whose overflow clips its descendants.
-func (s *surface) clipAncestorOverflows(ctx, el, stopEl, sr js.Value, dpr float64) {
+// elementPaddingClip returns p's padding-box rectangle and inset corner radii in stage pixels, matching CSS overflow clipping inside borders.
+func elementPaddingClip(p, cs js.Value, stageLeft, stageTop, dpr float64) (x, y, w, h float64, radii [4]float64, rounded bool) {
+	pr := p.Call("getBoundingClientRect")
+	bw, bh := pr.Get("width").Float(), pr.Get("height").Float()
+	scaleX, scaleY := 1.0, 1.0
+	if ow := p.Get("offsetWidth").Float(); ow > 0 && bw > 0 {
+		scaleX = bw / ow
+	}
+	if oh := p.Get("offsetHeight").Float(); oh > 0 && bh > 0 {
+		scaleY = bh / oh
+	}
+	bL := parseNumber(cs.Get("borderLeftWidth").String(), 0) * scaleX
+	bT := parseNumber(cs.Get("borderTopWidth").String(), 0) * scaleY
+	bR := parseNumber(cs.Get("borderRightWidth").String(), 0) * scaleX
+	bB := parseNumber(cs.Get("borderBottomWidth").String(), 0) * scaleY
+	x = (pr.Get("left").Float() - stageLeft + bL) * dpr
+	y = (pr.Get("top").Float() - stageTop + bT) * dpr
+	w = math.Max(0, bw-bL-bR) * dpr
+	h = math.Max(0, bh-bT-bB) * dpr
+	half := math.Min(w, h) / 2
+	if half > 0 {
+		scale := math.Min(scaleX, scaleY)
+		rTL := math.Min(half, math.Max(0, parseNumber(cs.Get("borderTopLeftRadius").String(), 0)*scale-math.Max(bL, bT))*dpr)
+		rTR := math.Min(half, math.Max(0, parseNumber(cs.Get("borderTopRightRadius").String(), 0)*scale-math.Max(bR, bT))*dpr)
+		rBR := math.Min(half, math.Max(0, parseNumber(cs.Get("borderBottomRightRadius").String(), 0)*scale-math.Max(bR, bB))*dpr)
+		rBL := math.Min(half, math.Max(0, parseNumber(cs.Get("borderBottomLeftRadius").String(), 0)*scale-math.Max(bL, bB))*dpr)
+		radii = [4]float64{rTL, rTR, rBR, rBL}
+		rounded = rTL > 0 || rTR > 0 || rBR > 0 || rBL > 0
+	}
+	return x, y, w, h, radii, rounded
+}
+
+// ancestorOverflowBounds returns the intersected stage-pixel clip bounds [clipL, clipT, clipR, clipB] of the stage (0..pw, 0..ph) and every ancestor between el and stopEl whose overflow clips its descendants.
+func (s *surface) ancestorOverflowBounds(el, stopEl, sr js.Value, pw, ph, dpr float64) (clipL, clipT, clipR, clipB float64) {
+	clipL, clipT, clipR, clipB = 0, 0, pw, ph
 	g := js.Global()
 	stageLeft, stageTop := sr.Get("left").Float(), sr.Get("top").Float()
 	for p := el.Get("parentElement"); p.Truthy(); p = p.Get("parentElement") {
 		cs := g.Call("getComputedStyle", p)
 		ox := cs.Get("overflowX").String()
 		oy := cs.Get("overflowY").String()
-		if (ox != "visible" && ox != "") || (oy != "visible" && oy != "") {
-			pr := p.Call("getBoundingClientRect")
-			x := (pr.Get("left").Float() - stageLeft) * dpr
-			y := (pr.Get("top").Float() - stageTop) * dpr
-			w := pr.Get("width").Float() * dpr
-			h := pr.Get("height").Float() * dpr
-			r := parseNumber(cs.Get("borderTopLeftRadius").String(), 0) * dpr
+		clipX := ox != "visible" && ox != ""
+		clipY := oy != "visible" && oy != ""
+		if clipX || clipY {
+			x, y, w, h, _, _ := elementPaddingClip(p, cs, stageLeft, stageTop, dpr)
+			if clipX {
+				clipL = math.Max(clipL, x)
+				clipR = math.Min(clipR, x+w)
+			}
+			if clipY {
+				clipT = math.Max(clipT, y)
+				clipB = math.Min(clipB, y+h)
+			}
+		}
+		if p.Equal(stopEl) {
+			break
+		}
+	}
+	return clipL, clipT, clipR, clipB
+}
+
+// clipAncestorOverflows intersects ctx's clip with every ancestor between el and stopEl whose overflow clips its descendants.
+func (s *surface) clipAncestorOverflows(ctx, el, stopEl, sr js.Value, dpr float64) {
+	g := js.Global()
+	stageLeft, stageTop := sr.Get("left").Float(), sr.Get("top").Float()
+	const huge = 1e7
+	for p := el.Get("parentElement"); p.Truthy(); p = p.Get("parentElement") {
+		cs := g.Call("getComputedStyle", p)
+		ox := cs.Get("overflowX").String()
+		oy := cs.Get("overflowY").String()
+		clipX := ox != "visible" && ox != ""
+		clipY := oy != "visible" && oy != ""
+		if clipX || clipY {
+			x, y, w, h, radii, rounded := elementPaddingClip(p, cs, stageLeft, stageTop, dpr)
 			ctx.Call("beginPath")
-			if r > 0 {
-				r = math.Min(r, math.Min(w, h)/2)
-				ctx.Call("roundRect", x, y, w, h, r)
-			} else {
+			switch {
+			case clipX && clipY && rounded:
+				ctx.Call("roundRect", x, y, w, h, []any{radii[0], radii[1], radii[2], radii[3]})
+			case clipX && clipY:
 				ctx.Call("rect", x, y, w, h)
+			case clipX:
+				ctx.Call("rect", x, -huge, w, 2*huge)
+			default:
+				ctx.Call("rect", -huge, y, 2*huge, h)
 			}
 			ctx.Call("clip")
 		}
@@ -1117,10 +1184,4 @@ func drawGlassOuterShadows(ctx js.Value, vs *driver.ViewStyle, x, y, w, h float6
 		ctx.Call("fill")
 		ctx.Call("restore")
 	}
-}
-
-// safeCall invokes fn and recovers any js.Error thrown by browser APIs (such as drawElementImage on an element awaiting its first layout).
-func safeCall(fn func()) {
-	defer func() { _ = recover() }()
-	fn()
 }

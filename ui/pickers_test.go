@@ -631,6 +631,79 @@ func TestCommandFilterRecyclesRowsWithoutWarning(t *testing.T) {
 			t.Fatalf("Command filter with Class+ClassFunc triggered List reuse-churn warning:\n%s", out)
 		}
 	})
+
+	t.Run("custom-row-recycles-without-warning", func(t *testing.T) {
+		var buf syncLogBuffer
+		oldOut := log.Writer()
+		log.SetOutput(&buf)
+		defer log.SetOutput(oldOut)
+
+		built := 0
+		renderItemCalls := 0
+		selected := ""
+		app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+			items := make([]base.CommandItem, 0, 50)
+			for i := range 50 {
+				title := fmt.Sprintf("Task %02d", i)
+				items = append(items, base.CommandItem{
+					ID:          title,
+					Label:       title,
+					Description: fmt.Sprintf("Detail %02d", i),
+					Group:       fmt.Sprintf("Sec %d", i%3),
+				})
+			}
+			return CommandDialog{
+				Open: func() bool { return true },
+				Command: Command{
+					Items:    func() []base.CommandItem { return items },
+					OnSelect: func(id string) { selected = id },
+					RenderItem: func(e base.CommandEntry) core.Node {
+						renderItemCalls++
+						return core.Text{Content: "fallback " + e.Label}
+					},
+					Row: func(cx *core.Scope, row base.CommandRow) core.Node {
+						built++
+						return core.View{
+							Style: core.Style{Direction: core.Row, Gap: 8, FlexGrow: 1},
+							Children: []core.Node{
+								core.Text{ContentFunc: func() string { return row.Entry().Label }},
+								core.Text{ContentFunc: func() string { return row.Entry().Description }},
+							},
+						}
+					},
+				},
+			}
+		}, nsgotest.Size(800, 480))
+		app.Settle()
+
+		initial := built
+		if initial == 0 {
+			t.Fatal("ui.Command.Row builder was never called")
+		}
+		if renderItemCalls != 0 {
+			t.Fatalf("RenderItem was called %d times when Row was set", renderItemCalls)
+		}
+
+		app.Type("role:textbox", "4")
+		app.Settle()
+		app.Type("role:textbox", "7")
+		app.Settle()
+		app.Find("text:Task 47")
+		app.Find("text:Detail 47")
+		app.Find("text:Sec 2")
+
+		app.Key("enter")
+		app.Settle()
+		if selected != "Task 47" {
+			t.Fatalf("Return ran %q, want Task 47", selected)
+		}
+		if built > initial {
+			t.Fatalf("filtering built %d custom rows (initial %d), expected recycled cells", built, initial)
+		}
+		if out := buf.String(); strings.Contains(out, "List.RowType") || strings.Contains(out, "while reusing") {
+			t.Fatalf("Command with custom Row triggered List reuse-churn warning:\n%s", out)
+		}
+	})
 }
 
 // october is the selector of a day of October 2026 by its label.
@@ -872,6 +945,25 @@ func TestColorPickerEyeDropper(t *testing.T) {
 	}
 }
 
+func TestColorPickerHexFieldFocusWinsOverHover(t *testing.T) {
+	app, _ := start(t, desktopEnv, func(*core.Scope) core.Node {
+		return ColorPicker{DefaultValue: 0xff0000ff}
+	})
+	app.Hover("label:Hex color")
+	bar := app.Find("label:Hex color").Parent
+	hovered := bar.Style.BorderColor
+	app.Focus("label:Hex color")
+	focusedHovered := app.Find("label:Hex color").Parent.Style.BorderColor
+	app.HoverOut()
+	focused := app.Find("label:Hex color").Parent.Style.BorderColor
+	if hovered == focused {
+		t.Fatalf("hover border %x equals focus border %x, test cannot tell them apart", hovered, focused)
+	}
+	if focusedHovered != focused {
+		t.Fatalf("focused hovered border = %x, want focus border %x", focusedHovered, focused)
+	}
+}
+
 // On a desktop a select opens below its field, and with an option chosen
 // lays that row over the field.
 func TestSelectLaysItsChoiceOverTheField(t *testing.T) {
@@ -924,6 +1016,54 @@ func TestPickerStyle(t *testing.T) {
 		}
 		if got := app.Find("text:Plain fruit").TextStyle.Font.Size; got != TypeBody.FontSize {
 			t.Errorf("a field of no style sets its text at %v, want the body's %v", got, TypeBody.FontSize)
+		}
+	})
+}
+
+// TestDatePickerPopupFitsCalendar opens date pickers narrower and wider than a calendar: the popup starts at the field and leaves the same margin on both sides of what it holds, and a small window's sheet still spans it.
+func TestDatePickerPopupFitsCalendar(t *testing.T) {
+	headless(t)
+	each(t, func(t *testing.T, e core.Environment) {
+		for _, c := range []struct {
+			name    string
+			width   core.Points
+			presets []base.DatePreset
+		}{
+			{"narrow", 160, nil},
+			{"wide", 340, nil},
+			{"wide with presets", 700, []base.DatePreset{{Label: "Mid June", Value: base.DateValue{Start: base.NewDate(2026, 6, 15, base.TimeOfDay{})}}}},
+		} {
+			t.Run(c.name, func(t *testing.T) {
+				var next string
+				app, _ := start(t, e, func(cx *core.Scope) core.Node {
+					next = "label:" + locales.CalendarNext(cx)
+					return DatePicker{TestID: "date", Label: "Date", Presets: c.presets, Style: core.Style{Width: core.Pt(c.width)}}
+				})
+				app.Press("id:date")
+				button := app.Find(next)
+				header := button.Parent.Bounds()
+				panel := button.Parent
+				for panel.Parent != nil && panel.Style.BorderWidth == 0 && panel.Frame.Size.Width != 390 {
+					panel = panel.Parent
+				}
+				got := panel.Bounds()
+				if e.Idiom != core.IdiomDesktop {
+					if got.Size.Width != 390 {
+						t.Fatalf("sheet = %v, want the window's width", got)
+					}
+					return
+				}
+				if field := app.Find("id:date").Bounds(); got.Origin.X != field.Origin.X {
+					t.Errorf("popup at %v, want at the field's start %v", got.Origin.X, field.Origin.X)
+				}
+				first := header.Origin.X
+				if c.presets != nil {
+					first = app.Find("text:Mid June").Parent.Parent.Bounds().Origin.X
+				}
+				if left, right := first-got.Origin.X, got.Origin.X+got.Size.Width-header.Origin.X-header.Size.Width; left != right || header.Size.Width != calendarWidth {
+					t.Errorf("popup %v leaves %v before its content and %v after the %v wide calendar", got, left, right, header.Size.Width)
+				}
+			})
 		}
 	})
 }

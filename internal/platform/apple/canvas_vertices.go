@@ -57,26 +57,52 @@ func (p *player) vertices(op *driver.DrawOp) {
 	}
 	// Without rotation or skew, the raster's pixels are the context's, so compositing it copies them rather than resampling them.
 	m := cgContextGetCTM(p.ctx)
-	dst, aligned := canvasmesh.Bounds(p.drawing, op, texture, max(math.Hypot(m.A, m.B), math.Hypot(m.C, m.D))), false
-	if m.B == 0 && m.C == 0 {
-		dst, aligned = canvasmesh.Device(p.drawing, op, texture, m.A, m.D, m.X, m.Y)
-	}
+	ctm, view := [6]float64{m.A, m.B, m.C, m.D, m.X, m.Y}, p.shownPixels(m)
+	dst, aligned := canvasmesh.Visible(p.drawing, op, texture, ctm, view)
 	if dst.Width == 0 {
+		if p.st().composite.Unbounded() {
+			// Nothing to draw, but the operator clears the canvas around it.
+			p.layered(false, paintShaded, false, func() {})
+		}
 		return
 	}
-	sampling := op.Sampling
+	sampling := op.Sampling()
 	if aligned {
 		sampling = driver.ImageSamplingNearest
 	}
+	x, y, w, h := dst.X+float64(dst.Left)/dst.ScaleX, dst.Y+float64(dst.Top)/dst.ScaleY, dst.Width, dst.Height
+	at := 0
+	if !aligned {
+		// An image of the whole raster's size keeps how Core Graphics resamples its pixels, whichever of them it holds, unless that is too much.
+		if whole := canvasmesh.Fit(p.drawing, op, texture, ctm, view); whole.Capped() {
+			x, y, w, h = whole.X, whole.Y, whole.Width, whole.Height
+			at = (dst.Top*w + dst.Left) * 4
+		}
+	}
 	// Core Animation's backing stores are BGRA, which the raster writes directly.
-	dst.Stride, dst.BGRA = dst.Width*4, true
-	dst.Pix = make([]byte, dst.Stride*dst.Height)
+	pix := make([]byte, w*h*4)
+	dst.Pix, dst.Stride, dst.BGRA = pix[at:], w*4, true
 	canvasmesh.Draw(dst, p.drawing, op, texture)
-	img := bgraImage(dst.Pix, dst.Width, dst.Height)
+	img := bgraImage(pix, w, h)
 	if img != 0 {
 		defer Release(img)
-		p.drawImage(img, dst.X, dst.Y, float64(dst.Width)/dst.ScaleX, float64(dst.Height)/dst.ScaleY, sampling)
+		p.drawImage(img, x, y, float64(w)/dst.ScaleX, float64(h)/dst.ScaleY, sampling)
 	}
+}
+
+// shownPixels returns the context's pixels, those ctm maps to, where what it draws now shows: those its clip leaves and, with a shadow, those the shadow falls from.
+func (p *player) shownPixels(ctm affine) canvasmesh.Rect {
+	box := cgContextGetClipBoundingBox(p.ctx)
+	r := canvasmesh.Map([6]float64{ctm.A, ctm.B, ctm.C, ctm.D, ctm.X, ctm.Y},
+		canvasmesh.Rect{X0: box.Origin.X, Y0: box.Origin.Y, X1: box.Origin.X + box.Size.Width, Y1: box.Origin.Y + box.Size.Height}).Grow(1)
+	st := p.st()
+	if !st.shadow || box.Size.Width <= 0 || box.Size.Height <= 0 {
+		return r
+	}
+	// The offset and the blur are in the canvas's points whatever the transform. The blur ends within four of its deviations, half of its size each.
+	b, x, y := p.base, st.shadowOffset.Width, st.shadowOffset.Height
+	scale := max(math.Hypot(b.A, b.B), math.Hypot(b.C, b.D))
+	return r.Casting(b.A*x+b.C*y, b.B*x+b.D*y, 2*st.shadowBlur*scale+4)
 }
 
 // bgraImage makes a CGImage of premultiplied BGRA pixels, copying them.

@@ -3,7 +3,9 @@
 package linux
 
 import (
+	"cmp"
 	"math"
+	"slices"
 	"unsafe"
 
 	"github.com/ebitengine/purego"
@@ -24,8 +26,10 @@ type effect struct {
 	pics      [4]glPicture
 	before    glPicture
 	hasBefore bool
-	// stale says the children changed since they were pictured.
-	stale bool
+	// stale says the children changed since they were pictured; backdropQueued
+	// marks that a shared capture of what is behind the host now is on its way to pics[1].
+	stale          bool
+	backdropQueued bool
 }
 
 // glPicture is a picture's pixels, RGBA premultiplied, and their texture
@@ -121,6 +125,7 @@ func (w *window) setEffect(v *view, sh *driver.Shader) {
 	fx.gl.shader = sh
 	w.animator.BindShader(v.id, sh.Nodes)
 	if sh.Pictures&driver.PictureBackdrop == 0 {
+		fx.backdropQueued = false
 		fx.pics[1].w, fx.pics[1].h = 0, 0
 	}
 	if sh.Role.Transitions() {
@@ -198,7 +203,7 @@ func (w *window) effectOn(host *view) *view {
 // children and the area draws.
 func (w *window) redrawEffect(v *view) {
 	if fx := v.fx; fx != nil {
-		fx.stale = true
+		fx.stale, fx.backdropQueued = true, false
 	}
 	if fx := v.fx; fx != nil && fx.host != nil {
 		gtkWidgetQueueDraw(fx.host.widget)
@@ -348,6 +353,552 @@ func (w *window) render(pic *glPicture, host *view, node uintptr, pw, ph int) bo
 	return true
 }
 
+const reachViewsBudget = 256
+
+type backdropBucketKey struct {
+	container *view
+	isPopup   bool
+	scale     int
+}
+
+type backdropReader struct {
+	v        *view
+	host     *view
+	fx       *effect
+	area     driver.BackdropArea
+	chain    []*view           // [container, ..., host]
+	matrices []driver.Matrix3D // matrix at each chain entry in container's parent space
+}
+
+func isPureTranslation2D(m driver.Matrix3D) (tx, ty float64, ok bool) {
+	a, b, c, d, x, y, affine := m.Affine()
+	if !affine || math.Abs(a-1) > 1e-6 || math.Abs(b) > 1e-6 || math.Abs(c) > 1e-6 || math.Abs(d-1) > 1e-6 {
+		return 0, 0, false
+	}
+	return x, y, true
+}
+
+// backdropHostCandidate resolves v's backdrop capture rectangle in container's
+// parent/surface space when v is an active backdrop reader due for capture and
+// placed by pure 2D translations.
+func (w *window) backdropHostCandidate(v *view) (key backdropBucketKey, rd backdropReader, ok bool) {
+	if v == nil || v.deleted || w.view(v.id) != v || v.fx == nil {
+		return backdropBucketKey{}, backdropReader{}, false
+	}
+	fx := v.fx
+	if !fx.shows() || fx.backdropQueued || (gtkGLAreaGetError != nil && gtkGLAreaGetError(fx.gl.area) != 0) {
+		return backdropBucketKey{}, backdropReader{}, false
+	}
+	sh := fx.shader
+	if sh == nil || sh.Pictures&driver.PictureBackdrop == 0 || (!fx.stale && !sh.Role.Transitions()) {
+		return backdropBucketKey{}, backdropReader{}, false
+	}
+	host := w.effectHost(v)
+	if host == nil || host.deleted || host.widget == 0 {
+		return backdropBucketKey{}, backdropReader{}, false
+	}
+	var container *view
+	isPopup := false
+	if p := w.popupContaining(host); p != nil {
+		container = p.v
+		isPopup = true
+	} else {
+		if w.surface == 0 {
+			return backdropBucketKey{}, backdropReader{}, false
+		}
+		container = w.view(w.root)
+	}
+	if container == nil || container.deleted || container.widget == 0 || host == container {
+		return backdropBucketKey{}, backdropReader{}, false
+	}
+	var rev []*view
+	for p := host; p != nil; p = p.parent {
+		rev = append(rev, p)
+		if p == container {
+			break
+		}
+	}
+	if len(rev) < 2 || rev[len(rev)-1] != container {
+		return backdropBucketKey{}, backdropReader{}, false
+	}
+	chain := make([]*view, len(rev))
+	for i := range rev {
+		chain[i] = rev[len(rev)-1-i]
+	}
+	matrices := make([]driver.Matrix3D, len(chain))
+	for i, cur := range chain {
+		s := w.styleOf(cur)
+		k, hasKf := cur.keyframe()
+		if s.Hidden || s.Opacity*cur.layoutOpacity()*k.Opacity <= 0 || hasKf {
+			return backdropBucketKey{}, backdropReader{}, false
+		}
+		if s.BackfaceHidden && cur.parent != nil && facingAway(cur.placement(0, 0)) {
+			return backdropBucketKey{}, backdropReader{}, false
+		}
+		if i < len(chain)-1 && cur.kind == driver.KindScroll && cur.zoomScale() != 1 {
+			return backdropBucketKey{}, backdropReader{}, false
+		}
+		if i == 0 {
+			matrices[0] = cur.placedMatrix(0, 0)
+		} else {
+			prev := chain[i-1]
+			ox, oy := float32(math.Round(float64(prev.offset.X))), float32(math.Round(float64(prev.offset.Y)))
+			matrices[i] = matrices[i-1].Mul(cur.placedMatrix(ox, oy))
+		}
+	}
+	tx, ty, ok := isPureTranslation2D(matrices[len(matrices)-1])
+	if !ok {
+		return backdropBucketKey{}, backdropReader{}, false
+	}
+	scale := 1
+	if gtkWidgetGetScaleFactor != nil {
+		scale = max(int(gtkWidgetGetScaleFactor(host.widget)), 1)
+	}
+	ov := sh.Overflow
+	size := host.shownFrame().Size
+	wPt, hPt := float64(size.Width)+2*ov, float64(size.Height)+2*ov
+	pw := int(math.Ceil(wPt * float64(scale)))
+	ph := int(math.Ceil(hPt * float64(scale)))
+	if pw <= 0 || ph <= 0 || pw > 4096 || ph > 4096 {
+		return backdropBucketKey{}, backdropReader{}, false
+	}
+	rect := driver.BackdropRect{X: tx - ov, Y: ty - ov, W: wPt, H: hPt}
+	if !driver.BackdropRectFinite(rect) {
+		return backdropBucketKey{}, backdropReader{}, false
+	}
+	return backdropBucketKey{container: container, isPopup: isPopup, scale: scale}, backdropReader{
+		v:        v,
+		host:     host,
+		fx:       fx,
+		area:     driver.BackdropArea{Rect: rect, PW: pw, PH: ph},
+		chain:    chain,
+		matrices: matrices,
+	}, true
+}
+
+func childDrawRank(parent, child *view) (pinned int, idx int) {
+	idx = slices.Index(parent.children, child)
+	if fadingEdgeMask(parent) != nil && isPinnedSticky(parent.sticky, child.id) {
+		pinned = 1
+	}
+	return pinned, idx
+}
+
+func compareBackdropReaders(a, b backdropReader) int {
+	n := min(len(a.chain), len(b.chain))
+	for i := 1; i < n; i++ {
+		if a.chain[i] != b.chain[i] {
+			parent := a.chain[i-1]
+			pa, ia := childDrawRank(parent, a.chain[i])
+			pb, ib := childDrawRank(parent, b.chain[i])
+			if c := cmp.Compare(pa, pb); c != 0 {
+				return c
+			}
+			return cmp.Compare(ia, ib)
+		}
+	}
+	if c := cmp.Compare(len(a.chain), len(b.chain)); c != 0 {
+		return c
+	}
+	return cmp.Compare(a.v.id, b.v.id)
+}
+
+func affineMapRect(a, b, c, d, tx, ty, x0, y0, x1, y1 float64) driver.BackdropRect {
+	p0x, p0y := a*x0+c*y0+tx, b*x0+d*y0+ty
+	p1x, p1y := a*x1+c*y0+tx, b*x1+d*y0+ty
+	p2x, p2y := a*x1+c*y1+tx, b*x1+d*y1+ty
+	p3x, p3y := a*x0+c*y1+tx, b*x0+d*y1+ty
+	minX := min(min(p0x, p1x), min(p2x, p3x))
+	minY := min(min(p0y, p1y), min(p2y, p3y))
+	maxX := max(max(p0x, p1x), max(p2x, p3x))
+	maxY := max(max(p0y, p1y), max(p2y, p3y))
+	return driver.BackdropRect{X: minX, Y: minY, W: maxX - minX, H: maxY - minY}
+}
+
+// viewReachesBackdropRect conservatively reports whether anything drawn by v's
+// subtree (placed by base in container's parent/surface space) can intersect area.
+func (w *window) viewReachesBackdropRect(v *view, base driver.Matrix3D, area driver.BackdropRect, budget *int) bool {
+	if v == nil || v.deleted {
+		return false
+	}
+	if !driver.BackdropRectFinite(area) || *budget <= 0 {
+		return true
+	}
+	*budget--
+	s := w.styleOf(v)
+	k, hasKf := v.keyframe()
+	if s.Hidden || s.Opacity*v.layoutOpacity()*k.Opacity <= 0 {
+		return false
+	}
+	if hasKf {
+		return true
+	}
+	a, b, c, d, tx, ty, ok := base.Affine()
+	if !ok {
+		return true
+	}
+	if e := s.Effects; e != nil && len(e.Filters) > 0 {
+		return true
+	}
+	size := v.shownFrame().Size
+	width, height := float64(size.Width), float64(size.Height)
+	x0, y0, x1, y1 := 0.0, 0.0, width, height
+	if s.ShadowColor&0xff != 0 && (s.ShadowRadius > 0 || s.ShadowOffset != driver.Point{}) {
+		reach := 4*max(float64(s.ShadowRadius), 0) + 2
+		ox, oy := float64(s.ShadowOffset.X), float64(s.ShadowOffset.Y)
+		x0, y0 = min(x0, ox-reach), min(y0, oy-reach)
+		x1, y1 = max(x1, width+ox+reach), max(y1, height+oy+reach)
+	}
+	if e := s.Effects; e != nil {
+		for _, sh := range e.Shadows {
+			if sh.Inset {
+				continue
+			}
+			reach := max(float64(sh.Spread), 0) + 4*max(float64(sh.Blur), 0) + 2
+			ox, oy := float64(sh.Offset.X), float64(sh.Offset.Y)
+			x0, y0 = min(x0, ox-reach), min(y0, oy-reach)
+			x1, y1 = max(x1, width+ox+reach), max(y1, height+oy+reach)
+		}
+	}
+	if s.Outline.Visible() {
+		reach := max(float64(s.Outline.Offset+s.Outline.Width), 0)
+		x0, y0 = min(x0, -reach), min(y0, -reach)
+		x1, y1 = max(x1, width+reach), max(y1, height+reach)
+	}
+	if fx := v.fx; fx != nil && fx.shader != nil && fx.shows() {
+		ov := max(fx.shader.Overflow, 0)
+		x0, y0 = min(x0, -ov), min(y0, -ov)
+		x1, y1 = max(x1, width+ov), max(y1, height+ov)
+	}
+	if width > 0 || height > 0 {
+		own := affineMapRect(a, b, c, d, tx, ty, x0, y0, x1, y1)
+		if driver.BackdropRectsMeet(own, area) {
+			return true
+		}
+	}
+	clips := s.Clip || v.kind == driver.KindScroll || v.kind == driver.KindImage || v.kind == driver.KindInput
+	if clips {
+		clipRect := affineMapRect(a, b, c, d, tx, ty, 0, 0, width, height)
+		if !driver.BackdropRectsMeet(clipRect, area) {
+			return false
+		}
+	}
+	if v.kind == driver.KindScroll && v.zoomScale() != 1 {
+		return true
+	}
+	ox, oy := float32(math.Round(float64(v.offset.X))), float32(math.Round(float64(v.offset.Y)))
+	for _, child := range v.children {
+		if w.viewReachesBackdropRect(child, base.Mul(child.placedMatrix(ox, oy)), area, budget) {
+			return true
+		}
+	}
+	return false
+}
+
+func isViewAncestorOrSame(anc, v *view) bool {
+	for p := v; p != nil; p = p.parent {
+		if p == anc {
+			return true
+		}
+	}
+	return false
+}
+
+// keepShareableBackdrops prunes any reader in group (sorted in draw order) that
+// overlaps another member or conflicts with an ancestor wrapper or intervening
+// sibling drawn between them.
+func (w *window) keepShareableBackdrops(group []backdropReader) []backdropReader {
+	members := slices.Clone(group)
+	for len(members) >= 2 {
+		drop := make([]bool, len(members))
+		changed := false
+		for i := 0; i < len(members); i++ {
+			if drop[i] {
+				continue
+			}
+			for j := i + 1; j < len(members); j++ {
+				if drop[j] || drop[i] {
+					continue
+				}
+				ri, rj := members[i], members[j]
+				if isViewAncestorOrSame(ri.host, rj.host) || isViewAncestorOrSame(rj.host, ri.host) ||
+					driver.BackdropRectsMeet(ri.area.Rect, rj.area.Rect) {
+					drop[j] = true
+					changed = true
+					continue
+				}
+				lca := 0
+				n := min(len(ri.chain), len(rj.chain))
+				for lca+1 < n && ri.chain[lca+1] == rj.chain[lca+1] {
+					lca++
+				}
+				parent := ri.chain[lca]
+				matP := ri.matrices[lca]
+				ca, cb := ri.chain[lca+1], rj.chain[lca+1]
+				ox, oy := float32(math.Round(float64(parent.offset.X))), float32(math.Round(float64(parent.offset.Y)))
+				budget := reachViewsBudget
+				if w.viewReachesBackdropRect(ca, matP.Mul(ca.placedMatrix(ox, oy)), rj.area.Rect, &budget) {
+					drop[j] = true
+					changed = true
+					continue
+				}
+				budget = reachViewsBudget
+				if w.viewReachesBackdropRect(cb, matP.Mul(cb.placedMatrix(ox, oy)), ri.area.Rect, &budget) {
+					drop[j] = true
+					changed = true
+					continue
+				}
+				pa, ia := childDrawRank(parent, ca)
+				pb, ib := childDrawRank(parent, cb)
+				for _, sib := range parent.children {
+					if sib == ca || sib == cb {
+						continue
+					}
+					ps, is := childDrawRank(parent, sib)
+					if ps < pa || (ps == pa && is <= ia) || ps > pb || (ps == pb && is >= ib) {
+						continue
+					}
+					isMemberBranch := false
+					for k := i + 1; k < j; k++ {
+						if !drop[k] && len(members[k].chain) > lca+1 && members[k].chain[lca+1] == sib {
+							isMemberBranch = true
+							break
+						}
+					}
+					if isMemberBranch {
+						continue
+					}
+					budget = reachViewsBudget
+					if w.viewReachesBackdropRect(sib, matP.Mul(sib.placedMatrix(ox, oy)), ri.area.Rect, &budget) {
+						before, after := 0, 0
+						for k, m := range members {
+							if drop[k] {
+								continue
+							}
+							if len(m.chain) <= lca+1 {
+								continue
+							}
+							pm, im := childDrawRank(parent, m.chain[lca+1])
+							if pm < ps || (pm == ps && im < is) {
+								before++
+							} else if pm > ps || (pm == ps && im > is) {
+								after++
+							}
+						}
+						if before >= 2 && after < 2 {
+							drop[j] = true
+						} else {
+							drop[i] = true
+						}
+						changed = true
+						break
+					}
+				}
+			}
+		}
+		if !changed {
+			return members
+		}
+		kept := members[:0]
+		for i, m := range members {
+			if !drop[i] {
+				kept = append(kept, m)
+			}
+		}
+		members = kept
+	}
+	return nil
+}
+
+func (w *window) sharedBackdropNode(container *view, isPopup bool, group []backdropReader, cut driver.BackdropCut, scale int) uintptr {
+	if cut.PW <= 0 || cut.PH <= 0 || len(group) < 2 {
+		return 0
+	}
+	hosts := make([]*view, len(group))
+	for i, r := range group {
+		hosts[i] = r.host
+	}
+	snap := gtkSnapshotNew()
+	gtkSnapshotScale(snap, float32(scale), float32(scale))
+	gtkSnapshotTranslate(snap, &graphenePoint{float32(-cut.Union.X), float32(-cut.Union.Y)})
+	if !w.snapshotBehindCluster(container, isPopup, hosts, snap) {
+		if node := gtkSnapshotFreeToNode(snap); node != 0 {
+			gskRenderNodeUnref(node)
+		}
+		return 0
+	}
+	return gtkSnapshotFreeToNode(snap)
+}
+
+func (w *window) renderSharedBackdrop(host *view, node uintptr, pw, ph int) (tw, th int, ok bool) {
+	native := gtkWidgetGetNative(host.widget)
+	if native == 0 {
+		return 0, 0, false
+	}
+	renderer := gtkNativeGetRenderer(native)
+	if renderer == 0 {
+		return 0, 0, false
+	}
+	tex := gskRendererRenderTexture(renderer, node, &grapheneRect{0, 0, float32(pw), float32(ph)})
+	if tex == 0 {
+		return 0, 0, false
+	}
+	defer gObjectUnref(tex)
+	w.backdropRenderCount++
+	tw, th = int(gdkTextureGetWidth(tex)), int(gdkTextureGetHeight(tex))
+	need := tw * th * 4
+	if need <= 0 {
+		return 0, 0, false
+	}
+	if cap(w.sharedBackdrop) < need {
+		w.sharedBackdrop = make([]byte, need)
+	}
+	w.sharedBackdrop = w.sharedBackdrop[:need]
+	gdkTextureDownload(tex, unsafe.Pointer(&w.sharedBackdrop[0]), uintptr(tw*4))
+	return tw, th, true
+}
+
+// copyBackdropSubRect crops (ox, oy, pw, ph) from src (tw by th premultiplied
+// BGRA pixels) into pic as premultiplied RGBA pixels.
+func copyBackdropSubRect(pic *glPicture, src []byte, tw, th, ox, oy, pw, ph int) bool {
+	if pic == nil || ox < 0 || oy < 0 || pw <= 0 || ph <= 0 || ox+pw > tw || oy+ph > th || len(src) < tw*th*4 {
+		return false
+	}
+	need := pw * ph * 4
+	if cap(pic.pix) < need {
+		pic.pix = make([]byte, need)
+	}
+	pic.pix = pic.pix[:need]
+	srcStride := tw * 4
+	dstStride := pw * 4
+	for row := range ph {
+		sRow := src[(oy+row)*srcStride+ox*4 : (oy+row)*srcStride+(ox+pw)*4]
+		dRow := pic.pix[row*dstStride : (row+1)*dstStride]
+		for x := 0; x+3 < dstStride; x += 4 {
+			dRow[x] = sRow[x+2]
+			dRow[x+1] = sRow[x+1]
+			dRow[x+2] = sRow[x]
+			dRow[x+3] = sRow[x+3]
+		}
+	}
+	pic.w, pic.h, pic.fresh = pw, ph, true
+	return true
+}
+
+// shareEffectBackdrops clusters active stale backdrop-reading effects using
+// driver.ClusterBackdrops / driver.CutBackdrops and queues one shared GSK
+// backdrop snapshot and render pass per cluster.
+func (w *window) shareEffectBackdrops() {
+	if len(w.effects) < 2 {
+		return
+	}
+	var bucketOrder []backdropBucketKey
+	buckets := make(map[backdropBucketKey][]backdropReader)
+	for v := range w.effects {
+		key, rd, ok := w.backdropHostCandidate(v)
+		if !ok {
+			continue
+		}
+		if _, exists := buckets[key]; !exists {
+			bucketOrder = append(bucketOrder, key)
+		}
+		buckets[key] = append(buckets[key], rd)
+	}
+	for _, key := range bucketOrder {
+		readers := buckets[key]
+		if len(readers) < 2 {
+			continue
+		}
+		slices.SortFunc(readers, compareBackdropReaders)
+		scaleF := float64(key.scale)
+		areas := make([]driver.BackdropArea, len(readers))
+		for i, r := range readers {
+			areas[i] = r.area
+		}
+		var shareGroup func(group []backdropReader)
+		shareGroup = func(group []backdropReader) {
+			kept := w.keepShareableBackdrops(group)
+			if len(kept) < 2 {
+				return
+			}
+			keptAreas := make([]driver.BackdropArea, len(kept))
+			for i, r := range kept {
+				keptAreas[i] = r.area
+			}
+			cut, ok := driver.CutBackdrops(keptAreas, scaleF, 4096)
+			if !ok {
+				return
+			}
+			if !driver.FitsBackdropSlack(keptAreas, cut.PW, cut.PH) {
+				if len(kept) < len(group) {
+					for _, sub := range driver.ClusterBackdrops(keptAreas, scaleF, 4096) {
+						subGroup := make([]backdropReader, len(sub))
+						for i, idx := range sub {
+							subGroup[i] = kept[idx]
+						}
+						shareGroup(subGroup)
+					}
+				}
+				return
+			}
+			node := w.sharedBackdropNode(key.container, key.isPopup, kept, cut, key.scale)
+			if node == 0 {
+				return
+			}
+			for _, r := range kept {
+				r.fx.backdropQueued = true
+				// Cleared as the capture is taken, not once it is rendered, so what changes in between is captured again.
+				if sh := r.fx.shader; !sh.Role.Transitions() && sh.Pictures == driver.PictureBackdrop {
+					r.fx.stale = false
+				}
+			}
+			if !w.post(func() {
+				defer gskRenderNodeUnref(node)
+				defer func() {
+					for _, r := range kept {
+						r.fx.backdropQueued = false
+					}
+				}()
+				var renderHost *view
+				for _, r := range kept {
+					if r.v.fx == r.fx && r.fx.host == r.host && !r.host.deleted && r.host.widget != 0 {
+						renderHost = r.host
+						break
+					}
+				}
+				if renderHost == nil {
+					return
+				}
+				tw, th, ok := w.renderSharedBackdrop(renderHost, node, cut.PW, cut.PH)
+				if !ok {
+					return
+				}
+				for i, r := range kept {
+					if r.v.fx != r.fx || r.fx.host != r.host || r.host.deleted {
+						continue
+					}
+					off := cut.Offsets[i]
+					if copyBackdropSubRect(&r.fx.pics[1], w.sharedBackdrop, tw, th, off[0], off[1], r.area.PW, r.area.PH) {
+						gtkGLAreaQueueRender(r.fx.gl.area)
+					}
+				}
+			}) {
+				gskRenderNodeUnref(node)
+				for _, r := range kept {
+					r.fx.backdropQueued = false
+				}
+			}
+		}
+		for _, cluster := range driver.ClusterBackdrops(areas, scaleF, 4096) {
+			group := make([]backdropReader, len(cluster))
+			for i, idx := range cluster {
+				group[i] = readers[idx]
+			}
+			shareGroup(group)
+		}
+	}
+}
+
 // snapshotEffect pictures host's children for effect e in place of
 // drawing them, and draws e's area over them; it reports false where e
 // cannot draw, and the children are drawn as they are.
@@ -382,12 +933,15 @@ func (w *window) snapshotEffect(e, host *view, snap uintptr) bool {
 	var contentNode, backdropNode uintptr
 	var cw, ch, bw, bh int
 	if (live >= 0 || wantsBackdrop) && (fx.stale || sh.Role.Transitions()) {
+		if wantsBackdrop && !fx.backdropQueued {
+			w.shareEffectBackdrops()
+		}
 		fx.stale = false
 		// The render nodes are taken as GTK draws them, and rendered after the frame: the renderer is GTK's own during it.
 		if live >= 0 {
 			contentNode, cw, ch = w.childrenNode(host, sh.Overflow, fx.gl.area)
 		}
-		if wantsBackdrop {
+		if wantsBackdrop && !fx.backdropQueued {
 			backdropNode, bw, bh = w.backdropNode(host, sh.Overflow)
 			if backdropNode == 0 {
 				fx.pics[1].w, fx.pics[1].h = 0, 0
@@ -408,7 +962,9 @@ func (w *window) snapshotEffect(e, host *view, snap uintptr) bool {
 					w.render(&fx.pics[liveSlot], host, contentNode, cw, ch)
 				}
 				if backdropNode != 0 {
-					w.render(&fx.pics[1], host, backdropNode, bw, bh)
+					if w.render(&fx.pics[1], host, backdropNode, bw, bh) {
+						w.backdropRenderCount++
+					}
 				}
 				gtkGLAreaQueueRender(fx.gl.area)
 			}
@@ -451,9 +1007,11 @@ func (w *window) endEffect(v *view) {
 	if fx == nil {
 		return
 	}
+	fx.backdropQueued = false
 	v.fx = nil
 	delete(w.effects, v)
 	if fx.gl != nil {
+		fx.gl.free()
 		for _, id := range fx.signal {
 			gSignalHandlerDisconnect(fx.gl.area, id)
 		}

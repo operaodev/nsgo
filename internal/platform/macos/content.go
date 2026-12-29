@@ -87,7 +87,12 @@ func drawContent(_ objc.ID, _ objc.SEL, layer objc.ID, ctx uintptr) {
 			}
 		}
 	}
-	apple.DrawContent(layer, ctx, f, h, v.box, v.layout, v.animated, paint)
+	var clip *apple.TextBackground
+	if vs := v.animated.Apply(*v.viewStyle()); vs.Effects != nil && vs.Effects.BackgroundClipText {
+		clip = &apple.TextBackground{Color: vs.Background, Gradients: vs.Effects.Gradients,
+			Width: float64(v.frame.Size.Width), Height: float64(v.frame.Size.Height)}
+	}
+	apple.DrawContent(layer, ctx, f, h, v.box, v.layout, v.animated, clip, paint)
 }
 
 // redraw draws v's content again: now if some of v can be seen, else
@@ -160,8 +165,9 @@ func (v *view) contentNodeInfo() apple.ContentNodeInfo {
 	zooms := v.sc != nil && (v.zooms() || v.sc.zoom != 1)
 	blocksEvict := v.transformBlocksClip() || zooms
 	var at driver.Point
+	var zoom float64
 	if v.sc != nil {
-		at = v.sc.at
+		at, zoom = v.sc.at, v.sc.zoom
 	}
 	return apple.ContentNodeInfo{
 		Alive:       s != nil && int(v.id) < len(s.views) && s.views[v.id] == v,
@@ -172,6 +178,7 @@ func (v *view) contentNodeInfo() apple.ContentNodeInfo {
 		Clip:        vs.Clip,
 		Scroll:      v.sc != nil,
 		ScrollAt:    at,
+		Zoom:        zoom,
 		BlocksClip:  blocksEvict || v.viewProps().BeyondWindow || overlayPanelOf(v) != nil,
 		BlocksEvict: blocksEvict,
 	}

@@ -17,6 +17,7 @@ type Manifest struct {
 	Files, Dirs                       []string
 	BeforeUninstall                   []string // arguments the uninstaller runs Exe with before removing anything
 	RemoveOnUninstall                 []string // relative to the application's roaming data directory
+	RemoveCacheOnUninstall            []string // relative to the application's local cache directory
 	FileTypes                         []FileType
 	URLSchemes                        []string
 	Names                             []Name
@@ -44,9 +45,54 @@ func (m Manifest) UninstallKey() string {
 	return `Software\Microsoft\Windows\CurrentVersion\Uninstall\` + m.ID
 }
 
-// ValidPath accepts portable relative payload paths. Windows applies its own reserved-name checks as well when it opens them inside an os.Root.
+// isWindowsReservedDeviceName reports whether Windows treats name as a device
+// name (CON, PRN, AUX, NUL, CONIN$, CONOUT$, COM1-COM9, LPT1-LPT9, and the
+// superscript ports COM¹-COM³, LPT¹-LPT³).
+func isWindowsReservedDeviceName(name string) bool {
+	stem, _, _ := strings.Cut(name, ".")
+	stem = strings.ToUpper(strings.TrimRight(stem, " "))
+	switch stem {
+	case "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$":
+		return true
+	}
+	for _, prefix := range []string{"COM", "LPT"} {
+		rest, ok := strings.CutPrefix(stem, prefix)
+		if !ok {
+			continue
+		}
+		switch rest {
+		case "1", "2", "3", "4", "5", "6", "7", "8", "9", "\u00b9", "\u00b2", "\u00b3":
+			return true
+		}
+	}
+	return false
+}
+
+func validWindowsSegment(part string) bool {
+	if part == "" || part == "." || part == ".." || strings.HasSuffix(part, ".") || strings.HasSuffix(part, " ") {
+		return false
+	}
+	for _, r := range part {
+		if r < 0x20 || strings.ContainsRune(`<>:"/\|?*`, r) {
+			return false
+		}
+	}
+	return !isWindowsReservedDeviceName(part)
+}
+
+// ValidPath accepts portable relative payload paths whose every segment is a
+// valid Windows file or directory name, refusing reserved device names,
+// trailing dots or spaces, and invalid Windows characters on every host.
 func ValidPath(name string) bool {
-	return fs.ValidPath(name) && name != "." && !strings.ContainsAny(name, "\\:\x00")
+	if !fs.ValidPath(name) || name == "." || strings.ContainsAny(name, "\\:\x00") {
+		return false
+	}
+	for part := range strings.SplitSeq(name, "/") {
+		if !validWindowsSegment(part) {
+			return false
+		}
+	}
+	return true
 }
 
 // Validate refuses a malformed embedded manifest before any filesystem or registry change. A directory chosen by the user never expands this file list.
@@ -54,20 +100,11 @@ func (m Manifest) Validate() error {
 	if m.ID == "" || strings.ContainsAny(m.ID, "\\/\x00") || m.Name == "" || strings.ContainsRune(m.Name, 0) || !ValidPath(m.Exe) || strings.Contains(m.Exe, "/") {
 		return errors.New("invalid installer identity or executable")
 	}
-	if len(m.RemoveOnUninstall) != 0 {
-		for _, name := range append([]string{m.ID}, m.RemoveOnUninstall...) {
-			if !ValidPath(name) || strings.ContainsAny(name, "*?\"<>|\r\n") {
-				return fmt.Errorf("invalid uninstall data path %q", name)
-			}
-			if _, err := filepath.Localize(name); err != nil {
-				return fmt.Errorf("invalid uninstall data path %q: %w", name, err)
-			}
-			for part := range strings.SplitSeq(name, "/") {
-				if strings.HasSuffix(part, ".") || strings.HasSuffix(part, " ") {
-					return fmt.Errorf("invalid uninstall data path %q", name)
-				}
-			}
-		}
+	if err := m.validateUninstallPaths(m.RemoveOnUninstall, "data"); err != nil {
+		return err
+	}
+	if err := m.validateUninstallPaths(m.RemoveCacheOnUninstall, "cache"); err != nil {
+		return err
 	}
 	seen := map[string]bool{}
 	for _, name := range m.Files {
@@ -98,6 +135,27 @@ func (m Manifest) Validate() error {
 	for _, scheme := range m.URLSchemes {
 		if scheme == "" || strings.ContainsAny(scheme, "\\/\x00") {
 			return errors.New("invalid installer URL scheme")
+		}
+	}
+	return nil
+}
+
+// validateUninstallPaths refuses paths under the app's own directory that could leave it or name an invalid Windows file.
+func (m Manifest) validateUninstallPaths(paths []string, kind string) error {
+	if len(paths) == 0 {
+		return nil
+	}
+	for _, name := range append([]string{m.ID}, paths...) {
+		if !ValidPath(name) || strings.ContainsAny(name, "*?\"<>|\r\n") {
+			return fmt.Errorf("invalid uninstall %s path %q", kind, name)
+		}
+		if _, err := filepath.Localize(name); err != nil {
+			return fmt.Errorf("invalid uninstall %s path %q: %w", kind, name, err)
+		}
+		for part := range strings.SplitSeq(name, "/") {
+			if strings.HasSuffix(part, ".") || strings.HasSuffix(part, " ") {
+				return fmt.Errorf("invalid uninstall %s path %q", kind, name)
+			}
 		}
 	}
 	return nil

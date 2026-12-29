@@ -5,6 +5,7 @@ import (
 	"math"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
 )
@@ -12,6 +13,8 @@ import (
 type cell struct {
 	text                            string
 	fg, bg                          driver.Color
+	underlineColor                  driver.Color
+	underlineStyle                  driver.TextDecorationStyle
 	bold, italic, underline, strike bool
 	// reverse and dim are the terminal's own marks: a focused or chosen
 	// row, and lines and disabled items.
@@ -66,6 +69,13 @@ func (g *grid) put(x, y int, text string, width int, style driver.TextStyle) {
 	c.reverse, c.dim = false, false
 	c.bold, c.italic = style.Font.Weight >= driver.FontWeightSemibold, style.Font.Italic
 	c.underline = style.Decoration&driver.TextDecorationUnderline != 0
+	if c.underline {
+		c.underlineStyle = style.DecorationStyle
+		c.underlineColor = style.DecorationColor
+	} else {
+		c.underlineStyle = 0
+		c.underlineColor = 0
+	}
 	c.strike = style.Decoration&driver.TextDecorationLineThrough != 0
 	for k := 1; k < width; k++ {
 		c := g.at(x+k, y)
@@ -154,14 +164,18 @@ func (v *view) ownProps() *driver.ViewProps {
 
 type tree struct {
 	views map[driver.NodeID]*view
-	// treeOrders are the children's ids in the tree's order of the views whose children a ZIndex stacks in another (driver.ItemTreeOrder), kept off view, which most never need.
+	// focusStart is the view Tab goes on after while nothing has the focus, once the view that had it is gone, and focusStartIn the view that place is in (driver.ItemFocusStart).
+	focusStart, focusStartIn driver.NodeID
+	// treeOrders are the children's ids in the tree's order of the views whose children stack in another (driver.ItemTreeOrder), kept off view, which most never need.
 	treeOrders              map[*view][]driver.NodeID
 	root                    driver.NodeID
 	focus, pressed, hovered *view
 	keys                    []driver.KeyBinding
 	keyMatcher              driver.KeyMatcher
+	typing                  driver.NodeID // the field that takes typed text while nothing has the focus (driver.MountItem.Field)
 	// aux follows the right and middle buttons' presses toward an aux click.
 	aux            driver.AuxClicks
+	streak         driver.PressStreak
 	heldKeys       bool
 	send           func(driver.Event)
 	dispatchWheel  func(driver.Event) bool
@@ -207,23 +221,43 @@ func detach(v *view) {
 func (t *tree) apply(b *driver.MountBatch) {
 	t.root = b.Root
 	var detached driver.DetachBatch[view]
+	var deletedModals map[*view]struct{}
 	var presented []*view
 	var dismissed []cover
 	compact := func(p *view) {
 		p.children = slices.DeleteFunc(p.children, func(c *view) bool { return c.parent != p })
 	}
+	flushCovers := func() {
+		if len(deletedModals) == 0 {
+			return
+		}
+		kept := t.covers[:0]
+		for _, c := range t.covers {
+			if _, gone := deletedModals[c.modal]; gone {
+				dismissed = append(dismissed, c)
+				continue
+			}
+			kept = append(kept, c)
+		}
+		clear(t.covers[len(kept):])
+		t.covers = kept
+		clear(deletedModals)
+	}
 	for _, it := range b.Items {
 		if it.Kind != driver.ItemRemove && it.Kind != driver.ItemDelete {
 			detached.Flush(compact)
+			flushCovers()
 		}
 		v := t.views[it.ID]
 		switch it.Kind {
 		case driver.ItemCreate:
 			t.views[it.ID] = &view{id: it.ID, kind: it.View, style: &driver.DefaultViewStyle}
+		case driver.ItemFocusStart:
+			t.focusStart, t.focusStartIn = it.ID, it.Parent
 		case driver.ItemKeymap:
 			t.keys = slices.Clone(it.Keys())
 			t.keyMatcher.SetKeymap(t.keys)
-			t.heldKeys = it.HeldKeys
+			t.heldKeys, t.typing = it.HeldKeys, it.Field
 		case driver.ItemTitle:
 			if t.title != nil {
 				t.title(safeText(it.Value))
@@ -238,15 +272,19 @@ func (t *tree) apply(b *driver.MountBatch) {
 			}
 		case driver.ItemAlert:
 			if it.Alert() != nil {
-				t.alerts = append(t.alerts, newAlert(*it.Alert(), t.locale))
+				a := newAlert(*it.Alert(), t.locale)
+				a.streak = t.streak.Open(time.Now(), 0)
+				t.alerts = append(t.alerts, a)
 			}
 		case driver.ItemCapture:
 			t.emit(driver.Event{Kind: driver.EventFiles, Count: it.Count, Text: driver.NoCapture})
 		case driver.ItemWebCommand:
-			if it.WebCommand == driver.WebSnapshotPage {
-				t.emit(driver.Event{Kind: driver.EventFiles, Count: it.Count, Text: driver.NoWebSnapshot})
+			if ev, ok := driver.NoWebAnswer(&it); ok {
+				t.emit(ev)
 			}
 		case driver.ItemPickFiles:
+			t.emit(driver.Event{Kind: driver.EventFiles, Count: it.Count})
+		case driver.ItemPickMedia:
 			t.emit(driver.Event{Kind: driver.EventFiles, Count: it.Count})
 		case driver.ItemPickDirectories:
 			t.emit(driver.Event{Kind: driver.EventFiles, Count: it.Count, Text: driver.NoDirectoryPicker})
@@ -353,9 +391,11 @@ func (t *tree) apply(b *driver.MountBatch) {
 				if t.hovered == v {
 					t.hovered = nil
 				}
-				if i := slices.IndexFunc(t.covers, func(c cover) bool { return c.modal == v }); i >= 0 {
-					dismissed = append(dismissed, t.covers[i])
-					t.covers = slices.Delete(t.covers, i, i+1)
+				if v.kind == driver.KindModal && len(t.covers) > 0 {
+					if deletedModals == nil {
+						deletedModals = map[*view]struct{}{}
+					}
+					deletedModals[v] = struct{}{}
 				}
 				detached.Detach(&v.parent)
 				if v.text != nil && v.text.Layout != nil {
@@ -420,11 +460,15 @@ func (t *tree) apply(b *driver.MountBatch) {
 					v.input = it.Input()
 				}
 			case driver.ItemInputValue:
-				if it.Count >= v.edits {
+				if it.Count >= v.edits && it.Value != v.value {
+					at := driver.CaretAfter(v.value, v.selection.End, it.Value)
 					v.value = it.Value
-					v.selection = driver.TextRange{Start: driver.UTF16Len(v.value), End: driver.UTF16Len(v.value)}
+					v.selection = driver.TextRange{Start: at, End: at}
 				}
 			case driver.ItemSelection:
+				if it.Count > 0 && it.Count-1 < v.edits {
+					break
+				}
 				v.selection = driver.TextRange{Start: min(max(it.Selection.Start, 0), driver.UTF16Len(v.value)), End: min(max(it.Selection.End, 0), driver.UTF16Len(v.value))}
 			case driver.ItemFocus:
 				t.setFocus(v)
@@ -454,6 +498,7 @@ func (t *tree) apply(b *driver.MountBatch) {
 		}
 	}
 	detached.Flush(compact)
+	flushCovers()
 	if t.focus != nil && !enabled(t.focus) {
 		t.setFocus(nil)
 	}

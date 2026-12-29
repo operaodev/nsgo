@@ -13,6 +13,7 @@ order: 32
 - `Role`: 무엇인지. `core.RoleButton`, `RoleHeader`, `RoleCheckbox`, `RoleAdjustable` 등.
 - `Hint`: 활성화하면 무엇을 하는지.
 - `LabelFunc`와 `HintFunc`는 언어 전환 같은 시그널을 따릅니다.
+- `KeyShortcuts`(`KeyShortcutsFunc`)는 컨트롤을 작동시키는 키를 스크린 리더에 알립니다. `cx.OnKey`와 같은 방식으로 쓰고 `"mod+k"`나 `"3 f5"`처럼 대안은 공백으로 구분합니다. 키를 바인딩하지는 않으므로 `cx.OnKey`도 호출하세요. `base.Button`, `base.Toggle`, `base.Checkbox`, `base.MenuItem`이 받으며, `Shortcut`이 있는 `ui` 컨트롤은 그 단축키를 알립니다. macOS, Windows, Linux(GTK 4.18 이상), 웹에서 알리며, iOS, Android 및 다른 플랫폼에는 해당 속성이 없습니다.
 
 ```go
 core.View{
@@ -37,6 +38,7 @@ core.View{Accessible: true, Label: "Apples, $1.20 a kilo", Children: []core.Node
 - `AccessibilityValue`는 슬라이더의 숫자 같은 값을 전합니다.
 - `AccessibilityOrientation`은 세로 슬라이더처럼 컨트롤의 방향을 전합니다. `base.Slider`가 설정합니다.
 - `Checked`, `Selected`, `Expanded`, `Busy`, `Invalid`는 컨트롤의 상태를 전합니다.
+- `AccessibilityCurrent`는 페이지네이션의 페이지나 마법사의 단계처럼 집합에서 현재 항목을 표시합니다. `base.Pagination`, `base.Link`, `ui.Breadcrumbs`, `ui.Stepper`가 설정합니다.
 
 ## 보이는 레이블
 

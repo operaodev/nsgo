@@ -199,3 +199,75 @@ func CheckShading(img image.Image, origin driver.Point, scale float32) []string 
 	}
 	return failed
 }
+
+// The programs the offscreen shading sample draws with, which a backend's
+// test compiles and passes to ShadingOffscreen.
+const (
+	// TurnShader draws image0 over the rectangle with its channels turned:
+	// red to blue, green to red and blue to green.
+	TurnShader = `package main
+
+func Fragment(dst vec4, pos vec2) vec4 {
+	return image0At(pos / rectSize() * image0Size()).gbra
+}
+`
+	// MaskShader draws image1 as TurnShader does, where image0 is opaque.
+	MaskShader = `package main
+
+func Fragment(dst vec4, pos vec2) vec4 {
+	at := pos / rectSize()
+	return image1At(at*image1Size()).gbra * image0At(at*image0Size()).a
+}
+`
+)
+
+// ShadingOffscreen draws an offscreen image through programs compiled from
+// TurnShader and MaskShader, as the image an op draws and as one a shader
+// reads. The image is red at its left, green at its top right and clear at
+// its bottom right.
+func ShadingOffscreen(text driver.TextEngine, turn, mask *driver.ShaderProgram) *Sample {
+	const side = 40
+	size := driver.Size{Width: side, Height: side}
+	offscreen := func(id, version uint64, draw func(d *driver.Drawing)) driver.ImageSource {
+		d := driver.NewDrawing(text)
+		draw(d)
+		off := &driver.OffscreenCanvas{ID: id, Version: version, Size: size, Scale: 2, Drawing: d}
+		return driver.ImageSource{Offscreen: off, Size: size, Version: version}
+	}
+	corners := func(d *driver.Drawing) {
+		d.SetFillColor(driver.RGB(0xff0000)).FillRect(0, 0, side/2, side)
+		d.SetFillColor(driver.RGB(0x00ff00)).FillRect(side/2, 0, side/2, side/2)
+	}
+	paint := func(p *driver.ShaderProgram, images ...driver.ImageSource) driver.ShaderPaint {
+		return driver.NewShaderPaint(&driver.Shader{Program: p, Images: images})
+	}
+	src := offscreen(1, 1, corners)
+	// Two versions of one image, which a backend that keeps the last lets go
+	// of in turn.
+	before := offscreen(2, 1, func(d *driver.Drawing) { d.FillRect(0, 0, side, side) })
+	after := offscreen(2, 2, corners)
+	nested := offscreen(3, 1, func(d *driver.Drawing) { d.SetShader(paint(turn)).DrawImage(src, 0, 0) })
+
+	d := driver.NewDrawing(text)
+	var probes []Probe
+	shows := func(x, y float64, what string, left, topRight func(color.RGBA) bool) {
+		probes = append(probes, pt(x+10, y+10, what+", top left", left), pt(x+10, y+30, what+", bottom left", left),
+			pt(x+30, y+10, what+", top right", topRight), pt(x+30, y+30, what+", bottom right", white))
+	}
+	d.DrawImage(src, 10, 10)
+	shows(10, 10, "unshaded", red, green)
+	d.Save().SetShader(paint(turn)).DrawImage(src, 60, 10).Restore()
+	shows(60, 10, "shaded", blue, red)
+	d.DrawShader(paint(turn, src), 110, 10, side, side)
+	shows(110, 10, "read by a rectangle's shader", blue, red)
+	d.Save().SetShader(paint(mask, after)).DrawImage(before, 160, 10).Restore()
+	shows(160, 10, "read by an image's shader", blue, red)
+	d.DrawImage(nested, 10, 60)
+	shows(10, 60, "shaded inside another", blue, red)
+	d.Save().SetShader(paint(turn)).DrawImage(nested, 60, 60).Restore()
+	shows(60, 60, "shaded again", green, blue)
+	tile := driver.Bounds{Origin: driver.Point{X: side / 2}, Size: driver.Size{Width: side / 2, Height: side / 2}}
+	d.Save().SetShader(paint(turn)).DrawAtlas(src, []driver.AtlasSprite{{Rect: tile, Transform: driver.AtlasTransform{A: 2, D: 2, TX: 110, TY: 60}}}).Restore()
+	probes = append(probes, pt(112, 62, "atlas tile's corner", red), pt(148, 98, "atlas tile's far corner", red))
+	return &Sample{Name: "shading-offscreen", Width: 210, Height: 110, Drawing: d, Probes: probes}
+}

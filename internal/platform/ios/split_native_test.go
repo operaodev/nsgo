@@ -30,6 +30,8 @@ type splitApp struct {
 	reported   []base.ColumnVisibility
 	keep       bool
 	env        *core.Env
+	// remove deletes the split, fading it out.
+	remove func()
 }
 
 // reports are what the split reported.
@@ -59,7 +61,15 @@ func startSplit(t *testing.T, keep bool) *splitApp {
 		sa.env = cx.Env()
 		sa.visibility = core.NewSignal(cx, base.AllColumns)
 		sa.compact = core.NewSignal(cx, core.Points(0))
+		removed := core.NewSignal(cx, false)
+		sa.remove = func() {
+			cx.AnimateLayout(core.LayoutAnimation{Delete: &core.LayoutTransition{Duration: 10 * time.Second}})
+			removed.Set(true)
+		}
 		return core.Dynamic(func(cx *core.Scope) core.Node {
+			if removed.Get() {
+				return core.View{}
+			}
 			return base.SplitView{TestID: "split", Visibility: sa.visibility.Get, CompactWidth: sa.compact.Get(),
 				OnVisibilityChange: func(v base.ColumnVisibility) {
 					sa.reported = append(sa.reported, v)
@@ -90,6 +100,9 @@ func (sa *splitApp) wait(t *testing.T, what string, ok func(ios.SplitState) bool
 	for {
 		sa.app.Settle()
 		st = ios.Split()
+		if st.Loop != "" {
+			t.Fatalf("%s: the controllers are each other's parents: %s", what, st.Loop)
+		}
 		if ok(st) {
 			return st
 		}
@@ -152,12 +165,91 @@ func TestSplitViewIsAUISplitViewController(t *testing.T) {
 	if sa.shown() == base.DetailOnly {
 		t.Error("the app did not follow")
 	}
+	t.Run("stacks join the columns", splitStacksJoinTheirColumns)
+}
+
+// The columns' stacks are their controllers' children whatever the split shows first, and in the split made anew as a column comes and goes.
+func splitStacksJoinTheirColumns(t *testing.T) {
+	for _, first := range []base.ColumnVisibility{base.AllColumns, base.DoubleColumn, base.DetailOnly} {
+		t.Run(first.String(), func(t *testing.T) {
+			sa := &splitApp{}
+			var three *core.Signal[bool]
+			sa.app = nsgotest.Start(t, func(cx *core.Scope) core.Node {
+				sa.env = cx.Env()
+				sa.visibility = core.NewSignal(cx, first)
+				three = core.NewSignal(cx, true)
+				folders, messages, message := base.NewNav(cx, "folders"), base.NewNav(cx, "messages"), base.NewNav(cx, "message")
+				return core.Dynamic(func(*core.Scope) core.Node {
+					sp := base.SplitView{TestID: "split", Visibility: sa.visibility.Get, OnVisibilityChange: sa.visibility.Set,
+						Sidebar: splitStack(folders), Detail: splitStack(message),
+						Style: core.Style{Width: core.Pct(100), Height: core.Pct(100)}}
+					if three.Get() {
+						sp.Content = splitStack(messages)
+					}
+					return sp
+				})
+			})
+			for _, content := range []bool{true, false, true} {
+				sa.set(func() { three.Set(content) })
+				sa.wait(t, "the stacks join their columns", func(st ios.SplitState) bool {
+					return st.Found && !st.Collapsed && st.Adopted && st.Joined
+				})
+			}
+		})
+	}
+}
+
+// An expanded split shows the columns its visibility says at any width, a phone's too, and so does the next one the app mounts.
+func TestSplitShowsItsColumnsAtAnyWidth(t *testing.T) {
+	sa := startSplit(t, false)
+	for i := range 3 {
+		// Another CompactWidth mounts the split anew.
+		sa.set(func() { sa.compact.Set(core.Points(i)) })
+		for v, ok := range map[base.ColumnVisibility]func(int) bool{
+			base.AllColumns:   func(mode int) bool { return mode >= 4 },
+			base.DoubleColumn: func(mode int) bool { return mode == 2 || mode == 3 },
+			base.DetailOnly:   func(mode int) bool { return mode == 1 },
+		} {
+			sa.set(func() { sa.visibility.Set(v) })
+			sa.wait(t, "the split shows "+v.String(), func(st ios.SplitState) bool {
+				return st.Found && !st.Collapsed && st.Adopted && ok(st.DisplayMode)
+			})
+		}
+		sa.set(func() { sa.visibility.Set(base.AllColumns) })
+	}
+	if r := sa.reports(); len(r) != 0 {
+		t.Errorf("the app's own visibility was reported: %v", r)
+	}
+}
+
+// A split that fades out keeps its columns until it is gone.
+func TestSplitFadesOutWithItsColumns(t *testing.T) {
+	sa := startSplit(t, false)
+	sa.wait(t, "the split shows its columns", func(st ios.SplitState) bool { return st.Found && st.Adopted })
+	columns, release := ios.SplitColumnsInWindow()
+	defer release()
+	sa.app.Post(sa.remove)
+	for deadline := time.Now().Add(5 * time.Second); ios.Split().Found; time.Sleep(20 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the split did not close")
+		}
+	}
+	if n := columns(); n != 3 {
+		t.Errorf("%d columns fade out with the split, want 3", n)
+	}
 }
 
 // Below CompactWidth the split collapses into one stack of the columns'
 // pages, up to the first the visibility shows; going back from a column's
 // first page shows the column before and reports it.
 func TestSplitViewCollapsesIntoOneStack(t *testing.T) {
+	t.Run("columns", collapsedSplitShowsItsColumns)
+	t.Run("backdrop", func(t *testing.T) { collapsedSplitFillsBehind(t, true) })
+	t.Run("backdrop of each column", ios.CollapsedSplitBackdropFollowsColumn)
+	t.Run("see-through backdrop", func(t *testing.T) { collapsedSplitFillsBehind(t, false) })
+}
+
+func collapsedSplitShowsItsColumns(t *testing.T) {
 	sa := startSplit(t, false)
 	sa.set(func() { sa.compact.Set(100000) })
 	sa.wait(t, "the split collapses onto the sidebar", func(st ios.SplitState) bool {
@@ -195,4 +287,180 @@ func TestSplitViewCollapsesIntoOneStack(t *testing.T) {
 	sa.set(func() { sa.keep = false })
 	sa.set(func() { sa.compact.Set(0) })
 	sa.wait(t, "the split expands", func(st ios.SplitState) bool { return !st.Collapsed && st.Adopted })
+}
+
+// A phone's split collapses in portrait and expands in landscape, and the stacks move with their columns, those of a hidden column too, whose controllers are in no window, and those in a page of another stack.
+func TestSplitTurnsWithItsHiddenColumns(t *testing.T) {
+	var scope *core.Scope
+	var folders *base.Nav[string]
+	sa := &splitApp{}
+	sa.app = nsgotest.Start(t, func(cx *core.Scope) core.Node {
+		scope, sa.env = cx, cx.Env()
+		sa.visibility = core.NewSignal(cx, base.AllColumns)
+		folders = base.NewNav(cx, "folders")
+		cx.RequestOrientation(core.OrientationLandscape)
+		return base.SplitView{TestID: "split", Visibility: sa.visibility.Get, OnVisibilityChange: sa.visibility.Set, CompactWidth: 600,
+			Sidebar: folders.Stack(core.Style{FlexGrow: 1}, func(cx *core.Scope, route string, _ func() int) base.NavPage {
+				return base.NavPage{TestID: route, Title: route, Children: []core.Node{splitStack(base.NewNav(cx, "in "+route))}}
+			}),
+			Content: splitStack(base.NewNav(cx, "messages")),
+			Detail:  splitStack(base.NewNav(cx, "message")),
+			Style:   core.Style{Width: core.Pct(100), Height: core.Pct(100)}}
+	})
+	phone := false
+	sa.set(func() { phone = sa.env.Idiom() == core.IdiomPhone })
+	if !phone {
+		t.Skip("needs an iPhone, whose orientation the app sets")
+	}
+	expanded := func(what string, mode func(int) bool) {
+		t.Helper()
+		sa.wait(t, what, func(st ios.SplitState) bool {
+			return st.Found && !st.Collapsed && st.Adopted && mode(st.DisplayMode)
+		})
+	}
+	all := func(mode int) bool { return mode >= 4 }
+	detail := func(mode int) bool { return mode == 1 }
+	expanded("landscape shows the columns", all)
+	for i := range 2 {
+		sa.set(func() { sa.visibility.Set(base.DetailOnly) })
+		expanded("detail only hides the others", detail)
+		sa.set(func() { folders.Push("folder") })
+		sa.set(func() { scope.RequestOrientation(core.OrientationPortrait) })
+		sa.wait(t, "portrait collapses the split", func(st ios.SplitState) bool { return st.Collapsed && st.Adopted && st.Pages == 3 })
+		sa.set(func() { scope.RequestOrientation(core.OrientationLandscape) })
+		expanded("landscape expands it again", detail)
+		sa.set(func() { sa.visibility.Set(base.AllColumns) })
+		expanded("all columns show again", all)
+		if !sa.app.Exists("id:in folder") {
+			t.Errorf("turn %d: the folder's own stack does not show", i)
+		}
+	}
+}
+
+// A column's page that carries the sidebar button pops with the button
+// moving to the page under it.
+func TestSplitMovesItsButtonOffAPoppedPage(t *testing.T) {
+	nav := new(*base.Nav[string])
+	sa := &splitApp{}
+	sa.app = nsgotest.Start(t, func(cx *core.Scope) core.Node {
+		sa.env = cx.Env()
+		*nav = base.NewNav(cx, "folders")
+		return base.SplitView{TestID: "split", Sidebar: splitStack(*nav), Detail: splitStack(base.NewNav(cx, "message")),
+			Style: core.Style{Width: core.Pct(100), Height: core.Pct(100)}}
+	})
+	if sa.width() < 700 {
+		t.Skip("needs a window as wide as an iPad's")
+	}
+	carries := func(title string) {
+		t.Helper()
+		sa.wait(t, title+" carries the sidebar button", func(st ios.SplitState) bool { return st.Found && st.Button == title })
+	}
+	carries("folders")
+	for range 3 {
+		sa.set(func() { (*nav).Push("folder") })
+		carries("folder")
+		sa.set(func() { (*nav).Pop(1) })
+		carries("folders")
+	}
+}
+
+// UIKit rounds the corners of a collapsed split's sliding columns, so the
+// arriving one's opaque color lies behind them until they rest: the
+// sidebar's page draws its own here, the content's box, as ui.SplitView's
+// does, and the detail's a child covering its page. Columns that are not
+// opaque leave UIKit's own.
+func collapsedSplitFillsBehind(t *testing.T, opaque bool) {
+	const sidebarColor, contentColor, detailColor, recolored = 0x102030, 0x203040, 0x405060, 0x708090
+	sa := &splitApp{}
+	var detail *core.Signal[core.Color]
+	sa.app = nsgotest.Start(t, func(cx *core.Scope) core.Node {
+		sa.env = cx.Env()
+		sa.visibility = core.NewSignal(cx, base.AllColumns)
+		detail = core.NewSignal(cx, core.RGB(detailColor))
+		column := func(title string, page base.NavPage) core.Node {
+			return base.NewNav(cx, title).Stack(core.Style{FlexGrow: 1}, func(_ *core.Scope, route string, _ func() int) base.NavPage {
+				p := page
+				p.TestID, p.Title, p.HeaderTransparent = route, route, true
+				return p
+			})
+		}
+		var sidebarPage, detailPage base.NavPage
+		sp := base.SplitView{TestID: "split", Visibility: sa.visibility.Get, CompactWidth: 100000,
+			OnVisibilityChange: sa.visibility.Set,
+			Style:              core.Style{Width: core.Pct(100), Height: core.Pct(100)}}
+		if opaque {
+			sidebarPage.StyleFunc = func() core.Style { return core.Style{Background: core.RGB(sidebarColor)} }
+			sp.ContentStyle = core.Style{Background: core.RGB(contentColor)}
+			detailPage.Children = []core.Node{core.View{Style: core.Style{FlexGrow: 1},
+				StyleFunc: func() core.Style { return core.Style{Background: detail.Get()} }}}
+		}
+		sp.Sidebar, sp.Content, sp.Detail = column("folders", sidebarPage), column("messages", base.NavPage{}), column("message", detailPage)
+		return sp
+	})
+	own := sa.wait(t, "the split collapses onto the sidebar", func(st ios.SplitState) bool {
+		return st.Found && st.Collapsed && st.Adopted && !st.Moving && st.Pages == 1
+	}).Behind
+
+	// slides checks the colors behind the columns while step slides them to
+	// a stack of pages, moving running once they do.
+	slides := func(what string, step, moving func(), pages int, want ...uint32) {
+		t.Helper()
+		stop, done := make(chan struct{}), make(chan []uint32)
+		go func() {
+			var seen []uint32
+			for {
+				select {
+				case <-stop:
+					done <- seen
+					return
+				default:
+				}
+				if st := ios.Split(); st.Moving {
+					if !slices.Contains(seen, st.Behind) {
+						seen = append(seen, st.Behind)
+					}
+					if moving != nil {
+						moving()
+						moving = nil
+					}
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+		}()
+		step()
+		deadline := time.Now().Add(5 * time.Second)
+		st := ios.Split()
+		for ; (st.Moving || st.Pages != pages) && time.Now().Before(deadline); st = ios.Split() {
+			time.Sleep(20 * time.Millisecond)
+		}
+		close(stop)
+		seen := <-done
+		if st.Moving || st.Pages != pages {
+			t.Fatalf("%s: the columns do not rest at %d pages: %+v", what, pages, st)
+		}
+		if !opaque {
+			want = []uint32{own}
+		}
+		if !slices.Equal(seen, want) {
+			t.Errorf("%s: %08x behind the columns, want %08x", what, seen, want)
+		}
+		if st.Behind != own {
+			t.Errorf("%s: %08x behind the resting column, want %08x", what, st.Behind, own)
+		}
+	}
+	show := func(v base.ColumnVisibility) func() {
+		return func() { sa.set(func() { sa.visibility.Set(v) }) }
+	}
+	slides("pushing the detail", show(base.DetailOnly), nil, 3, detailColor<<8|0xff)
+	slides("going back to the content", func() {
+		if !ios.SplitGoBack() {
+			t.Error("the detail did not go back")
+		}
+	}, nil, 2, contentColor<<8|0xff)
+	slides("popping to the sidebar", show(base.AllColumns), nil, 1, sidebarColor<<8|0xff)
+	if opaque {
+		slides("recoloring the arriving detail", show(base.DetailOnly), func() {
+			sa.app.Post(func() { detail.Set(core.RGB(recolored)) })
+		}, 3, detailColor<<8|0xff, recolored<<8|0xff)
+	}
 }

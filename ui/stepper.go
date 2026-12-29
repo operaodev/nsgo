@@ -23,9 +23,19 @@ const (
 // under it. Error marks it failed: its marker turns into an alert and the
 // message replaces the description.
 type StepperStep struct {
-	Label       string
-	Description string
-	Error       string
+	Label           string
+	LabelFunc       func() string
+	Description     string
+	DescriptionFunc func() string
+	Error           string
+}
+
+func (st StepperStep) label() string {
+	return textValue(st.Label, st.LabelFunc)
+}
+
+func (st StepperStep) description() string {
+	return textValue(st.Description, st.DescriptionFunc)
 }
 
 // Stepper is a stepper, where a person is in a flow of steps, for
@@ -51,7 +61,9 @@ type Stepper struct {
 	Compact            bool
 	OnSelect           func(step int)
 	Label              string
+	LabelFunc          func() string
 	CompleteLabel      string
+	CompleteLabelFunc  func() string
 	StatusText         func(StepStatus) string
 	TestID             string
 }
@@ -132,12 +144,20 @@ func (s Stepper) Render(cx *core.Scope) core.Node {
 	}
 	items := make([]core.Node, 0, len(s.Steps))
 	for i, step := range s.Steps {
-		v := core.View{Style: head, Hint: step.Description, Children: s.head(cx, i, current, delay, ring),
-			LabelFunc: func() string {
-				if s.StatusText == nil {
-					return step.Label
+		hint, hintFunc := textPair(step.Description, step.DescriptionFunc)
+		v := core.View{Style: head, Hint: hint, HintFunc: hintFunc, Children: s.head(cx, i, current, delay, ring),
+			AccessibilityCurrent: func() core.AccessibilityCurrent {
+				if i == current() {
+					return core.AccessibilityCurrentStep
 				}
-				return step.Label + ", " + s.StatusText(s.status(i, current()))
+				return core.AccessibilityCurrentNone
+			},
+			LabelFunc: func() string {
+				lbl := step.label()
+				if s.StatusText == nil {
+					return lbl
+				}
+				return lbl + ", " + s.StatusText(s.status(i, current()))
 			}}
 		if s.TestID != "" {
 			v.TestID = s.TestID + "-" + strconv.Itoa(i)
@@ -167,7 +187,8 @@ func (s Stepper) Render(cx *core.Scope) core.Node {
 		children = append(children, core.View{Style: core.Style{Margin: core.Edges{Top: 12}, Gap: 2}, LiveRegion: core.LiveRegionPolite,
 			Children: []core.Node{s.caption(cx, current)}})
 	}
-	return core.View{Style: style, Label: s.Label, TestID: s.TestID, Children: children}
+	label, labelFunc := textPair(s.Label, s.LabelFunc)
+	return core.View{Style: style, Label: label, LabelFunc: labelFunc, TestID: s.TestID, Children: children}
 }
 
 // head is what step i shows: its marker and text.
@@ -182,7 +203,7 @@ func (s Stepper) head(cx *core.Scope, i int, current func() int, delay func(int)
 		if s.CurrentDescription && st() != StepCurrent {
 			return ""
 		}
-		return step.Description
+		return step.description()
 	}
 	head := []core.Node{s.marker(cx, i, current, delay, ringDelay)}
 	if s.Compact {
@@ -192,8 +213,9 @@ func (s Stepper) head(cx *core.Scope, i int, current func() int, delay func(int)
 	if step.Error != "" {
 		detailColor = core.ColorDanger
 	}
+	stepLabel, stepLabelFunc := textPair(step.Label, step.LabelFunc)
 	text := core.View{Style: core.Style{MinWidth: core.Pt(0), Gap: 2}, Children: []core.Node{
-		core.Text{Content: step.Label, Style: TypeLabel, StyleFunc: func() core.Style {
+		core.Text{Content: stepLabel, ContentFunc: stepLabelFunc, Style: TypeLabel, StyleFunc: func() core.Style {
 			c := core.ColorTextMuted
 			switch st() {
 			case StepCurrent, StepFailed:
@@ -354,16 +376,16 @@ func (s Stepper) caption(_ *core.Scope, current func() int) core.Node {
 	}
 	title := core.Text{Style: TypeLabel.Merge(core.Style{Color: core.ColorText}), ContentFunc: func() string {
 		if st, ok := step(); ok {
-			return st.Label
+			return st.label()
 		}
-		return s.CompleteLabel
+		return textValue(s.CompleteLabel, s.CompleteLabelFunc)
 	}}
 	detail := core.Text{Style: TypeCaption, ContentFunc: func() string {
 		st, _ := step()
 		if st.Error != "" {
 			return st.Error
 		}
-		return st.Description
+		return st.description()
 	}, StyleFunc: func() core.Style {
 		st, _ := step()
 		c := core.ColorTextMuted
@@ -371,7 +393,7 @@ func (s Stepper) caption(_ *core.Scope, current func() int) core.Node {
 			c = core.ColorDanger
 		}
 		s := core.Style{Color: c}
-		if st.Error == "" && st.Description == "" {
+		if st.Error == "" && st.description() == "" {
 			s.Display = core.DisplayNone
 		}
 		return s

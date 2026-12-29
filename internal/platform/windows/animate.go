@@ -24,8 +24,6 @@ const (
 	wmTick            = 0x8000 + 7
 	animDeadlineTimer = 8
 
-	scrollDuration = 300 * time.Millisecond
-
 	allProperties = driver.TransitionDrawn
 )
 
@@ -64,24 +62,6 @@ type leaving struct {
 	at int
 }
 
-// layoutBatch is what a batch with a LayoutAnimation animates.
-type layoutBatch struct {
-	anim     *driver.LayoutAnimation
-	now      time.Time
-	created  map[*view]bool
-	inserted []*view        // the views created and inserted
-	matched  map[*view]bool // created views that move from a deleted one's frame
-}
-
-// layoutBatch returns what b animates, or nil when it animates nothing:
-// it has no LayoutAnimation, or the user turned animation effects off.
-func (w *window) layoutBatch(b *driver.MountBatch) *layoutBatch {
-	if b.LayoutAnimation == nil || w.motionReduced() {
-		return nil
-	}
-	return &layoutBatch{anim: b.LayoutAnimation, now: time.Now(), created: map[*view]bool{}}
-}
-
 // clockAt returns t relative to w's epoch, initializing epoch if zero (tests).
 func (w *window) clockAt(t time.Time) time.Duration {
 	if w.epoch.IsZero() {
@@ -98,10 +78,8 @@ func frameOf(v *view) driver.Bounds {
 	return v.frame
 }
 
-// setFrame gives v the item's frame, which a batch's Update or the
-// item's own transition animates to from the one v shows when v existed
-// before the batch.
-func (w *window) setFrame(v *view, it *driver.MountItem, lb *layoutBatch) {
+// setFrame gives v the item's frame at now, which the item's transition animates to from the one v shows, and an item that continues a motion turns it toward.
+func (w *window) setFrame(v *view, it *driver.MountItem, now time.Duration) {
 	old := frameOf(v)
 	target := v.frame
 	if v.moving != nil {
@@ -112,9 +90,18 @@ func (w *window) setFrame(v *view, it *driver.MountItem, lb *layoutBatch) {
 	f.Origin.X += v.shift.X
 	f.Origin.Y += v.shift.Y
 	v.frame = f
-	tr, start := it.Transition(), time.Now()
-	if lb != nil && lb.anim.Update != nil && !lb.created[v] {
-		tr, start = lb.anim.Update, lb.now
+	if v.kind == driver.KindModal {
+		// It comes in on its own: laid out again meanwhile, it goes on from where its slide is.
+		if v.moving != nil {
+			w.slideModal(v)
+			v.moving.motion.Step(now)
+		}
+		return
+	}
+	tr := it.Transition()
+	if tr == nil && it.Continues() && v.moving != nil {
+		v.moving.motion.Redirect(f)
+		return
 	}
 	if tr == nil || old == (driver.Bounds{}) {
 		v.moving = nil
@@ -123,7 +110,6 @@ func (w *window) setFrame(v *view, it *driver.MountItem, lb *layoutBatch) {
 	if v.moving != nil && f == target {
 		return
 	}
-	now := w.clockAt(start)
 	if v.moving != nil {
 		v.moving.motion.Retarget(f, *tr, now)
 		if v.moving.motion.Done() {
@@ -140,17 +126,54 @@ func (w *window) setFrame(v *view, it *driver.MountItem, lb *layoutBatch) {
 	w.animate(v)
 }
 
-// appear fades or scales in the views a batch created and inserted, those
-// whose parent was there before it, as its Create says.
-func (w *window) appear(lb *layoutBatch) {
-	if lb == nil || lb.anim.Create == nil {
+// appear fades or scales in v, the top of a subtree a batch added, on tr.
+func (w *window) appear(v *view, tr *driver.LayoutTransition, now time.Duration) {
+	if tr == nil {
 		return
 	}
-	for _, v := range lb.inserted {
-		if !v.deleted && v.parent != nil && !lb.created[v.parent] && !lb.matched[v] {
-			v.fading = &fading{phase: driver.StartLayoutPhase(*lb.anim.Create, w.clockAt(lb.now))}
-			w.animate(v)
-		}
+	v.fading = &fading{phase: driver.StartLayoutPhase(*tr, now)}
+	w.animate(v)
+}
+
+// Modals come in as on the other platforms: sliding up from below the window over 300 ms or fading in over 200 ms, easing out. What slides fades under reduced motion.
+var (
+	modalSlide = driver.LayoutTransition{Curve: driver.LayoutEaseOut, Duration: 300 * time.Millisecond}
+	modalFade  = driver.LayoutTransition{Curve: driver.LayoutEaseOut, Property: driver.LayoutOpacity, Duration: 200 * time.Millisecond}
+)
+
+// present brings modal v in and reports EventModalShown once it is, at once without an entrance.
+func (w *window) present(v *view) {
+	anim := v.modal
+	if anim == driver.ModalSlide && w.motionReduced() {
+		anim = driver.ModalFade
+	}
+	now := time.Now()
+	switch anim {
+	case driver.ModalSlide:
+		v.entering = now
+		w.slideModal(v)
+	case driver.ModalFade:
+		v.entering = now
+		v.fading = &fading{phase: driver.StartLayoutPhase(modalFade, w.clockAt(now))}
+	default:
+		w.modalShown(v)
+		return
+	}
+	w.redrawView(v)
+	w.animate(v)
+}
+
+// slideModal slides modal v in to its frame since its entrance began.
+func (w *window) slideModal(v *view) {
+	from := v.frame
+	from.Origin.Y += max(v.frame.Size.Height, 1)
+	v.moving = &moving{motion: driver.StartLayoutMotion(from, v.frame, modalSlide, w.clockAt(v.entering))}
+}
+
+func (w *window) modalShown(v *view) {
+	v.entering = time.Time{}
+	if w.engine != nil {
+		w.engine.Dispatch(driver.Event{Kind: driver.EventModalShown, ID: v.id})
 	}
 }
 
@@ -167,38 +190,35 @@ func shownAt(v *view) driver.Bounds {
 }
 
 // match moves v, which the batch created, from where old, which it
-// deletes, shows, on the batch's Update rather than appearing, and hides
-// old at once (driver.ItemMatch).
-func (w *window) match(v, old *view, lb *layoutBatch) {
-	if lb == nil || lb.anim.Update == nil || old == nil || v.parent == nil || !w.shown(old) {
+// deletes, shows, on tr rather than appearing, and hides old at once
+// (driver.ItemMatch).
+func (w *window) match(v, old *view, tr *driver.LayoutTransition, now time.Duration) {
+	if tr == nil || old == nil || v.parent == nil || !w.shown(old) {
 		return
 	}
 	was, in := shownAt(old), shownAt(v.parent)
 	in.Origin.X -= v.parent.offset.X
 	in.Origin.Y -= v.parent.offset.Y
 	from := driver.Bounds{Origin: driver.Point{X: was.Origin.X - in.Origin.X, Y: was.Origin.Y - in.Origin.Y}, Size: was.Size}
-	if lb.matched == nil {
-		lb.matched = map[*view]bool{}
-	}
-	lb.matched[v] = true
+	v.fading = nil
 	w.redrawView(old)
 	old.ownStyle().Hidden = true
-	v.moving = &moving{motion: driver.StartLayoutMotion(from, v.frame, *lb.anim.Update, w.clockAt(lb.now))}
+	v.moving = &moving{motion: driver.StartLayoutMotion(from, v.frame, *tr, now)}
 	w.animate(v)
 }
 
-// leave keeps v, which a batch deletes, drawn as a batch's Delete fades or
-// shrinks it out, and reports whether it does: v is the top of the
-// subtree going, or in one. Its ID is free at once, for the batch to use
+// leave keeps v, which a batch deletes, drawn as tr fades or shrinks it
+// out, and reports whether it does: v is the top of the subtree going, or
+// in one. Its ID is free at once, for the batch to use
 // again.
-func (w *window) leave(v *view, lb *layoutBatch) bool {
+func (w *window) leave(v *view, tr *driver.LayoutTransition, now time.Duration) bool {
 	p := v.parent
 	if p != nil && p.retired {
 		// Goes with the subtree it is in.
 		w.retire(v)
 		return true
 	}
-	if lb == nil || lb.anim.Delete == nil || v.kind == driver.KindModal || p == nil || p.deleted || !w.shown(v) || v.frame.Size == (driver.Size{}) {
+	if tr == nil || p == nil || p.deleted || !w.shown(v) || v.frame.Size == (driver.Size{}) {
 		return false
 	}
 	from := 1.0
@@ -211,7 +231,7 @@ func (w *window) leave(v *view, lb *layoutBatch) bool {
 	slices.SortStableFunc(p.leaving, func(a, b leaving) int { return a.at - b.at })
 	v.leftFrom = p
 	w.retire(v)
-	v.fading = &fading{phase: driver.StartLayoutPhase(*lb.anim.Delete, w.clockAt(lb.now)), out: true, from: from, shown: from}
+	v.fading = &fading{phase: driver.StartLayoutPhase(*tr, now), out: true, from: from, shown: from}
 	w.animate(v)
 	return true
 }
@@ -294,20 +314,16 @@ func (w *window) setStyle(v *view, s *driver.ViewStyle) {
 	// The first style shows at once, unless the view was created by an
 	// earlier batch: then it changes from the default style.
 	styled := v.styled || v.born != w.batch
+	restart := false
 	if !s.Animation.Equal(v.viewStyle().Animation) || !styled {
-		v.keyframeStart = time.Now()
-		if s.Animation.Active() && !w.motionReduced() {
-			if s.Animation.Iterations <= 0 && !w.viewVisible(v.id) {
-				w.parkHiddenKeyframe(v)
-			} else {
-				delete(w.hiddenKeyframes, v)
-				w.animate(v)
-			}
-		} else {
-			delete(w.hiddenKeyframes, v)
-		}
+		v.keyframeStart, restart = time.Now(), true
+		w.resetKeyframePacer(v, s.Animation)
 	}
 	v.style, v.styled, v.transition = s, true, nil
+	if restart {
+		w.startKeyframes(v)
+		w.redrawView(v)
+	}
 	t := s.Transition
 	if !styled || t.Duration <= 0 || w.motionReduced() {
 		return
@@ -326,6 +342,72 @@ func (w *window) setStyle(v *view, s *driver.ViewStyle) {
 	w.animate(v)
 }
 
+// startKeyframes ticks v's keyframes, or parks endless ones while v is out of view.
+func (w *window) startKeyframes(v *view) {
+	a := v.viewStyle().Animation
+	switch {
+	case !a.Active() || w.motionReduced():
+		delete(w.hiddenKeyframes, v)
+		delete(w.keyframePacers, v)
+	case a.Iterations <= 0 && !w.viewVisible(v.id):
+		w.parkHiddenKeyframe(v)
+	default:
+		delete(w.hiddenKeyframes, v)
+		w.animate(v)
+	}
+}
+
+// reviseKeyframes stops or resumes the views' keyframes after reduced motion changed.
+func (w *window) reviseKeyframes() {
+	reduced := w.motionReduced()
+	for _, v := range w.views {
+		if v != nil && !v.deleted && v.viewStyle().Animation.Active() {
+			if !reduced {
+				w.wakeKeyframePacer(v)
+			}
+			w.startKeyframes(v)
+			w.redrawView(v)
+		}
+	}
+}
+
+func (w *window) keyframePacer(v *view) *driver.KeyframePacer {
+	if w.keyframePacers == nil {
+		w.keyframePacers = map[*view]*driver.KeyframePacer{}
+	}
+	p := w.keyframePacers[v]
+	if p == nil {
+		p = &driver.KeyframePacer{}
+		w.keyframePacers[v] = p
+	}
+	return p
+}
+
+func (w *window) resetKeyframePacer(v *view, a driver.KeyframeAnimation) {
+	if driver.KeyframeRate(a) > 0 {
+		w.keyframePacer(v).Reset()
+	} else {
+		delete(w.keyframePacers, v)
+	}
+}
+
+func (w *window) wakeKeyframePacer(v *view) {
+	if driver.KeyframeRate(v.viewStyle().Animation) > 0 {
+		w.keyframePacer(v).Wake(time.Since(v.keyframeStart))
+	} else {
+		delete(w.keyframePacers, v)
+	}
+}
+
+func (w *window) stepKeyframe(v *view, a driver.KeyframeAnimation, elapsed time.Duration) (due, running bool) {
+	if driver.KeyframeRate(a) > 0 {
+		return w.keyframePacer(v).Step(a, elapsed)
+	}
+	delete(w.keyframePacers, v)
+	_, running = a.At(elapsed)
+	return true, running
+}
+
 // scrollAnimated scrolls v to offset over a moment, or at once when the
 // user turned animation effects off.
 func (w *window) scrollAnimated(v *view, offset driver.Point) {
@@ -335,17 +417,17 @@ func (w *window) scrollAnimated(v *view, offset driver.Point) {
 		}
 		return
 	}
-	v.scrolling = &scrollbar.OffsetAnimation{From: v.offset, To: offset, Start: time.Now()}
+	// Within the content, as an offset past it, such as an end the app does not know, would end the way there in a frame or two.
+	v.scrolling = &scrollbar.OffsetAnimation{From: v.offset, To: v.clampOffset(offset, false), Start: time.Now()}
 	w.animate(v)
 }
 
 // animate ticks v's animations each frame until they end.
 func (w *window) animate(v *view) {
-	if slices.Contains(w.animating, v) {
-		return
+	if !slices.Contains(w.animating, v) {
+		w.animating = append(w.animating, v)
 	}
-	w.animating = append(w.animating, v)
-	w.startClock()
+	w.updateClock()
 }
 
 // onFrame calls fn once a frame, with the frame's time, until it reports
@@ -493,6 +575,7 @@ func (w *window) wakeHiddenKeyframes() {
 		}
 		if w.viewVisible(v.id) {
 			delete(w.hiddenKeyframes, v)
+			w.wakeKeyframePacer(v)
 			w.animate(v)
 		}
 	}
@@ -538,32 +621,85 @@ func (w *window) onAnimDeadline() {
 	w.updateClock()
 }
 
-// updateClock runs only capped animation values on a timer. Everything
+func (w *window) refreshRate() float64 {
+	for _, d := range w.env.Displays {
+		if d.ID == w.env.DisplayID && d.RefreshRate > 0 {
+			return d.RefreshRate
+		}
+	}
+	return 60.0
+}
+
+func (w *window) clockPace(now time.Time) time.Duration {
+	if len(w.frames) > 0 || w.panelMotion.Active() || w.hud != nil {
+		return frameDisplay
+	}
+	var (
+		rate        float64
+		hasCapped   bool
+		earliestEnd time.Duration
+		hasEnd      bool
+		reduced     = w.motionReduced()
+	)
+	noteEnd := func(rem time.Duration) {
+		rem = max(rem, time.Millisecond)
+		if !hasEnd || rem < earliestEnd {
+			earliestEnd, hasEnd = rem, true
+		}
+	}
+	for _, v := range w.animating {
+		if v == nil || (v.deleted && !v.retired) {
+			continue
+		}
+		if v.moving != nil || v.fading != nil || v.transition != nil || v.scrolling != nil || v.wheeling != nil || v.zooming != nil {
+			return frameDisplay
+		}
+		a := v.viewStyle().Animation
+		if !a.Active() || reduced {
+			return frameDisplay
+		}
+		kfRate := driver.KeyframeRate(a)
+		if kfRate == 0 {
+			return frameDisplay
+		}
+		hasCapped = true
+		rate = max(rate, kfRate)
+		if total := a.TotalDuration(); total > 0 {
+			noteEnd(total - now.Sub(v.keyframeStart))
+		}
+	}
+	if w.animator != nil && w.animatorWantsFrames() {
+		animRate := w.animator.FrameRate()
+		if !(animRate > 0) || math.IsInf(animRate, 0) {
+			return frameDisplay
+		}
+		hasCapped = true
+		rate = max(rate, animRate)
+		if at, ok := w.animator.Deadline(w.clockAt(now)); ok {
+			noteEnd(at - w.clockAt(now))
+		}
+	}
+	if !hasCapped {
+		return frameStopped
+	}
+	return cappedFramePace(rate, w.refreshRate(), earliestEnd, hasEnd)
+}
+
+// updateClock runs only capped animations and keyframes on a timer. Everything
 // else either starts the compositor clock or keeps it running.
 func (w *window) updateClock() {
-	if len(w.animating) > 0 || len(w.frames) > 0 || w.panelMotion.Active() || w.hud != nil {
-		w.stopAnimDeadline()
-		w.startClock()
-		return
-	}
-	if !w.animatorWantsFrames() {
+	pace := w.clockPace(time.Now())
+	if pace == frameStopped {
 		w.setClockPace(frameStopped)
 		w.syncAnimDeadline()
 		return
 	}
 	w.stopAnimDeadline()
-	if rate := w.animator.FrameRate(); rate > 0 {
-		refresh := 60.0
-		for _, d := range w.env.Displays {
-			if d.ID == w.env.DisplayID && d.RefreshRate > 0 {
-				refresh = d.RefreshRate
-				break
-			}
-		}
-		w.setClockPace(animationFramePace(rate, refresh))
+	if pace == frameDisplay {
+		w.startClock()
 		return
 	}
-	w.startClock()
+	w.setClockPace(pace)
 }
 
 // reportScroll reports a scroll view's offset. While the app waits for a
@@ -625,7 +761,22 @@ func (w *window) tick(now time.Time, frame frameTick) {
 		if v.deleted && !v.retired {
 			continue
 		}
-		w.redrawView(v)
+		hadOther := v.moving != nil || v.fading != nil || v.transition != nil ||
+			(v.scrolling != nil && !v.deleted) || (v.wheeling != nil && !v.deleted) || (v.zooming != nil && !v.deleted)
+		var keyframeDue, keyframed bool
+		if a := v.viewStyle().Animation; a.Active() && !w.motionReduced() {
+			if !hadOther && a.Iterations <= 0 && !w.viewVisible(v.id) {
+				w.parkHiddenKeyframe(v)
+				continue
+			}
+			keyframeDue, keyframed = w.stepKeyframe(v, a, now.Sub(v.keyframeStart))
+		} else if w.keyframePacers[v] != nil {
+			delete(w.keyframePacers, v)
+			keyframeDue = true
+		}
+		if hadOther || keyframeDue {
+			w.redrawView(v)
+		}
 		if mv := v.moving; mv != nil {
 			var done bool
 			if displayFrame {
@@ -658,6 +809,9 @@ func (w *window) tick(now time.Time, frame frameTick) {
 				}
 			}
 		}
+		if !v.entering.IsZero() && v.moving == nil && v.fading == nil {
+			w.modalShown(v)
+		}
 		if t := v.transition; t != nil {
 			if t.firstFrame && now.After(t.created) {
 				t.firstFrame = false
@@ -677,15 +831,9 @@ func (w *window) tick(now time.Time, frame frameTick) {
 			}
 		}
 		if sc := v.scrolling; sc != nil && !v.deleted {
-			dur := sc.Duration
-			if dur <= 0 {
-				dur = scrollDuration
-			}
-			x := min(float64(now.Sub(sc.Start))/float64(dur), 1)
-			e := driver.Points(driver.EaseInOut.At(x))
-			at := driver.Point{X: sc.From.X + (sc.To.X-sc.From.X)*e, Y: sc.From.Y + (sc.To.Y-sc.From.Y)*e}
+			at, done := sc.At(now)
 			w.scrollTo(v, at)
-			if x >= 1 {
+			if done {
 				v.scrolling = nil
 				if sc.Momentum {
 					w.scrollEvent(v, driver.EventMomentumEnd)
@@ -694,7 +842,7 @@ func (w *window) tick(now time.Time, frame frameTick) {
 			}
 		}
 		if sc := v.wheeling; sc != nil && !v.deleted {
-			at, done := scrollbar.WheelOffset(sc, now)
+			at, done := sc.At(now)
 			if v.scrollConfig().Behavior.NoScroll {
 				w.interruptScroll(v)
 			} else {
@@ -713,10 +861,6 @@ func (w *window) tick(now time.Time, frame frameTick) {
 				v.zooming = nil
 				w.restScroll(v)
 			}
-		}
-		_, keyframed := v.keyframe()
-		if keyframed {
-			_, keyframed = v.viewStyle().Animation.At(now.Sub(v.keyframeStart))
 		}
 		other := v.transition != nil || v.scrolling != nil || v.wheeling != nil || v.zooming != nil || v.moving != nil || v.fading != nil
 		if !other && keyframed && v.viewStyle().Animation.Iterations <= 0 && !w.viewVisible(v.id) {
@@ -752,8 +896,15 @@ func (w *window) tick(now time.Time, frame frameTick) {
 // one runs.
 func (v *view) keyframe() (driver.Keyframe, bool) {
 	a := v.viewStyle().Animation
-	if !a.Active() || (v.window != nil && v.window.motionReduced()) {
+	w := v.window
+	if !a.Active() || (w != nil && w.motionReduced()) {
 		return driver.Keyframe{Opacity: 1, Scale: 1}, false
+	}
+	if w != nil {
+		if p := w.keyframePacers[v]; p != nil {
+			k, _ := p.At(a, v.keyframeStart)
+			return k, true
+		}
 	}
 	k, _ := a.At(time.Since(v.keyframeStart))
 	return k, true

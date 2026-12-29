@@ -19,7 +19,9 @@ import (
 // Env.KeyboardHeight is positive, a bottom sheet lifts above the
 // keyboard, subtracts the keyboard height from its bottom safe-area
 // inset, caps its maximum height to the remaining height below the top
-// safe area, and calls Scope.DismissKeyboard when closing.
+// safe area, and calls Scope.DismissKeyboard when closing. A sheet that
+// opens while the keyboard is up takes it from what is behind: a field
+// inside with AutoFocus gets it, else it is dismissed.
 //
 // A bottom sheet given Detents rests at one of those heights, as tall as
 // the largest and lower for a smaller one: a drag moves it between them,
@@ -94,8 +96,12 @@ type Sheet struct {
 	AccessibilityDescription     string
 	AccessibilityDescriptionFunc func() string
 	// Role is what screen readers announce it as, RoleDialog when 0 or RoleAlertDialog for one asking for an answer, as Dialog's.
-	Role   core.Role
+	Role core.Role
+	// Busy says the sheet is still loading, as Dialog's.
+	Busy   func() bool
 	TestID string
+	// TestIDFunc replaces TestID and follows the signals it reads.
+	TestIDFunc func() string
 }
 
 // Render implements core.Node.
@@ -127,7 +133,7 @@ func (s Sheet) Render(cx *core.Scope) core.Node {
 		Cancel:        func() { cancel(ReasonCancel, s.NoCloseOnEscape) },
 		Confirm:       st.confirm(s.OnConfirm),
 		Role:          role, Label: s.Label, LabelFunc: s.LabelFunc, AccessibilityDescription: s.AccessibilityDescription,
-		AccessibilityDescriptionFunc: s.AccessibilityDescriptionFunc, TestID: s.TestID, Content: s.Children,
+		AccessibilityDescriptionFunc: s.AccessibilityDescriptionFunc, Busy: s.Busy, TestID: s.TestID, TestIDFunc: s.TestIDFunc, Content: s.Children,
 		Layer: parts.Of(s.Class, s.Style, s.StyleFunc)}
 	if s.Grabber {
 		l.Grabber = &sheet.Grabber{Part: parts.Of(s.GrabberClass, s.GrabberStyle, s.GrabberStyleFunc), Content: s.GrabberContent,
@@ -200,6 +206,22 @@ func DetentHeight(h core.Points) SheetDetent {
 // DetentFraction is a detent of the share f (0 to 1) of the room below
 // the top safe area.
 func DetentFraction(f float64) SheetDetent { return SheetDetent{kind: detentFraction, value: f} }
+
+// Height returns the height DetentHeight made the detent of, and false for any other detent. With Fraction and comparisons to DetentMedium and DetentLarge it tells every detent apart, so an app can save the one OnDetentChange reports and make it again.
+func (d SheetDetent) Height() (core.Points, bool) {
+	if d.kind != detentHeight {
+		return 0, false
+	}
+	return core.Points(d.value), true
+}
+
+// Fraction returns the share of the room DetentFraction made the detent of, as given, and false for any other detent.
+func (d SheetDetent) Fraction() (float64, bool) {
+	if d.kind != detentFraction {
+		return 0, false
+	}
+	return d.value, true
+}
 
 // height is the detent's in a viewport screen tall with room below its
 // top safe area, within that room.

@@ -80,11 +80,12 @@ type Option func(*options)
 type options struct {
 	// platform is what the backend takes.
 	platform backend.Options
-	// What NewView takes besides: the data directory, the error handler
-	// and the host channel.
-	dataDir string
-	onError func(error)
-	host    *core.Host
+	// What NewView takes besides: the data directory, the error and stop
+	// handlers, and the host channel.
+	dataDir   string
+	onError   func(error)
+	onStopped func(error)
+	host      *core.Host
 }
 
 // Appearance starts the app in appearance whatever the system's, its
@@ -205,9 +206,10 @@ func HideDock() Option {
 
 // WindowMaterial starts the main window with material behind its content,
 // where the app draws nothing opaque: a system vibrancy material on
-// macOS and a system backdrop on Windows 11 22H2 or later. Other targets
-// ignore it. desktop.SetWindowMaterial changes it later, which on
-// Windows needs a window started with one.
+// macOS, a system backdrop on Windows 11 22H2 or later, and a blurred
+// translucent tier on Wayland under GTK 4.24+ where the compositor
+// supports backdrop blur. Other targets ignore it. desktop.SetWindowMaterial
+// changes it later, which on Windows needs a window started with one.
 func WindowMaterial(material core.WindowMaterial) Option {
 	return func(o *options) { o.platform.Material = material }
 }
@@ -220,6 +222,11 @@ func WindowTransparent() Option {
 // WindowNoShadow opens the main window without the system's shadow (desktop.WindowOptions.NoShadow); desktop.SetWindowShadow changes it later.
 func WindowNoShadow() Option {
 	return func(o *options) { o.platform.NoShadow = true }
+}
+
+// WindowMinimalControls has iPadOS 26 and later put a window's close, minimize and resize controls above the app instead of over its top leading corner (UISceneWindowingControlStyle's minimal style), for an app that keeps its own controls there. Every window of the app takes it. An embedded view leaves the choice to its host, and other targets ignore it.
+func WindowMinimalControls() Option {
+	return func(o *options) { o.platform.MinimalControls = true }
 }
 
 // SkipTaskbar keeps the main window off the Windows taskbar and Alt+Tab, off the task list on X11, and out of macOS's Window menu and Cmd+` (desktop.WindowOptions.SkipTaskbar); desktop.SetSkipTaskbar changes it later, and desktop.CanSkipTaskbar says whether it takes effect.

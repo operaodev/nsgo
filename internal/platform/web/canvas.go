@@ -78,6 +78,7 @@ func (s *surface) paintChange(v *view) {
 	ctx.Call("clearRect", clip.x, clip.y, clip.w, clip.h)
 	ctx.Call("setTransform", ratio, 0, 0, ratio, -tile.x*ratio, -tile.y*ratio)
 	p := s.canvasPlayer(v, ctx, ratio, w, h, tile)
+	p.Within(clip.x, clip.y, clip.w, clip.h)
 	for i := range ops {
 		p.Play(&ops[i])
 	}
@@ -235,7 +236,7 @@ func (s *surface) paint(v *view) {
 			p := s.canvasPlayer(v, ctx, ratio, w, h, tile)
 			waited := false
 			if shared {
-				watchWaits(p, &waited)
+				s.watchWaits(p, &waited)
 			}
 			for i := range ops {
 				p.Play(&ops[i])
@@ -292,23 +293,31 @@ func releaseCanvasRaster(c js.Value) {
 	c.Set("height", 0)
 }
 
-// watchWaits has p set *waited once it draws an image that is still
-// loading.
-func watchWaits(p *canvas2d.Player, waited *bool) {
+// watchWaits has p set *waited once it draws an image that is still loading, or an offscreen drawing that still waits for one of its own.
+func (s *surface) watchWaits(p *canvas2d.Player, waited *bool) {
 	if img := p.Image; img != nil {
 		p.Image = func(src driver.ImageSource, readable bool) (js.Value, float64, bool) {
 			v, density, ok := img(src, readable)
-			*waited = *waited || !ok
+			*waited = *waited || !ok || s.offscreenWaits(src)
 			return v, density, ok
 		}
 	}
 	if tex := p.Texture; tex != nil {
 		p.Texture = func(src driver.ImageSource) canvasmesh.Texture {
 			t := tex(src)
-			*waited = *waited || len(t.Pix) == 0
+			*waited = *waited || len(t.Pix) == 0 || s.offscreenWaits(src)
 			return t
 		}
 	}
+}
+
+// offscreenWaits reports whether src is an offscreen drawing shown without an image that is still loading, so whatever draws it must be drawn again too.
+func (s *surface) offscreenWaits(src driver.ImageSource) bool {
+	if src.Offscreen == nil {
+		return false
+	}
+	e := s.offscreen[src.Offscreen.ID]
+	return e != nil && e.version != src.Offscreen.Version
 }
 
 // canvasPlayer returns a player of v's drawing, of w by h points, into
@@ -726,9 +735,8 @@ func (im *canvasImage) release() {
 		return
 	}
 	im.releaseListeners()
-	if im.img.Truthy() {
-		im.img.Call("removeAttribute", "src")
-	}
+	releaseTints(im.img)
+	stopImage(im.img)
 	if im.object && im.url != "" {
 		js.Global().Get("URL").Call("revokeObjectURL", im.url)
 		im.url, im.object = "", false
@@ -1053,6 +1061,7 @@ func applyCanvasNodeAttrs(el js.Value, v *view, n *driver.CanvasNode, index int)
 	setAttr(el, "aria-valuenow", now)
 	setAttr(el, "aria-valuetext", n.ValueText)
 	setAttr(el, "aria-live", liveRegions[n.Live])
+	setAttr(el, "aria-orientation", orientations[n.Orientation])
 	text := n.Label
 	if n.Live != driver.LiveRegionNone {
 		text = n.LiveText()
@@ -1151,8 +1160,11 @@ func (s *surface) canvasNodeKeyDown(e, el js.Value) bool {
 	if cv == nil || n == nil {
 		return false
 	}
-	if n.Disabled || e.Get("isComposing").Bool() {
+	if n.Disabled || composingKey(e) {
 		return true
+	}
+	if keyModifiers(e).HoldsShortcut(false) {
+		return false // a shortcut of the app or the browser
 	}
 	var action string
 	switch e.Get("key").String() {

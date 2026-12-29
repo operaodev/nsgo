@@ -578,3 +578,50 @@ func TestMeasuredFontMetricsAndClearWidths(t *testing.T) {
 		t.Fatalf("refreshed TextLines = %+v, want XHeight 8 Ascender 11", lines)
 	}
 }
+
+func TestZigzagAndStyledRunCSS(t *testing.T) {
+	e := NewTextEngine(&approx{})
+	at := plain("error ok")
+	zig := at.Style
+	zig.Font.Size = 14
+	zig.Decoration = driver.TextDecorationUnderline | driver.TextDecorationLineThrough
+	zig.DecorationStyle = driver.DecorationZigzag
+	zig.DecorationColor = driver.RGB(0xdd2222)
+	zig.DecorationThickness = 0.7
+	wavy := at.Style
+	wavy.Decoration = driver.TextDecorationUnderline
+	wavy.DecorationStyle = driver.DecorationWavy
+	wavy.DecorationColor = driver.RGB(0x0055ff)
+	wavy.DecorationThickness = 1.5
+	wavy.UnderlineOffset = driver.Pt(3)
+	at.Spans = []driver.TextSpan{
+		{Start: 0, End: 5, Style: zig},
+		{Start: 6, End: 8, Style: wavy},
+	}
+	l := e.Prepare(at).Layout(driver.Size{Width: 200, Height: 40}).(*TextLayout)
+	if len(l.styles) != 3 {
+		t.Fatalf("styles count = %d, want 3", len(l.styles))
+	}
+	zigCSS := l.styles[1]
+	if strings.Contains(zigCSS, "text-decoration:") {
+		t.Errorf("zigzag CSS should not emit wavy text-decoration fallback: %q", zigCSS)
+	}
+	if got := strings.Count(zigCSS, "url(data:image/svg+xml;base64,"); got != 2 {
+		t.Errorf("zigzag CSS SVG count = %d, want 2 (underline + line-through): %q", got, zigCSS)
+	}
+	for _, want := range []string{"background-repeat:repeat-x,repeat-x;", "background-size:4px ", "padding-bottom:"} {
+		if !strings.Contains(zigCSS, want) {
+			t.Errorf("zigzag CSS %q missing %q", zigCSS, want)
+		}
+	}
+	wavyCSS := l.styles[2]
+	for _, want := range []string{
+		"text-decoration:underline wavy rgba(0,85,255,1);",
+		"text-decoration-thickness:1.5px;",
+		"text-underline-offset:3px;",
+	} {
+		if !strings.Contains(wavyCSS, want) {
+			t.Errorf("wavy CSS %q missing %q", wavyCSS, want)
+		}
+	}
+}

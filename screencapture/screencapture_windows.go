@@ -749,7 +749,7 @@ func platformFrames(o Options, frame func(Frame), done func(error)) (stop func()
 	return stop
 }
 
-func platformPickFrames(cx *core.Scope, o PickOptions, frame func(Frame), done func(error)) (stop func()) {
+func platformPickFrames(cx *core.Scope, o PickOptions, frame func(Frame), audio func(AudioFrame), done func(error)) (stop func()) {
 	if !winWGCSupported() {
 		done(ErrUnsupported)
 		return func() {}
@@ -842,7 +842,22 @@ func platformPickFrames(cx *core.Scope, o PickOptions, frame func(Frame), done f
 					return
 				}
 				defer item.release()
-				runWinCaptureSession(item, 1, image.Rectangle{}, o.Width, o.Height, o.FPS, o.Cursor, frame, done, stopCh)
+				var audioDone <-chan struct{}
+				audioStop := make(chan struct{})
+				if o.Audio && audio != nil {
+					audioDone = startWinSystemAudio(o.ExcludeSelf, audio, audioStop)
+				}
+				stopAudio := sync.OnceFunc(func() {
+					close(audioStop)
+					if audioDone != nil {
+						<-audioDone
+					}
+				})
+				runWinCaptureSession(item, 1, image.Rectangle{}, o.Width, o.Height, o.FPS, o.Cursor, frame, func(err error) {
+					stopAudio()
+					done(err)
+				}, stopCh)
+				stopAudio()
 				return
 			case winAsyncCanceled:
 				done(ErrCancelled)
@@ -888,8 +903,8 @@ func createWinD3D11Device() (*winCOM, error) {
 	return nil, errors.New("screencapture: failed to create Direct3D 11 device")
 }
 
-func packWinSizeInt32(s winSizeInt32) uintptr {
-	return uintptr(uint64(uint32(s.Width)) | uint64(uint32(s.Height))<<32)
+func packWinSizeInt32(s winSizeInt32) uint64 {
+	return uint64(uint32(s.Width)) | uint64(uint32(s.Height))<<32
 }
 
 func runWinCaptureSession(
@@ -964,8 +979,14 @@ func runWinCaptureSession(
 
 	poolSize := itemSize
 	var pool *winCOM
-	if hr := poolStatics.call(wgcPoolCreateFree, winrtDev.ptr(), wgcDXGIFormatBGRA, 2, packWinSizeInt32(poolSize), uintptr(unsafe.Pointer(&pool))); winFailed(hr) || pool == nil {
-		done(winHRError("CreateFreeThreaded", hr))
+	var poolHR uintptr
+	if unsafe.Sizeof(uintptr(0)) == 8 {
+		poolHR = poolStatics.call(wgcPoolCreateFree, winrtDev.ptr(), wgcDXGIFormatBGRA, 2, uintptr(packWinSizeInt32(poolSize)), uintptr(unsafe.Pointer(&pool)))
+	} else {
+		poolHR = poolStatics.call(wgcPoolCreateFree, winrtDev.ptr(), wgcDXGIFormatBGRA, 2, uintptr(uint32(poolSize.Width)), uintptr(uint32(poolSize.Height)), uintptr(unsafe.Pointer(&pool)))
+	}
+	if winFailed(poolHR) || pool == nil {
+		done(winHRError("CreateFreeThreaded", poolHR))
 		return
 	}
 	defer winCloseObject(pool)
@@ -980,7 +1001,13 @@ func runWinCaptureSession(
 	defer arrivedHandler.release()
 	var arrivedToken int64
 	if !winFailed(pool.call(wgcPoolAddArrived, arrivedHandler.ptr(), uintptr(unsafe.Pointer(&arrivedToken)))) {
-		defer pool.call(wgcPoolRemoveArrived, uintptr(arrivedToken))
+		defer func(tok uint64) {
+			if unsafe.Sizeof(uintptr(0)) == 8 {
+				pool.call(wgcPoolRemoveArrived, uintptr(tok))
+			} else {
+				pool.call(wgcPoolRemoveArrived, uintptr(uint32(tok)), uintptr(uint32(tok>>32)))
+			}
+		}(uint64(arrivedToken))
 	}
 
 	closedCh := make(chan struct{})
@@ -991,7 +1018,13 @@ func runWinCaptureSession(
 	defer closedHandler.release()
 	var closedToken int64
 	if !winFailed(item.call(wgcItemAddClosed, closedHandler.ptr(), uintptr(unsafe.Pointer(&closedToken)))) {
-		defer item.call(wgcItemRemoveClosed, uintptr(closedToken))
+		defer func(tok uint64) {
+			if unsafe.Sizeof(uintptr(0)) == 8 {
+				item.call(wgcItemRemoveClosed, uintptr(tok))
+			} else {
+				item.call(wgcItemRemoveClosed, uintptr(uint32(tok)), uintptr(uint32(tok>>32)))
+			}
+		}(uint64(closedToken))
 	}
 
 	var session *winCOM
@@ -1058,7 +1091,11 @@ func runWinCaptureSession(
 		}
 		if contentSize != poolSize {
 			poolSize = contentSize
-			pool.call(wgcPoolRecreate, winrtDev.ptr(), wgcDXGIFormatBGRA, 2, packWinSizeInt32(poolSize))
+			if unsafe.Sizeof(uintptr(0)) == 8 {
+				pool.call(wgcPoolRecreate, winrtDev.ptr(), wgcDXGIFormatBGRA, 2, uintptr(packWinSizeInt32(poolSize)))
+			} else {
+				pool.call(wgcPoolRecreate, winrtDev.ptr(), wgcDXGIFormatBGRA, 2, uintptr(uint32(poolSize.Width)), uintptr(uint32(poolSize.Height)))
+			}
 		}
 
 		now := time.Now()

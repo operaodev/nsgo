@@ -70,9 +70,10 @@ type View struct {
 	// over the view or a view inside it, with no context menu, link or
 	// back navigation of the platform's taking it. It comes after
 	// OnMouseUp and bubbles from the innermost view the press and the
-	// release share out to every enabled view hearing it; moving farther,
-	// the window losing the focus or the pressed view going, even in
-	// OnMouseUp, ends the click.
+	// release share out to every enabled view hearing it until one calls
+	// AuxClickEvent.StopPropagation; moving farther, the window losing
+	// the focus or the pressed view going, even in OnMouseUp, ends the
+	// click.
 	OnAuxClick func(AuxClickEvent)
 	// OnPointerDelta hears relative movement to the right and down while
 	// the view holds a pointer lock (Ref.LockPointer).
@@ -81,16 +82,28 @@ type View struct {
 	// the app calling the function returned by Ref.LockPointer: Escape, focus
 	// loss, a refused request, or the view becoming hidden or detached.
 	OnPointerUnlock func()
-	// OnContextMenu receives a secondary click in the view.
+	// OnContextMenu receives a secondary click in the view, and the Menu key
+	// or Shift+F10 on Windows, Linux and the web and Control+Return from macOS
+	// 15, while the view or one in it has the keyboard focus and nothing took
+	// the key, as Control+Return presses a focused view with OnPress
+	// (ContextMenuEvent.Keyboard). Calling ContextMenuEvent.Decline passes the
+	// event to the next enclosing view with OnContextMenu.
 	OnContextMenu func(ContextMenuEvent)
 	// OnTouch hears the fingers on the surface while one that went down
 	// on the view or inside it is down, from the innermost view out, after
 	// OnTouchCapture from the outermost in, as the DOM's events capture
-	// and bubble; TouchEvent.StopPropagation ends the round. Responder
+	// and bubble; TouchEvent.StopPropagation ends the round and bounds
+	// Responder negotiation to the views already reached. Responder
 	// makes the view take part in the touch responder.
 	OnTouch        func(TouchEvent)
 	OnTouchCapture func(TouchEvent)
-	Responder      *Responder
+	// TouchPassive says OnTouch and OnTouchCapture only watch the fingers,
+	// as the DOM's passive listeners do: on the web a finger's drag on the
+	// view then scrolls what is around it and ends in TouchCancel, as it
+	// does everywhere else, instead of being the view's. A view with a
+	// Responder takes its drags either way.
+	TouchPassive bool
+	Responder    *Responder
 	// NoFocus keeps a view that takes presses out of the keyboard focus's Tab stops on desktops and the web: a backdrop that closes a popover, rows a list moves through with the arrow keys.
 	NoFocus bool
 	// NoScrollAnchor opts a view (and its subtree) out of being chosen as
@@ -154,6 +167,18 @@ type View struct {
 	HitSlopFunc func() Edges
 	// DelayLongPress is how long a press is held to be a long press; 0
 	// is 500 ms.
+	//
+	// On a view with a Responder that has claims, setting it does more, with
+	// or without OnLongPress: on Android, iOS and HarmonyOS, once a finger
+	// has rested that long anywhere in the view, its children included, the
+	// finger is the view's until it lifts: the scroll views and pans inside
+	// the view, as those around it, leave it to the view's claims. A finger
+	// that moves more than 8 points first, lifts or is joined by another
+	// scrolls as ever, and one that stopped a glide is the scroll view's.
+	// No long press is reported for it, so what the finger pressed keeps its
+	// press. HarmonyOS cannot stop its scroll views, which scroll while the
+	// view's claims have the finger. Leave it 0 where the responder waits
+	// for no hold.
 	DelayLongPress time.Duration
 	// OnLayout receives the view's frame after each layout that moves or
 	// sizes it.
@@ -183,8 +208,15 @@ type View struct {
 	//
 	// It returns whether it used the event. One it declines goes on to the views with OnWheel and the scroll views around the view, and past the window's content to its host, as though the view had no OnWheel, as native scroll views chain at their edges: a scrollback at its top passes a notch up to the page around it. A touchpad's gesture follows the answer to its first event, GestureBegan where the platform reports phases, and its momentum the gesture; the answers to the rest are not asked for.
 	OnWheel func(WheelEvent) bool
-	// WheelNotchesOnly gives OnWheel only a mouse wheel's notches: a touchpad's scrolls pass on to the scroll views around the view, keeping their native feel and glide, as a terminal's scrollback steps lines for a wheel but follows the fingers.
-	WheelNotchesOnly bool
+	// WheelActivation restricts which wheel or touchpad scrolls OnWheel
+	// takes: Source selects discrete mouse-wheel notches only (WheelNotches,
+	// leaving touchpad scrolls native as a terminal's scrollback does) or
+	// continuous touchpad gestures only (WheelTouchpad), and
+	// MinHorizontalRatio requires shallow sideways movement, such as a row's
+	// swipe. Unmatched scrolls pass on around the view as though it had no
+	// OnWheel; once the view takes a touchpad gesture, the rest of the
+	// gesture follows it whichever way it turns.
+	WheelActivation WheelActivation
 	// PanValues are animated values a drag on the view moves on the
 	// platform's main thread, by its translation from where they were as
 	// it began, with no engine work per move. They need no OnPan.
@@ -201,7 +233,7 @@ type View struct {
 	// OnDrop makes the view a target. CanDrop, when set, is asked once per drag when the pointer reaches the target.
 	CanDrop                                      func(value any) bool
 	OnDragEnter, OnDragOver, OnDragLeave, OnDrop func(DragEvent)
-	// OnFileDrop receives the URLs of files dropped on the view from another app, on desktops and the web: file: URLs on desktops, and on the web, which hides paths, blob: URLs with each file's name as the fragment; FileFromURL opens either. OnFileDragEnter and OnFileDragLeave follow them while they are dragged over it. The innermost view with OnFileDrop under the pointer takes them, unless it is Disabled.
+	// OnFileDrop receives the URLs of files dropped on the view from another app, on desktops, iOS, Android and the web: file: URLs on desktops, file: URLs of copies in the app's cache on iOS and Android, which are the app's to delete, and on the web, which hides paths, blob: URLs with each file's name as the fragment; FileFromURL opens either, and DirectoryFromURL a folder dropped on a desktop. OnFileDragEnter and OnFileDragLeave follow them while they are dragged over it. The innermost view with OnFileDrop under the pointer takes them, unless it is Disabled.
 	OnFileDrop      func(uris []string)
 	OnFileDragEnter func()
 	OnFileDragLeave func()
@@ -226,9 +258,9 @@ type View struct {
 	// another is part of the outer one. The highlight is each text's
 	// SelectionColor.
 	Selectable bool
-	// OnTextSelection, with Selectable, receives the selection as the user moves it: its plain text, Markdown, HTML and the box of the texts it touches, in the view; empty strings and no Size when it clears. Its Ranges, where the platform reports them, hold what each text has selected: a text's Ref and the UTF-16 offsets of its content, for telling texts of the same content apart.
+	// OnTextSelection, with Selectable, receives the selection as the user moves it: its plain text, Markdown and HTML, the box of the selected lines and the caret where it ends, in the view; empty strings and no Size when it clears. Its Ranges hold what each text has selected: a text's Ref and the UTF-16 offsets of its content, for telling texts of the same content apart. HarmonyOS and the terminal report no selection.
 	OnTextSelection func(TextSelection)
-	// SelectionActions and SelectionActionsFunc, with Selectable, add custom actions to the native selection menu, on iOS, iPadOS and macOS only: after Copy and Select All in the edit menu, and at the end of the secondary-click menu. OnSelectionAction receives the chosen action's Name, while OnTextSelection's last report holds what is selected.
+	// SelectionActions and SelectionActionsFunc, with Selectable, add custom actions to the native selection menu, on iOS, iPadOS, Android and macOS only: after Copy and Select All in the edit menu or Android's toolbar, and at the end of macOS's secondary-click menu. OnSelectionAction receives the chosen action's Name, while OnTextSelection's last report holds what is selected.
 	SelectionActions     []SelectionAction
 	SelectionActionsFunc func() []SelectionAction
 	OnSelectionAction    func(name string)
@@ -293,6 +325,9 @@ type View struct {
 	// Hint says what activating the element does, read after its label.
 	Hint     string
 	HintFunc func() string
+	// KeyShortcuts tells assistive technology which keys activate the element, as OnKey spells a stroke ("3", "mod+k"), with spaces between alternatives rather than the strokes of a sequence (ARIA's aria-keyshortcuts). It only describes: it binds no key, which OnKey does, and shows nothing. A value OnKey would bind nothing for is ignored whole, as is a modifier alone. It is aria-keyshortcuts on the web, AcceleratorKey on Windows, AXKeyShortcutsValue on macOS and GTK's key-shortcuts property on Linux; the other platforms have nothing to report it with, and none adds it to the Hint.
+	KeyShortcuts     string
+	KeyShortcutsFunc func() string
 	// AccessibilityDescription says more about the element, read after
 	// its label and before Hint, as ARIA's aria-description: a dialog's
 	// message, what a field expects.
@@ -312,7 +347,9 @@ type View struct {
 	OnAccessibilityAction    func(name string)
 	// Accessible makes the view one element: its descendants are not
 	// exposed separately, and without a label it reads their text.
-	Accessible                bool
+	Accessible bool
+	// YieldsToControls exposes the view's Role and Label, and keeps it a Tab stop, only while nothing inside it is an accessible control; while something is, the view is no element and assistive technology reaches the controls: base/textview's custom images.
+	YieldsToControls          bool
 	ImportantForAccessibility Importance
 	// AccessibilityElementsHidden hides the view and its subtree from
 	// assistive technology while it returns true, as content behind a
@@ -322,7 +359,7 @@ type View struct {
 	LiveRegion LiveRegion
 	// AccessibilityOrientation is the axis the element runs along for screen readers, as a vertical slider's: AXOrientation on macOS, UI Automation's Orientation on Windows, GTK's orientation property on Linux and aria-orientation on the web and mini programs. iOS, Android and HarmonyOS have none to report.
 	AccessibilityOrientation AccessibilityOrientation
-	// AccessibilityCurrent marks the view the current item of a set while it returns one, as a pagination's page or a wizard's step: aria-current on the web; the other backends do not report it yet.
+	// AccessibilityCurrent marks the view the current item of a set while it returns one, as a pagination's page or a wizard's step: AXARIACurrent on macOS, UI Automation's AriaProperties on Windows, the spoken current state on iOS, watchOS, Android, Linux and HarmonyOS, and aria-current on the web and mini programs.
 	AccessibilityCurrent func() AccessibilityCurrent
 	// Tooltip shows above the view, 4 points away, once the pointer has
 	// rested on it for half a second on desktops, until the pointer leaves
@@ -476,7 +513,7 @@ type Text struct {
 	// 500 ms.
 	OnLongPress func(PressEvent)
 	// OnContextMenu receives a secondary click in the text, when no span under
-	// the pointer handles it itself.
+	// the pointer handles it itself or declines it.
 	OnContextMenu func(ContextMenuEvent)
 	OnLayout      func(Bounds)
 	// OnTextLayout receives the text's lines each time it is laid out
@@ -496,8 +533,10 @@ type Text struct {
 	HintFunc   func() string
 	// LiveRegion has screen readers announce the text as it changes; a RoleStatus text is a polite one when 0.
 	LiveRegion LiveRegion
-	TestID     string
-	TestIDFunc func() string
+	// ImportantForAccessibility works as a View's; ImportantNo keeps its attachment children reachable.
+	ImportantForAccessibility Importance
+	TestID                    string
+	TestIDFunc                func() string
 }
 
 // Render implements Node.
@@ -539,6 +578,8 @@ type Span struct {
 	Attachment Node
 	// CopyItem supplies extra clipboard representations (such as application/mathml+xml and text/x-tex) when a selection copies this single attachment; Content still supplies its plain text.
 	CopyItem *ClipboardItem
+	// IOS holds the props only iOS has.
+	IOS IOSSpanProps
 	// TestID names the span's characters for tests, as a View's names the view: nsgotest's App.Span finds them by it before it looks for text.
 	TestID string
 }
@@ -567,6 +608,8 @@ type Input struct {
 	// style sizes it; Return inserts a line break unless SubmitBehavior
 	// says else.
 	Multiline bool
+	// ContinueLists goes on with a Markdown list as the user breaks the line in a multiline field: after "- one" the next line starts with "- ", after "1. one" with "2. ", and after a task with an open one, while a break in an item without words takes its marker away, which ends the list. OnChange receives the text it makes. Text pasted with more than a line break stays as it is.
+	ContinueLists bool
 	// HideIndicator hides a multiline field's native scroll bar.
 	HideIndicator bool
 	// Bar draws a multiline field's scroll bar in place of the platform's indicator, over the app's (Scope.SetScrollbars).
@@ -578,7 +621,7 @@ type Input struct {
 	ReturnKeyType  ReturnKeyType
 	SubmitBehavior SubmitBehavior
 	AutoCapitalize AutoCapitalize
-	// NoAutoCorrect turns the system's autocorrection off.
+	// NoAutoCorrect turns the system's autocorrection off, with the smart quotes, smart dashes and text replacement of macOS and iOS: set it on a field for code, names or addresses, which must stay as typed.
 	NoAutoCorrect bool
 	// AutoComplete says what the field holds, for the system's autofill.
 	AutoComplete AutoComplete
@@ -617,7 +660,9 @@ type Input struct {
 	StyleFunc             func() Style
 
 	OnChange func(text string)
-	// OnSubmit runs on Return, as SubmitBehavior says.
+	// OnSubmit runs on Return, as SubmitBehavior says, in a read-only
+	// field too. It gets the value of a field with Value, even
+	// one the field does not show yet, and the field's text otherwise.
 	OnSubmit func(text string)
 	// OnFocus and OnBlur follow the focus to and from the field; a focused field that leaves the tree hears OnBlur once, after the commit that removed it, or before the next view's OnFocus when the platform reports that first.
 	OnFocus func()
@@ -625,8 +670,8 @@ type Input struct {
 	// OnSelectionChange receives the selection, or the caret, as the user
 	// moves it.
 	OnSelectionChange func(TextRange)
-	// OnKeyPress receives each key the user types: the text it enters,
-	// "Backspace" or "Enter".
+	// OnKeyPress receives each key the user types, on every platform: the
+	// text it enters, "Backspace" or "Enter", and never Escape.
 	OnKeyPress func(key string)
 	// OnCompositionChange follows an input method composing text: as the
 	// composition starts and changes, and as it ends, after the OnChange
@@ -649,7 +694,7 @@ type Input struct {
 	OnPaste func(PasteEvent)
 	// OnEditAction receives Cut, Copy or Select All chosen from the edit menu Ref.OpenEditMenu opened on the input; Paste runs OnPaste.
 	OnEditAction func(EditAction)
-	// OnContextMenu, set, replaces the platform's context menu on the field: a secondary click, Control-click, the menu key or Shift+F10, and the touch edit menu a long press or a tap on the selection opens on iOS and Android, report here instead, while selecting a word and its handles stay the platform's. Ref.EditActions then says which of Ref's edit actions the field can take, for the app's menu to offer. Unset, the field keeps the platform's menu, unless ProvideInputContextMenu gives it one.
+	// OnContextMenu, set, replaces the platform's context menu on the field: a secondary click, Control-click, the Menu key or Shift+F10, or Control+Return from macOS 15, and the touch edit menu a long press or a tap on the selection opens on iOS and Android, report here instead, while selecting a word and its handles stay the platform's. Ref.EditActions then says which of Ref's edit actions the field can take, for the app's menu to offer. Unset, the field keeps the platform's menu, unless ProvideInputContextMenu gives it one.
 	OnContextMenu func(ContextMenuEvent)
 	// OnTextCommand, set, takes the editing commands the platform's key bindings give the input, so the field no longer runs them on its own text: an editor that draws its own text, behind a hidden sink, runs them on its document instead. macOS and iOS report them, named by Cocoa's NSResponder selectors ("moveToBeginningOfParagraph:", "deleteToEndOfParagraph:", "yank:"): macOS from Control and Emacs keys and ~/Library/KeyBindings alike, iOS from a hardware keyboard's standard Control and Emacs keys; neither while an input method composes.
 	OnTextCommand func(command string)
@@ -681,10 +726,14 @@ type Input struct {
 	Invalid                      func() bool
 	// Role is what it is for assistive technology, a text field when 0; RoleSearchField keeps it a text field that reads as a search field.
 	Role Role
-	// ReadonlyFunc and KeyboardTypeFunc are Readonly and KeyboardType
-	// following what they read.
-	ReadonlyFunc     func() bool
-	KeyboardTypeFunc func() KeyboardType
+	// These are Masked, Readonly, KeyboardType, ReturnKeyType and
+	// SubmitBehavior following what they read, so a field changes them
+	// where it is, with its text, selection and focus.
+	MaskedFunc         func() bool
+	ReadonlyFunc       func() bool
+	KeyboardTypeFunc   func() KeyboardType
+	ReturnKeyTypeFunc  func() ReturnKeyType
+	SubmitBehaviorFunc func() SubmitBehavior
 	// AccessibilityValue, AccessibilityActions and OnAccessibilityAction
 	// are as a View's, for a field that is a spin button.
 	AccessibilityValue func() AccessibilityValue
@@ -709,7 +758,9 @@ type Scroll struct {
 	Class      string
 	Horizontal bool
 	// NoShrink keeps the scroll view from shrinking below its requested size.
-	NoShrink      bool
+	NoShrink bool
+	// FlexContent makes it stand in for a plain box around its children until they do not fit: it grows while one of them grows or takes a percentage of its room, a Scroll or List in it shrinks, as the boxes around one do, to take the room left and scroll itself, and the user cannot drag or bounce it while there is nothing more to see.
+	FlexContent   bool
 	HideIndicator bool
 	// Bar draws its scroll bar in place of the platform's indicator, over
 	// the app's (Scope.SetScrollbars).
@@ -722,6 +773,11 @@ type Scroll struct {
 	ContentOffset Point
 	// AnchorContent keeps what shows at the start of the viewport in place as content before it is added, removed or resized, as browsers' scroll anchoring does: after each layout it scrolls by as much as the first view showing moved, unless the app scrolled it to an offset or revealed a view in it (Ref.Reveal) in the same commit. It does not look inside a List or another scroll view, nor zoom.
 	AnchorContent bool
+	// AnchorContentPastStart keeps AnchorContent from scrolling a view that
+	// rests at its start, at its inset, before a layout, as browsers leave a
+	// scroller at its start alone: content added there shows instead of
+	// keeping the first view in place.
+	AnchorContentPastStart bool
 	// EdgeEffects set the bars over its sides (View.EdgeBar) apart from
 	// the content scrolling under them (EdgeEffect).
 	EdgeEffects EdgeEffects
@@ -812,6 +868,21 @@ type Ref struct {
 // placed reports whether a live element carries the ref in the tree.
 func (r *Ref) placed() bool {
 	return r != nil && r.n != nil && !r.n.deleted && !r.t.detached(r.n)
+}
+
+// Displayed reports whether the view is in the tree and neither it nor a
+// view around it is hidden after the last commit. It is not tracked.
+func (r *Ref) Displayed() bool {
+	if !r.placed() {
+		return false
+	}
+	for n := r.n; n != nil; n = n.parent {
+		if n.hidden || n.style.Display == DisplayNone || n.style.Visibility == VisibilityHidden ||
+			n.attach != nil && n.attach.cut {
+			return false
+		}
+	}
+	return true
 }
 
 // PointerLocked reports whether this view currently holds the pointer lock.
@@ -988,9 +1059,10 @@ func (r *Ref) TransitionTime() time.Duration {
 	return styleSettleTime(r.n.style)
 }
 
-// Focus moves keyboard focus to a text field or, on desktops, the web, Android and iOS/tvOS, an enabled pressable or Focusable view. Plain, hidden and NoFocus views and views below a modal do not take focus. Under a confined owner it does only as Scope.Confine allows. It does nothing in unplaced Holder content, with no focus deferred until it is placed again.
+// Focus moves keyboard focus to a text field, on macOS, Windows and Linux to the page of a web view, or, on desktops, the web, Android and iOS/tvOS, to an enabled pressable or Focusable view. Plain, hidden and NoFocus views and views below a modal do not take focus. Under a confined owner it does only as Scope.Confine allows. It does nothing in unplaced Holder content, with no focus deferred until it is placed again.
 func (r *Ref) Focus() {
 	if r.placed() && r.t.mayMoveFocus(r.n.owner) {
+		r.t.focusNoReveal = r.n
 		r.t.command(driver.ItemFocus, r.n)
 	}
 }
@@ -1054,26 +1126,60 @@ func FocusedRef(cx *Scope) *Ref {
 // Before reports whether r's view comes before other's in tree order,
 // the order Tab goes through them; views not mounted come last.
 func (r *Ref) Before(other *Ref) bool {
-	a, b := r.path(), other.path()
-	for i := range min(len(a), len(b)) {
-		if a[i] != b[i] {
-			return a[i] < b[i]
+	if r == nil || other == nil || r.n == nil || r.n.deleted || other.n == nil || other.n.deleted {
+		return false
+	}
+	if r.n == other.n || r.n.parent == nil || other.n.parent == nil {
+		return false
+	}
+	var bufA, bufB [32]*node
+	ancA := ancestorChain(r.n, bufA[:0])
+	ancB := ancestorChain(other.n, bufB[:0])
+	ia, ib := len(ancA)-1, len(ancB)-1
+	if ancA[ia] != ancB[ib] {
+		// Different trees: preserve path-index comparison from each root.
+		for ia > 0 && ib > 0 {
+			idxA := slices.Index(ancA[ia].children, ancA[ia-1])
+			idxB := slices.Index(ancB[ib].children, ancB[ib-1])
+			if idxA != idxB {
+				return idxA < idxB
+			}
+			ia--
+			ib--
+		}
+		return ia < ib
+	}
+	for ia > 0 && ib > 0 && ancA[ia-1] == ancB[ib-1] {
+		ia--
+		ib--
+	}
+	if ia == 0 || ib == 0 {
+		return ia < ib
+	}
+	parent := ancA[ia]
+	childA, childB := ancA[ia-1], ancB[ib-1]
+	idxA, idxB := -1, -1
+	for i, c := range parent.children {
+		if c == childA {
+			idxA = i
+			if idxB >= 0 {
+				break
+			}
+		} else if c == childB {
+			idxB = i
+			if idxA >= 0 {
+				break
+			}
 		}
 	}
-	return len(a) < len(b) && a != nil
+	return idxA < idxB
 }
 
-// path is the view's index under each of its ancestors, from the root.
-func (r *Ref) path() []int {
-	if r.n == nil || r.n.deleted {
-		return nil
+func ancestorChain(n *node, dst []*node) []*node {
+	for ; n != nil; n = n.parent {
+		dst = append(dst, n)
 	}
-	var path []int
-	for n := r.n; n.parent != nil; n = n.parent {
-		path = append(path, slices.Index(n.parent.children, n))
-	}
-	slices.Reverse(path)
-	return path
+	return dst
 }
 
 // ScrollTo scrolls the element, a Scroll, List or multiline Input, so its content's offset is at.
@@ -1116,6 +1222,8 @@ func (r *Ref) ScrollBy(delta Point) {
 	}
 	n.scroll.by.X += delta.X
 	n.scroll.by.Y += delta.Y
+	n.scroll.asked.X += delta.X
+	n.scroll.asked.Y += delta.Y
 	r.t.mark(n)
 	if ln := n.list; ln != nil {
 		// Its window follows now, as it does the anchoring scroll.
@@ -1141,7 +1249,7 @@ func (r *Ref) scroller() *node {
 // an offset replaces.
 func (r *Ref) dropScrollBy() {
 	if n := r.scroller(); n != nil {
-		n.scroll.by = Point{}
+		n.scroll.by, n.scroll.asked = Point{}, Point{}
 	}
 }
 
@@ -1247,9 +1355,46 @@ func (r *Ref) ScrollToIndexAt(index int, viewPosition float32, viewOffset Points
 		animated: animated})
 }
 
+// RevealIndex scrolls the element, a List, the least that shows row index
+// whole, as Reveal's ScrollAlignNearest: not at all while it shows whole,
+// and to its start when it is longer than the viewport. The list follows
+// the row as ScrollToIndexAt's does.
+func (r *Ref) RevealIndex(index int, animated bool) {
+	if !r.placed() || r.n.list == nil {
+		return
+	}
+	r.dropScrollBy()
+	r.t.listCommand(r.n.list, listCommand{pin: &listPin{index: max(index, 0), nearest: true}, animated: animated})
+}
+
+// IsProgrammaticScrolling reports whether the element (a Scroll or List) has
+// an animated programmatic scroll queued or in flight (ScrollTo, ScrollToEnd,
+// ScrollToIndexAt, or RevealIndex with animated=true).
+func (r *Ref) IsProgrammaticScrolling() bool {
+	if !r.placed() {
+		return false
+	}
+	if sc := r.scroller(); sc != nil && sc.scroll != nil {
+		if sc.scroll.animating || (sc.scroll.to != nil && sc.scroll.to.Animated) || sc.scroll.HasAnimatedUpTo(sc.scroll.Issued()) {
+			return true
+		}
+	}
+	if ln := r.n.list; ln != nil {
+		for _, cmd := range ln.cmds {
+			if cmd.animated {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // Blur takes keyboard focus away from the element.
 func (r *Ref) Blur() {
 	if r.placed() {
+		if r.t.focusNoReveal == r.n {
+			r.t.focusNoReveal = nil
+		}
 		r.t.command(driver.ItemBlur, r.n)
 	}
 }
@@ -1274,7 +1419,7 @@ type Image struct {
 	Placeholder  ImageSource
 	ResizeMode   ResizeMode
 	Sampling     ImageSampling
-	BlurRadius   Points
+	BlurRadius   Points        // the blur's standard deviation, as CSS's blur()
 	FadeDuration time.Duration // 0 is the platform's
 	// MaxPixels caps the longer side an image decodes at, in pixels; 0
 	// leaves it to the view's size. Only Apple targets apply it so far,
@@ -1283,6 +1428,9 @@ type Image struct {
 	// Still decodes only the first frame of animated images (GIF, WebP,
 	// APNG) and attaches no frame animation.
 	Still bool
+	// StillFunc, when set, is read instead of Still and followed as it
+	// changes, so an image reused for another picture switches in place.
+	StillFunc func() bool
 	// HitTestAlpha is the minimum picture opacity, from 0 to 1, at which
 	// a painted window takes the pointer on macOS and Windows. Zero
 	// counts the whole image view.
@@ -1293,7 +1441,8 @@ type Image struct {
 	OnLoadStart func()
 	// OnProgress receives bytes loaded and the total, 0 when unknown.
 	OnProgress func(loaded, total int64)
-	// OnLoad receives the source's size in pixels.
+	// OnLoad receives the source's size in pixels, turned upright by its
+	// EXIF orientation as the image is drawn.
 	OnLoad    func(pixels Size)
 	OnError   func(err error)
 	OnLoadEnd func()
@@ -1365,7 +1514,9 @@ type Overlay struct {
 	// that passes presses through around its content.
 	PointerEvents PointerEvents
 
-	// OnPressOutside receives presses outside the overlay and its anchor.
+	// OnPressOutside receives presses outside the overlay and its anchor, of
+	// any mouse button except a side button going back, and except one that
+	// goes on the double click the overlay opened on (PressEvent.Carried).
 	OnPressOutside func(at Point)
 	// OnCancel receives Escape or back while it is the topmost overlay
 	// that listens.
@@ -1384,10 +1535,7 @@ type Overlay struct {
 	// OnPosition reports where an anchored overlay went, again when it
 	// moves or its room changes.
 	OnPosition func(OverlayPosition)
-	// HoldToRoom keeps an anchored overlay no taller than the room on the
-	// side it goes, which the core picks at the overlay's natural height:
-	// the side where it fits whole, else the one with more room. What it
-	// holds scrolls past that, as a menu's items do.
+	// HoldToRoom keeps an anchored overlay no taller than the room on the side it goes, which the core picks at the overlay's natural height: the side where it fits whole, else the one with more room. What it holds scrolls past that, as a menu's items do. It is no wider than its host leaves within Margin and the safe area either, and what it holds shrinks to that.
 	HoldToRoom bool
 	// Topmost keeps the overlay above the other overlays and modals its host holds, those shown after it too: a developer's layer over the app, as DevTools' overlay (UpdateHighlights). Topmost overlays stay in the order they came in, and the root view's that listen for cancel hear Escape and back before its modals do.
 	Topmost bool
@@ -1454,6 +1602,8 @@ type Modal struct {
 	// IOS and Android hold the props only iOS, or only Android, has.
 	IOS     IOSModalProps
 	Android AndroidModalProps
+	// NoAutoFocus keeps it from giving the keyboard focus to its first enabled control as it shows, as it does on desktops, desktop browsers included, unless the app focuses something in it.
+	NoAutoFocus bool
 	// StatusBar is set over the app's status bar while the modal is in
 	// the tree.
 	StatusBar     StatusBarSetting
@@ -1465,6 +1615,8 @@ type Modal struct {
 	Children  []Node
 	// OnRequestClose receives Escape or back ("cancel") while the modal is the topmost, and an iOS sheet's swipe ("swipe"); the app decides whether to remove it, except that back takes a confined owner's away regardless (Scope.Confine). A sheet swiped away has left the screen already and stays hidden until the app removes it.
 	OnRequestClose func(reason string)
+	// Closing returns true while the modal stays mounted for an exit animation of the app's own. It still covers what is under it; turning false again, the modal has opened anew, for PressEvent.Carried.
+	Closing func() bool
 	// OnShown and OnDismissed receive the platform's reports that it finished presenting the modal and taking it away (EventModalShown, EventModalDismissed). A removed modal whose platform has not reported it gone a second after its animation gets OnDismissed from the core instead, once.
 	OnShown, OnDismissed func()
 	Role                 Role
@@ -1531,7 +1683,7 @@ type Screen struct {
 	// toolbar on macOS, an expandable search field in Android's top app bar,
 	// and an inline search input in ui.NavHeader elsewhere.
 	Search *HeaderSearch
-	// HeaderLeft, HeaderRight and HeaderTitle are views the system header shows at its start, at its end and in place of the title. HeaderLeft and HeaderRight take their content's size; HeaderTitle fills the room the bar leaves between its ends when its views grow or take a percentage width, and otherwise takes its content's size bounded by that room.
+	// HeaderLeft, HeaderRight and HeaderTitle are views the system header shows at its start, at its end and in place of the title. HeaderLeft and HeaderRight take their content's size, and no button on iOS while they have none; HeaderTitle fills the room the bar leaves between its ends when its views grow or take a percentage width, and otherwise takes its content's size bounded by that room.
 	HeaderLeft, HeaderRight, HeaderTitle Node
 	// IOS and Android hold what only their platform's header has.
 	IOS     IOSScreenProps
@@ -1541,6 +1693,11 @@ type Screen struct {
 	// HeaderTransparent lays the content out under a header without a
 	// background.
 	HeaderTransparent bool
+	// HeaderBackgroundOnScroll, with HeaderTransparent, keeps the system
+	// header clear while the content rests at its top and shows its
+	// background (HeaderStyle's Background or the platform's default) once
+	// the content scrolls under it (iOS and Android; ignored elsewhere).
+	HeaderBackgroundOnScroll bool
 	// HeaderLargeTitle shows a collapsing large title on iOS and Android.
 	HeaderLargeTitle bool
 	// HeaderBackHidden hides the back button.
@@ -1574,7 +1731,8 @@ type Screen struct {
 	StyleFunc func() Style
 	Children  []Node
 	// NoPopOnBack keeps the screen when back is pressed;
-	// NoPopOnBackFunc, when set, says so as the graph changes.
+	// NoPopOnBackFunc, when set, says so as the graph changes and is
+	// read before OnBackPress runs on a back press.
 	NoPopOnBack     bool
 	NoPopOnBackFunc func() bool
 	// NoPopOnSwipe turns off iOS's swipe from the leading edge back to

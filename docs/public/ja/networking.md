@@ -60,6 +60,20 @@ core.Suspense{
 }
 ```
 
+## システムのプロキシ
+
+`net/http` は環境変数からしかプロキシを読みませんが、アイコンから起動したアプリにはたいていその変数がありません。`github.com/nsgo-dev/nsgo/systemproxy` の `systemproxy.ForRequest` は、macOS、iOS、Windows、Linux、Android でシステム設定のプロキシを返します：
+
+```go
+transport := http.DefaultTransport.(*http.Transport).Clone()
+transport.Proxy = systemproxy.ForRequest
+client := &http.Client{Transport: transport}
+```
+
+- 設定の例外、PAC ファイルが `DIRECT` を返すホスト、ループバックアドレスには直接接続します。
+- 設定の変更は次のリクエストから反映されます。
+- デスクトップでは、`HTTPS_PROXY` や `HTTP_PROXY` が設定されていればそちらが優先されます。Web ではブラウザが自身のプロキシを使います。
+
 ## ネットワークの状態
 
 `cx.Env().Network()` は端末が `Online` か、接続が `Expensive`（従量制）かを返し、`cx.OnNetworkChange` は変化を受け取ります。オンラインでも、特定のサーバーが応答するとは限りません。

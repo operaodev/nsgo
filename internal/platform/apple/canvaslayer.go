@@ -64,10 +64,10 @@ func NewCanvasLayer(ctx uintptr, d *driver.Drawing, ops []driver.DrawOp, split d
 		Release(ref)
 		return nil
 	}
-	// Top down, in points; the layer's base space points up.
+	// Top down, in points; the layer's base space points up, in pixels.
 	cgContextTranslateCTM(lc, 0, float64(ph))
 	cgContextScaleCTM(lc, scale, -scale)
-	host.BaseUp = true
+	host.BaseUp, host.shadowScale = true, scale
 	p := newPlayer(lc, d, ops[:split.At], driver.CanvasSplit{}, host)
 	p.run()
 	if p.waited {
@@ -104,4 +104,18 @@ func StretchCanvas(layer objc.ID, d *driver.Drawing) {
 		filter = "nearest"
 	}
 	layer.Send(sel("setMagnificationFilter:"), NSString(filter))
+}
+
+// FormatCanvas has layer, the content layer of a canvas that played was and now plays d, keep 8 bits a channel while d paints in color (driver.DrawingInColor), and what Core Animation chooses once it no longer does. Left alone, Core Animation keeps a drawing in color in 16 bits a channel on a wide-gamut screen, twice the memory for colors of 8. Systems before kCAContentsFormatAutomatic could not go back, so they keep their choice.
+func FormatCanvas(layer objc.ID, was, d *driver.Drawing) {
+	inColor := driver.DrawingInColor(d)
+	if contentsFormatRGBA8 == 0 || contentsFormatAutomatic == 0 || inColor == driver.DrawingInColor(was) {
+		return
+	}
+	Msg(layer, selLayerContents, 0) // Core Animation draws into the backing store it has, whatever its format
+	if inColor {
+		SetContentsFormatRGBA8(layer)
+	} else {
+		Msg(layer, selSetContentsFormat, contentsFormatAutomatic)
+	}
 }

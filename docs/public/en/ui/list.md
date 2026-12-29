@@ -53,7 +53,7 @@ ui.List{
 
 ## Loading and scrolling
 
-`OnLoadMore` runs near the end. `Ref` scrolls with `ScrollToIndex` and `ScrollToEnd`. More in [Lists and scrolling](../lists.md).
+`OnLoadMore` runs near the end. `OnLoadMoreAtStart` runs near the start, for the rows before the first, once the user or a scroll moved the list, or as the keys reach a first row already in view; `LoadMoreAtStartThreshold` says how near, in viewports. Give `Key` with it, so the rows in view stay put as earlier ones arrive. `OnRefresh` and `Refreshing` add pull to refresh. `Ref` scrolls with `ScrollToIndex` and `ScrollToEnd`. More in [Lists and scrolling](../lists.md).
 
 ## Two-line rows
 
@@ -101,4 +101,4 @@ core.List{
 }
 ```
 
-Share one `ui.NewSwipeActionsGroup()` across a list so revealing one row closes any other open row, and pass `ResetKey` inside recycled `core.List` cells so a reused cell snaps closed. In tests, drive swipe rows with `app.SwipeAction(selector, name)` or `app.AccessibilityAction(selector, name)`.
+Share one `ui.NewSwipeActionsGroup()` across a list so revealing one row closes any other open row, and pass `ResetKey` inside recycled `core.List` cells so a reused cell snaps closed. Screen readers read the row as one element, so in a list that selects rows pass `Selected` as well as the look its `Child` gives a chosen row. In tests, drive swipe rows with `app.SwipeAction(selector, name)` or `app.AccessibilityAction(selector, name)`.

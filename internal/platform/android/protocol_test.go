@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
 	"strconv"
@@ -255,7 +256,7 @@ func TestJavaMessagesMatchTheBackend(t *testing.T) {
 		return string(data)
 	}
 	goSource, java := read("android.go"), read("java", "dev", "oneo", "nsgo", "Protocol.java")
-	for goName, javaName := range map[string]string{"msgBulkReply": "BULK_REPLY", "msgGeometryReport": "GEOMETRY_REPORT", "msgRecording": "RECORDING", "msgAssetReply": "ASSET_REPLY", "msgRecordingReport": "RECORDING_REPORT", "msgCookies": "COOKIES", "msgCookiesSet": "COOKIES_SET", "msgCanvasImage": "CANVAS_IMAGE", "msgCanvasRequest": "CANVAS_REQUEST", "msgPixelFrame": "PIXEL_FRAME", "msgDiskSpace": "DISK_SPACE", "msgDiskSpaceReply": "DISK_SPACE_REPLY", "msgPerfPanel": "PERF_PANEL", "msgPerfFrame": "PERF_FRAME", "msgDiscoveryReply": "DISCOVERY_REPLY", "msgPlayUpdateReply": "PLAY_UPDATE_REPLY", "msgShaderRelease": "SHADER_RELEASE", "msgDownloadReport": "DOWNLOAD_REPORT", "msgGPUEvent": "GPU_EVENT", "msgAudioOutputReport": "AUDIO_OUTPUT_REPORT", "msgCloudStorageReport": "CLOUD_STORAGE_REPORT", "msgCaptureReply": "CAPTURE_REPLY", "msgAgeSignalsReply": "AGE_SIGNALS_REPLY", "msgAttestReport": "ATTEST_REPORT", "msgMemoryPressure": "MEMORY_PRESSURE", "msgPurchaseReply": "PURCHASE_REPLY", "msgBackgroundRefresh": "BACKGROUND_REFRESH", "msgAppShortcutsReply": "APP_SHORTCUTS_REPLY", "msgCameraReport": "CAMERA_REPORT", "msgVoiceReport": "VOICE_REPORT", "msgVideoFrameReply": "VIDEO_FRAME_REPLY", "msgAssetPacks": "ASSET_PACKS", "extAssetPacks": "EXT_ASSET_PACKS"} {
+	for goName, javaName := range map[string]string{"msgBulkReply": "BULK_REPLY", "msgSystemProxyReply": "SYSTEM_PROXY_REPLY", "msgRemovableStorage": "REMOVABLE_STORAGE", "msgGeometryReport": "GEOMETRY_REPORT", "msgRecording": "RECORDING", "msgAssetReply": "ASSET_REPLY", "msgRecordingReport": "RECORDING_REPORT", "msgCookies": "COOKIES", "msgCookiesSet": "COOKIES_SET", "msgCanvasImage": "CANVAS_IMAGE", "msgCanvasRequest": "CANVAS_REQUEST", "msgPixelFrame": "PIXEL_FRAME", "msgDiskSpace": "DISK_SPACE", "msgDiskSpaceReply": "DISK_SPACE_REPLY", "msgPerfPanel": "PERF_PANEL", "msgPerfFrame": "PERF_FRAME", "msgDiscoveryReply": "DISCOVERY_REPLY", "msgPlayUpdateReply": "PLAY_UPDATE_REPLY", "msgShaderRelease": "SHADER_RELEASE", "msgDownloadReport": "DOWNLOAD_REPORT", "msgGPUEvent": "GPU_EVENT", "msgAudioOutputReport": "AUDIO_OUTPUT_REPORT", "msgCloudStorageReport": "CLOUD_STORAGE_REPORT", "msgCaptureReply": "CAPTURE_REPLY", "msgAgeSignalsReply": "AGE_SIGNALS_REPLY", "msgAttestReport": "ATTEST_REPORT", "msgMemoryPressure": "MEMORY_PRESSURE", "msgPurchaseReply": "PURCHASE_REPLY", "msgBackgroundRefresh": "BACKGROUND_REFRESH", "msgAppShortcutsReply": "APP_SHORTCUTS_REPLY", "msgCameraReport": "CAMERA_REPORT", "msgVoiceReport": "VOICE_REPORT", "msgVideoFrameReply": "VIDEO_FRAME_REPLY", "msgAssetPacks": "ASSET_PACKS", "msgGPUFrameDone": "GPU_FRAME_DONE", "msgClipboardReply": "CLIPBOARD_REPLY", "extAssetPacks": "EXT_ASSET_PACKS", "msgImageDecodeReply": "IMAGE_DECODE_REPLY", "msgDecodersReply": "DECODERS_REPLY"} {
 		g := regexp.MustCompile(`\b` + goName + ` += (\d+)`).FindStringSubmatch(goSource)
 		j := regexp.MustCompile(`static final int ` + javaName + ` = (\d+);`).FindStringSubmatch(java)
 		if g == nil || j == nil || g[1] != j[1] {
@@ -523,6 +524,34 @@ func TestViewPropsEncodesLevelAndSpinButton(t *testing.T) {
 	}
 }
 
+func TestWriteViewPropsEncodesTouchResponder(t *testing.T) {
+	var w writer
+	writeViewProps(&w, &driver.ViewProps{Invalid: true, LabelPress: true, TouchResponder: true})
+	r := reader{w.buf}
+	_ = r.byte()
+	_ = r.byte()
+	_, _ = r.str(), r.str()
+	_, _, _, _ = r.points(), r.points(), r.points(), r.points()
+	_ = r.str()
+	_ = r.byte()
+	_, _ = r.byte(), r.byte()
+	_, _, _ = r.float(), r.float(), r.float()
+	_ = r.str()
+	for range r.u32() {
+		_, _ = r.str(), r.str()
+	}
+	_ = r.byte()
+	_, _, _, _ = r.points(), r.points(), r.points(), r.points()
+	_ = r.u32()
+	if r.byte() != 0 {
+		_, _ = r.u32(), r.points()
+	}
+	_, _, _ = r.byte(), r.byte(), r.u32()
+	if flags := r.byte(); flags != 1<<0|1<<1|1<<4 {
+		t.Fatalf("label flags = %08b, want Invalid, LabelPress and TouchResponder set", flags)
+	}
+}
+
 // TestWriteViewPropsEncodesRolesPressedBusy checks that writeViewProps encodes all NSH 0.4.0 roles and the Pressed and Busy state bits in the exact layout NsgoView.props reads.
 func TestWriteViewPropsEncodesRolesPressedBusy(t *testing.T) {
 	roles := []driver.Role{
@@ -572,13 +601,9 @@ func TestWriteStyleAndDrawingPreserveFontFamilyList(t *testing.T) {
 	}
 
 	var dw writer
-	writeDrawing(&dw, &driver.Drawing{
-		Ops: []driver.DrawOp{{
-			Kind: driver.DrawFillText,
-			Text: "hello",
-			Font: driver.Font{Family: list, Size: 14, Weight: 400},
-		}},
-	})
+	d := driver.NewDrawing(nil)
+	d.FillText("hello", 0, 0, driver.Font{Family: list, Size: 14, Weight: 400})
+	writeDrawing(&dw, d, true)
 	dr := reader{dw.buf}
 	_ = dr.u32() // op bytes length
 	if kind := dr.byte(); kind != byte(driver.DrawFillText) {
@@ -786,13 +811,13 @@ func TestReadEventLongPressIndex(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	calls := regexp.MustCompile(`pressed\(n,\s*Protocol\.EVENT_LONG_PRESS,\s*([^;]+)\);`).FindAllStringSubmatch(string(java), -1)
+	calls := regexp.MustCompile(`longPressed\(n,\s*([^;]+)\);`).FindAllStringSubmatch(string(java), -1)
 	if len(calls) < 2 {
-		t.Fatalf("expected at least 2 EVENT_LONG_PRESS emissions in NsgoView.java (system and custom delay), found %d", len(calls))
+		t.Fatalf("expected at least 2 longPressed calls in NsgoView.java (system and custom delay), found %d", len(calls))
 	}
 	for _, m := range calls {
 		if strings.TrimSpace(m[1]) != "pressedIndex(v)" {
-			t.Errorf("NsgoView.java emits EVENT_LONG_PRESS with %q, want pressedIndex(v)", m[1])
+			t.Errorf("NsgoView.java reports a long press with %q, want pressedIndex(v)", m[1])
 		}
 	}
 }
@@ -854,10 +879,7 @@ func TestWriteEditingEncodesPadding(t *testing.T) {
 	}
 }
 
-// TestWriteScrollConfigEncodesEdges checks that writeScrollConfig appends the
-// four scroll edge effects (top, right, bottom, left) after HeaderInset, and
-// the scroll bar's inset after them, in the order Scrolling.Config.read
-// decodes them (#1608).
+// TestWriteScrollConfigEncodesEdges checks the end of the bundled reader's configuration and the extended fields read by a current runtime.
 func TestWriteScrollConfigEncodesEdges(t *testing.T) {
 	topTint, topLine := driver.RGB(0xfafafa), driver.RGBA(0x000000, 0.1)
 	botTint, botLine := driver.RGB(0x111111), driver.RGBA(0xffffff, 0.07)
@@ -920,22 +942,24 @@ func TestWriteScrollConfigEncodesEdges(t *testing.T) {
 	if mode := r.byte(); mode != 0 {
 		t.Fatalf("left edge mode = %d, want 0", mode)
 	}
-	// The scroll bar's inset, none below 0.
-	if bar, want := (driver.Edges{Top: r.points(), Right: r.points(), Bottom: r.points(), Left: r.points()}), (driver.Edges{Top: 60, Bottom: 83, Left: 2}); bar != want {
-		t.Fatalf("bar inset = %+v, want %+v", bar, want)
-	}
+	// The bundled Scrolling.Config.read stops after the last edge. Any trailing bytes become the next mount item.
 	if len(r.buf) != 0 {
-		t.Fatalf("%d unexpected trailing bytes", len(r.buf))
+		t.Fatalf("legacy scroll configuration has %d trailing bytes", len(r.buf))
 	}
 
-	// With capScrollFadingAndPin enabled, FadingEdge.Start and FadingEdge.End follow barLeft.
 	cfg.Behavior.FadingEdge = driver.FadingEdge{Start: 12, End: 24}
 	var w2 writer
 	writeScrollConfig(&w2, cfg, true)
-	if len(w2.buf) != len(w.buf)+8 {
-		t.Fatalf("fading edge config len = %d, want %d", len(w2.buf), len(w.buf)+8)
+	if len(w2.buf) != len(w.buf)+24 {
+		t.Fatalf("extended scroll configuration length = %d, want %d", len(w2.buf), len(w.buf)+24)
+	}
+	if !bytes.HasPrefix(w2.buf, w.buf) {
+		t.Fatal("extended scroll configuration changed the legacy fields")
 	}
 	tail := reader{w2.buf[len(w.buf):]}
+	if bar, want := (driver.Edges{Top: tail.points(), Right: tail.points(), Bottom: tail.points(), Left: tail.points()}), (driver.Edges{Top: 60, Bottom: 83, Left: 2}); bar != want {
+		t.Fatalf("bar inset = %+v, want %+v", bar, want)
+	}
 	if fs, fe := tail.points(), tail.points(); fs != 12 || fe != 24 {
 		t.Fatalf("fading edge = (%v, %v), want (12, 24)", fs, fe)
 	}
@@ -945,7 +969,7 @@ func TestWriteScrollConfigEncodesEdges(t *testing.T) {
 // decodes its text and area-relative box (and zero size/empty text when cleared) and that
 // NsgoView gates emission on Protocol.EVENT_SELECTION_CHANGE and scales by density (#1555).
 func TestReadEventSelectionChange(t *testing.T) {
-	encode := func(surface uint32, id driver.NodeID, text string, box driver.Bounds) []byte {
+	encode := func(surface uint32, id driver.NodeID, text string, box driver.Bounds, detail string) []byte {
 		var w writer
 		w.u32(surface)
 		w.byte(byte(driver.EventSelectionChange))
@@ -965,8 +989,8 @@ func TestReadEventSelectionChange(t *testing.T) {
 		w.u64(0)   // time
 		w.u64(0)   // duration
 		w.byte(0)  // buffering
-		w.str("")  // data
-		w.byte(0)  // finished
+		w.str(detail)
+		w.byte(0) // finished
 		w.points(0)
 		w.points(0)
 		w.points(0)
@@ -980,24 +1004,38 @@ func TestReadEventSelectionChange(t *testing.T) {
 		id      driver.NodeID
 		text    string
 		box     driver.Bounds
+		detail  string
+		ranges  []driver.SelectedRange
+		lines   *driver.SelectionGeometry
 	}{
 		{
 			name: "selected", surface: 0, id: 17, text: "alpha\nbeta",
 			box: driver.Bounds{Origin: driver.Point{X: 12.5, Y: 24}, Size: driver.Size{Width: 160, Height: 48}},
 		},
 		{
+			name: "ranges", surface: 0, id: 17, text: "ta\nbe", box: driver.Bounds{Origin: driver.Point{X: 12.5, Y: 24}, Size: driver.Size{Width: 160, Height: 48}},
+			detail: "12.5 24.0 60.25 48.0 32.5 48.0 0.0 24.0 21 3 5 23 0 2 ",
+			ranges: []driver.SelectedRange{{ID: 21, Start: 3, End: 5}, {ID: 23, Start: 0, End: 2}},
+			lines: &driver.SelectionGeometry{
+				Range: driver.Bounds{Origin: driver.Point{X: 12.5, Y: 24}, Size: driver.Size{Width: 60.25, Height: 48}},
+				Focus: driver.Bounds{Origin: driver.Point{X: 32.5, Y: 48}, Size: driver.Size{Height: 24}},
+			},
+		},
+		{name: "a detail cut short", surface: 0, id: 17, text: "ta", detail: "12.5 24.0 60.25 48.0 32.5 48.0 0.0 24.0 21 3"},
+		{name: "a detail with no numbers", surface: 0, id: 17, text: "ta", detail: "a b c d e f g h i j k"},
+		{
 			name: "cleared", surface: 2, id: 17, text: "",
 			box: driver.Bounds{},
 		},
 	}
 	for _, tc := range cases {
-		r := reader{encode(tc.surface, tc.id, tc.text, tc.box)}
+		r := reader{encode(tc.surface, tc.id, tc.text, tc.box, tc.detail)}
 		from, ev, data, _ := readEvent(&r, nil)
 		if len(r.buf) != 0 || from != tc.surface || data != "" {
 			t.Fatalf("%s: from=%d data=%q remaining=%d", tc.name, from, data, len(r.buf))
 		}
 		if ev.Kind != driver.EventSelectionChange || ev.ID != tc.id || ev.Text != tc.text ||
-			ev.Point != tc.box.Origin || ev.Size != tc.box.Size || ev.Count != 0 || ev.Index != 0 || ev.Ranges != nil {
+			ev.Point != tc.box.Origin || ev.Size != tc.box.Size || ev.Count != 0 || ev.Index != 0 || !slices.Equal(ev.Ranges, tc.ranges) || !reflect.DeepEqual(ev.SelectionGeometry, tc.lines) {
 			t.Errorf("%s: decoded %+v, want text=%q box=%+v", tc.name, ev, tc.text, tc.box)
 		}
 	}
@@ -1011,7 +1049,7 @@ func TestReadEventSelectionChange(t *testing.T) {
 	if !strings.Contains(string(java), want) {
 		t.Errorf("NsgoView.java missing %q gate for selection reports", want)
 	}
-	wantCall := `event(Protocol.EVENT_SELECTION_CHANGE, n.id, 0, x / density, y / density, text, width / density, height / density, 0)`
+	wantCall := `event(Protocol.EVENT_SELECTION_CHANGE, n.id, 0, r.x / density, r.y / density, r.text, r.width / density, r.height / density, 0`
 	if !strings.Contains(string(java), wantCall) {
 		t.Errorf("NsgoView.java missing %q", wantCall)
 	}
@@ -1232,6 +1270,7 @@ func TestWriteWebConfigEncodesDownloadDirAndHeaders(t *testing.T) {
 
 // TestAndroidInputLanguageAndKoreanLineBreaking checks that Android's Java runtime applies Style.Language to EditText and configures Korean phrase line breaking on both StaticLayout and EditText (#1548).
 func TestAndroidInputLanguageAndKoreanLineBreaking(t *testing.T) {
+	testhost.RequireSource(t)
 	nsgoView, err := os.ReadFile("java/dev/oneo/nsgo/NsgoView.java")
 	if err != nil {
 		t.Fatal(err)
@@ -1380,9 +1419,9 @@ func TestWriteAlertSendsItsFieldOnlyToRuntimesThatReadIt(t *testing.T) {
 func TestWriteDrawingMarksGeometricText(t *testing.T) {
 	for _, r := range []driver.TextRendering{driver.TextRenderingAuto, driver.TextRenderingGeometricPrecision} {
 		var w writer
-		writeDrawing(&w, &driver.Drawing{
-			Ops: []driver.DrawOp{{Kind: driver.DrawFillText, Text: "Hg", Font: driver.Font{Size: 18, Weight: 400}, TextRendering: r}},
-		})
+		d := driver.NewDrawing(nil)
+		d.SetTextRendering(r).FillText("Hg", 0, 0, driver.Font{Size: 18, Weight: 400})
+		writeDrawing(&w, d, true)
 		rd := reader{w.buf}
 		_ = rd.u32() // op bytes length
 		_ = rd.byte()
@@ -1442,5 +1481,84 @@ func TestWriteDecorationZigzagAndSubPointThickness(t *testing.T) {
 	}
 	if got := r.points(); got != 2 {
 		t.Fatalf("underline offset = %v, want 2", got)
+	}
+}
+
+func TestReadEventPopulatesPressPointerBackwardsCompatibly(t *testing.T) {
+	encodeEvent := func(kind driver.EventKind, count uint32, index int32) []byte {
+		var w writer
+		w.u32(0) // surface
+		w.byte(byte(kind))
+		w.u32(7) // node id
+		w.u32(count)
+		w.points(12)
+		w.points(34)
+		w.str("")
+		w.points(0)
+		w.points(0)
+		w.u32(uint32(index))
+		w.byte(0) // phase
+		w.points(0)
+		w.points(0)
+		w.float(0)
+		w.byte(0) // nav
+		w.u64(0)
+		w.u64(0)
+		w.byte(0)
+		w.str("")
+		w.byte(0)
+		w.points(12)
+		w.points(34)
+		w.points(0)
+		w.points(0)
+		w.byte(0) // mods
+		w.byte(0) // button
+		return w.buf
+	}
+
+	for _, kind := range []driver.EventKind{driver.EventPress, driver.EventPressDown, driver.EventPressUp, driver.EventLongPress} {
+		// Legacy prebuilt classes.dex wire frame for a touch press (count=1, index=0).
+		_, ev, _, _ := readEvent(&reader{encodeEvent(kind, 1, 0)}, nil)
+		if ev.Pointer != driver.PointerTouch {
+			t.Fatalf("%v touch press Pointer = %v, want PointerTouch", kind, ev.Pointer)
+		}
+		// Keyboard activation (index=-1) leaves Pointer unknown.
+		_, kbEv, _, _ := readEvent(&reader{encodeEvent(kind, 1, -1)}, nil)
+		if kbEv.Pointer != driver.PointerUnknown {
+			t.Fatalf("%v keyboard press Pointer = %v, want PointerUnknown", kind, kbEv.Pointer)
+		}
+		// Accessibility click (count=0) leaves Pointer unknown.
+		_, a11yEv, _, _ := readEvent(&reader{encodeEvent(kind, 0, 0)}, nil)
+		if a11yEv.Pointer != driver.PointerUnknown {
+			t.Fatalf("%v accessibility press Pointer = %v, want PointerUnknown", kind, a11yEv.Pointer)
+		}
+	}
+}
+
+func TestWriteTextPrepareEncodesSpanHiddenAndLinkFlags(t *testing.T) {
+	var w writer
+	writeTextPrepare(&w, &driver.AttributedText{
+		Text:  "plain link hidden",
+		Style: driver.TextStyle{Font: driver.Font{Size: 14, Weight: 400}, Indent: 8},
+		Spans: []driver.TextSpan{
+			{Start: 0, End: 6},
+			{Start: 6, End: 10, Link: true},
+			{Start: 11, End: 17, Hidden: true, Link: true},
+		},
+	}, 3)
+	// Tail layout: 3 per-span flag bytes, float32 indent (8), uint32 surface (3).
+	if len(w.buf) < 3+4+4 {
+		t.Fatalf("buffer too short: %d", len(w.buf))
+	}
+	tail := w.buf[len(w.buf)-(3+4+4):]
+	if tail[0] != 0 || tail[1] != 1<<1 || tail[2] != 1<<0|1<<1 {
+		t.Fatalf("span flags = [%08b %08b %08b], want [0, 0b10, 0b11]", tail[0], tail[1], tail[2])
+	}
+	r := reader{tail[3:]}
+	if indent := r.points(); indent != 8 {
+		t.Fatalf("indent after span flags = %v, want 8", indent)
+	}
+	if surf := r.u32(); surf != 3 {
+		t.Fatalf("surface after indent = %d, want 3", surf)
 	}
 }

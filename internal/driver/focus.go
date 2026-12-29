@@ -16,8 +16,8 @@ func (e *Environment) FocusesViews() bool {
 }
 
 // TakesWheel reports whether a view following events with props takes a
-// wheel's scroll, precise for a touchpad's: a WheelNotchesOnly view leaves
-// those to the scroll views around it.
+// wheel's scroll, precise for a touchpad's: a view whose WheelActivation.Source
+// excludes that source leaves it to the scroll views around it.
 func TakesWheel(events EventMask, props *ViewProps, precise bool) bool {
-	return events.Has(EventWheel) && !(precise && props.WheelNotchesOnly)
+	return events.Has(EventWheel) && (props == nil || props.WheelActivation.TakesSource(precise))
 }

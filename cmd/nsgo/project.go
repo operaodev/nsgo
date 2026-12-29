@@ -92,8 +92,10 @@ type project struct {
 	// buildPanel embeds the in-app DevTools debug panel into nsgo build packages (-panel).
 	buildPanel bool
 	// buildAll records that the targets were given as all.
-	buildAll               bool
-	buildDynamic           bool
+	buildAll     bool
+	buildDynamic bool
+	// buildSlices are the Apple slices -embed builds (-slices), empty for all.
+	buildSlices            []string
 	buildDevice, buildTeam string
 	// androidChannel is build's -android-channel flag ("all", a single name, or comma-separated names).
 	androidChannel string
@@ -118,6 +120,8 @@ type project struct {
 	// testBinary builds the package's tests with the nsgotest tag in
 	// place of the app, for nsgo test -target.
 	testBinary bool
+	// testWebGPU gives the web target's browser a WebGPU adapter (webGPUArgs).
+	testWebGPU bool
 	// isolatedTestHost suppresses production localized appName overrides in
 	// Apple InfoPlist.strings when building an isolated macOS test host bundle.
 	isolatedTestHost bool
@@ -313,6 +317,9 @@ func (p *project) ldflags(extra ...string) string {
 	}
 	if p.SingleInstance != "" {
 		flags += fmt.Sprintf(" -X %s/internal/backend.singleInstance=%s", pkg, p.SingleInstance)
+	}
+	if shortcuts := p.encodeStaticShortcuts(); shortcuts != "" {
+		flags += fmt.Sprintf(" -X %s/internal/backend.staticShortcuts=%s", pkg, shortcuts)
 	}
 	if p.devURL != "" {
 		flags += fmt.Sprintf(" -X '%s.devServer=%s'", devPkg, p.devURL)

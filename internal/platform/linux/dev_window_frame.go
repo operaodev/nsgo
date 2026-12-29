@@ -19,10 +19,11 @@ type devWindowState struct {
 // devWindowFrame records GTK's default size and the compositor's
 // confirmed full-screen mode in the dev tool's session file.
 type devWindowFrame struct {
-	path    string
-	last    devWindowState
-	pending chan devWindowState
-	done    chan struct{}
+	path     string
+	last     devWindowState
+	restored bool
+	pending  chan devWindowState
+	done     chan struct{}
 }
 
 func (d *devWindowFrame) restore(opts *Options) {
@@ -35,11 +36,15 @@ func (d *devWindowFrame) restore(opts *Options) {
 	var saved devWindowState
 	if err == nil && json.Unmarshal(data, &saved) == nil && saved.Width > 0 && saved.Height > 0 {
 		d.last = saved
+		d.restored = true
 		opts.Width, opts.Height = driver.Points(saved.Width), driver.Points(saved.Height)
 	}
 }
 
 func (d *devWindowFrame) start(w *window) {
+	if d.restored {
+		w.setFrame(driver.WindowFrame{Width: driver.Points(d.last.Width), Height: driver.Points(d.last.Height)})
+	}
 	if d.path == "" {
 		return
 	}

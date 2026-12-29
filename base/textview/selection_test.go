@@ -337,3 +337,318 @@ func TestSelectionNestedListsBlockquotesAndFootnotes(t *testing.T) {
 		t.Errorf("footnote HTML =\n%s\nwant:\n%s", sel.HTML, wantFootHTML)
 	}
 }
+
+func TestSelectionPaddedInlineSpans(t *testing.T) {
+	var sel core.TextSelection
+	doc := textview.Document{
+		Blocks: []textview.Block{
+			textview.Paragraph{
+				Content: []textview.Inline{
+					textview.Text{Text: "Hi 👋 "},
+					textview.Code{Code: "code"},
+					textview.Text{Text: " "},
+					textview.Strong{Content: []textview.Inline{
+						textview.Custom{Name: "pad", Text: "Go"},
+						textview.Text{Text: "写"},
+					}},
+				},
+			},
+		},
+	}
+	app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+		return textview.TextView{
+			TestID:     "doc",
+			Document:   doc,
+			Selectable: true,
+			Styles:     textview.Styles{textview.PartCode: {Padding: core.Edges{Left: 4, Right: 4}}},
+			CustomSpan: func(n textview.Custom) core.Span {
+				return core.Span{Content: n.Text, Style: core.Style{Padding: core.Edges{Right: 3.5}}}
+			},
+			OnTextSelection: func(s core.TextSelection) { sel = s },
+		}
+	})
+
+	// Physical UTF-16 offsets: "Hi 👋 " [0, 6), pad [6, 8), "code" [8, 12), pad [12, 14),
+	// " " [14, 15), "Go" [15, 17), pad [17, 19), "写" [19, 20).
+	app.SelectTextRange("id:doc", "text:/Hi/", 10, "text:/Hi/", 17)
+	if sel.Text != "de Go" || sel.Markdown != "`de` **Go**" || sel.HTML != "<code>de</code> <strong>Go</strong>" {
+		t.Fatalf("across pads: text=%q md=%q html=%q", sel.Text, sel.Markdown, sel.HTML)
+	}
+	app.SelectTextRange("id:doc", "text:/Hi/", 19, "text:/Hi/", 20)
+	if sel.Text != "写" || sel.Markdown != "**写**" || sel.HTML != "<strong>写</strong>" {
+		t.Fatalf("after pads: text=%q md=%q html=%q", sel.Text, sel.Markdown, sel.HTML)
+	}
+	app.SelectTextRange("id:doc", "text:/Hi/", 0, "text:/Hi/", 20)
+	if sel.Markdown != "Hi 👋 `code` **Go写**" || sel.HTML != "<p>Hi 👋 <code>code</code> <strong>Go写</strong></p>" {
+		t.Fatalf("whole paragraph: md=%q html=%q", sel.Markdown, sel.HTML)
+	}
+}
+
+func TestSelectionPluginDrawingDefaultAtomic(t *testing.T) {
+	var sel core.TextSelection
+	const md = "Before.\n\n```mermaid\ngraph LR\nA[Alpha]-->B[Beta]\n```\n\nAfter."
+	app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+		return textview.TextView{
+			TestID:     "doc",
+			Markdown:   md,
+			Selectable: true,
+			Plugins: []textview.Plugin{{
+				CodeLanguage: "mermaid",
+				RenderCode: func(cx *core.Scope, c textview.CodeBlock) core.Node {
+					return core.View{
+						TestID: "diagram",
+						Style:  core.Style{Width: core.Pt(120), Height: core.Pt(40)},
+						Children: []core.Node{
+							core.Text{Content: "Alpha"},
+							core.Text{Content: "Beta"},
+						},
+					}
+				},
+			}},
+			OnTextSelection: func(s core.TextSelection) { sel = s },
+		}
+	})
+
+	// Default SelectableDrawing (false) keeps the atomic core.Text attachment with fenced Markdown source.
+	text := app.Find("id:diagram")
+	for text != nil && text.Kind != nsgotest.KindText {
+		text = text.Parent
+	}
+	if text == nil {
+		t.Fatal("default plugin drawing is not wrapped in a text attachment")
+	}
+	wantFence := "```mermaid\ngraph LR\nA[Alpha]-->B[Beta]\n```"
+	if got := text.Spans[0].Copy; got != wantFence {
+		t.Errorf("attachment Copy = %q, want %q", got, wantFence)
+	}
+
+	app.SelectTextRange("id:doc", "text:Before.", 0, "text:After.", 6)
+	if !strings.Contains(sel.Markdown, wantFence) {
+		t.Errorf("default plugin Markdown =\n%s\nwant fenced source %q", sel.Markdown, wantFence)
+	}
+	if !strings.Contains(sel.HTML, `<pre><code class="language-mermaid">graph LR`+"\n"+`A[Alpha]--&gt;B[Beta]</code></pre>`) {
+		t.Errorf("default plugin HTML =\n%s\nwant fenced code block", sel.HTML)
+	}
+}
+
+func TestSelectionPluginSelectableDrawing(t *testing.T) {
+	var sel core.TextSelection
+	const md = "Before **prose**.\n\n```mermaid\ngraph LR\nA[API Gateway]-->B[Auth Service]\n```\n\nAfter *prose*."
+	app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+		return textview.TextView{
+			TestID:     "doc",
+			Markdown:   md,
+			Selectable: true,
+			Plugins: []textview.Plugin{{
+				CodeLanguage:      "mermaid",
+				SelectableDrawing: true,
+				RenderCode: func(cx *core.Scope, c textview.CodeBlock) core.Node {
+					return core.View{
+						TestID:     "diagram",
+						Selectable: true,
+						Style:      core.Style{Width: core.Pt(140), Height: core.Pt(60)},
+						Children: []core.Node{
+							core.Text{Content: "API Gateway"},
+							core.Text{Content: "Decorative", Selectable: core.SelectableOff},
+							core.Text{Content: "Auth Service"},
+						},
+					}
+				},
+			}},
+			OnTextSelection: func(s core.TextSelection) { sel = s },
+		}
+	})
+
+	// SelectableDrawing mounts directly inside PartDrawingScroll with no enclosing KindText attachment.
+	for p := app.Find("id:diagram").Parent; p != nil; p = p.Parent {
+		if p.Kind == nsgotest.KindText {
+			t.Fatal("SelectableDrawing unexpectedly wrapped in a KindText attachment")
+		}
+	}
+
+	// 1. Partial selection and copy of a single label inside the plugin drawing.
+	app.SelectTextRange("id:doc", "text:API Gateway", 4, "text:API Gateway", 11)
+	if sel.Text != "Gateway" {
+		t.Fatalf("single label Text = %q, want %q", sel.Text, "Gateway")
+	}
+	if sel.Markdown != "Gateway" {
+		t.Errorf("single label Markdown = %q, want %q", sel.Markdown, "Gateway")
+	}
+	app.Key("mod+c")
+	if app.Clipboard != "Gateway" {
+		t.Errorf("single label clipboard = %q, want %q", app.Clipboard, "Gateway")
+	}
+
+	// 2. Selection across multiple labels inside the drawing skips SelectableOff text and does not copy fenced source.
+	app.SelectTextRange("id:doc", "text:API Gateway", 0, "text:Auth Service", 12)
+	if !strings.Contains(sel.Text, "API Gateway") || !strings.Contains(sel.Text, "Auth Service") {
+		t.Errorf("multi-label Text = %q, want both diagram labels", sel.Text)
+	}
+	if strings.Contains(sel.Text, "Decorative") || strings.Contains(sel.Text, "```mermaid") {
+		t.Errorf("multi-label Text = %q, unexpected decorative or fenced content", sel.Text)
+	}
+	app.Key("mod+c")
+	if !strings.Contains(app.Clipboard, "API Gateway") || !strings.Contains(app.Clipboard, "Auth Service") {
+		t.Errorf("multi-label clipboard = %q, want both diagram labels", app.Clipboard)
+	}
+
+	// 3. Selection spanning surrounding Markdown prose and diagram labels.
+	app.SelectTextRange("id:doc", "text:Before prose.", 7, "text:After prose.", 12)
+	if !strings.Contains(sel.Text, "prose.") || !strings.Contains(sel.Text, "API Gateway") || !strings.Contains(sel.Text, "Auth Service") || !strings.Contains(sel.Text, "After prose.") {
+		t.Errorf("cross-prose Text = %q", sel.Text)
+	}
+	if strings.Contains(sel.Text, "Decorative") || strings.Contains(sel.Markdown, "```mermaid") {
+		t.Errorf("cross-prose unexpectedly included decorative text or fenced source: md=%q", sel.Markdown)
+	}
+	if !strings.Contains(sel.Markdown, "**prose**.") || !strings.Contains(sel.Markdown, "API Gateway") || !strings.Contains(sel.Markdown, "Auth Service") || !strings.Contains(sel.Markdown, "After *prose*.") {
+		t.Errorf("cross-prose Markdown =\n%s", sel.Markdown)
+	}
+	if !strings.Contains(sel.HTML, "<strong>prose</strong>.") || !strings.Contains(sel.HTML, "API Gateway") || !strings.Contains(sel.HTML, "Auth Service") || !strings.Contains(sel.HTML, "<em>prose</em>") {
+		t.Errorf("cross-prose HTML =\n%s", sel.HTML)
+	}
+}
+
+func TestSelectionPluginSelectableDrawingLayoutAndScroll(t *testing.T) {
+	t.Run("narrow centered", func(t *testing.T) {
+		var width func() core.Points
+		app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+			return textview.TextView{
+				Markdown:           "```mermaid\ngraph LR\nA-->B\n```",
+				Selectable:         true,
+				NoDrawingScrollbar: true,
+				Styles: textview.Styles{
+					textview.PartDrawing:       {Background: core.RGB(0xeeeeee)},
+					textview.PartDrawingScroll: {Padding: core.All(12)},
+				},
+				Plugins: []textview.Plugin{{
+					CodeLanguage:      "mermaid",
+					SelectableDrawing: true,
+					RenderCode: func(cx *core.Scope, c textview.CodeBlock) core.Node {
+						width = textview.BlockWidth(cx)
+						return core.View{
+							TestID:   "diagram",
+							Style:    core.Style{Width: core.Pt(100), Height: core.Pt(40)},
+							Children: []core.Node{core.Text{Content: "Node A"}},
+						}
+					},
+				}},
+			}
+		}, nsgotest.Size(300, 200))
+
+		if width == nil {
+			t.Fatal("BlockWidth is nil")
+		}
+		if got := width(); got != 300-24 {
+			t.Fatalf("BlockWidth = %v, want %v", got, 300-24)
+		}
+		diagram := app.Find("id:diagram")
+		wrapper := diagram.Parent
+		scroll := wrapper.Parent
+		block := scroll.Parent
+		if scroll.Kind != nsgotest.KindScroll || !scroll.Scroll.Horizontal || !scroll.Scroll.HideIndicator {
+			t.Fatalf("scroll = kind:%v horiz:%v hide:%v, want horizontal scroll with hidden indicator", scroll.Kind, scroll.Scroll.Horizontal, scroll.Scroll.HideIndicator)
+		}
+		if block.Style.Background == 0 || scroll.Style.Background != 0 {
+			t.Errorf("PartDrawing background = %v, scroll background = %v", block.Style.Background, scroll.Style.Background)
+		}
+		if wrapper.Frame.Origin.X != 12 || wrapper.Frame.Size.Width != 300-24 {
+			t.Errorf("wrapper frame = %v, want x=12 width=%v", wrapper.Frame, 300-24)
+		}
+		if wantX := core.Points((300 - 24 - 100) / 2); diagram.Frame.Origin.X != wantX {
+			t.Errorf("diagram origin.X = %v, want centered %v", diagram.Frame.Origin.X, wantX)
+		}
+	})
+
+	t.Run("wide scrolls horizontally", func(t *testing.T) {
+		var width func() core.Points
+		app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+			return textview.TextView{
+				Markdown:   "```mermaid\ngraph LR\nA-->B\n```",
+				Selectable: true,
+				Styles: textview.Styles{
+					textview.PartDrawingScroll: {Padding: core.All(12)},
+				},
+				Plugins: []textview.Plugin{{
+					CodeLanguage:      "mermaid",
+					SelectableDrawing: true,
+					RenderCode: func(cx *core.Scope, c textview.CodeBlock) core.Node {
+						width = textview.BlockWidth(cx)
+						return core.View{
+							TestID:   "diagram",
+							Style:    core.Style{Width: core.Pt(500), Height: core.Pt(40)},
+							Children: []core.Node{core.Text{Content: "Wide Node"}},
+						}
+					},
+				}},
+			}
+		}, nsgotest.Size(300, 200))
+
+		if width == nil {
+			t.Fatal("BlockWidth is nil")
+		}
+		if got := width(); got != 300-24 {
+			t.Fatalf("BlockWidth = %v, want %v", got, 300-24)
+		}
+		diagram := app.Find("id:diagram")
+		wrapper := diagram.Parent
+		scroll := wrapper.Parent
+		if scroll.Kind != nsgotest.KindScroll || !scroll.Scroll.Horizontal {
+			t.Fatalf("expected horizontal scroll, got kind=%v horiz=%v", scroll.Kind, scroll.Scroll.Horizontal)
+		}
+		if wrapper.Frame.Origin.X != 12 || wrapper.Frame.Size.Width != 500 {
+			t.Errorf("wide wrapper frame = %v, want x=12 width=500", wrapper.Frame)
+		}
+		if diagram.Frame.Origin.X != 0 {
+			t.Errorf("wide diagram origin.X = %v, want 0 (not clipped left)", diagram.Frame.Origin.X)
+		}
+		if scroll.Content.Width <= scroll.Frame.Size.Width || scroll.Content.Width < 500+12 {
+			t.Errorf("scroll content width = %v (viewport %v), want >= %v", scroll.Content.Width, scroll.Frame.Size.Width, 500+12)
+		}
+	})
+}
+
+func TestSelectionPluginSelectableDrawingStreamingFallsBackToCode(t *testing.T) {
+	var md *core.Signal[string]
+	var sel core.TextSelection
+	app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+		md = core.NewSignal(cx, "Intro\n\n```mermaid\ngraph LR\nA-->B")
+		return textview.TextView{
+			TestID:       "doc",
+			MarkdownFunc: md.Get,
+			Options:      textview.Options{Streaming: true},
+			Selectable:   true,
+			Plugins: []textview.Plugin{{
+				CodeLanguage:      "mermaid",
+				SelectableDrawing: true,
+				RenderCode: func(cx *core.Scope, c textview.CodeBlock) core.Node {
+					return core.View{
+						TestID:   "diagram",
+						Style:    core.Style{Width: core.Pt(120), Height: core.Pt(40)},
+						Children: []core.Node{core.Text{Content: "Streamed Label"}},
+					}
+				},
+			}},
+			StreamingCaret:  core.View{TestID: "caret", Style: core.Style{Width: core.Pt(4), Height: core.Pt(12)}},
+			OnTextSelection: func(s core.TextSelection) { sel = s },
+		}
+	})
+
+	// While streaming behind the caret, the code block stays code and does not mount the plugin drawing.
+	if app.Exists("id:diagram") {
+		t.Fatal("streaming code block behind caret mounted SelectableDrawing before completion")
+	}
+	app.Find("text:/graph LR/")
+
+	// Once the block completes and trailing text moves the caret on, the selectable drawing mounts.
+	md.Set("Intro\n\n```mermaid\ngraph LR\nA-->B\n```\n\nDone.")
+	app.Settle()
+	app.Find("id:diagram")
+	app.SelectTextRange("id:doc", "text:Streamed Label", 0, "text:Streamed Label", 14)
+	if sel.Text != "Streamed Label" {
+		t.Fatalf("after stream completion Text = %q, want %q", sel.Text, "Streamed Label")
+	}
+	app.Key("mod+c")
+	if app.Clipboard != "Streamed Label" {
+		t.Errorf("clipboard = %q, want %q", app.Clipboard, "Streamed Label")
+	}
+}

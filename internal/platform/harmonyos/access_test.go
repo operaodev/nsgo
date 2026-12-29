@@ -66,4 +66,14 @@ func TestHarmonyAccessResolvedLabelsAndStates(t *testing.T) {
 	if cleared != (harmonyAccess{level: "auto"}) {
 		t.Fatalf("cleared access = %+v", cleared)
 	}
+
+	// Current item state appends localized current phrase to description.
+	curEn := harmonyAccessOfIn(&driver.ViewProps{Label: "Page 2", Current: driver.AccessibilityCurrentPage}, "en")
+	if curEn.desc != "current page" {
+		t.Fatalf("en current page desc = %q, want current page", curEn.desc)
+	}
+	curZh := harmonyAccessOfIn(&driver.ViewProps{Label: "Pay", Hint: "Next", Current: driver.AccessibilityCurrentStep}, "zh-Hans")
+	if curZh.desc != "Next，当前步骤" {
+		t.Fatalf("zh-Hans current step desc = %q, want Next，当前步骤", curZh.desc)
+	}
 }

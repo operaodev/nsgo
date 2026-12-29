@@ -24,7 +24,12 @@ import (
 // succeeds or fails.
 func (s *surface) call(name string, opts map[string]any, done func(res js.Value, ok bool)) {
 	var success, fail js.Func
+	var settled bool
 	finish := func(res js.Value, ok bool) {
+		if settled {
+			return
+		}
+		settled = true
 		success.Release()
 		fail.Release()
 		if done != nil {
@@ -34,11 +39,22 @@ func (s *surface) call(name string, opts map[string]any, done func(res js.Value,
 	success = js.FuncOf(func(_ js.Value, args []js.Value) any { finish(first(args), true); return nil })
 	fail = js.FuncOf(func(_ js.Value, args []js.Value) any { finish(first(args), false); return nil })
 	opts["success"], opts["fail"] = success, fail
-	if fn := s.api.Get(name); fn.Type() != js.TypeFunction {
+	if !s.api.Truthy() || s.api.Get(name).Type() != js.TypeFunction {
 		// done may take mu, which the caller may hold: it runs once the caller is done, as a host's answer does.
 		go finish(js.Undefined(), false)
 		return
 	}
+	defer func() {
+		switch r := recover().(type) {
+		case nil:
+		case js.Error:
+			go finish(r.Value, false)
+		case *js.ValueError:
+			go finish(js.ValueOf(r.Error()), false)
+		default:
+			panic(r)
+		}
+	}()
 	s.api.Call(name, opts)
 }
 
@@ -49,10 +65,10 @@ func first(args []js.Value) js.Value {
 	return js.Undefined()
 }
 
-// hostError is the error a host's failure carries: its errMsg or message, else fallback.
+// hostError is the error a host's failure carries: its errMsg, errorMessage or message, else fallback.
 func hostError(res js.Value, fallback string) error {
-	if res.Type() == js.TypeObject {
-		for _, key := range []string{"errMsg", "message"} {
+	if res.Type() == js.TypeObject && !res.IsNull() {
+		for _, key := range []string{"errMsg", "errorMessage", "message"} {
 			if m := res.Get(key); m.Type() == js.TypeString && m.String() != "" {
 				return errors.New(m.String())
 			}
@@ -76,9 +92,9 @@ func (s *surface) service(it *driver.MountItem) {
 	case driver.ItemAlert:
 		s.alert(it.Alert())
 	case driver.ItemSetClipboard:
-		s.call("setClipboardData", map[string]any{"data": it.Value}, nil)
+		s.writeClipboard(it, s.dispatch)
 	case driver.ItemClearClipboard:
-		// Reading the clipboard to see whether it still holds the text shows the host's notice, so an expiry leaves it (roadmap).
+		// Reading the clipboard to see whether it still holds the text shows the host's notice, so an expiry leaves it (tracked in GitHub issues).
 	case driver.ItemDiskSpace:
 		s.engine.Dispatch(driver.DiskSpaceEvent(it.Count, driver.DiskSpace{}, driver.ErrDiskSpaceUnavailable))
 	case driver.ItemReadClipboard:
@@ -94,7 +110,7 @@ func (s *surface) service(it *driver.MountItem) {
 		// the clipboard for the user to paste, as the platforms' own pages do.
 		s.call("setClipboardData", map[string]any{"data": it.Value}, nil)
 		s.engine.Dispatch(driver.Event{Kind: driver.EventOpenURL, Count: it.Count})
-	case driver.ItemPickImages, driver.ItemPickFiles, driver.ItemOpenFile:
+	case driver.ItemPickImages, driver.ItemPickMedia, driver.ItemPickFiles, driver.ItemOpenFile:
 		if handle, ok := mpFilePickers.Get(); ok {
 			handle(s, it)
 		}
@@ -133,7 +149,7 @@ func (s *surface) service(it *driver.MountItem) {
 	case driver.ItemMiniProgramSignIn:
 		s.signIn(it)
 	case driver.ItemAuthSession:
-		// A mini program signs in through its platform's own login (docs/roadmap.md).
+		// A mini program signs in through its platform's own login.
 		if ev, ok := driver.NoAuthSession(it); ok {
 			s.engine.Dispatch(ev)
 		}
@@ -270,6 +286,21 @@ func (s *surface) alert(c *driver.AlertConfig) {
 	})
 }
 
+func (s *surface) writeClipboard(it *driver.MountItem, dispatch func(driver.Event)) {
+	count := it.Count
+	var done func(js.Value, bool)
+	if count != 0 {
+		done = func(res js.Value, ok bool) {
+			var err error
+			if !ok {
+				err = hostError(res, "the clipboard refused the text")
+			}
+			dispatch(driver.Event{Kind: driver.EventClipboard, Count: count, Data: driver.ClipboardResult{Err: err}})
+		}
+	}
+	s.call("setClipboardData", map[string]any{"data": it.Value}, done)
+}
+
 func (s *surface) readClipboard(it *driver.MountItem) {
 	ev := driver.Event{Kind: driver.EventClipboard, Count: it.Count}
 	switch it.Clipboard {
@@ -342,6 +373,43 @@ func (s *surface) pickImages(r driver.PickRequest, count uint32, source string) 
 			files = append(files, pf)
 		}
 		answer(driver.FinishPick(r, files, nil), "")
+	})
+}
+
+// pickMedia shows the platform's media picker for images, videos, or both
+// from the album, returning disk-backed File handles.
+func (s *surface) pickMedia(r driver.MediaRequest, count uint32) {
+	answer := func(files []driver.File) {
+		s.engine.Dispatch(driver.Event{Kind: driver.EventFiles, Count: count, Data: files})
+	}
+	mediaType := []any{"image", "video"}
+	switch r.Kind {
+	case driver.MediaImages:
+		mediaType = []any{"image"}
+	case driver.MediaVideos:
+		mediaType = []any{"video"}
+	}
+	s.call("chooseMedia", map[string]any{"count": max(r.Limit, 1), "mediaType": mediaType,
+		"sourceType": []any{"album"}}, func(res js.Value, ok bool) {
+		if !ok {
+			answer(nil)
+			return
+		}
+		var files []driver.File
+		list := res.Get("tempFiles")
+		for i := range list.Length() {
+			f := list.Index(i)
+			p := f.Get("tempFilePath").String()
+			name := path.Base(p)
+			files = append(files, driver.File{
+				Name:      name,
+				MIME:      driver.MIMEForName(name),
+				Size:      int64(f.Get("size").Float()),
+				Path:      p,
+				Temporary: true,
+			})
+		}
+		answer(files)
 	})
 }
 

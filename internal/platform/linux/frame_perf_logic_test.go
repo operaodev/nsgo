@@ -55,6 +55,16 @@ func TestClassifyStyleInvalidation(t *testing.T) {
 			wantInv: invalidateDraw,
 		},
 		{
+			name:    "backdrop material change paint only",
+			mutate:  func(_, next *driver.ViewStyle) { next.Material = driver.BackdropRegular },
+			wantInv: invalidateDraw,
+		},
+		{
+			name:    "glass change paint only",
+			mutate:  func(_, next *driver.ViewStyle) { next.Glass = driver.GlassRegular },
+			wantInv: invalidateDraw,
+		},
+		{
 			name:    "transform only repositions without redraw",
 			mutate:  func(_, next *driver.ViewStyle) { next.Transform.TranslateX = 24 },
 			wantInv: invalidateReposition,
@@ -286,6 +296,7 @@ type perfFocusNode struct {
 
 func (n *perfFocusNode) focusKind() driver.ViewKind      { return n.kind }
 func (n *perfFocusNode) focusHidden() bool               { return n.hidden }
+func (n *perfFocusNode) focusDisabled() bool             { return false }
 func (n *perfFocusNode) focusDeleted() bool              { return n.deleted }
 func (n *perfFocusNode) focusChildren() []*perfFocusNode { return n.children }
 func (n *perfFocusNode) focusStopSelf() bool             { return n.stopSelf }

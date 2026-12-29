@@ -29,6 +29,10 @@ type Causes struct {
 	Memos, Renders, Effects int
 	// App is how long the app's code ran before the commit, its handlers, timers and effects, and Layout how long the commit laid the tree out; a trace's took is the commit's whole.
 	App, Layout time.Duration
+	// Phases splits the commit into consecutive named phases when phase timing is enabled.
+	Phases *CommitPhases `json:",omitempty"`
+	// Work reports layout, text, class-style and list cache hit/miss counts for this commit.
+	Work *WorkCounts `json:",omitempty"`
 	// Ran are the computations that ran, by kind and the line that made them, the longest first; they are named only while DevTools record sites (devtools.Enabled).
 	Ran []Ran
 	// Triggers links signal writes to the computations they ran during this commit; populated only in nsgodev builds.
@@ -88,6 +92,12 @@ func (c *Causes) write(s *strings.Builder) {
 	if c.App > 0 || c.Layout > 0 {
 		fmt.Fprintf(s, "   app %.2f ms before, layout %.2f ms\n", ms(c.App), ms(c.Layout))
 	}
+	if c.Phases != nil {
+		fmt.Fprintf(s, "   phases %s\n", c.Phases.FormatLine())
+	}
+	if c.Work != nil {
+		fmt.Fprintf(s, "   work %s\n", c.Work.FormatLine())
+	}
 	if len(c.Ran) > 0 {
 		s.WriteString("   longest")
 		for i, r := range c.Ran[:min(len(c.Ran), traceRan)] {
@@ -133,17 +143,19 @@ var itemNames = map[ItemKind]string{
 	ItemAudio:        "audio", ItemAuthSession: "auth-session", ItemSpeak: "speak",
 	ItemSignInWithApple: "sign-in-with-apple", ItemAppleCredentialState: "apple-credential-state",
 	ItemNowPlaying: "now-playing", ItemPurchase: "purchase", ItemWebCookies: "web-cookies", ItemLookUp: "look-up", ItemQuickLook: "quick-look", ItemPointerLock: "pointer-lock",
-	ItemKeepImage: "keep-image", ItemReleaseImage: "release-image",
+	ItemKeepImage: "keep-image", ItemReleaseImage: "release-image", ItemHoldBackgroundTime: "hold-background-time", ItemReleaseBackgroundTime: "release-background-time",
 	ItemReleaseOffscreen:    "release-offscreen",
 	ItemRequestReview:       "request-review",
 	ItemGPU:                 "gpu",
-	ItemSavePreflightAnswer: "save-preflight-answer", ItemSaveFilePreflight: "save-file-preflight", ItemSavePhoto: "save-photo",
+	ItemSavePreflightAnswer: "save-preflight-answer", ItemSaveFilePreflight: "save-file-preflight", ItemSavePhoto: "save-photo", ItemSaveVideo: "save-video",
 	ItemSystemGestures:    "system-gestures",
 	ItemCursorPoint:       "cursor-point",
 	ItemIdleTime:          "idle-time",
 	ItemAgeRange:          "age-range",
 	ItemWatchPointer:      "watch-pointer",
 	ItemEditMenu:          "edit-menu",
+	ItemTextLoupe:         "text-loupe",
+	ItemFocusStart:        "focus-start",
 	ItemImageCacheLimit:   "image-cache-limit",
 	ItemAppClipOverlay:    "app-clip-overlay",
 	ItemCapture:           "capture",
@@ -155,6 +167,18 @@ var itemNames = map[ItemKind]string{
 	ItemAppIcon:           "app-icon",
 	ItemCommitComposition: "commit-composition",
 	ItemTreeOrder:         "tree-order",
+	ItemPickMedia:         "pick-media",
+}
+
+// maskedText is what the development tools print for a masked input's text.
+const maskedText = "••••••••"
+
+// MaskedText is text, a masked input's, as traces, dumps, DevTools and automation print it: the same bullets however long it is, as its length is a hint of a password, and nothing for an empty one.
+func MaskedText(text string) string {
+	if text == "" {
+		return ""
+	}
+	return maskedText
 }
 
 // TraceLine is the item as traces print it: its kind, its view and what
@@ -186,7 +210,13 @@ func (it *MountItem) TraceLine() string {
 		} else {
 			fmt.Fprintf(&b, " %q", it.Value)
 		}
-	case ItemInputValue, ItemInsertText, ItemTitle, ItemAnnounce, ItemAccessibilityLabel,
+	case ItemInputValue, ItemInsertText:
+		text := it.Value
+		if it.On {
+			text = MaskedText(text)
+		}
+		fmt.Fprintf(&b, " %q", text)
+	case ItemTitle, ItemAnnounce, ItemAccessibilityLabel,
 		ItemOpenURL, ItemInputSource, ItemKeepImage, ItemReleaseImage:
 		fmt.Fprintf(&b, " %q", it.Value)
 	case ItemViewProps:

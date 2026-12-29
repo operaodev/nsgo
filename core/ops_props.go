@@ -156,11 +156,13 @@ const (
 	// Scroll props.
 	epHorizontal
 	epNoShrink
+	epFlexContent
 	epHideIndicator
 	epScrollbar
 	epScrollBehavior
 	epContentOffset
 	epAnchorContent
+	epAnchorContentPastStart
 	epEdgeEffects
 	epRefreshing
 	epMinZoomScale
@@ -191,6 +193,7 @@ const (
 	epKeyboardAppearance
 	epAutoFocus
 	epMultiline
+	epContinueLists
 	epMaxLength
 	epReturnKeyType
 	epSubmitBehavior
@@ -510,6 +513,9 @@ func PropOnTextLayout(fn func([]TextLine)) ElementProp {
 
 func PropHorizontal(v bool) ElementProp { return ElementProp{kind: epHorizontal, num: boolNum(v)} }
 func PropNoShrink(v bool) ElementProp   { return ElementProp{kind: epNoShrink, num: boolNum(v)} }
+func PropFlexContent(v bool) ElementProp {
+	return ElementProp{kind: epFlexContent, num: boolNum(v)}
+}
 func PropHideIndicator(v bool) ElementProp {
 	return ElementProp{kind: epHideIndicator, num: boolNum(v)}
 }
@@ -522,6 +528,9 @@ func PropScrollBehavior(b ScrollBehavior) ElementProp {
 func PropContentOffset(pt Point) ElementProp { return ElementProp{kind: epContentOffset, val: pt} }
 func PropAnchorContent(v bool) ElementProp {
 	return ElementProp{kind: epAnchorContent, num: boolNum(v)}
+}
+func PropAnchorContentPastStart(v bool) ElementProp {
+	return ElementProp{kind: epAnchorContentPastStart, num: boolNum(v)}
 }
 func PropEdgeEffects(e EdgeEffects) ElementProp {
 	return ElementProp{kind: epEdgeEffects, val: e}
@@ -584,7 +593,10 @@ func PropKeyboardAppearance(ka KeyboardAppearance) ElementProp {
 }
 func PropAutoFocus(v bool) ElementProp { return ElementProp{kind: epAutoFocus, num: boolNum(v)} }
 func PropMultiline(v bool) ElementProp { return ElementProp{kind: epMultiline, num: boolNum(v)} }
-func PropMaxLength(n int) ElementProp  { return ElementProp{kind: epMaxLength, num: uint64(n)} }
+func PropContinueLists(v bool) ElementProp {
+	return ElementProp{kind: epContinueLists, num: boolNum(v)}
+}
+func PropMaxLength(n int) ElementProp { return ElementProp{kind: epMaxLength, num: uint64(n)} }
 func PropReturnKeyType(rk ReturnKeyType) ElementProp {
 	return ElementProp{kind: epReturnKeyType, num: uint64(rk)}
 }
@@ -1459,6 +1471,9 @@ func (t *Tree) applyElementProp(cx *Scope, n *node, prop ElementProp) elemDirty 
 			return 0
 		}
 		n.ownExtra().responder = r
+		if claims := r != nil && len(r.Claims) > 0; n.props.TouchResponder != claims {
+			n.ownProps().TouchResponder = claims
+		}
 		if r == nil && t.touches.responder == n {
 			t.releaseResponder()
 		}
@@ -1526,7 +1541,7 @@ func (t *Tree) applyElementProp(cx *Scope, n *node, prop ElementProp) elemDirty 
 	case epTooltip:
 		tip, _ := prop.val.(Node)
 		if tip == nil {
-			t.clearTooltip(n)
+			t.removeTooltip(n)
 			return 0
 		}
 		t.clearTooltip(n)
@@ -1912,6 +1927,11 @@ func (t *Tree) applyElementProp(cx *Scope, n *node, prop ElementProp) elemDirty 
 		es.noShrink = v
 		t.syncElementBase(n)
 		return edRestyle | edRestyleGroup
+	case epFlexContent:
+		if n.kind != driver.KindScroll || !n.setFlexContent(prop.num != 0) {
+			return 0
+		}
+		return edRestyle | edLayout
 	case epHideIndicator:
 		v := prop.num != 0
 		switch n.kind {
@@ -1982,6 +2002,12 @@ func (t *Tree) applyElementProp(cx *Scope, n *node, prop ElementProp) elemDirty 
 				}
 			}
 		}
+		return 0
+	case epAnchorContentPastStart:
+		if n.kind != driver.KindScroll {
+			return 0
+		}
+		n.scroll.anchorPastStart = prop.num != 0
 		return 0
 	case epEdgeEffects:
 		if n.kind != driver.KindScroll {
@@ -2259,6 +2285,12 @@ func (t *Tree) applyElementProp(cx *Scope, n *node, prop ElementProp) elemDirty 
 		t.refreshBar(n)
 		t.markResolve(n)
 		return edTouch | edLayout
+	case epContinueLists:
+		if n.kind != driver.KindInput {
+			return 0
+		}
+		n.input.setContinueLists(prop.num != 0)
+		return edTouch
 	case epMaxLength:
 		if n.kind != driver.KindInput {
 			return 0
@@ -2359,7 +2391,7 @@ func (t *Tree) applyElementProp(cx *Scope, n *node, prop ElementProp) elemDirty 
 			return 0
 		}
 		r, _ := prop.val.(TextRange)
-		t.commands = append(t.commands, driver.MountItem{Kind: driver.ItemSelection, ID: n.id, Selection: r})
+		t.selectText(n, r)
 		t.changed = true
 		return 0
 	case epInputAccessoryViewID:

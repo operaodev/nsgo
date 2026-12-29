@@ -161,8 +161,13 @@ public final class MouseCheck {
         testReachRules();
         testHoverAncestorTransitionsAndExit();
         testButtonDownDragMovesAndHoverTransitions();
+        testTouchpadScrollKeepsHover();
         testModifierKeyChangesUnderStillMouse();
         testPointerEventsDisabledModalAndDeletedViews();
+    }
+
+    private static MotionEvent down(int buttons, int tool) {
+        return new MotionEvent(MotionEvent.ACTION_DOWN, 10, 10, 0, buttons, InputDevice.SOURCE_MOUSE, tool);
     }
 
     private static void testModifiersAndButtons() {
@@ -185,6 +190,11 @@ public final class MouseCheck {
         check(Mouse.button(MotionEvent.BUTTON_TERTIARY | MotionEvent.BUTTON_SECONDARY) == Protocol.MOUSE_BUTTON_RIGHT, "right over middle");
         check(Mouse.button(MotionEvent.BUTTON_BACK | MotionEvent.BUTTON_TERTIARY) == Protocol.MOUSE_BUTTON_MIDDLE, "middle over back");
         check(Mouse.button(MotionEvent.BUTTON_FORWARD | MotionEvent.BUTTON_BACK) == Protocol.MOUSE_BUTTON_BACK, "back over forward");
+        check(!Mouse.auxiliary(down(0, MotionEvent.TOOL_TYPE_MOUSE)), "a mouse without its buttons");
+        check(!Mouse.auxiliary(down(MotionEvent.BUTTON_PRIMARY | MotionEvent.BUTTON_TERTIARY, MotionEvent.TOOL_TYPE_MOUSE)), "primary held");
+        check(Mouse.auxiliary(down(MotionEvent.BUTTON_SECONDARY, MotionEvent.TOOL_TYPE_MOUSE)), "secondary alone");
+        check(Mouse.auxiliary(down(MotionEvent.BUTTON_TERTIARY, MotionEvent.TOOL_TYPE_MOUSE)), "middle alone");
+        check(!Mouse.auxiliary(down(MotionEvent.BUTTON_STYLUS_PRIMARY, MotionEvent.TOOL_TYPE_STYLUS)), "a pen's barrel");
         // Stylus barrel buttons are not mouse buttons.
         check(Mouse.button(MotionEvent.BUTTON_STYLUS_PRIMARY | MotionEvent.BUTTON_STYLUS_SECONDARY) == Protocol.MOUSE_BUTTON_NONE,
                 "stylus buttons ignored");
@@ -376,6 +386,21 @@ public final class MouseCheck {
                 0, 0, InputDevice.SOURCE_MOUSE, MotionEvent.TOOL_TYPE_MOUSE)), "up ends drag");
         check(!mouse.dragging(), "dragging cleared on up");
         checkLog(host);
+    }
+
+    /** A touchpad's scroll comes as a touch after a hover exit, though the pointer stays over the views (#6124). */
+    private static void testTouchpadScrollKeepsHover() {
+        Box root = new Box(1, 0, 0, 200, 100, ALL_MOUSE);
+        FakeHost host = new FakeHost(200, 100, 1f, root);
+        Mouse mouse = new Mouse(host);
+        mouse.hover(new MotionEvent(MotionEvent.ACTION_HOVER_ENTER, 20, 30,
+                0, 0, InputDevice.SOURCE_MOUSE, MotionEvent.TOOL_TYPE_FINGER));
+        mouse.hover(new MotionEvent(MotionEvent.ACTION_HOVER_EXIT, 20, 30,
+                0, 0, InputDevice.SOURCE_MOUSE, MotionEvent.TOOL_TYPE_FINGER));
+        host.log.clear();
+        mouse.stay(20, 30, KeyEvent.META_SHIFT_ON);
+        checkLog(host, "IN:1@20,30|page=20,30|m=4|b=0");
+        check(mouse.inside() && !mouse.dragging(), "the pointer rests over the view, dragging nothing");
     }
 
     private static void testModifierKeyChangesUnderStillMouse() {

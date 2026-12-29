@@ -13,6 +13,7 @@ order: 32
 - `Role`: what it is, such as `core.RoleButton`, `RoleHeader`, `RoleCheckbox` or `RoleAdjustable`.
 - `Hint`: what activating it does.
 - `LabelFunc` and `HintFunc` follow signals, such as a language change.
+- `KeyShortcuts` (`KeyShortcutsFunc`) tells a screen reader which keys activate the control, spelled as `cx.OnKey` spells them with a space between alternatives, such as `"mod+k"` or `"3 f5"`. It binds nothing: call `cx.OnKey` too. `base.Button`, `base.Toggle`, `base.Checkbox` and `base.MenuItem` take it, and `ui`'s controls with a `Shortcut` report that one. macOS, Windows, Linux (GTK 4.18 and later) and the web report it; iOS, Android and the other platforms have no property for it.
 
 ```go
 core.View{
@@ -37,7 +38,7 @@ core.View{Accessible: true, Label: "Apples, $1.20 a kilo", Children: []core.Node
 - `AccessibilityValue` gives a value, such as a slider's number.
 - `AccessibilityOrientation` says which way a control runs, such as a vertical slider; `base.Slider` sets it.
 - `Checked`, `Selected`, `Expanded`, `Busy` and `Invalid` report a control's state.
-- `AccessibilityCurrent` marks the current item of a set, such as a pagination's page; so far only the web reports it (`aria-current`).
+- `AccessibilityCurrent` marks the current item of a set, such as a pagination's page or a wizard's step; `base.Pagination`, `base.Link`, `ui.Breadcrumbs` and `ui.Stepper` set it.
 
 ## Visible labels
 
@@ -52,6 +53,20 @@ return core.View{Children: []core.Node{
 ```
 
 `LabelledBy` names a control from several elements.
+
+## Lists and tab panels
+
+`RoleList` holds `RoleListItem`s, which screen readers announce with their count, as a leaderboard or a shop's rows. A view with `RoleTabPanel` that a tab lists in `Controls` is named by that tab, and by the selected one when several tabs share it:
+
+```go
+panel := new(core.Ref)
+base.Tabs{Children: []core.Node{base.Tab{Label: "Candy", Controls: []*core.Ref{panel}, Selected: candy}}}
+core.View{Ref: panel, Role: core.RoleTabPanel, Children: []core.Node{
+	core.View{Role: core.RoleList, Children: rows}, // each row a core.View with RoleListItem
+}}
+```
+
+Tests find them as `role:list`, `role:listitem` and `role:tabpanel`.
 
 ## Active descendant and controlled elements
 
@@ -104,14 +119,21 @@ core.Text{ContentFunc: func() string { return fmt.Sprintf("%d items in the baske
 	LiveRegion: core.LiveRegionPolite}
 ```
 
+A countdown or a clock takes `RoleTimer` instead: a screen reader reads it when it reaches it and does not announce each tick. Tests find it as `role:timer`.
+
 ## Focus and the keyboard
 
-On desktops, the web and Apple TV, views that take presses are Tab stops. Return and Space press the focused view, and arrow keys move through tabs, radio groups and menus.
+On desktops, the web and Apple TV, views that take presses and text fields, read-only ones included, are Tab stops. Disabled ones and everything in a disabled view are not. Return and Space press the focused view, and arrow keys move through tabs, radio groups and menus.
 
 - `NoFocus` removes a stop; `Focusable` adds one.
+- While a modal shows, screen readers reach only it and what shows above it, such as a menu it opened or a sheet the page opens over it.
 - `View.FocusScope` confines Tab, Shift+Tab, `core.MoveFocus` and `gamepad.EnableFocusNavigation` to that view's subtree while focus is inside it without blocking pointer input outside; modals still take precedence, and `core.MoveFocusWithin` navigates within a specific `Ref`.
+- When the focused view leaves the tree, as a button a progress row replaces, nothing takes the focus, but Tab, `core.MoveFocus` and `gamepad.EnableFocusNavigation` go on from its place until something else is focused or pressed. To put the focus somewhere at once, call `Ref.Focus`.
 - `Style.FocusVisible` draws a focus ring only for keyboard focus.
+- A code editor keeps Tab for indenting until Ctrl+M, or Ctrl+Shift+M on Apple platforms, gives it to the focus ([Code editing](text.md#code-editing)).
 - `Ref.Focus()` moves focus; `core.FocusedRef(cx)` and `Ref.HoldsFocus()` reflect pending focus changes within the same step so you can inspect or restore focus immediately.
+- A `ui.Dialog` or `base.Dialog` focuses its first enabled control as it opens on desktops, unless you focus another (`AutoFocus`), it has an `OnConfirm`, or you set `NoAutoFocus`.
+- `OnFocusIn` and `OnFocusOut`, on `core.View` and on `base` and `ui` controls, hear the focus come to the control or a part of it and leave, such as to scroll it clear of a floating bar.
 - Phones with a hardware keyboard can focus pressables too.
 
 ## The user's settings
@@ -128,7 +150,7 @@ Text is drawn at the size the app sets, the same on every device, and follows th
 
 ## Canvas accessibility
 
-Custom-drawn `core.Canvas` controls expose semantic children to screen readers and `nsgotest` through `Drawing.Node(core.CanvasNode{...})`. Each node carries an `ID`, `Bounds`, `Role`, `Label`, `Hint`, numeric range (`Value`, `Min`, `Max`, `Step`) and `ValueText`, states (`Selected`, `Disabled`, `Expanded`, tri-state `Checked`, `Busy`), `Live` region, and `Actions`. Handle screen-reader actions on `core.Canvas.OnAccessibilityAction` and move focus programmatically with `Ref.SetAccessibilityFocusNode(id)`.
+Custom-drawn `core.Canvas` controls expose semantic children to screen readers and `nsgotest` through `Drawing.Node(core.CanvasNode{...})`. Each node carries an `ID`, `Bounds`, `Role`, `Label`, `Hint`, numeric range (`Value`, `Min`, `Max`, `Step`) and `ValueText`, states (`Selected`, `Disabled`, `Expanded`, tri-state `Checked`, `Busy`), `Orientation` as a view's `AccessibilityOrientation`, `Live` region, and `Actions`. Handle screen-reader actions on `core.Canvas.OnAccessibilityAction` and move focus programmatically with `Ref.SetAccessibilityFocusNode(id)`.
 
 A canvas is an image to assistive technology, named by its `Label`; one without a label is an unlabelled image, which accessibility audits report. Set `ElementsHidden` on a canvas that only decorates, or draws a scene whose meaning other views carry, to hide it and its nodes on every platform (`aria-hidden` on the web).
 

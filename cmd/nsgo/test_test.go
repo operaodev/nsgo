@@ -773,7 +773,137 @@ func TestProcessCrashOutsideTests(t *testing.T) {
 	}
 }
 
-// Exercise the real go test event stream, including a panic on another goroutine during a subtest and a test the timeout ends, and the JUnit artifact CI consumers read.
+// An Example that panics fails before the panic, which go test then gives to its package: it shows under the Example, once, in the console and the JUnit report, even when -failfast ends the run at it and other tests failed before. One that only prints the wrong output does not take what TestMain prints after the tests.
+func TestExamplePanicKeepsItsReason(t *testing.T) {
+	const crash = `{"Action":"run","Package":"p","Test":"TestFails"}
+{"Action":"output","Package":"p","Test":"TestFails","Output":"    p_test.go:9: an ordinary failure\n"}
+{"Action":"fail","Package":"p","Test":"TestFails","Elapsed":0}
+{"Action":"run","Package":"p","Test":"Example_boom"}
+{"Action":"output","Package":"p","Test":"Example_boom","Output":"=== RUN   Example_boom\n"}
+{"Action":"output","Package":"p","Test":"Example_boom","Output":"--- FAIL: Example_boom (0.00s)\n"}
+{"Action":"fail","Package":"p","Test":"Example_boom","Elapsed":0}
+{"Action":"output","Package":"p","Output":"panic: the reason [recovered, repanicked]\n"}
+{"Action":"output","Package":"p","Output":"\n"}
+{"Action":"output","Package":"p","Output":"goroutine 1 [running]:\n"}
+{"Action":"output","Package":"p","Output":"exit status 2\n"}
+{"Action":"output","Package":"p","Output":"FAIL\tp\t0.1s\n"}
+{"Action":"fail","Package":"p","Elapsed":0.1}
+`
+	_, crashOnly, _ := strings.Cut(crash, `"Elapsed":0}`+"\n")
+	for _, test := range []struct {
+		name, stream, tally string
+		failfast            bool
+	}{
+		{"after a failed test", crash, "0 passed, 2 failed, 0 skipped", false},
+		{"alone", crashOnly, "0 passed, 1 failed, 0 skipped", false},
+		{"with -failfast", crashOnly, "0 passed, 1 failed, 0 skipped", true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var out bytes.Buffer
+			stops := 0
+			r := &testRun{running: map[string]*testResult{}, packages: map[string]*testResult{}, out: &out}
+			if test.failfast {
+				r.stop = func() { stops++ }
+			}
+			if err := r.read(strings.NewReader(test.stream)); err != nil {
+				t.Fatal(err)
+			}
+			if test.failfast && stops != 1 {
+				t.Errorf("-failfast stopped the run %d times", stops)
+			}
+			report := filepath.Join(t.TempDir(), "report.xml")
+			if err := r.finish(testOptions{junit: report}, nil); err == nil {
+				t.Error("the run passed")
+			}
+			_, example, ok := strings.Cut(out.String(), "✗ Example_boom")
+			if !ok || !strings.Contains(example, "goroutine 1 [running]:") || !strings.Contains(example, test.tally) || strings.Count(out.String(), "panic: the reason") != 1 {
+				t.Errorf("the console does not show the panic once, under its Example:\n%s", out.String())
+			}
+			data, err := os.ReadFile(report)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(string(data), `<failure message="panic: the reason [recovered, repanicked]">`) || strings.Count(string(data), "goroutine 1 [running]:") != 1 {
+				t.Errorf("the JUnit report does not say the panic once:\n%s", data)
+			}
+		})
+	}
+
+	var out bytes.Buffer
+	r := &testRun{running: map[string]*testResult{}, packages: map[string]*testResult{}, out: &out}
+	r.read(strings.NewReader(`{"Action":"output","Package":"q","Test":"ExampleOne","Output":"--- FAIL: ExampleOne (0.00s)\ngot:\none\nwant:\n1\n"}
+{"Action":"fail","Package":"q","Test":"ExampleOne","Elapsed":0}
+{"Action":"output","Package":"q","Output":"said between the tests\n"}
+{"Action":"run","Package":"q","Test":"ExampleTwo"}
+{"Action":"output","Package":"q","Test":"ExampleTwo","Output":"--- FAIL: ExampleTwo (0.00s)\ngot:\ntwo\nwant:\n2\n"}
+{"Action":"fail","Package":"q","Test":"ExampleTwo","Elapsed":0}
+{"Action":"output","Package":"q","Output":"FAIL\n"}
+{"Action":"output","Package":"q","Output":"said after the tests\n"}
+{"Action":"output","Package":"q","Output":"FAIL\tq\t0.1s\n"}
+{"Action":"fail","Package":"q","Elapsed":0.1}
+`))
+	r.finish(testOptions{}, nil)
+	one, two := strings.Index(out.String(), "✗ ExampleOne"), strings.Index(out.String(), "✗ ExampleTwo")
+	if one < 0 || two < one || !strings.Contains(out.String()[one:two], "want:") || strings.Contains(out.String(), "said ") || !strings.Contains(out.String(), "0 passed, 2 failed, 0 skipped") {
+		t.Errorf("console:\n%s", out.String())
+	}
+}
+
+// A panic in TestMain after a failed test shows once, in the console and the JUnit report, also when -failfast waits for the end of a failed Example's process. What TestMain only prints stays out.
+func TestPanicAfterFailedTestKeepsItsReason(t *testing.T) {
+	stream := func(test, after string) string {
+		return `{"Action":"run","Package":"p","Test":"` + test + `"}
+{"Action":"output","Package":"p","Test":"` + test + `","Output":"an ordinary failure\n"}
+{"Action":"fail","Package":"p","Test":"` + test + `","Elapsed":0}
+{"Action":"output","Package":"p","Output":"FAIL\n"}
+{"Action":"output","Package":"p","Output":"said by TestMain\n"}
+` + after + `{"Action":"output","Package":"p","Output":"FAIL\tp\t0.1s\n"}
+{"Action":"fail","Package":"p","Elapsed":0.1}
+`
+	}
+	const crash = `{"Action":"output","Package":"p","Output":"panic: the reason, in TestMain\n"}
+{"Action":"output","Package":"p","Output":"\n"}
+{"Action":"output","Package":"p","Output":"goroutine 1 [running]:\n"}
+`
+	for _, test := range []struct {
+		name, stream string
+		failfast     bool
+		panics       int
+	}{
+		{"test", stream("TestFails", crash), false, 1},
+		{"example with -failfast", stream("Example_fails", crash), true, 1},
+		{"no panic", stream("TestFails", ""), false, 0},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var out bytes.Buffer
+			r := &testRun{running: map[string]*testResult{}, packages: map[string]*testResult{}, out: &out}
+			if test.failfast {
+				r.stop = func() {}
+			}
+			if err := r.read(strings.NewReader(test.stream)); err != nil {
+				t.Fatal(err)
+			}
+			report := filepath.Join(t.TempDir(), "report.xml")
+			if err := r.finish(testOptions{junit: report}, nil); err == nil || err.Error() != "1 test failed" {
+				t.Errorf("finish = %v, want the failed test", err)
+			}
+			data, err := os.ReadFile(report)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for name, got := range map[string]string{"console": out.String(), "JUnit report": string(data)} {
+				if strings.Count(got, "goroutine 1 [running]:") != test.panics || strings.Contains(got, "said by TestMain") || !strings.Contains(got, "an ordinary failure") {
+					t.Errorf("the %s does not show the panic %d times:\n%s", name, test.panics, got)
+				}
+			}
+			if got := strings.Count(string(data), `<failure message="panic: the reason, in TestMain">`); got != test.panics {
+				t.Errorf("the JUnit report has %d failures for the panic, want %d:\n%s", got, test.panics, data)
+			}
+		})
+	}
+}
+
+// Exercise the real go test event stream, including a panic on another goroutine during a subtest, one in an Example, one in TestMain after a failed test and a test the timeout ends, and the JUnit artifact CI consumers read.
 func TestRunTestsReportsProcessPanic(t *testing.T) {
 	if testing.Short() {
 		t.Skip("runs a test process that panics")
@@ -791,6 +921,20 @@ func TestCrash(t *testing.T) {
     })
 }
 `,
+		"example/example_test.go": `package example
+func Example_boom() {
+    panic("nsgo example panic fixture")
+    // Output:
+}
+`,
+		"main/main_test.go": `package main
+import "testing"
+func TestMain(m *testing.M) {
+    m.Run()
+    panic("nsgo TestMain panic fixture")
+}
+func TestFails(t *testing.T) { t.Error("an ordinary failure") }
+`,
 		"slow/slow_test.go": `package slow
 import "testing"
 func TestSlow(t *testing.T) { <-make(chan struct{}) }
@@ -801,7 +945,7 @@ func TestSlow(t *testing.T) { <-make(chan struct{}) }
 		t.Fatal(err)
 	}
 	report := filepath.Join(dir, "report.xml")
-	if err := runTests(t.Context(), p, testOptions{junit: report, args: []string{"-count=1", "-timeout=3s"}}); err == nil || err.Error() != "2 tests failed" {
+	if err := runTests(t.Context(), p, testOptions{junit: report, args: []string{"-count=1", "-timeout=3s"}}); err == nil || err.Error() != "4 tests failed" {
 		t.Fatalf("runTests = %v, want failed tests rather than a build failure", err)
 	}
 	data, err := os.ReadFile(report)
@@ -812,7 +956,7 @@ func TestSlow(t *testing.T) { <-make(chan struct{}) }
 	if err := xml.Unmarshal(data, &suites); err != nil {
 		t.Fatal(err)
 	}
-	want := map[string]string{"TestCrash/worker": "panic: nsgo process panic fixture", "TestSlow": "panic: test timed out after 3s"}
+	want := map[string]string{"TestCrash/worker": "panic: nsgo process panic fixture", "TestSlow": "panic: test timed out after 3s", "Example_boom": "panic: nsgo example panic fixture", "build": "panic: nsgo TestMain panic fixture"}
 	for _, s := range suites.Suites {
 		for _, c := range s.Cases {
 			if w, ok := want[c.Name]; ok && c.Failure != nil && strings.Contains(c.Failure.Body, w) {
@@ -1710,6 +1854,14 @@ func TestRunTestsRejectsMultiplePatternsWithTargetAndFuzz(t *testing.T) {
 	if err := runTests(t.Context(), nil, testOptions{target: "web", patterns: []string{"./a", "./b"}}); err == nil || !strings.Contains(err.Error(), "one directory, not several package patterns") {
 		t.Errorf("multi-pattern -target: %v", err)
 	}
+	for _, pattern := range []string{"./...", "...", "./sub/..."} {
+		for _, target := range []string{"web", "linux"} {
+			err := runTests(t.Context(), nil, testOptions{target: target, patterns: []string{pattern}})
+			if err == nil || !strings.Contains(err.Error(), "-target takes one package or directory") || !strings.Contains(err.Error(), pattern) {
+				t.Errorf("target %q pattern %q: %v, want an explicit -target package pattern error", target, pattern, err)
+			}
+		}
+	}
 	if err := runTests(t.Context(), nil, testOptions{patterns: []string{"./a", "./b"}, args: []string{"-fuzz", "FuzzX"}}); err == nil || !strings.Contains(err.Error(), "-fuzz runs one package") {
 		t.Errorf("multi-pattern -fuzz: %v", err)
 	}
@@ -1722,6 +1874,9 @@ func TestRunTestsRejectsMultiplePatternsWithTargetAndFuzz(t *testing.T) {
 		want string
 	}{
 		{[]string{"test", "-target", "web", "./a", "./b"}, "one directory, not several package patterns"},
+		{[]string{"test", "-target", "linux", "./..."}, "-target takes one package or directory"},
+		{[]string{"test", "-target", "linux", "..."}, "-target takes one package or directory"},
+		{[]string{"test", "-target", "linux", "./sub/..."}, "-target takes one package or directory"},
 		{[]string{"test", "./a", "./b", "-fuzz", "FuzzX"}, "-fuzz runs one package"},
 	} {
 		cmd := exec.CommandContext(t.Context(), exe, append([]string{"-test.run=^TestCLIProcess$", "--"}, tc.args...)...)

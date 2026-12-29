@@ -53,4 +53,4 @@ ui.List{
 
 ## 読み込みとスクロール
 
-`OnLoadMore` は末尾に近づくと実行されます。`Ref` の `ScrollToIndex` と `ScrollToEnd` でスクロールします。詳しくは[リストとスクロール](../lists.md)を参照してください。
+`OnLoadMore` は末尾に近づくと実行されます。`OnRefresh` と `Refreshing` で引っ張って更新します。`Ref` の `ScrollToIndex` と `ScrollToEnd` でスクロールします。詳しくは[リストとスクロール](../lists.md)を参照してください。

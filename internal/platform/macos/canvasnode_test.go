@@ -12,6 +12,7 @@ import (
 	"github.com/nsgo-dev/nsgo/internal/driver"
 	"github.com/nsgo-dev/nsgo/internal/engine"
 	"github.com/nsgo-dev/nsgo/internal/platform/apple"
+	"github.com/nsgo-dev/nsgo/internal/platform/viewtree"
 )
 
 func TestCanvasNodeAccessibility(t *testing.T) { onMain(func() { testCanvasNodeAccessibility(t) }) }
@@ -274,7 +275,10 @@ func testCanvasNodeAccessibility(t *testing.T) {
 	live1 := slices.Clone(live0)
 	live1[0].ValueText = "25"
 	live1[1].ValueText = "Low battery"
+	v.drawing = &driver.Drawing{Nodes: live0}
+	live := viewtree.CanvasLiveChanges(&driver.MountBatch{Items: []driver.MountItem{{Kind: driver.ItemCanvas, ID: v.id, Drawing: &driver.Drawing{Nodes: live1}}}}, s.viewOf)
 	v.setCanvasNodes(live1)
+	viewtree.AnnounceCanvasLive(live, s.viewOf, announceCanvasLive)
 	var announcements []axNote
 	for _, n := range notes {
 		if n.name == announceName {
@@ -331,7 +335,7 @@ func testCanvasNodeWindowTreeAndCenterPressFallback(t *testing.T) {
 	canvasNative := objc.ID(classView).Send(selAlloc).Send(sel("initWithFrame:"), apple.Rect(0, 0, 240, 120))
 	surfNative.Send(selAddSubview, canvasNative)
 
-	v := &view{id: 1, kind: driver.KindCanvas, surface: s, native: canvasNative, events: 1 << driver.EventPress}
+	v := &view{id: 1, kind: driver.KindCanvas, surface: s, native: canvasNative, style: &driver.DefaultViewStyle, events: 1 << driver.EventPress}
 	s.views = []*view{nil, v}
 	views[canvasNative] = v
 	defer func() {
@@ -505,5 +509,33 @@ func testCanvasElementsHiddenWindowTree(t *testing.T) {
 	v.setProps(&driver.ViewProps{Role: driver.RoleImage, Label: "Stage"})
 	if findAX(window, axIs("AXButton", "Door")) == 0 {
 		t.Error("a shown canvas's node is not in the window's accessibility tree")
+	}
+}
+
+// TestCanvasNodeOrientation checks that a node's orientation reaches the
+// accessibilityOrientation VoiceOver reads, on the element it keeps across
+// redraws, and that clearing it leaves it unknown.
+func TestCanvasNodeOrientation(t *testing.T) { onMain(func() { testCanvasNodeOrientation(t) }) }
+
+func testCanvasNodeOrientation(t *testing.T) {
+	loadAppKit()
+	v := &view{id: 1, kind: driver.KindCanvas, native: objc.ID(classView).Send(selNew)}
+	defer func() {
+		v.releaseCanvasNodes()
+		v.native.Send(selRelease)
+	}()
+	var el objc.ID
+	for _, c := range []struct {
+		o    driver.AccessibilityOrientation
+		want int
+	}{{driver.AccessibilityVertical, 1}, {driver.AccessibilityHorizontal, 2}, {driver.AccessibilityOrientationNone, 0}} {
+		v.setCanvasNodes([]driver.CanvasNode{{ID: "gain", Role: driver.RoleAdjustable, Label: "Gain", Max: 10, Orientation: c.o}})
+		if el != 0 && v.axNodes[0] != el {
+			t.Fatalf("orientation %d replaced the node's element", c.o)
+		}
+		el = v.axNodes[0]
+		if got := objc.Send[int](el, sel("accessibilityOrientation")); got != c.want {
+			t.Errorf("orientation %d: accessibilityOrientation = %d, want %d", c.o, got, c.want)
+		}
 	}
 }

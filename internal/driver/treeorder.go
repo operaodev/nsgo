@@ -8,6 +8,16 @@ func InTreeOrder[T any](children []T, order []NodeID, id func(T) NodeID) []T {
 	if len(order) == 0 || len(order) != len(children) {
 		return children
 	}
+	already := true
+	for i, o := range order {
+		if id(children[i]) != o {
+			already = false
+			break
+		}
+	}
+	if already {
+		return children
+	}
 	at := make(map[NodeID]int, len(children))
 	for i, c := range children {
 		at[id(c)] = i

@@ -31,4 +31,4 @@ mobile.PlayHapticPattern(cx, mobile.HapticPattern{
 })
 ```
 
-`cx.Env().CanPlayHapticPattern()` çalışıp çalışmadığını söyler: iOS, Android ve Android tarayıcılarında. Boş bir desen çalmayı durdurur. Testler `app.HapticPatterns` değerini okur.
+`cx.Env().CanPlayHapticPattern()` çalışıp çalışmadığını söyler: iOS, Android ve Android tarayıcılarında. Boş bir desen çalmayı durdurur. Testler `app.Haptics` ve `app.HapticPatterns` değerlerini okur.

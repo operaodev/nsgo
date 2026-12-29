@@ -102,6 +102,16 @@ nsgo sign updates -o dist/nsgo-update.yaml -app dev.example.hello -version 1.2.0
 - `NSGO_UPDATES_KEY` may hold several secret keys separated by spaces, and each signs. Running the command again with another key adds its signature, for rotating keys or moving to a hybrid one.
 - `-app` names the app's `id`, which `nsgo build` writes on its own: the app refuses a manifest naming another app, so one key can sign several apps' releases. Manifests of different apps neither merge nor join one feed.
 
+For an executable your desktop app manages, sign a separate manifest with a distinct component ID. Give the kind explicitly, even for a Windows executable.
+
+```sh
+nsgo sign updates -o helper.yaml -app dev.example.helper -version 1.2.0 macos_arm64:binary=helper-mac linux_x64:binary=helper-linux windows_x64:binary=helper.exe
+```
+
+Fetch the manifest from a trusted HTTPS location. In `github.com/nsgo-dev/nsgo/updater/component`, set `Request.App`, `Version` and `Target` to the exact component, release and platform you expect, and `ManifestURL` to that location. Call `request.Verify(data, key)` with a trusted `updatekey.PublicKey`, then `binary.Download(ctx, dir)` with a private component directory. The returned file has passed size and SHA-256 checks. Your app sets permissions, tests compatibility, switches executables and handles rollback. This leaves the desktop installer alone.
+
+To offer another app of yours, such as a companion, read that app's own update manifest. Set `component.App`'s `ID` to its `id`, `Target` to this computer's, `Kinds` to the installers you can open, the preferred first, such as `deb` and `appimage`, and `ManifestURL` to its feed. `app.Newest(data, key)` selects the newest release's installer, `installer.Download(ctx, dir, progress)` stages and checks it, and `cx.OpenFile` hands it to the system.
+
 ### Feeds of several release channels
 
 Release channels are building blocks: NSGo names none but the default stream and does not decide where they are hosted. `nsgo sign feed` merges release manifests into one signed feed that lists each channel's newest release, so you can keep one feed for every channel, or one per channel, on any host:
@@ -143,7 +153,7 @@ nsgo build -release-notes notes.md -release-notes zh-Hans=notes.zh-Hans.md -rele
 - Notes up to 4 KB stay in `nsgo-update.yaml`. Longer ones go into `nsgo-update-notes-<version>.<language>.md` beside it, which the signed manifest pins: upload them with it. Each language's notes may be up to 64 KB.
 - `nsgo sign updates` takes the same `-release-notes`.
 - A feed that keeps earlier releases (`nsgo sign feed -keep N`) keeps their notes, so a user several releases behind sees what changed in each.
-- The update prompt shows each release's notes since the user's version, as plain text, in the language the app shows.
+- The update prompt shows each release's notes since the user's version, as plain text, in the language the app shows (falling back one subtag at a time, such as `zh-Hant-TW` → `zh-Hant` → `zh`, before using the default notes).
 
 ### Release channels and phased rollouts
 
@@ -170,7 +180,7 @@ The channel decides who updates the app. `-channel` overrides `updates.channel`:
 | `steam` | Steam | Steam does ([depots](stores.md#steam-depots)) |
 | `none` | Linux distributions and repackagers | Nothing |
 
-Never upload a direct build to a store. Direct releases also write a Homebrew cask and a winget manifest into `dist/releases`. An app installed by a store, Flatpak or TestFlight leaves updates to it.
+Never upload a direct build to a store. Direct releases also write a Homebrew cask and a winget manifest into `dist/releases`. An app installed by a store, Flatpak, Nix or TestFlight leaves updates to it.
 
 ### Linux copies
 
@@ -213,7 +223,7 @@ The portable executable carries its license notices inside, so its package must 
 - `updater.Check(cx)` checks now, as the menu item does; `updater.CheckInBackground(cx)` speaks only when there is something new; `updater.CheckDaily(cx)` at most once a day.
 - `updater.Status(cx)` follows the state, including download progress on Linux, Windows, macOS and Android.
 - `updater.SetAutomaticChecks`, `updater.SetAutomaticDownloads` and `updater.SetChannel` keep the user's choices.
-- With automatic downloads, `updates.automatic_downloads`, a check in the background downloads a new version without asking: Linux, Windows and macOS install it when the app quits, and Android offers it once it is downloaded.
+- With automatic downloads, `updates.automatic_downloads`, a check in the background downloads a new version without asking: Linux, Windows and macOS install it when the app quits, and Android offers it once it is downloaded. Turning automatic downloads off before quitting leaves the downloaded update staged instead of installing it on quit.
 - `updater.CapabilityOf(cx)` says how this copy updates, and on Linux, Windows and macOS where it came from (`Origin`), without a network request.
 
 Development builds never update.
@@ -242,7 +252,7 @@ updater.Find(cx, false, func(u updater.Update) {
 
 - `Find`'s `true` checks as automatic checks do, phased rollouts included.
 - Each release's `Notes` are Markdown in the language the app shows, else the default ones. Notes kept in a file beside the manifest have an empty `Markdown` until `updater.LoadNotes(cx, r.Notes, func(markdown string, err error) {…})` reads them. Show them with `ui.TextView{Markdown: markdown}`.
-- `updater.Status(cx)` follows the download (`Phase`, `Loaded`, `Total`) until the update is ready (`PhaseReady`).
+- `updater.Status(cx)` follows the download (`Phase`, `Loaded`, `Total`) until the update is ready (`PhaseReady`). `Download` fails with `updater.ErrGone` when every source answers 404 or 410, as when a newer release replaced the package: call `Find` again.
 - `Install` installs now and restarts. `InstallOnQuit` installs once the app quits, on Linux, Windows and macOS; Android's installer asks the user, so use `Install` there.
 
 ### Configuring at run time

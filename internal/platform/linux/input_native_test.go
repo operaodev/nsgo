@@ -162,6 +162,49 @@ func TestTextViewTakesTheLineHeight(t *testing.T) {
 	})
 }
 
+// TestPlaceholderBreaksALongWord checks that a multiline input's placeholder breaks a word wider than the field over the lines the field is measured with, rather than leave them empty.
+func TestPlaceholderBreaksALongWord(t *testing.T) {
+	if testing.Short() {
+		t.Skip("opens a window")
+	}
+	const title, word = "nsgo-long-placeholder", "Donaudampfschifffahrtsgesellschaft"
+	app := func(cx *core.Scope) core.Node {
+		cx.SetTitle(title)
+		return core.View{Style: core.Style{Width: driver.Pt(320), Height: driver.Pt(240), AlignItems: core.AlignStart}, Children: []core.Node{
+			core.Input{Multiline: true, Placeholder: word, Style: core.Style{Width: driver.Pt(120), FontSize: 16, LineHeight: 26}},
+		}}
+	}
+	w := startTestWindow(t, app, Options{Title: title, Width: 320, Height: 240})
+	waitForTitle(t, w, title)
+	var measure func(widget uintptr, orientation, forSize int32, min, nat, minBaseline, natBaseline *int32)
+	purego.RegisterLibFunc(&measure, gtkLib, "gtk_widget_measure")
+	deadline := time.Now().Add(10 * time.Second)
+	for done := false; !done; time.Sleep(50 * time.Millisecond) {
+		w.onLoop(t, func() {
+			for _, v := range w.entries {
+				if done || v.textView == 0 {
+					continue
+				}
+				done = true
+				text := driver.AttributedText{Text: word, Style: v.inputConfig().Style}
+				p := w.Prepare(&text)
+				defer p.Release()
+				for _, width := range []int32{60, 90, 120, 180} {
+					var lo, nat, b1, b2 int32
+					gtkLabelSetLines(v.hint, 20)
+					measure(v.hint, 1, width, &lo, &nat, &b1, &b2)
+					if want := int32(p.Measure(driver.Points(width)).Height); nat != want || want < 2*26 {
+						t.Errorf("at %d points the placeholder is %d px tall, the field measured for %d", width, nat, want)
+					}
+				}
+			}
+		})
+		if !done && time.Now().After(deadline) {
+			t.Fatal("the input did not show")
+		}
+	}
+}
+
 // Compare the ink rather than the top of each widget. The editor may
 // round a line's position, but both scripts should move together.
 func TestMultilineInputSharesTextBaseline(t *testing.T) {
@@ -209,6 +252,101 @@ func TestMultilineInputSharesTextBaseline(t *testing.T) {
 	if d := delta[1] - delta[0]; d < -1 || d > 1 {
 		t.Errorf("Latin baseline above Han ink by %d px in Text and %d px in Input", delta[0], delta[1])
 	}
+}
+
+// Single-line and multiline inputs and their placeholders keep a line's scripts on one baseline as a Text does, whatever the line starts with, and follow edits (#5490).
+func TestInputsKeepTheBaselineOfAnyFirstScript(t *testing.T) {
+	if testing.Short() {
+		t.Skip("opens a window")
+	}
+	const row, column = 88, 240
+	title := "nsgo-input-first-script"
+	style := core.Style{Width: driver.Pt(column), Height: driver.Pt(row), FontSize: 42, Color: driver.RGB(0), TextAlignVertical: core.TextAlignVerticalTop}
+	// The first starts in Latin, which moves nothing.
+	samples := []string{"E中        E", "中文        E", "1中        E"}
+	app := func(cx *core.Scope) core.Node {
+		cx.SetTitle(title)
+		var columns []core.Node
+		for _, s := range samples {
+			columns = append(columns, core.View{Children: []core.Node{
+				core.Text{Content: s, Style: style},
+				core.Input{DefaultValue: s, HideCaret: true, Style: style},
+				core.Input{Placeholder: s, HideCaret: true, Style: style},
+				core.Input{Multiline: true, DefaultValue: s, HideCaret: true, Style: style},
+				core.Input{Multiline: true, Placeholder: s, HideCaret: true, Style: style},
+			}})
+		}
+		return core.View{Style: core.Style{FlexGrow: 1, Direction: core.Row, Background: driver.RGB(0xffffff)}, Children: columns}
+	}
+	w := startTestWindow(t, app, Options{Title: title, Width: 3 * column, Height: 5*row + 60})
+	waitForTitle(t, w, title)
+	names := []string{"text", "input", "placeholder", "multiline input", "multiline placeholder"}
+	bottom := func(p pixels, y0, x0, x1 int) int {
+		for y := row - 1; y >= 0; y-- {
+			for x := x0; x < x1; x++ {
+				if p.at(x, y+y0)[1] < 200 { // a placeholder is half as dark
+					return y
+				}
+			}
+		}
+		return -1
+	}
+	// How far each Han character's ink ends below the letter's, by row.
+	var deltas [3][5]int
+	waitPixels(t, w, "both scripts in every row", func(p pixels) bool {
+		if p.width < 3*column || p.height < 5*row || p.at(0, 0)[1] < 240 {
+			return false
+		}
+		for c := range deltas {
+			for r := range deltas[c] {
+				han, latin := bottom(p, row*r, column*c, column*c+110), bottom(p, row*r, column*c+110, column*c+column)
+				if han < 0 || latin < 0 {
+					return false
+				}
+				deltas[c][r] = han - latin
+			}
+		}
+		return true
+	})
+	drawn := false
+	w.onLoop(t, func() { drawn = fontsDraw(w, driver.TextStyle{Font: driver.Font{Size: 42}}, "E1中文") })
+	if !drawn {
+		t.Log("no font draws the Han characters")
+	}
+	for c := range deltas {
+		for r, got := range deltas[c] {
+			if want := deltas[0][0]; drawn && (got < want-1 || got > want+1) {
+				t.Errorf("%s of %q: Han ink ends %d px below the letter's, want %d", names[r], samples[c], got, want)
+			}
+		}
+	}
+
+	w.onLoop(t, func() {
+		for _, v := range w.entries {
+			if v.kind != driver.KindInput || v.entry == 0 || v.textView != 0 {
+				continue
+			}
+			// Only where the system's fonts differ does Pango shift a line's runs.
+			for _, text := range []string{"E", "中E", "E中", "1中E", "E"} {
+				w.setText(v, text)
+				want := pangoShiftsRuns(w, v.inputConfig().Style, text)
+				t.Logf("%q: Pango shifts its runs: %v", text, want)
+				if v.entryRises != want {
+					t.Errorf("a field edited to %q: rises %v, want %v", text, v.entryRises, want)
+				}
+			}
+			// The bullets of a password take none.
+			in := *v.inputConfig()
+			in.Masked = true
+			v.input = &in
+			w.setText(v, "中E")
+			if v.entryRises {
+				t.Error("a masked field has rises")
+			}
+			return
+		}
+		t.Error("no single-line input")
+	})
 }
 
 // A software snapshot can miss a clipped cap in the GPU glyph cache.
@@ -830,6 +968,15 @@ func TestProgrammaticValuePreservesCaret(t *testing.T) {
 	waitForTitle(t, w, title+"|line|hi|hello world")
 	checkSel("middle-clamped", 2, 2)
 
+	// A value that drops what was typed keeps the caret at the edit.
+	root.Post(func() { lineVal.Set("12x34"); lineRef.SetSelection(3, 3) })
+	waitSel("typed-in-the-middle", 3, 3)
+	root.Post(func() { lineVal.Set("1234") })
+	waitForTitle(t, w, title+"|line|1234|hello world")
+	checkSel("rejected", 2, 2)
+	root.Post(func() { lineRef.SetSelection(4, 4) })
+	waitSel("back-to-the-end", 4, 4)
+
 	// Non-BMP Unicode tracks rune offsets in GTK and UTF-16 units in field state.
 	root.Post(func() { lineVal.Set("a😀b") })
 	waitForTitle(t, w, title+"|line|a😀b|hello world")
@@ -881,4 +1028,91 @@ func TestProgrammaticValuePreservesCaret(t *testing.T) {
 	root.Post(func() { noteVal.Set("hello there again") })
 	waitForTitle(t, w, title+"|note|abcdef|hello there again")
 	checkSel("multiline-end", 17, 17)
+}
+
+// TestInputSelectionAndPlaceholderColors checks that the CSS stripping an
+// editor's native box does not override its SelectionColor or PlaceholderColor
+// on either single-line GtkEntry or multiline GtkTextView.
+func TestInputSelectionAndPlaceholderColors(t *testing.T) {
+	if testing.Short() {
+		t.Skip("opens a window")
+	}
+	for _, multiline := range []bool{false, true} {
+		t.Run(fmt.Sprintf("multiline=%t", multiline), func(t *testing.T) {
+			title := fmt.Sprintf("nsgo-native-input-colors-%t", multiline)
+			inputRef := new(core.Ref)
+			var root *core.Scope
+			w := startTestWindow(t, func(cx *core.Scope) core.Node {
+				root = cx
+				cx.SetTitle(title)
+				return core.View{
+					Style: core.Style{Width: driver.Pt(320), Height: driver.Pt(160), Padding: driver.All(10), Background: driver.RGB(0xffffff)},
+					Children: []core.Node{
+						core.Input{
+							Ref:          inputRef,
+							DefaultValue: "selected text",
+							Multiline:    multiline,
+							AutoFocus:    true,
+							Style: core.Style{
+								Width:          driver.Pt(280),
+								Height:         driver.Pt(50),
+								FontSize:       18,
+								Color:          driver.RGB(0x000000),
+								SelectionColor: driver.RGBA(0x00ff00, 0.5),
+							},
+						},
+						core.Input{
+							Placeholder: "MMMMM",
+							Multiline:   multiline,
+							Style: core.Style{
+								Width:            driver.Pt(280),
+								Height:           driver.Pt(50),
+								FontSize:         18,
+								Color:            driver.RGB(0x000000),
+								PlaceholderColor: driver.RGB(0xff0000),
+							},
+						},
+					},
+				}
+			}, Options{Title: title + "-opening", Width: 320, Height: 160})
+			waitForTitle(t, w, title) // set by the app, so root is too
+
+			// Select the first input's text so GTK paints its selection highlight.
+			root.Post(func() {
+				inputRef.Focus()
+				inputRef.SetSelection(0, len("selected text"))
+			})
+
+			hasGreen := func(p pixels) bool {
+				count := 0
+				for y := 0; y < p.height; y++ {
+					for x := 0; x < p.width; x++ {
+						px := p.data[y*p.stride+x*4 : y*p.stride+x*4+4]
+						b, g, r := int(px[0]), int(px[1]), int(px[2])
+						if g-r > 40 && g-b > 40 {
+							count++
+						}
+					}
+				}
+				return count >= 20
+			}
+			hasRed := func(p pixels) bool {
+				count := 0
+				for y := 0; y < p.height; y++ {
+					for x := 0; x < p.width; x++ {
+						px := p.data[y*p.stride+x*4 : y*p.stride+x*4+4]
+						b, g, r := int(px[0]), int(px[1]), int(px[2])
+						if r-g > 40 && r-b > 40 {
+							count++
+						}
+					}
+				}
+				return count >= 10
+			}
+
+			waitPixels(t, w, "green selection highlight and red placeholder text", func(p pixels) bool {
+				return hasGreen(p) && hasRed(p)
+			})
+		})
+	}
 }

@@ -4,6 +4,7 @@ import (
 	"go/constant"
 	"go/token"
 	"math"
+	"slices"
 	"strings"
 
 	"github.com/nsgo-dev/nsgo/internal/shaderir"
@@ -139,7 +140,11 @@ func (c *checker) temp(v value, out *[]shaderir.Stmt) value {
 // temporary before a later operand's hoisted statements run, preserving
 // WGSL's strict left-to-right evaluation order.
 func (c *checker) snapshotValue(v value, out *[]shaderir.Stmt) value {
-	if v.c != nil || v.comps != nil || v.fields != nil || v.t.k == kNone || v.t.k == kPtr ||
+	if v.t.k == kPtr {
+		v.e = c.freezePointerExpr(v.e, out)
+		return v
+	}
+	if v.c != nil || v.comps != nil || v.fields != nil || v.t.k == kNone ||
 		containsAtomic(v.t) || isHandleType(v.t) || hasRuntimeSizedArray(v.t) {
 		return v
 	}
@@ -147,6 +152,56 @@ func (c *checker) snapshotValue(v value, out *[]shaderir.Stmt) value {
 		v.e = c.freezePointerExpr(v.e, out)
 	}
 	return c.temp(v, out)
+}
+
+// mayChange reports whether one of hoists may change what e reads.
+func mayChange(e shaderir.Expr, hoists []hoist) bool {
+	switch e.Type {
+	case shaderir.LocalVariable:
+		if slices.ContainsFunc(hoists, func(h hoist) bool { return slices.Contains(h.roots, ptrRoot{kind: rootLocal, index: e.Index}) }) {
+			return true
+		}
+	case shaderir.BindingVariable, shaderir.WorkgroupVariable, shaderir.PrivateVariable, shaderir.FunctionExpr:
+		if slices.ContainsFunc(hoists, func(h hoist) bool { return h.memory }) {
+			return true
+		}
+	}
+	return slices.ContainsFunc(e.Exprs, func(x shaderir.Expr) bool { return mayChange(x, hoists) })
+}
+
+// indexReadsMemory reports whether an index in e, a variable or a part of one, reads what a call may change.
+func indexReadsMemory(e shaderir.Expr) bool {
+	switch e.Type {
+	case shaderir.FieldSelector:
+		return indexReadsMemory(e.Exprs[0])
+	case shaderir.Index:
+		return indexReadsMemory(e.Exprs[0]) || mayChange(e.Exprs[1], []hoist{{memory: true}})
+	}
+	return false
+}
+
+// ordered returns x with its arguments evaluated from left to right, for a built-in that checks them one by one.
+func (c *checker) ordered(x *callExpr, out *[]shaderir.Stmt) *callExpr {
+	if c.cur == nil || len(x.args) < 2 {
+		return x
+	}
+	vals := make([]value, len(x.args))
+	r := &callExpr{fn: x.fn, args: make([]expr, len(x.args))}
+	for i, a := range x.args {
+		var pre []shaderir.Stmt
+		before := len(c.cur.hoists)
+		vals[i] = c.expr(a, &pre)
+		for j := range i {
+			if mayChange(vals[j].e, c.cur.hoists[before:]) {
+				vals[j] = c.snapshotValue(vals[j], out)
+			}
+		}
+		*out = append(*out, pre...)
+	}
+	for i, a := range x.args {
+		r.args[i] = &valueExpr{v: vals[i], pos: a.at()}
+	}
+	return r
 }
 
 func (c *checker) evalExprList(exprs []expr, out *[]shaderir.Stmt) []value {
@@ -262,11 +317,9 @@ func (c *checker) expr(e expr, out *[]shaderir.Stmt) value {
 	case *binaryExpr:
 		return c.binary(x, out)
 	case *callExpr:
-		v := c.call(x, out, false)
-		if v.t.k == kNone {
-			fail(x.at(), "%s returns no value", x.fn.name)
-		}
-		return v
+		return c.callValue(x, out, callOperand)
+	case *valueExpr:
+		return x.v
 	case *memberExpr:
 		return c.member(x, out)
 	case *indexExpr:
@@ -274,6 +327,103 @@ func (c *checker) expr(e expr, out *[]shaderir.Stmt) value {
 	}
 	fail(e.at(), "the expression is not supported")
 	return value{}
+}
+
+// whole evaluates e as all a statement evaluates, or all it still has to, so that a call may stay in the statement.
+func (c *checker) whole(e expr, out *[]shaderir.Stmt) value {
+	if c.cur != nil {
+		c.cur.lone = c.loneCall(e)
+	}
+	if x, ok := e.(*callExpr); ok {
+		return c.callValue(x, out, callWhole)
+	}
+	return c.expr(e, out)
+}
+
+// loneCall returns the call in e that writes memory or discards, when it may stay in e: it is the only one, e always evaluates it, once in every language, and e reads nothing beside it that it may write. It returns nil for none.
+func (c *checker) loneCall(e expr) *callExpr {
+	var call *callExpr
+	calls, reads := 0, false
+	var walk func(e expr) bool
+	// apart walks operands that may hold no such call, as what takes them may skip or repeat them.
+	apart := func(operands ...expr) bool {
+		before := calls
+		for _, x := range operands {
+			if !walk(x) {
+				return false
+			}
+		}
+		return calls == before
+	}
+	walk = func(e expr) bool {
+		switch x := e.(type) {
+		case *litExpr:
+			return true
+		case *identExpr:
+			if sym := c.scope.lookup(x.name); sym != nil {
+				switch {
+				case sym.t.k == kPtr, sym.kind == symPrivate, sym.kind == symWorkgroup, sym.kind == symBinding && sym.addrSpace != "uniform":
+					reads = true
+				}
+			}
+			return true
+		case *unaryExpr:
+			return walk(x.x)
+		case *memberExpr:
+			return walk(x.x)
+		case *indexExpr:
+			return apart(x.x, x.i)
+		case *binaryExpr:
+			if x.op == "+" || x.op == "-" || x.op == "*" {
+				return walk(x.x) && walk(x.y)
+			}
+			return apart(x.x, x.y)
+		case *callExpr:
+			name := x.fn.name
+			sym := c.scope.lookup(name)
+			if sym == nil || sym.kind != symFn {
+				if strings.HasPrefix(name, "atomic") {
+					return false
+				}
+				if sym != nil || name != "clamp" && !strings.HasPrefix(name, "vec") {
+					return apart(x.args...)
+				}
+				for _, a := range x.args {
+					if !walk(a) {
+						return false
+					}
+				}
+				return true
+			}
+			f := sym.fn
+			if f.state == 0 && f.decl.pos < c.user {
+				c.compiled(f)
+			}
+			if !f.writes && !f.discards {
+				reads = true
+				return apart(x.args...)
+			}
+			call = x
+			calls++
+			before := reads
+			ok := apart(x.args...)
+			reads = before // the call reads its arguments before it writes
+			return ok && !f.waits
+		}
+		return false
+	}
+	if !walk(e) || calls != 1 || reads && c.scope.lookup(call.fn.name).fn.writes {
+		return nil
+	}
+	return call
+}
+
+func (c *checker) callValue(x *callExpr, out *[]shaderir.Stmt, place callPlace) value {
+	v := c.call(x, out, place)
+	if v.t.k == kNone {
+		fail(x.at(), "%s returns no value", x.fn.name)
+	}
+	return v
 }
 
 func literal(t lexeme) value {

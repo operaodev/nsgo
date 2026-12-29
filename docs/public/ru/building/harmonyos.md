@@ -17,6 +17,7 @@ nsgo build -target harmonyos -run
 
 - Чтобы использовать `id` приложения как имя бандла, положите `hvigorw` в `PATH` и укажите в `OHOS_BASE_SDK_HOME` SDK OpenHarmony с API 26. Без него `build.harmonyos_bundles` дополняет id без SDK.
 - `harmonyos.permissions` перечисляет то, что запрашивает приложение, например `MICROPHONE`.
+- `harmonyos.min_sdk` (от 20 до 26) повышает минимальную версию API в HAP (`compatibleSdkVersion`), а `harmonyos.orientation` задаёт ориентацию `EntryAbility` при холодном запуске, например `landscape` или `auto_rotation_landscape`.
 - [Заметки об архитектуре](https://github.com/nsgo-dev/nsgo/blob/main/docs/architecture/harmonyos.md) перечисляют, что рисует ArkUI.
 
 ## Подписанные HAP

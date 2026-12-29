@@ -33,7 +33,7 @@ func filePathURL(path string, windows bool) string {
 	return (&url.URL{Scheme: "file", Path: p}).String()
 }
 
-// FileURLPath is the local path a parsed file: URL names, for core.FileFromURL and the image loader alike. On Windows /C:/ names a drive, with no host or localhost, and any other host a UNC share (the share \\localhost\C$ is written file://localhost/C$); elsewhere only localhost may be its host. The path is the URL's decoded path, with backslashes on Windows.
+// FileURLPath is the local path a parsed file: URL names, for core.FileFromURL, core.DirectoryFromURL and the image loader alike. On Windows /C:/ names a drive, as /C: does its root, with no host or localhost, and any other host a UNC share (the share \\localhost\C$ is written file://localhost/C$); elsewhere only localhost may be its host. The path is the URL's decoded path, with backslashes on Windows.
 func FileURLPath(u *url.URL, windows bool) (string, error) {
 	if !strings.HasPrefix(u.Path, "/") {
 		return "", errors.New("file URL has no absolute path")
@@ -46,10 +46,14 @@ func FileURLPath(u *url.URL, windows bool) (string, error) {
 		return u.Path, nil
 	}
 	p := u.Path
-	drive := len(p) >= 3 && p[2] == ':' && 'a' <= p[1]|0x20 && p[1]|0x20 <= 'z'
+	drive := len(p) >= 3 && p[2] == ':' && 'a' <= p[1]|0x20 && p[1]|0x20 <= 'z' && (len(p) == 3 || p[3] == '/' || p[3] == '\\')
 	switch {
 	case drive && local:
 		p = p[1:]
+		if len(p) == 2 {
+			// C: alone is the folder the process is in on that drive.
+			p += "/"
+		}
 	case u.Host != "":
 		p = "//" + u.Host + p
 	}

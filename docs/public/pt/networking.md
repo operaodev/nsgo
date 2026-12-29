@@ -60,6 +60,20 @@ core.Suspense{
 }
 ```
 
+## O proxy do sistema
+
+`net/http` só lê proxies do ambiente, que apps abertos por um ícone raramente têm. `systemproxy.ForRequest`, de `github.com/nsgo-dev/nsgo/systemproxy`, retorna o proxy das configurações do sistema no macOS, iOS, Windows, Linux e Android:
+
+```go
+transport := http.DefaultTransport.(*http.Transport).Clone()
+transport.Proxy = systemproxy.ForRequest
+client := &http.Client{Transport: transport}
+```
+
+- As exceções das configurações, os hosts para os quais um arquivo PAC indica `DIRECT` e os endereços de loopback são acessados diretamente.
+- Uma mudança nas configurações vale a partir da próxima requisição.
+- No desktop, `HTTPS_PROXY` e `HTTP_PROXY` têm prioridade quando definidas. Na web, o navegador usa o próprio proxy.
+
 ## Estado da rede
 
 `cx.Env().Network()` diz se o dispositivo está `Online` e se a conexão é `Expensive`. `cx.OnNetworkChange` ouve as mudanças. Estar online não significa que um servidor específico responda.

@@ -310,8 +310,15 @@ func (q *messageQueue) depthLocked() int {
 }
 
 func (q *messageQueue) resetIndexLocked() {
+	if len(q.coalesceIndex) == 0 {
+		return
+	}
 	if len(q.coalesceIndex) > maxRetainedIndexSize {
 		q.coalesceIndex = nil
+		return
+	}
+	if len(q.coalesceIndex) <= 256 && q.segmentEpoch+1 != 0 {
+		q.segmentEpoch++
 		return
 	}
 	clear(q.coalesceIndex)
@@ -348,7 +355,7 @@ func (q *messageQueue) snapshotLocked() QueueStats {
 // Causal barriers include callbacks (fn/Post), sync fences, lifecycle operations
 // (attach, detach, remount, hidden), window visibility/focus state changes (frameWindow),
 // synchronous key downs, hit-tested presses, and all non-mergeable discrete platform events.
-func classifyMessage(m message) (MessageClass, coalesceKey, bool) {
+func classifyMessage(m *message) (MessageClass, coalesceKey, bool) {
 	switch {
 	case m.synced != nil:
 		return MessageLifecycle, coalesceKey{}, true
@@ -407,7 +414,7 @@ func (q *messageQueue) mergeLocked(key coalesceKey, m *message) bool {
 	if key.kind == coalesceResizeEnv && q.head < len(q.queue) {
 		tail := &q.queue[len(q.queue)-1]
 		if len(tail.resized) > 0 && tail.surface == m.surface {
-			mergeMessage(tail, *m, key.kind)
+			mergeMessage(tail, m, key.kind)
 			return true
 		}
 	}
@@ -416,7 +423,7 @@ func (q *messageQueue) mergeLocked(key coalesceKey, m *message) bool {
 		return false
 	}
 	idx := q.head + int(entry.seq-q.headSeq)
-	mergeMessage(&q.queue[idx], *m, key.kind)
+	mergeMessage(&q.queue[idx], m, key.kind)
 	if len(m.resized) > 0 {
 		// Upgrade at the waiter's position, not at an earlier resize's.
 		// Keep its environment with it, even if that too merged in place.
@@ -434,7 +441,7 @@ func (q *messageQueue) mergeLocked(key coalesceKey, m *message) bool {
 
 // mergeMessage folds m into an existing queued slot q of the same coalesceKind
 // while preserving q's original arrival timestamp and any resize wait channels.
-func mergeMessage(q *message, m message, kind coalesceKind) {
+func mergeMessage(q, m *message, kind coalesceKind) {
 	enqueuedAt := q.enqueuedAt
 	switch kind {
 	case coalesceResizeEnv:
@@ -446,21 +453,22 @@ func mergeMessage(q *message, m message, kind coalesceKind) {
 			if m.env == nil {
 				m.env = q.env
 			}
-			*q = m
+			*q = *m
 		} else if q.resize != nil {
 			// An environment arriving after a queued resize travels in the same batch.
 			q.env = m.env
 		} else {
-			*q = m
+			*q = *m
 		}
 	case coalesceWheel:
 		// Wheel turns add up, where other continuous moves replace each other.
 		m.event.Delta.X += q.event.Delta.X
 		m.event.Delta.Y += q.event.Delta.Y
-		*q = m
+		*q = *m
 	default:
-		coalesceSamples(&m.event, q.event)
-		*q = m
+		owned := coalesceSamples(&m.event, &q.event, q.coalescedOwned)
+		*q = *m
+		q.coalescedOwned = owned
 	}
 	q.enqueuedAt = enqueuedAt
 }
@@ -469,30 +477,106 @@ func mergeMessage(q *message, m message, kind coalesceKind) {
 // keeping the latest, as a stalled engine turn must not grow them without end.
 const maxCoalesced = 256
 
+// appendCoalesced appends s (unless it duplicates old's last sample) and own to
+// old, keeping at most the latest maxCoalesced samples. When owned is true, old
+// is exclusively owned by this queued slot and may be appended to and compacted
+// in place; otherwise a fresh backing array is allocated so caller-provided
+// slices are never mutated.
+func appendCoalesced(old []driver.PointerSample, owned bool, s driver.PointerSample, own []driver.PointerSample) ([]driver.PointerSample, bool) {
+	addS := len(old) == 0 || !sameSample(old[len(old)-1], s)
+	addCount := len(own)
+	if addS {
+		addCount++
+	}
+	if !owned {
+		if addCount == 0 {
+			if n := len(old); n > maxCoalesced {
+				return old[n-maxCoalesced:], false
+			}
+			return old, false
+		}
+		total := len(old) + addCount
+		if total <= maxCoalesced {
+			out := make([]driver.PointerSample, len(old), max(total, 8))
+			copy(out, old)
+			if addS {
+				out = append(out, s)
+			}
+			out = append(out, own...)
+			return out, true
+		}
+		out := make([]driver.PointerSample, 0, maxCoalesced)
+		drop := total - maxCoalesced
+		if drop < len(old) {
+			out = append(out, old[drop:]...)
+			if addS {
+				out = append(out, s)
+			}
+			out = append(out, own...)
+		} else {
+			drop -= len(old)
+			if addS {
+				if drop == 0 {
+					out = append(out, s)
+				} else {
+					drop--
+				}
+			}
+			if drop < len(own) {
+				out = append(out, own[drop:]...)
+			}
+		}
+		return out, true
+	}
+	if addCount == 0 {
+		return old, true
+	}
+	if len(old)+addCount > maxCoalesced && cap(old) >= maxCoalesced {
+		keep := maxCoalesced - addCount
+		if keep > 0 {
+			copy(old, old[len(old)-keep:])
+			old = old[:keep]
+		} else {
+			old = old[:0]
+		}
+		if addS {
+			if addCount <= maxCoalesced {
+				old = append(old, s)
+			} else if len(own) < maxCoalesced {
+				old = append(old, s)
+			}
+		}
+		if len(own) > maxCoalesced {
+			own = own[len(own)-maxCoalesced:]
+		}
+		old = append(old, own...)
+		return old, true
+	}
+	if addS {
+		old = append(old, s)
+	}
+	old = append(old, own...)
+	if n := len(old); n > maxCoalesced {
+		copy(old, old[n-maxCoalesced:])
+		old = old[:maxCoalesced]
+	}
+	return old, true
+}
+
 // coalesceSamples keeps what earlier, the move a later move m replaces,
 // as m's coalesced samples: a mouse move's position, a touch move's
 // changed fingers', before the samples m already has.
-func coalesceSamples(m *driver.Event, earlier driver.Event) {
-	keep := func(old []driver.PointerSample, s driver.PointerSample, own []driver.PointerSample) []driver.PointerSample {
-		// old may share its array with other events, such as a backend's samples handed to every view under the pointer, so it is clipped to copy on append and trimmed by reslicing, never written in place. A finger only carried along by a merge stays where its last sample was, which is kept once.
-		out := slices.Clip(old)
-		if n := len(old); n == 0 || !sameSample(old[n-1], s) {
-			out = append(out, s)
-		}
-		out = append(out, own...)
-		if n := len(out); n > maxCoalesced {
-			out = out[n-maxCoalesced:]
-		}
-		return out
-	}
+func coalesceSamples(m, earlier *driver.Event, earlierOwned bool) bool {
 	switch m.Kind {
 	case driver.EventMouseMove:
 		if earlier.Kind == driver.EventMouseMove {
-			m.Coalesced = keep(earlier.Coalesced, earlier.PointerState.Sample(earlier.Page, earlier.Time), m.Coalesced)
+			var owned bool
+			m.Coalesced, owned = appendCoalesced(earlier.Coalesced, earlierOwned, earlier.PointerState.Sample(earlier.Page, earlier.Time), m.Coalesced)
+			return owned
 		}
 	case driver.EventTouch:
 		if earlier.Kind != driver.EventTouch || m.Phase != driver.GestureChanged || earlier.Phase != driver.GestureChanged {
-			return
+			return false
 		}
 		touches := m.Touches
 		cloned := false
@@ -509,12 +593,14 @@ func coalesceSamples(m *driver.Event, earlier driver.Event) {
 					touches = slices.Clone(touches)
 					cloned = true
 				}
-				touches[i].SetCoalesced(keep(e.Coalesced(), e.PointerState.Sample(e.PagePosition, earlier.Time), touches[i].Coalesced()))
+				samples, _ := appendCoalesced(e.Coalesced(), false, e.PointerState.Sample(e.PagePosition, earlier.Time), touches[i].Coalesced())
+				touches[i].SetCoalesced(samples)
 				touches[i].Changed = true
 			}
 		}
 		m.Touches = touches
 	}
+	return false
 }
 
 // sameSample reports whether a and b differ only in time.

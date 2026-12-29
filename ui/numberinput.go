@@ -15,7 +15,8 @@ import (
 // its end, or a minus and a plus in the touch form (SetAdapt). What is typed
 // is read as the field is left or Return pressed, and kept to the range
 // and rounded unless NoSnap is set; text that is no number gives the value
-// back. A drag across its Leading handle scrubs it.
+// back. With Live, a number in range is reported as it is typed too. A drag
+// across its Leading handle scrubs it.
 type NumberInput struct {
 	// Ref is the field's; LabelledBy and Invalid are a core.Input's.
 	Ref        *core.Ref
@@ -23,6 +24,8 @@ type NumberInput struct {
 	Invalid    func() bool
 	Value      func() float64
 	OnChange   func(value float64)
+	// OnSubmit receives the value on Return, after OnChange, as to send a form. Text that is no number gives the value back instead.
+	OnSubmit func(value float64)
 	// Min and Max are the range, when Max is above Min.
 	Min, Max float64
 	// Step is what the buttons, the keys and the scrub change the value
@@ -32,6 +35,9 @@ type NumberInput struct {
 	Precision float64
 	// NoSnap leaves typed values unrounded, but still holds them to the range.
 	NoSnap bool
+	// Live reports a number in range as OnChange as it is typed, leaving
+	// the field's text alone until the field is left or Return pressed.
+	Live bool
 	// Format writes the value, with the decimals of the rounding grid when
 	// nil, or the shortest round-trip decimal with NoSnap. Changes to
 	// signals Format reads refresh the shown value outside editing.
@@ -41,20 +47,24 @@ type NumberInput struct {
 	// Leading is the scrub handle's icon, or LeadingText its text, such
 	// as "W"; without either the field has no handle. Its test ID is the
 	// field's with "-scrub".
-	Leading     func() *core.SVG
-	LeadingText string
+	Leading         func() *core.SVG
+	LeadingText     string
+	LeadingTextFunc func() string
 	// HideSteppers leaves the buttons out.
 	HideSteppers bool
 	// IncrementLabel and DecrementLabel name the buttons for assistive
 	// technology.
-	IncrementLabel, DecrementLabel string
-	Disabled                       func() bool
+	IncrementLabel, DecrementLabel         string
+	IncrementLabelFunc, DecrementLabelFunc func() string
+	Disabled                               func() bool
 	// Label names the field for assistive technology.
 	Label string
 	// LabelFunc binds a changing Label.
 	LabelFunc func() string
 	TestID    string
 	Style     core.Style
+	// OnFocusIn and OnFocusOut are base.NumberInput's.
+	OnFocusIn, OnFocusOut func()
 }
 
 // step is the value's step.
@@ -104,9 +114,12 @@ func (n NumberInput) Render(cx *core.Scope) core.Node {
 		}
 	}
 	number := func(v float64) func() *float64 { return func() *float64 { return &v } }
-	in := base.NumberInput{Ref: n.Ref, LabelledBy: n.LabelledBy, Invalid: n.Invalid, Format: format, Parse: parse, OnCommit: true,
-		Snap: !n.NoSnap, Precision: precision, Step: n.step, Disabled: n.Disabled, Label: n.Label, LabelFunc: n.LabelFunc, TestID: n.TestID,
-		ControlsRight: true, IncrementLabel: n.IncrementLabel, DecrementLabel: n.DecrementLabel,
+	label, labelFunc := textPair(n.Label, n.LabelFunc)
+	incLabel, incLabelFunc := textPair(n.IncrementLabel, n.IncrementLabelFunc)
+	decLabel, decLabelFunc := textPair(n.DecrementLabel, n.DecrementLabelFunc)
+	in := base.NumberInput{OnFocusIn: n.OnFocusIn, OnFocusOut: n.OnFocusOut, Ref: n.Ref, LabelledBy: n.LabelledBy, Invalid: n.Invalid, Format: format, Parse: parse, OnCommit: true, Live: n.Live,
+		Snap: !n.NoSnap, Precision: precision, Step: n.step, Disabled: n.Disabled, Label: label, LabelFunc: labelFunc, TestID: n.TestID,
+		ControlsRight: true, IncrementLabel: incLabel, IncrementLabelFunc: incLabelFunc, DecrementLabel: decLabel, DecrementLabelFunc: decLabelFunc,
 		Value: func() *float64 {
 			v := 0.0
 			if n.Value != nil {
@@ -118,6 +131,11 @@ func (n NumberInput) Render(cx *core.Scope) core.Node {
 			if v != nil && n.OnChange != nil {
 				n.OnChange(*v)
 			}
+		},
+		OnSubmit: func(v *float64) {
+			if v != nil && n.OnSubmit != nil {
+				n.OnSubmit(*v)
+			}
 		}}
 	if n.Max > n.Min {
 		in.Min, in.Max = number(n.Min), number(n.Max)
@@ -125,18 +143,23 @@ func (n NumberInput) Render(cx *core.Scope) core.Node {
 	return n.look(cx, in)
 }
 
+var numberInputTextStyle = core.Style{
+	FontSize: TypeBody.FontSize, LineHeight: TypeBody.LineHeight,
+	FlexGrow: 1, FlexShrink: core.Shrink(1), MinWidth: core.Pt(32), Padding: core.Symmetric(0, 10),
+	Color: core.ColorText, PlaceholderColor: ColorFaint, SelectionColor: core.ColorSelection, CaretColor: core.ColorAccent,
+}
+
 // look is in in ui's look: what a base form with a number input of its
 // own takes, a scrub handle it brings included.
 func (n NumberInput) look(cx *core.Scope, in base.NumberInput) base.NumberInput {
-	in.InputStyle = TypeBody.Merge(core.Style{FlexGrow: 1, FlexShrink: core.Shrink(1), MinWidth: core.Pt(32), Padding: core.Symmetric(0, 10),
-		Color: core.ColorText, PlaceholderColor: ColorFaint, SelectionColor: core.ColorSelection, CaretColor: core.ColorAccent})
-	in.Style = core.Style{Direction: core.Row, AlignItems: core.AlignStretch, Height: core.Pt(fieldHeight(cx)), Width: core.Pt(160),
+	in.InputStyle = numberInputTextStyle
+	in.Style = mergeStyle(core.Style{Direction: core.Row, AlignItems: core.AlignStretch, Height: core.Pt(fieldHeight(cx)), Width: core.Pt(160),
 		CornerRadius: RadiusControl, BorderWidth: 1, Overflow: core.Hidden, Transition: quick,
 		BorderColor: ColorFieldBorder, Background: ColorField,
-		Hover:    &core.Style{BorderColor: Mix(ColorFieldBorder, core.ColorText, 0.25)},
-		Focus:    &core.Style{BorderColor: core.ColorAccent},
-		Disabled: &core.Style{Opacity: core.Alpha(0.5), Background: ColorInset, BorderColor: core.ColorBorder}}.Merge(n.Style)
-	if n.Leading != nil || n.LeadingText != "" {
+		Hover: &inputHoverStyle,
+		Focus: &pickerFieldOpenBorderStyle, AriaInvalid: invalidRim(),
+		Disabled: disabledField(n.Style)}, n.Style)
+	if n.Leading != nil || n.LeadingText != "" || n.LeadingTextFunc != nil {
 		in.Scrub = n.handle(cx)
 		if n.TestID != "" {
 			in.ScrubTestID = n.TestID + "-scrub"
@@ -177,7 +200,7 @@ func (n NumberInput) handle(_ *core.Scope) core.Node {
 	if n.Leading != nil {
 		return core.Icon{SVGFunc: n.Leading, Style: core.Style{Width: core.Pt(iconSize - 2), Height: core.Pt(iconSize - 2), Color: core.ColorTextMuted}}
 	}
-	return core.Text{Content: n.LeadingText, MaxLines: 1, Style: TypeLabel.Merge(core.Style{Color: core.ColorTextMuted})}
+	return textLine(n.LeadingText, n.LeadingTextFunc, TypeLabel.Merge(core.Style{Color: core.ColorTextMuted}), 1)
 }
 
 // steppers draws in's buttons: stacked chevrons, or a minus and a plus in

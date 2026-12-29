@@ -187,6 +187,55 @@ func TestListStateSpliceKeepsAnItemBetweenTwoChanges(t *testing.T) {
 	}
 }
 
+func TestListKeptIntoAndFenwickReuse(t *testing.T) {
+	var in map[any]int
+	var buf []int32
+	cases := []struct {
+		old, next []any
+	}{
+		{[]any{"a", "b", "c", "d"}, []any{"x", "c", "y", "a"}},
+		{[]any{"dup", "dup", "x"}, []any{"y", "dup", "dup"}},
+		{[]any{"a", "b"}, []any{"c", "d"}},
+		{[]any{1, 2, 3, 4, 5, 6}, []any{6, 5, 4, 3, 2, 1}},
+	}
+	for _, tc := range cases {
+		at, rem, ins, ok := listSplice(tc.old, tc.next)
+		if !ok {
+			continue
+		}
+		want := listKept(tc.old, tc.next, at, rem, ins)
+		var got keptIndex
+		got, in, buf = listKeptInto(tc.old, tc.next, at, rem, ins, in, buf)
+		if got.count != len(want) {
+			t.Fatalf("count = %d, want %d (old=%v next=%v)", got.count, len(want), tc.old, tc.next)
+		}
+		if len(in) != 0 {
+			t.Fatalf("scratch map was not cleared: len=%d", len(in))
+		}
+		for i := at; i < at+rem; i++ {
+			wantTo, wantOK := want[i]
+			gotTo, gotOK := got.get(i)
+			if gotOK != wantOK || (gotOK && gotTo != wantTo) {
+				t.Fatalf("i=%d: got (%d,%v), want (%d,%v)", i, gotTo, gotOK, wantTo, wantOK)
+			}
+		}
+	}
+
+	// Verify rebuild reuses Fenwick vals and tree backing capacity.
+	l := testList(200, 32, 400)
+	treeCap := cap(l.rows.tree)
+	valsCap := cap(l.rows.vals)
+	l.measured(5, 64)
+	l.setCount(50)
+	l.setCount(200)
+	if cap(l.rows.tree) != treeCap || cap(l.rows.vals) != valsCap {
+		t.Fatalf("rebuild reallocated Fenwick slices: tree cap %d->%d, vals cap %d->%d", treeCap, cap(l.rows.tree), valsCap, cap(l.rows.vals))
+	}
+	if got := l.itemAt(6); got != 5*32+64 {
+		t.Fatalf("itemAt(6) = %v, want %v", got, Points(5*32+64))
+	}
+}
+
 func TestListStateInItsParentsViewport(t *testing.T) {
 	page := func(start, offset, max Points) *listState {
 		l := testList(100, 50, 0)
@@ -491,6 +540,59 @@ func TestListStateAnimateFollowEndPrependAndCancel(t *testing.T) {
 	l.measured(32, 530)
 	if by, to, hasTo, anim := l.anchorEndStep(5, 0, true, time.Time{}); by != 0 || to != 0 || hasTo || anim || l.offset != 1080 {
 		t.Fatalf("append after cancel = (%v, %v, %v, %v) offset=%v, want (0, 0, false, false) offset=1080", by, to, hasTo, anim, l.offset)
+	}
+}
+
+// A report that comes between a splice and the commit that sends its scroll is taken with that scroll still to come (#5956).
+func TestListStateReportBeforeSpliceIsSent(t *testing.T) {
+	l := testList(20, 50, 600)
+	l.followEnd = 20
+	l.anchorEndStep(1, 0, false, time.Time{})
+	l.offset = 400
+	l.splice(0, 5, 0, nil)
+	l.splice(15, 0, 5, nil)
+	l.movedTo(400, true, time.Time{})
+	if l.offset != 150 || l.moved {
+		t.Fatalf("offset=%v moved=%v after the report, want 150 and false", l.offset, l.moved)
+	}
+	before := l.takeSpliceAnchor()
+	if by, _, _, _ := l.anchorEndStep(2, before, false, time.Time{}); before+by != 0 || l.offset != 400 {
+		t.Fatalf("scrolls by %v to %v, want 0 and 400", before+by, l.offset)
+	}
+
+	// 100 points from the end, past the threshold: the reader's rows stay.
+	l.movedTo(300, true, time.Time{})
+	l.splice(0, 5, 0, nil)
+	l.movedTo(299, true, time.Time{})
+	before = l.takeSpliceAnchor()
+	if by, _, _, _ := l.anchorEndStep(3, before, false, time.Time{}); before != -250 || by != 0 || l.offset != 49 {
+		t.Fatalf("scrolled away: scrolls by %v and %v to %v, want -250, 0 and 49", before, by, l.offset)
+	}
+}
+
+// An animated jump to the end goes on when its report comes between a splice and the commit that sends its scroll.
+func TestListStateReportBeforeSpliceKeepsFollowAnimation(t *testing.T) {
+	l := testList(20, 50, 600)
+	l.followEnd = 20
+	l.animateFollowEnd = true
+	l.anchorEndStep(1, 0, true, time.Time{})
+	l.offset = 400
+	l.measured(19, 290)
+	if _, to, _, anim := l.anchorEndStep(2, 0, true, time.Time{}); !anim || to != 640 {
+		t.Fatalf("240pt growth = (%v, %v), want 640, true", to, anim)
+	}
+	l.movedTo(500, true, time.Time{})
+	l.splice(0, 5, 0, nil)
+	l.movedTo(520, true, time.Time{})
+	if !l.followAnim || l.offset != 270 {
+		t.Fatalf("followAnim=%v offset=%v after the report, want true and 270", l.followAnim, l.offset)
+	}
+	if _, to, hasTo, anim := l.anchorEndStep(3, l.takeSpliceAnchor(), true, time.Time{}); !hasTo || !anim || to != 390 {
+		t.Fatalf("retarget = (%v, %v, %v), want 390, true, true", to, hasTo, anim)
+	}
+	l.movedTo(280, true, time.Time{})
+	if !l.followAnim {
+		t.Fatal("the shifted animation's next frame cancelled it")
 	}
 }
 

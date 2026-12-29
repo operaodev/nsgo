@@ -53,7 +53,13 @@ cx.SetClipboard(token, core.ClipboardOptions{Sensitive: true, Expire: time.Minut
 ```
 
   iOS expires it itself, even once the app is suspended; elsewhere the engine empties it while the app runs, whichever of the app's windows copied it. Android lets an app check the clipboard only while it has the input focus, so an expiry that falls while the app is in the background empties it when the app returns to the foreground. Copying again, the same text included, cancels the earlier expiry. The web has no mark and expires it only where the page may already read the clipboard; HarmonyOS and mini programs do neither yet. A test reads the mark in `App.ClipboardSensitive` and sees the clipboard empty once `Advance` passes the expiry.
-- `ClipboardOptions.Done` hears what became of a write: `ClipboardWritten` or `ClipboardFailed` where the system says (macOS, Windows and the web), `ClipboardFailed` on tvOS and watchOS, which have no clipboard, `ClipboardRequested` at once where it does not (iOS, Android, Linux, HarmonyOS, mini programs and the terminal). In tests it is `ClipboardWritten`:
+- `ClipboardOptions.HTML` puts the same content with its formatting beside the text, so a rich text editor pastes the one and a plain field the other. HarmonyOS, mini programs and the terminal take the text alone:
+
+```go
+cx.SetClipboard("Hello", core.ClipboardOptions{HTML: "<b>Hello</b>"})
+```
+
+- `ClipboardOptions.Done` hears what became of a write: `ClipboardWritten` or `ClipboardFailed` where the system says (macOS, Windows, Android, the web, HarmonyOS, mini programs and mini games), `ClipboardFailed` on tvOS and watchOS, which have no clipboard, `ClipboardRequested` at once where it does not (iOS, Linux and the terminal). In tests it is `ClipboardWritten`:
 
 ```go
 cx.SetClipboard(link, core.ClipboardOptions{Done: func(w core.ClipboardWrite) { copied.Set(w != core.ClipboardFailed) }})
@@ -71,6 +77,7 @@ cx.WriteClipboardFiles([]string{exported}, func(err error) {
 ```
 
 - On macOS and Windows, `ReadClipboardItems` and `WriteClipboardItems` save and restore every format on the clipboard; `ClipboardChangeCount` detects a new copy.
+- On Linux, `SetPrimarySelection` and `ReadPrimarySelection` read and write the X11/Wayland primary selection's text without touching the regular clipboard. Check `cx.Env().PrimarySelection()` before using it; on other platforms it is false, writes are no-ops and reads answer `""`. `cx.Env().PrimaryPaste()` reports the desktop's middle-click primary-paste preference (GtkSettings' `gtk-enable-primary-paste`, which GNOME turns off by default and NSGo follows live). In headless tests, opt in with `nsgotest.Environment(core.Environment{OS: core.OSLinux, Idiom: core.IdiomDesktop, PrimarySelection: true, PrimaryPaste: true})` and inspect `App.PrimarySelection`.
 
 ## Opening links and files
 
@@ -96,7 +103,7 @@ cx.Share(core.ShareOptions{
 }, func(shown bool, err error) {})
 ```
 
-- `mobile.OnShared` receives what other apps share to yours ([incoming shares](building/integration.md#incoming-shares-on-ios)).
+- `mobile.OnShared` receives what other apps share to yours, including `SharedItem.Subject` alongside shared text when provided ([incoming shares](building/integration.md#incoming-shares-on-ios)).
 - On desktops, `desktop.RevealFile` shows a file in Finder or Explorer, and `desktop.TrashFile` moves it to the Trash.
 - `desktop.QuickLook` previews files on macOS, Windows and GNOME:
 
@@ -120,17 +127,21 @@ if desktop.CanLookUp(cx) {
 
 ## Native menu icons
 
-`desktop.MenuItem.Icon` shows an icon in application, Dock, tray and popup menus. A one-color SVG follows the menu's text color.
+`desktop.MenuItem.Icon` shows an icon in application, Dock, tray and popup menus, and in the menus phones open from a view, such as `base.MenuButton`'s, on iOS and Android 10 and later. A one-color SVG follows the menu's text color. `desktop.MenuItem.Symbol` names an SF Symbol on macOS and iOS (falling back to `Icon` if the symbol name is unavailable or on other targets).
 
 ```go
 desktop.SetApplicationMenu(cx, []desktop.MenuItem{{
 	Label: "File",
 	Items: []desktop.MenuItem{
-		{Label: "Open Folder…", Icon: desktop.MenuIcon{SVG: lucide.Folder()}, OnSelect: openFolder},
+		{Label: "Open Folder…", Symbol: "folder", Icon: desktop.MenuIcon{SVG: lucide.Folder()}, OnSelect: openFolder},
 		{Label: "Export", Icon: desktop.MenuIcon{Data: exportPNG, Template: true}, OnSelect: exportFile},
 	},
 }})
 ```
+
+Package `desktop/locales` provides localized titles for standard menus (`File`, `Edit`, `View`, `Window`, `Help`, `Services`, `Speech`) in the app's language.
+
+On Windows and Linux each window shows only the menu set in it, but a shortcut its own menu lacks runs the item of the app's menu, set in `nsgo.Run`'s scope. Items such as Close act on the window in front.
 
 ## Lifecycle and the device
 
@@ -142,13 +153,13 @@ desktop.SetApplicationMenu(cx, []desktop.MenuItem{{
 cx.OnQuit(func(ctx context.Context) { saveDraft(ctx) })
 ```
 
-- `desktop.OnQuitRequest` can cancel or delay a quit, such as to ask about unsaved changes. `Forced()` is true at logout and when a Windows setup or uninstaller closes the app, when it cannot wait.
+- `desktop.OnQuitRequest` can cancel or delay a quit, such as to ask about unsaved changes. `Forced()` is true at logout and when a Windows setup or uninstaller closes the app, when it cannot wait. `Restart()` is true when the app restarts afterwards, as `desktop.RequestRestart` and an update do.
 - `cx.OnKey` binds a keyboard shortcut; `core.KeyOptions` sets where it works.
 - `cx.OnOpenFiles` receives documents opened with the app.
 - `desktop.FrontmostApp` says which app is in front, for desktop pets and time trackers.
 - `cx.Env().DeviceName()` and `DeviceModel()` identify the device.
 - `cx.Env().DisplayServer()` reports `"x11"` or `"wayland"` from GDK's display on Linux, and is empty elsewhere.
-- `core.NativeRuntime()` reports the UI font, generic font matches, fontconfig and HarfBuzz versions, and image decoders such as glycin's formats or why it is off, for an app's diagnostics; other targets report nothing yet.
+- `core.NativeRuntime()` reports the UI font, generic font matches, fontconfig and HarfBuzz versions, and image decoders such as glycin's formats or why it is off, for an app's diagnostics. Windows reports the WIC decoders installed, macOS and iOS the formats ImageIO reads and Android those `ImageDecoder` reads, and none of them reports fonts; other targets report nothing yet.
 - `cx.Env().HardwareConcurrency()` and `DeviceMemoryGB()` report logical CPU cores and approximate RAM in GiB (from `navigator` on the web, 0 when absent, and native equivalents elsewhere).
 - `cx.Env().ThermalState()` and `LowPowerMode()` help an app ease its work.
 - `cx.OnMemoryPressure` runs on the engine goroutine when the system warns that memory is short (`core.MemoryPressureWarning` or `core.MemoryPressureCritical`), until the scope ends. After all handlers return, NSGo drops its own rebuildable caches (unkept image caches and idle decoded sounds) and returns unused heap memory with `runtime/debug.FreeOSMemory`:
@@ -252,7 +263,7 @@ if cx.Env().CanIndexItems() {
 
 Opening an indexed item from Spotlight on macOS or iOS delivers its `Link` through `cx.OnOpenLinks` (and updates `mobile.OpenedURL` on iOS). Targets without system search indexing report `Env.CanIndexItems()` false and return `core.ErrSearchIndexUnavailable` (wrapping `errors.ErrUnsupported`).
 
-Declare static home-screen and launcher shortcuts in `nsgo.yaml` under `shortcuts:` (`id`, `title`, `subtitle`, `icon`, `link`), and update dynamic shortcuts at runtime with `core.SetShortcuts` where `cx.Env().CanSetShortcuts()` is true (iOS home-screen quick actions and Android `ShortcutManager`):
+Declare static home-screen and desktop launcher shortcuts in `nsgo.yaml` under `shortcuts:` (`id`, `title`, `subtitle`, `icon`, `link`) — emitted into iOS `UIApplicationShortcutItems`, Android `res/xml/shortcuts.xml`, macOS Dock menus, Windows Jump Lists, and Linux `.desktop` `Actions=` — and update dynamic shortcuts at runtime with `core.SetShortcuts` where `cx.Env().CanSetShortcuts()` is true (iOS home-screen quick actions, Android `ShortcutManager`, macOS Dock menus, Windows Jump Lists, and Linux Unity launcher quicklists when an app ID and session D-Bus are present):
 
 ```go
 if cx.Env().CanSetShortcuts() {
@@ -266,4 +277,39 @@ if cx.Env().CanSetShortcuts() {
 }
 ```
 
-Calling `core.SetShortcuts()` with no arguments clears dynamic shortcuts while keeping static `nsgo.yaml` shortcuts. Opening any static or dynamic shortcut delivers its `Link` through `cx.OnOpenLinks`. Unsupported targets report `Env.CanSetShortcuts()` false and return `core.ErrShortcutsUnavailable`. In headless tests, pass `nsgotest.SearchIndex()` and `nsgotest.AppShortcuts(static...)` and drive launches with `app.OpenIndexedItem` and `app.OpenShortcut`.
+Calling `core.SetShortcuts()` with no arguments clears dynamic shortcuts while keeping static `nsgo.yaml` shortcuts (and coexisting with `desktop.SetDockMenu` and `desktop.AddRecentFile` on desktops). Opening any static or dynamic shortcut delivers its `Link` through `cx.OnOpenLinks`. Unsupported targets (web, tvOS, watchOS, HarmonyOS, mini programs, TUI, embedded views, and Linux sessions without an app ID or session D-Bus) report `Env.CanSetShortcuts()` false and return `core.ErrShortcutsUnavailable`. In headless tests, pass `nsgotest.SearchIndex()` and `nsgotest.AppShortcuts(static...)` and drive launches with `app.OpenIndexedItem` and `app.OpenShortcut`.
+
+## Siri and the Shortcuts app
+
+Declare what Siri, the Shortcuts app, Spotlight and the Action button can ask of the app in `nsgo.yaml` under `intents:`, on iOS 16 and later:
+
+```yaml
+url_schemes: [myapp]
+intents:
+  - id: add
+    title: Add a note
+    icon: square.and.pencil
+    phrases: ["Add a note in {app}"]
+    parameters:
+      - {name: text, title: What should it say?}
+    link: myapp://notes/new?text={text}
+  - id: count
+    title: Count my notes
+    phrases: ["How many notes are in {app}"]
+```
+
+An intent with a `link` opens the app and delivers the link through `cx.OnOpenLinks`, with each `{name}` replaced by that parameter's text, percent-encoded. The link uses one of the app's `url_schemes`. An intent without one is answered in the background: register `widget.OnIntent` in `main`, before `nsgo.Run`, as the system may start the app for it without its views:
+
+```go
+widget.OnIntent(func(ctx context.Context, in widget.Intent) (string, error) {
+	n, err := countNotes(ctx)
+	return fmt.Sprintf("You have %d notes.", n), err
+})
+```
+
+The system shows and says the text, and hands it to the shortcut's next action. It gives up after about half a minute, so `ctx` ends before that.
+
+- An intent with `phrases` works without a shortcut the user makes, at most ten of them. Each phrase names the app once, as `{app}`, and Siri asks for the parameters.
+- `title`, `description`, `phrases` and the parameters' `title` are text or keys of the app's [catalogs](localization.md). A phrase's message takes the argument `{app}`.
+- Keep an intent's `id` and its parameters' names once it is published: shortcuts that users made refer to them.
+- An intent runs without asking the user first, on a locked device too. Set `unlocked: true` for one whose answer is not for everyone, and leave out what the user should confirm in the app.

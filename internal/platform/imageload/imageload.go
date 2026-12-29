@@ -57,6 +57,12 @@ func ReadAssetProgress(ctx context.Context, path string, progress func(loaded, t
 	return readResource(ctx, path, progress)
 }
 
+// OpenAsset opens the app's bundled file in its native resource directory for
+// ranged reads. Android uses OpenAPKAsset instead.
+func OpenAsset(ctx context.Context, path string) (driver.AssetFile, error) {
+	return driver.OpenAssetFile(ctx, ResourceRoot, path)
+}
+
 // readResource reads one of the app's resources by its slash-separated
 // path, confining reads to ResourceRoot (or the APK's assets on Android).
 func readResource(ctx context.Context, path string, progress func(loaded, total int64)) ([]byte, error) {

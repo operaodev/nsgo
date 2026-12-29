@@ -700,3 +700,72 @@ func TestFallbackEditModelInsertTextAndUndo(t *testing.T) {
 		t.Fatalf("readonly changed: text=%q events=%+v", ro.model.text, *roEvents)
 	}
 }
+
+// TestInputValueKeepsUndo types in a focused field, has the app change the text as it does while the user types, types on, and undoes it all step by step.
+func TestInputValueKeepsUndo(t *testing.T) {
+	if testing.Short() {
+		t.Skip("opens a window")
+	}
+
+	const title = "nsgo-value-undo"
+	hwnd := startApp(t, title, func(cx *core.Scope) core.Node {
+		cx.SetTitle(title)
+		return core.View{
+			Style: core.Style{Width: driver.Pt(260), Height: driver.Pt(180), Background: driver.RGB(0xffffff)},
+			Children: []core.Node{
+				core.Input{TestID: "single", Style: core.Style{Width: driver.Pt(220), Height: driver.Pt(28), FontSize: 14}},
+				core.Input{TestID: "multi", Multiline: true, Style: core.Style{Width: driver.Pt(220), Height: driver.Pt(60), FontSize: 14}},
+			},
+		}
+	}, 260, 180)
+
+	for _, tc := range []struct {
+		id, typed, value, then string
+	}{
+		{id: "single", typed: "👋 a -> b", value: "👋 a → b", then: "!"},
+		{id: "multi", typed: "- 👋\n", value: "- 👋\n- ", then: "two"},
+	} {
+		t.Run(tc.id, func(t *testing.T) {
+			var in *textInput
+			for deadline := time.Now().Add(5 * time.Second); in == nil && time.Now().Before(deadline); time.Sleep(15 * time.Millisecond) {
+				onMain(t, hwnd, func(w *window) {
+					for _, v := range w.views {
+						if v != nil && v.viewProps().TestID == tc.id && v.field != nil {
+							in = v.field
+						}
+					}
+				})
+			}
+			if in == nil {
+				t.Fatalf("%s field not mounted", tc.id)
+			}
+			onMain(t, hwnd, func(w *window) {
+				w.setFocus(in)
+				text := func() string {
+					if in.re != nil {
+						return in.re.getText()
+					}
+					return in.model.text
+				}
+				in.insertText(tc.typed)
+				edits := in.fs.Count
+				in.setValue(tc.value, edits)
+				if got := text(); got != tc.value || in.fs.Count != edits {
+					t.Fatalf("the app's text left %q after %d edits, want %q after %d", got, in.fs.Count, tc.value, edits)
+				}
+				if end := driver.UTF16Len(tc.value); in.selectionUnits() != (driver.TextRange{Start: end, End: end}) {
+					t.Fatalf("the caret is at %+v, want %d", in.selectionUnits(), end)
+				}
+				in.insertText(tc.then)
+				for i, want := range []string{tc.value + tc.then, tc.value, tc.typed, ""} {
+					if i > 0 {
+						w.editKey('Z', true, false, false)
+					}
+					if got := text(); got != want {
+						t.Fatalf("after %d undos the text is %q, want %q", i, got, want)
+					}
+				}
+			})
+		})
+	}
+}

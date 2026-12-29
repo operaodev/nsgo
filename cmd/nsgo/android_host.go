@@ -193,7 +193,10 @@ func androidHostInputs(p *project) string {
 	}
 	add(filepath.Join(p.Dir, assetsDir, "Icon.png"))
 	add(filepath.Join(p.Dir, assetsDir, "Icon-dev.png"))
+	add(filepath.Join(p.Dir, assetsDir, "Icon.svg"))
+	add(filepath.Join(p.Dir, assetsDir, "Icon-dev.svg"))
 	add(p.Icon.PNG)
+	add(p.Icon.SVG)
 	if a := p.Icon.Android; a != nil {
 		add(a.PNG)
 		add(a.Foreground)
@@ -207,16 +210,17 @@ func androidHostInputs(p *project) string {
 	for _, path := range p.Android.Classes {
 		add(p.resolve(path))
 	}
-	root := p.resourceRoot()
-	err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
-		if err != nil || entry.IsDir() {
-			return err
+	for _, root := range p.resourceRoots() {
+		err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
+			if err != nil || entry.IsDir() {
+				return err
+			}
+			add(path)
+			return nil
+		})
+		if err != nil && !os.IsNotExist(err) {
+			fmt.Fprintf(&files, "%v\n", err)
 		}
-		add(path)
-		return nil
-	})
-	if err != nil && !os.IsNotExist(err) {
-		fmt.Fprintf(&files, "%v\n", err)
 	}
 	walkCatalogInputs(&files, p.I18n.Dir)
 	return files.String()

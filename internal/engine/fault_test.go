@@ -63,12 +63,12 @@ func runEngineFault(t *testing.T, mode string) {
 	good.Sync()
 
 	p := &faultPlatform{broken: mode == "initial" || mode == "check"}
-	errorsSeen := make(chan error, 4)
+	errorsSeen, stops := make(chan error, 4), make(chan error, 4)
 	var failedScope *core.Scope
 	var signal *core.Signal[string]
 	var work context.Context
 	opts := Options{CheckCommits: mode == "check", Size: driver.Size{Width: 200, Height: 100}, Host: HostOptions{
-		Channel: NewHost(), OnError: func(err error) { errorsSeen <- err },
+		Channel: NewHost(), OnError: func(err error) { errorsSeen <- err }, OnStopped: func(err error) { stops <- err },
 	}}
 	if mode != "initial" && mode != "check" && mode != "thread" {
 		opts.Windows = &WindowOptions{Width: 200, Height: 100}
@@ -132,6 +132,12 @@ func runEngineFault(t *testing.T, mode string) {
 	}
 	if reported == nil || !strings.Contains(string(reported.Stack), "engine.(*Engine).run") {
 		t.Fatalf("OnError did not receive the internal panic and engine stack: %v", reported)
+	}
+	if len(stops) != 1 {
+		t.Fatalf("OnStopped ran %d times, want 1", len(stops))
+	}
+	if err := <-stops; !errors.Is(err, reported) {
+		t.Fatalf("OnStopped heard %v, want the fault OnError heard", err)
 	}
 	if failedScope != nil && !cleaned {
 		t.Fatal("app cleanup did not run after the platform prepared for disposal")

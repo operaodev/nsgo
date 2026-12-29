@@ -216,6 +216,7 @@ func (s *surface) forget(o *overlay) {
 	}
 	s.audioFiles.closeSurface(o.view.id)
 	s.soundVoices.closeSurface(o.view.id)
+	s.gpuDrawBases.closeSurface(o.view.id)
 	if fn, ok := andImageReleaseOwner.Get(); ok {
 		fn(&o.view)
 	}
@@ -246,7 +247,7 @@ func (s *surface) resetTreeView(v *treeView, id uint32, generation uint64) {
 		img.stop()
 		delete(v.images, nodeID)
 	}
-	v.canvasPixels, v.shaderPixels = nil, nil
+	v.canvasPixels, v.shaderPixels, v.webs = nil, nil, nil
 	v.defaultsSent = false
 	v.detached.Store(false)
 	if id == 0 {
@@ -322,7 +323,11 @@ func (s *surface) surfaceReport(r *reader) {
 		}
 		size, folds := readSize(r)
 		g := foldGeometry(size, folds)
-		env := readEnvironment(r)
+		env, eighth := readEnvironmentEighth(r)
+		s.clipboardWriteResultCap.Store(env.ClipboardWriteResult)
+		s.accessibilityCurrentCap.Store(eighth&capAccessibilityCurrent != 0)
+		s.treeOrderCap.Store(env.TreeOrder)
+		s.canvasTextLanguageCap.Store(eighth&capCanvasTextLanguage != 0)
 		env.Battery = readBattery()
 		fillDeviceHints(&env)
 		if id == 0 {
@@ -420,7 +425,11 @@ func (s *surface) surfaceReport(r *reader) {
 	if op == surfaceState {
 		size := driver.Size{Width: r.points(), Height: r.points()}
 		frame := driver.WindowFrame{X: r.points(), Y: r.points(), Move: true, Width: size.Width, Height: size.Height}
-		env := readEnvironment(r)
+		env, eighth := readEnvironmentEighth(r)
+		s.clipboardWriteResultCap.Store(env.ClipboardWriteResult)
+		s.accessibilityCurrentCap.Store(eighth&capAccessibilityCurrent != 0)
+		s.treeOrderCap.Store(env.TreeOrder)
+		s.canvasTextLanguageCap.Store(eighth&capCanvasTextLanguage != 0)
 		fillDeviceHints(&env)
 		s.omu.Lock()
 		densityChanged := o.initEnv.PixelRatio != env.PixelRatio

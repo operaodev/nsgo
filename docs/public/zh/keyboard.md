@@ -15,9 +15,10 @@ stop := cx.OnKeySequence([]string{"ctrl+k", "ctrl+c"}, commentLine)
 ```
 
 - `mod` 在 Apple 平台上是 Command，其他平台是 Control。
+- `contextmenu` 是 Windows、Linux 和网页上的菜单键。没有快捷键或视图使用它和 `shift+f10` 时，它们打开有焦点的视图的[右键菜单](ui/menu.md#右键菜单)；macOS 15 及以上对应的是 `ctrl+enter`。
 - `cx.OnKeyWith` 接受选项，比如 `Title` 会把快捷键列入 iPad 的键盘菜单。
 - `cx.KeyLabel` 按平台的方式写出快捷键，比如 `⌘K` 或 `Ctrl+K`。
-- 应用菜单中的编辑项作用于聚焦的文本框。
+- 应用菜单中的编辑项作用于聚焦的文本框，没有可做的事时会禁用，例如没有编辑过时的撤销。没有聚焦文本框时，带 `OnSelect` 的项运行它；不带的撤销、重做、剪切、复制、粘贴和全选运行你为其快捷键绑定的操作。
 
 ## 动作与按键映射
 
@@ -88,7 +89,7 @@ cx.RequestAnimationFrame(loop)
 
 - `core.KeyCodeHeld(cx, "KeyW")` 读取物理位置，与键盘布局无关；`core.KeyCodeLabel` 给出它在用户键盘上的标签。
 - `View.OnMouseDown` 和 `OnMouseUp` 在桌面和 Web 上报告每个鼠标按键；`core.MouseButtonHeld` 轮询它们。
-- `View.OnAuxClick` 在 `OnMouseUp` 之后收到右键、中键、后退、前进或其他按键的单击，除非上下文菜单接管。
+- `View.OnAuxClick` 在 `OnMouseUp` 之后收到右键、中键、后退、前进或其他按键的单击，除非上下文菜单接管；调用 `AuxClickEvent.StopPropagation()` 可阻止外层监听器继续收到该事件。
 
 ## 指针锁定
 

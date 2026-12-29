@@ -2,9 +2,12 @@ package android
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
+	"github.com/nsgo-dev/nsgo/internal/platform/glgpu"
 	"github.com/nsgo-dev/nsgo/internal/shaderir"
 	"github.com/nsgo-dev/nsgo/internal/shaderir/glsl"
 )
@@ -13,6 +16,9 @@ import (
 
 // maxGPUChunk bounds a single buffer upload op so large static meshes split cleanly into sequential pipe messages under maxMessage (64 MiB).
 const maxGPUChunk = 16 << 20
+
+// gpuStepInstanceRate is the step mode of a vertex buffer whose elements more than one instance shares; how many follows (GpuView.STEP_INSTANCE_RATE). Only a runtime whose ready event says it reads one gets any: gpu.Device refuses such a pipeline without Features.InstanceStepRate.
+const gpuStepInstanceRate byte = 2
 
 // maxGPUFrameBudget bounds the raw payload bytes accumulated in one GPUFrame message before flushing a preceding non-presenting batch.
 const maxGPUFrameBudget = maxMessage / 2
@@ -32,16 +38,25 @@ func writeGPUViewConfig(w *writer, c *driver.GPUViewConfig) {
 var glslCompilePipeline = glsl.CompilePipeline
 
 // compiledGLESFromArtifacts reconstructs glsl.PipelineSource directly from desc.CachedArtifacts without invoking glsl.CompilePipeline.
-func compiledGLESFromArtifacts(desc *driver.GPUPipelineDesc) (glsl.PipelineSource, bool) {
+func compiledGLESFromArtifacts(desc *driver.GPUPipelineDesc, version glsl.GLSLVersion) (glsl.PipelineSource, bool) {
 	if desc == nil || desc.CachedArtifacts == nil {
 		return glsl.PipelineSource{}, false
 	}
+	wantHeader := "#version 300 es"
+	if version == glsl.GLSLVersionES310 {
+		wantHeader = "#version 310 es"
+	} else if version != glsl.GLSLVersionES300 {
+		return glsl.PipelineSource{}, false
+	}
 	art := desc.CachedArtifacts
-	if art.GLESVertexSource == "" {
+	if art.GLESVertexSource == "" || !strings.HasPrefix(art.GLESVertexSource, wantHeader) {
 		return glsl.PipelineSource{}, false
 	}
 	wantFrag := desc.Fragment.IR != nil || (desc.Vertex.IR == nil && art.GLESFragmentSource != "")
-	if wantFrag && art.GLESFragmentSource == "" {
+	if wantFrag && (art.GLESFragmentSource == "" || !strings.HasPrefix(art.GLESFragmentSource, wantHeader)) {
+		return glsl.PipelineSource{}, false
+	}
+	if (programUsesStorage(desc.Vertex.IR) || programUsesStorage(desc.Fragment.IR)) && len(art.GLESStorageBuffers) == 0 && len(art.GLESStorageImages) == 0 {
 		return glsl.PipelineSource{}, false
 	}
 	out := glsl.PipelineSource{
@@ -58,6 +73,30 @@ func compiledGLESFromArtifacts(desc *driver.GPUPipelineDesc) (glsl.PipelineSourc
 				Binding:   u.Binding,
 				BlockName: u.BlockName,
 				Slot:      u.Slot,
+			}
+		}
+	}
+	if len(art.GLESStorageBuffers) > 0 {
+		out.StorageBuffers = make([]glsl.StorageBufferSlot, len(art.GLESStorageBuffers))
+		for i, sb := range art.GLESStorageBuffers {
+			out.StorageBuffers[i] = glsl.StorageBufferSlot{
+				Group:     sb.Group,
+				Binding:   sb.Binding,
+				BlockName: sb.BlockName,
+				Slot:      sb.Slot,
+				ReadOnly:  sb.ReadOnly,
+			}
+		}
+	}
+	if len(art.GLESStorageImages) > 0 {
+		out.StorageImages = make([]glsl.StorageImageSlot, len(art.GLESStorageImages))
+		for i, si := range art.GLESStorageImages {
+			out.StorageImages[i] = glsl.StorageImageSlot{
+				Group:   si.Group,
+				Binding: si.Binding,
+				Name:    si.Name,
+				Slot:    si.Slot,
+				Access:  shaderir.StorageAccess(si.Access),
 			}
 		}
 	}
@@ -93,25 +132,23 @@ func programUsesStorage(p *shaderir.Program) bool {
 	return false
 }
 
-// compileGPUPipeline compiles a GPUPipelineDesc's shaderir stages into GLSL ES 3.00 (or ES 3.10 when storage bindings are used) vertex and fragment sources plus flattened resource binding tables for Android's GpuView.java, bypassing IR translation whenever desc.CachedArtifacts carries valid GLSL ES 3.00 sources.
+// compileGPUPipeline compiles a GPUPipelineDesc's shaderir stages into GLSL ES 3.00 (or ES 3.10 when storage bindings are used) vertex and fragment sources plus flattened resource binding tables for Android's GpuView.java, bypassing IR translation whenever desc.CachedArtifacts carries valid sources for the required GLSL ES version.
 func compileGPUPipeline(desc *driver.GPUPipelineDesc) (glsl.PipelineSource, error) {
 	if desc == nil {
 		return glsl.PipelineSource{}, fmt.Errorf("android gpu: nil pipeline descriptor")
 	}
 	needsES31 := programUsesStorage(desc.Vertex.IR) || programUsesStorage(desc.Fragment.IR)
-	if !needsES31 {
-		if compiled, ok := compiledGLESFromArtifacts(desc); ok {
-			return compiled, nil
-		}
-	}
-	if desc.Vertex.IR == nil {
-		return glsl.PipelineSource{}, fmt.Errorf("android gpu: pipeline missing vertex shader IR")
-	}
 	ver := glsl.GLSLVersionES300
 	verName := "GLSL ES 3.00"
 	if needsES31 {
 		ver = glsl.GLSLVersionES310
 		verName = "GLSL ES 3.10"
+	}
+	if compiled, ok := compiledGLESFromArtifacts(desc, ver); ok {
+		return compiled, nil
+	}
+	if desc.Vertex.IR == nil {
+		return glsl.PipelineSource{}, fmt.Errorf("android gpu: pipeline missing vertex shader IR")
 	}
 	// Common case: single WGSL module containing both @vertex and @fragment.
 	if desc.Fragment.IR == nil || desc.Fragment.IR == desc.Vertex.IR {
@@ -341,17 +378,31 @@ func opPayloadSize(op driver.GPUResourceOp) int {
 	return n
 }
 
-// encodeGPUFrame writes one driver.GPUFrame in the binary format GpuView.java executes on the shared GL thread. Pipelines are compiled to GLSL ES 3.00 here.
-func encodeGPUFrame(w *writer, f driver.GPUFrame) error {
+// errGPUSubresource refuses a bind group whose mip level or array layer the runtime would not read.
+var errGPUSubresource = errors.New("android gpu: this Android runtime binds only mip level 0 and array layer 0 of a storage texture")
+
+// gpuEncodeErrorCode classifies an error of encodeGPUFrame.
+func gpuEncodeErrorCode(err error) driver.GPUErrorCode {
+	if errors.Is(err, errGPUSubresource) {
+		return driver.GPUErrorUnsupported
+	}
+	return driver.GPUErrorShaderCompile
+}
+
+// encodeGPUFrame writes one driver.GPUFrame in the binary format GpuView.java executes on the shared GL thread, with the bind group entries a runtime that negotiated features reads. Pipelines are compiled to GLSL ES 3.00 here. A nonzero done follows the flags, whose second bit marks it, for a runtime that negotiated featGPUFrameDone: the runtime answers it in msgGPUFrameDone once the GPU has finished the frame or the frame was dropped.
+func encodeGPUFrame(w *writer, f driver.GPUFrame, done, features uint64) error {
 	w.u32(f.SurfaceID)
 	w.u32(uint32(f.ViewID))
 	w.u32(f.Generation)
-	w.flags(f.Present)
+	w.flags(f.Present, done != 0)
+	if done != 0 {
+		w.u64(done)
+	}
 
 	// 1. Resource ops.
 	w.u32(uint32(len(f.Ops)))
 	for i := range f.Ops {
-		if err := writeGPUResourceOp(w, &f.Ops[i]); err != nil {
+		if err := writeGPUResourceOp(w, &f.Ops[i], features); err != nil {
 			return err
 		}
 	}
@@ -370,7 +421,7 @@ func encodeGPUFrame(w *writer, f driver.GPUFrame) error {
 	return nil
 }
 
-func writeGPUResourceOp(w *writer, op *driver.GPUResourceOp) error {
+func writeGPUResourceOp(w *writer, op *driver.GPUResourceOp, features uint64) error {
 	w.byte(byte(op.Kind))
 	w.u64(uint64(op.ID))
 	switch op.Kind {
@@ -414,11 +465,13 @@ func writeGPUResourceOp(w *writer, op *driver.GPUResourceOp) error {
 		w.u32(zOrLayer)
 		w.u32(op.TextureDst.OriginX)
 		w.u32(op.TextureDst.OriginY)
-		w.u64(op.DataLayout.Offset)
+		// The bytes before the offset stay here: OpenGL's Java calls on Android 9 end the app when a buffer starts past its array's first byte (#7054).
+		data := op.Data[min(op.DataLayout.Offset, uint64(len(op.Data))):]
+		w.u64(0)
 		w.u32(op.DataLayout.BytesPerRow)
 		w.u32(op.DataLayout.RowsPerImage)
-		w.u32(uint32(len(op.Data)))
-		w.buf = append(w.buf, op.Data...)
+		w.u32(uint32(len(data)))
+		w.buf = append(w.buf, data...)
 	case driver.GPUOpDestroyTexture:
 	case driver.GPUOpCreateSampler:
 		var s driver.GPUSamplerDesc
@@ -460,6 +513,12 @@ func writeGPUResourceOp(w *writer, op *driver.GPUResourceOp) error {
 			w.u64(e.Offset)
 			w.u64(e.Size)
 			w.u64(uint64(e.Texture))
+			if features&featGPUBindGroupSubresource != 0 {
+				w.u32(e.MipLevel)
+				w.u32(e.ArrayLayer)
+			} else if e.MipLevel != 0 || e.ArrayLayer != 0 {
+				return fmt.Errorf("%w: binding %d asks for level %d, layer %d", errGPUSubresource, e.Binding, e.MipLevel, e.ArrayLayer)
+			}
 			w.u64(uint64(e.Sampler))
 		}
 	case driver.GPUOpDestroyBindGroup:
@@ -490,7 +549,12 @@ func writeGPUResourceOp(w *writer, op *driver.GPUResourceOp) error {
 		w.u32(uint32(len(p.VertexBuffers)))
 		for _, vb := range p.VertexBuffers {
 			w.u64(vb.Stride)
-			w.byte(byte(vb.StepMode))
+			if vb.StepRate > 1 {
+				w.byte(gpuStepInstanceRate)
+				w.u32(vb.StepRate)
+			} else {
+				w.byte(byte(vb.StepMode))
+			}
 			w.u32(uint32(len(vb.Attributes)))
 			for _, a := range vb.Attributes {
 				w.byte(byte(a.Format))
@@ -781,8 +845,48 @@ func writeGPUPass(w *writer, pass *driver.GPUPass) {
 	}
 }
 
-// readGPUEvent decodes a msgGPUEvent sent by GpuView.java into a surface ID and a driver.Event carrying *driver.GPUEvent.
-func readGPUEvent(r *reader) (uint32, driver.Event) {
+// glFormatUsages is what the view's context does with the extended formats, from the capabilities GpuView.java found. A runtime from before bit 3 maps no half-float formats of one or two channels.
+func glFormatUsages(caps byte) map[driver.GPUTextureFormat]driver.GPUFormatUsage {
+	usages := glgpu.FormatUsages(map[string]bool{
+		"GL_OES_texture_float_linear": caps&1 != 0,
+		"GL_EXT_color_buffer_float":   caps&2 != 0,
+		"GL_EXT_float_blend":          caps&4 != 0,
+		"GL_EXT_texture_norm16":       caps&16 != 0,
+	}, 3, 0, true)
+	if caps&8 == 0 {
+		delete(usages, driver.GPUFormatR16Float)
+		delete(usages, driver.GPUFormatRG16Float)
+	}
+	return usages
+}
+
+// readCompressedFormats sets the BC formats f supports from feats2, and leaves out the one- and two-channel formats the device or the runtime lacks: bit 0 is S3TC and BPTC, bit 3 RGTC (BC4 and BC5), and bit 4 a runtime that maps EAC R11 and RG11, which every device with ETC2 has.
+func readCompressedFormats(f *driver.GPUFeatures, feats2 byte) {
+	bc, rgtc, eac11 := feats2&1 != 0, feats2&8 != 0, feats2&16 != 0
+	f.TextureCompressionBC = bc || rgtc
+	if bc == rgtc && (eac11 || !f.TextureCompressionETC2) {
+		return // the flags say it all
+	}
+	for _, format := range f.SupportedCompressedFormats() {
+		has := true
+		switch format {
+		case driver.GPUFormatBC4RUnorm, driver.GPUFormatBC5RGUnorm:
+			has = rgtc
+		case driver.GPUFormatEACR11Unorm, driver.GPUFormatEACRG11Unorm:
+			has = eac11
+		default:
+			// SupportedCompressedFormats lists by flag, so what is left of BC here needs S3TC and BPTC.
+			has = bc || !(driver.GPUFeatures{TextureCompressionBC: true}).SupportsCompressedFormat(format)
+		}
+		if has {
+			f.CompressedFormats = append(f.CompressedFormats, format)
+		}
+	}
+	f.TextureCompressionBC = bc
+}
+
+// readGPUEvent decodes a msgGPUEvent sent by GpuView.java, in a runtime that negotiated features, into a surface ID and a driver.Event carrying *driver.GPUEvent.
+func readGPUEvent(r *reader, features uint64) (uint32, driver.Event) {
 	surfID := r.u32()
 	viewID := driver.NodeID(r.u32())
 	ge := driver.GPUEvent{
@@ -824,11 +928,14 @@ func readGPUEvent(r *reader) (uint32, driver.Event) {
 		if len(r.buf) > 0 {
 			ge.Adapter.Vendor = r.str()
 			ge.Adapter.Description = r.str()
+			ge.Adapter.Software = driver.IsSoftwareGPU(ge.Adapter.Description)
 		}
 		if len(r.buf) >= 1 {
 			feats2 := r.byte()
-			ge.Features.TextureCompressionBC = feats2&1 != 0
+			readCompressedFormats(&ge.Features, feats2)
 			ge.Features.StorageTextures = feats2&2 != 0
+			// The negotiated feature answers for the batch and feats2 for the device's OpenGL driver (GpuView.bindsImageLevels).
+			ge.Features.StorageSubresources = feats2&4 != 0 && features&featGPUBindGroupSubresource != 0
 		}
 		if len(r.buf) >= 28 {
 			ge.Limits.MaxStorageBufferBindingSize = r.u64()
@@ -840,6 +947,20 @@ func readGPUEvent(r *reader) (uint32, driver.Event) {
 			ge.Limits.MaxComputeWorkgroupSizeZ = r.u32()
 			ge.Limits.MaxComputeInvocationsPerGroup = r.u32()
 			ge.Limits.MaxComputeWorkgroupsPerDim = r.u32()
+		}
+		if len(r.buf) >= 4 {
+			ge.Limits.MaxColorAttachments = r.u32()
+		}
+		if len(r.buf) >= 1 {
+			ge.Features.FormatUsages = glFormatUsages(r.byte())
+		}
+		if len(r.buf) >= 1 {
+			ge.Features.InstanceStepRate = r.byte()&1 != 0
+		}
+		// A runtime that does not say how many samples its surface has draws one, whatever the view asks for (#5285).
+		ge.SurfaceSamples = 1
+		if len(r.buf) >= 1 {
+			ge.SurfaceSamples = int(r.byte())
 		}
 	case driver.GPUEventResize:
 		ge.Width = int(r.u32())
@@ -856,6 +977,11 @@ func readGPUEvent(r *reader) (uint32, driver.Event) {
 		pix := r.bytes()
 		if len(pix) > 0 {
 			ge.Pixels = bytes.Clone(pix)
+		}
+		if len(r.buf) >= 1 {
+			if format := driver.GPUTextureFormat(r.byte()); format.IsFloat() || format.IsUnorm16() {
+				ge.Pixels = driver.PackGPUReadback(format, pix)
+			}
 		}
 	case driver.GPUEventTextureSource:
 		ge.RequestID = r.u64()

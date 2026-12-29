@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 	"unicode/utf16"
+	"unicode/utf8"
 	"unsafe"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
@@ -28,6 +29,8 @@ type testSurface struct {
 	held map[uintptr]bool
 	// heldCodes are the physical positions KeyCodeDown holds, with the virtual keys of each; the window's thread reads and writes it.
 	heldCodes map[string]heldCode
+	// heldButtons are the Win32 MK_* bits of the mouse buttons MouseDown holds; the window's thread reads and writes it.
+	heldButtons uintptr
 }
 
 // heldCode is a position KeyCodeDown holds: the virtual key the window hears for it, the one GetKeyState reads for both sides of a modifier, and its sided virtual key, which GetKeyState reads for that side alone.
@@ -246,50 +249,46 @@ func (t *testSurface) MouseUp(at driver.Point, button driver.MouseButton, mods d
 
 func (t *testSurface) mouseButtonStep(at driver.Point, button driver.MouseButton, mods driver.Modifiers, down bool) error {
 	var msg uintptr
-	var wParam uintptr
-	if mods.Shift {
-		wParam |= 0x0004 // MK_SHIFT
-	}
-	if mods.Control {
-		wParam |= 0x0008 // MK_CONTROL
-	}
+	var hiWord uint16
 	switch button {
 	case driver.MouseButtonLeft:
 		if down {
-			msg, wParam = wmLButtonDown, wParam|mkLButton
+			msg = wmLButtonDown
 		} else {
 			msg = wmLButtonUp
 		}
 	case driver.MouseButtonRight:
 		if down {
-			msg, wParam = wmRButtonDown, wParam|mkRButton
+			msg = wmRButtonDown
 		} else {
 			msg = wmRButtonUp
 		}
 	case driver.MouseButtonMiddle:
 		if down {
-			msg, wParam = wmMButtonDown, wParam|mkMButton
+			msg = wmMButtonDown
 		} else {
 			msg = wmMButtonUp
 		}
 	case driver.MouseButtonBack:
+		hiWord = 1
 		if down {
-			msg, wParam = wmXButtonDown, wParam|mkXButton1|(1<<16)
+			msg = wmXButtonDown
 		} else {
 			msg = wmXButtonUp
-			wParam = 1 << 16
 		}
 	case driver.MouseButtonForward:
+		hiWord = xButtonForward
 		if down {
-			msg, wParam = wmXButtonDown, wParam|mkXButton2|(xButtonForward<<16)
+			msg = wmXButtonDown
 		} else {
 			msg = wmXButtonUp
-			wParam = xButtonForward << 16
 		}
 	default:
 		return fmt.Errorf("unsupported mouse button %s", button)
 	}
 	t.scripted(func() {
+		t.heldButtons, _ = updateWinHeldButtons(t.heldButtons, button, down)
+		wParam := winMouseWParam(t.heldButtons, mods.Shift || t.holds(vkShift), mods.Control || t.holds(vkControl), hiWord)
 		var saved [256]byte
 		hostGetKeyboardState.Call(uintptr(unsafe.Pointer(&saved)))
 		state := saved
@@ -313,6 +312,8 @@ func (t *testSurface) BlurWindow() error {
 	t.onMain(func() {
 		t.w.releaseKeys()
 		if !hasActiveWinValueDrag() {
+			t.heldButtons = 0
+			t.w.held &^= winAllMouseButtonBits
 			t.w.releaseMouseButtons()
 		}
 	})
@@ -496,7 +497,10 @@ func (t *testSurface) Hover(at driver.Point) error {
 		})
 		return nil
 	}
-	t.send(wmMouseMove, 0, at)
+	t.scripted(func() {
+		wParam := winMouseWParam(t.heldButtons, t.holds(vkShift), t.holds(vkControl), 0)
+		hostSendMessage.Call(t.w.hwnd, wmMouseMove, wParam, t.lParam(at))
+	})
 	return nil
 }
 
@@ -521,7 +525,6 @@ func (t *testSurface) Type(text string) error {
 var (
 	immSetCompositionStringW = imm32.NewProc("ImmSetCompositionStringW")
 	immSetOpenStatus         = imm32.NewProc("ImmSetOpenStatus")
-	immGetOpenStatus         = imm32.NewProc("ImmGetOpenStatus")
 	immIsIME                 = imm32.NewProc("ImmIsIME")
 )
 
@@ -603,7 +606,7 @@ func (t *testSurface) Commit(text string) error {
 var virtualKeys = map[string]uintptr{
 	"enter": vkReturn, "return": vkReturn, "escape": 0x1B, "backspace": 0x08, "tab": 0x09, "space": 0x20,
 	"left": 0x25, "up": 0x26, "right": 0x27, "down": 0x28, "home": 0x24, "end": 0x23, "pageup": 0x21,
-	"pagedown": 0x22, "delete": 0x2E,
+	"pagedown": 0x22, "delete": 0x2E, "insert": 0x2D, "printscreen": 0x2C, "contextmenu": vkApps,
 	"shift": vkShift, "ctrl": vkControl, "control": vkControl, "mod": vkControl, "alt": vkMenu, "option": vkMenu,
 	"meta": vkLWin, "super": vkLWin, "win": vkLWin,
 	"+": vkAdd,
@@ -615,7 +618,17 @@ type keyStroke struct {
 	ctrl, shift, alt, meta bool
 }
 
-// parseKey reads a key a test names, a chord's modifiers before it ("mod+shift+k").
+// punctuationKey returns the virtual key the active keyboard layout types name on without modifiers, as keyName names it, or false for none.
+func punctuationKey(name string) (uintptr, bool) {
+	for vk := uintptr(0xBA); vk <= 0xE2; vk++ { // VK_OEM_1 to VK_OEM_102
+		if keyName(vk) == name {
+			return vk, true
+		}
+	}
+	return 0, false
+}
+
+// parseKey reads a key a test names, a chord's modifiers before it ("mod+shift+k"), on the thread whose keyboard layout the key is for.
 func parseKey(key string) (keyStroke, error) {
 	var k keyStroke
 	modifiers, name := driver.SplitKeyStroke(strings.ToLower(key))
@@ -639,6 +652,9 @@ func parseKey(key string) (keyStroke, error) {
 		if c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' {
 			vk, ok = uintptr(c), true
 		}
+	}
+	if !ok && utf8.RuneCountInString(name) == 1 {
+		vk, ok = punctuationKey(name)
 	}
 	if n, err := strconv.Atoi(strings.TrimPrefix(name, "f")); !ok && err == nil && name[0] == 'f' && n >= 1 && n <= 24 {
 		vk, ok = uintptr(0x6F+n), true
@@ -682,11 +698,12 @@ func (t *testSurface) KeyUp(key string) error { return t.stroke(key, false, true
 
 // stroke sends key going down, coming up, or both, keeping the keys KeyDown and KeyCodeDown hold in the thread's keyboard state between calls, as GetKeyState reads a real keyboard's. A chord's modifiers are held for its key alone.
 func (t *testSurface) stroke(key string, down, up bool) error {
-	k, err := parseKey(key)
-	if err != nil {
-		return err
-	}
+	var err error
 	t.scripted(func() {
+		var k keyStroke
+		if k, err = parseKey(key); err != nil {
+			return
+		}
 		if !down && !t.held[k.vk] {
 			err = fmt.Errorf("key %q is not held", key)
 			return
@@ -717,16 +734,13 @@ func (t *testSurface) stroke(key string, down, up bool) error {
 				lParam |= 1 << 30
 			}
 			t.held[k.vk] = true
-			w := t.w
-			if !w.keyDown(k.vk, lParam) && !w.shortcut(k.vk, lParam) && (w.focusedField() == nil || !w.editKey(k.vk, k.ctrl || t.holds(vkControl), k.shift || t.holds(vkShift), k.alt || t.holds(vkMenu))) {
-				hostSendMessage.Call(w.hwnd, wmKeyDown, k.vk, lParam)
-			}
+			t.deliverKeyDown(k.vk, lParam, &state, k.ctrl || t.holds(vkControl), k.shift || t.holds(vkShift), k.alt || t.holds(vkMenu), k.meta || t.holds(vkLWin) || t.holds(vkRWin))
 		}
 		if up {
 			delete(t.held, k.vk)
 			t.setHeld(&state, k.vk)
 			hostSetKeyboardState.Call(uintptr(unsafe.Pointer(&state)))
-			hostSendMessage.Call(t.w.hwnd, hostKeyUp, k.vk, 1<<31|1<<30|1)
+			t.deliverKeyUp(k.vk, 1<<31|1<<30|1)
 		}
 		// The chord's modifiers come up with its key; the keys KeyDown and KeyCodeDown hold stay down.
 		for _, vk := range []uintptr{vkControl, vkShift, vkMenu, vkLWin, k.vk} {
@@ -800,22 +814,71 @@ func (t *testSurface) strokeCode(code, name string, down bool) error {
 			state[sided] |= 0x80
 			state[vk] |= 0x80
 			hostSetKeyboardState.Call(uintptr(unsafe.Pointer(&state)))
-			w := t.w
-			if !w.keyDown(vk, lParam) && !w.shortcut(vk, lParam) && (w.focusedField() == nil || !w.editKey(vk, t.holds(vkControl), t.holds(vkShift), t.holds(vkMenu))) {
-				hostSendMessage.Call(w.hwnd, wmKeyDown, vk, lParam)
-			}
+			t.deliverKeyDown(vk, lParam, &state, t.holds(vkControl), t.holds(vkShift), t.holds(vkMenu), t.holds(vkLWin) || t.holds(vkRWin))
 			return
 		}
 		t.setHeld(&state, vk)
 		setBit(&state, sided, t.holdsSide(sided) || t.holds(sided))
 		hostSetKeyboardState.Call(uintptr(unsafe.Pointer(&state)))
-		hostSendMessage.Call(t.w.hwnd, hostKeyUp, vk, lParam|1<<31|1<<30)
+		t.deliverKeyUp(vk, lParam|1<<31|1<<30)
 	})
 	return err
 }
 
 // Back is Escape, which goes back from a field too.
 func (t *testSurface) Back() error { return t.Key("escape") }
+
+// deliverKeyUp sends the window a key coming up, and the context menu request Windows posts itself as the menu key does.
+func (t *testSurface) deliverKeyUp(vk, lParam uintptr) {
+	hostSendMessage.Call(t.w.hwnd, hostKeyUp, vk, lParam)
+	if vk == vkApps {
+		hostSendMessage.Call(t.w.hwnd, wmContextMenu, t.w.hwnd, contextFromKey)
+	}
+}
+
+// deliverKeyDown runs one hardware key press through the window's key stages in the order serveMessage and TranslateMessage do: focused OnKeyDown, shortcuts, FocusOnTyping, field editing keys, WM_KEYDOWN and the translated WM_CHAR when a field has the focus.
+func (t *testSurface) deliverKeyDown(vk, lParam uintptr, state *[256]byte, ctrl, shift, alt, meta bool) {
+	w := t.w
+	if w.appTakesKey(vk, lParam) {
+		return
+	}
+	if v := w.typingField(vk, lParam); v != nil {
+		w.setFocus(v.field)
+	}
+	if w.focusedField() != nil && w.editKey(vk, ctrl, shift, alt) {
+		return
+	}
+	message := uintptr(wmKeyDown)
+	if vk == vkF10 && shift {
+		message = wmSysKeyDown // as Windows sends F10, on which the window asks for a context menu
+	}
+	hostSendMessage.Call(w.hwnd, message, vk, lParam)
+	if w.skipChar {
+		w.skipChar = false
+		return
+	}
+	if w.focusedField() == nil || meta {
+		return
+	}
+	switch vk {
+	case vkTab, vkReturn, vkBack, vkEscape:
+		return
+	}
+	if (ctrl || alt) && !(ctrl && alt && altGraphTypes(vk, lParam)) {
+		return
+	}
+	layout, _, _ := activeKeyboardLayout.Call(0)
+	var chars [8]uint16
+	const keepKeyboardState = 4
+	n, _, _ := keyCodeUnicode.Call(vk, (lParam>>16)&0x1ff, uintptr(unsafe.Pointer(&state[0])), uintptr(unsafe.Pointer(&chars[0])), uintptr(len(chars)), keepKeyboardState, layout)
+	if signed := int32(n); signed > 0 && signed <= int32(len(chars)) {
+		for _, u := range chars[:signed] {
+			if u >= 0x20 && u != 0x7f {
+				hostSendMessage.Call(w.hwnd, wmChar, uintptr(u), lParam)
+			}
+		}
+	}
+}
 
 // Answer clicks the button at index of the alert the window draws, or presses Escape for -1, as a user would.
 func (t *testSurface) Answer(id uint32, index int) error {
@@ -958,9 +1021,13 @@ func (t *testSurface) SetEnvironment(pin testhost.EnvironmentPin) error {
 func (t *testSurface) ChooseMenu(id uint32) error {
 	var err error
 	t.onMain(func() {
+		t.w.validateMenuBarNow()
 		for i, r := range t.w.chrome.entries {
-			if r.id == id {
-				postMessageW.Call(t.w.hwnd, wmCommand, uintptr(i+1), 0)
+			if r.id == id && t.w.chrome.bar != 0 {
+				command := t.w.chrome.commandBase + uint32(i) + 1
+				if !winMenuCommandDisabled(t.w.chrome.tree, command) {
+					postMessageW.Call(t.w.hwnd, wmCommand, uintptr(command), 0)
+				}
 				return
 			}
 		}
@@ -982,6 +1049,11 @@ func (t *testSurface) ChooseDockMenu(id uint32) error {
 		err = fmt.Errorf("the Jump List has no task %d", id)
 	})
 	return err
+}
+
+// OpenLinks implements testhost.OpenLinksSurface, delivering links to the app's engine.
+func (t *testSurface) OpenLinks(links []string) {
+	t.w.engine.Dispatch(driver.Event{Kind: driver.EventOpenLinks, Data: links})
 }
 
 // ClickTray implements testhost.TraySurface: sends the shell's version-4 tray

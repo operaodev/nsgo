@@ -12,3 +12,7 @@ func TestVideoNodeIsNotOpaque(t *testing.T) {
 func TestVideoNodeFirstFrame(t *testing.T) {
 	runJavaAlgorithm(t, "videoalpha", "VideoFirstFrameCheck", nil, "Protocol", "VideoNode", "NativeStateStore")
 }
+
+func TestVideoNodeUnsupportedRate(t *testing.T) {
+	runJavaAlgorithm(t, "videoalpha", "VideoRateCheck", nil, "Protocol", "VideoNode", "NativeStateStore")
+}

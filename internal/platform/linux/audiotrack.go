@@ -9,10 +9,12 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
 	"github.com/nsgo-dev/nsgo/internal/logging"
+	"github.com/nsgo-dev/nsgo/internal/platform/mp3tag"
 )
 
 // trackPiece is the size of the pieces a track voice queues.
@@ -22,7 +24,10 @@ const trackPiece = soundRate / 20
 const trackRestartAfter = time.Second
 
 // trackVoice plays a player's decoded track through the mixer, from where it started on.
+// Its GStreamer elements are touched exclusively on mixer's OS thread; its
+// playback cursor fields are owned by linuxPlayer on the GTK thread.
 type trackVoice struct {
+	mixer                         *soundMixer
 	bin, src, pad, appsrc, volume uintptr
 	// started is when, on the Go clock, the voice's first frame reaches the mixer, kept in step with the mixer's clock by sync; base is that time in the mixer's running time; queued counts the frames queued since.
 	started time.Time
@@ -33,8 +38,10 @@ type trackVoice struct {
 	// pieces are the queued pieces whose start has not played yet, and the one playing first; played counts those whose start played.
 	pieces []trackVoicePiece
 	played int
-	// eos says the voice queued the end of the track; gone that the mixer closed it; lap that the next piece it queues starts a lap.
-	eos, gone, lap bool
+	// eos says the voice queued the end of the track; lap that the next piece it queues starts a lap.
+	eos, lap bool
+	// gone says the mixer closed or removed the voice; failed that an async appsrc push failed.
+	gone, failed atomic.Bool
 }
 
 // trackVoicePiece is a queued piece of a track: frames from the track's frame from, at frame at of the voice, the first of a lap when lap.
@@ -44,14 +51,23 @@ type trackVoicePiece struct {
 	lap         bool
 }
 
-// startTrack adds a voice for a player's track at volume, its first frame shortly after the mixer's current block. It is nil when the mixer does not play yet or the voice cannot link.
-func (m *soundMixer) startTrack(volume float32) *trackVoice {
-	if !m.playing() {
+// startTrackAsync creates a track voice on the mixer's OS thread and passes it
+// (or nil if the mixer is not playing or linking failed) to done. Never blocks.
+func (m *soundMixer) startTrackAsync(volume float32, done func(*trackVoice)) {
+	if !m.send(func() {
+		done(m.startTrackOnThread(volume))
+	}) {
+		done(nil)
+	}
+}
+
+func (m *soundMixer) startTrackOnThread(volume float32) *trackVoice {
+	if !m.playingOnThread() {
 		return nil
 	}
 	desc := "appsrc name=voice is-live=true format=time min-latency=0 max-latency=0 caps=\"" + soundCaps + "\" ! volume name=volume" +
 		fmt.Sprintf(" volume=%g", volume)
-	v := &trackVoice{}
+	v := &trackVoice{mixer: m}
 	var gerr uintptr
 	v.bin = gstParseBin(cstr(desc), 1, &gerr)
 	if gerr != 0 || v.bin == 0 {
@@ -70,32 +86,50 @@ func (m *soundMixer) startTrack(volume float32) *trackVoice {
 	start := gstElementRunningTime(m.pipeline)
 	const lead = 20 * time.Millisecond
 	if v.src == 0 || v.pad == 0 || v.appsrc == 0 || v.volume == 0 || start == math.MaxUint64 {
-		m.removeTrack(v)
+		m.removeTrackOnThread(v)
 		return nil
 	}
 	gstPadSetOffset(v.src, int64(start)+int64(lead))
 	if gstPadLink(v.src, v.pad) != 0 || gstElementSyncState(v.bin) == 0 {
-		m.removeTrack(v)
+		m.removeTrackOnThread(v)
 		return nil
 	}
-	v.started, v.base = time.Now().Add(lead), time.Duration(start)+lead
+	now := time.Now()
+	v.started, v.base = now.Add(lead), time.Duration(start)+lead
 	m.tracks = append(m.tracks, v)
+	m.clockMu.Lock()
+	m.clockRun = start
+	m.clockAt = now
+	m.clockMu.Unlock()
 	return v
 }
 
-// sync moves the voice's start on the Go clock to where the mixer's running time puts it at now. The mixer plays at the audio device's clock, which drifts from the Go clock by tens of parts per million: over a loop of hours, a voice paced by the Go clock alone would drain its half second ahead or queue without bound.
+// sync moves the voice's start on the Go clock to where the mixer's running time puts it at now,
+// using the clock sample recorded on the mixer's thread without calling GStreamer on GTK's thread.
 func (v *trackVoice) sync(m *soundMixer, now time.Time) {
-	if running := gstElementRunningTime(m.pipeline); running != math.MaxUint64 {
-		v.started = now.Add(v.base - time.Duration(running))
+	if running, at := m.clockSample(); running != math.MaxUint64 && !at.IsZero() {
+		v.started = at.Add(v.base - time.Duration(running))
 	}
 }
 
 func (m *soundMixer) removeTrack(v *trackVoice) {
+	if v == nil {
+		return
+	}
+	v.gone.Store(true)
+	m.send(func() { m.removeTrackOnThread(v) })
+}
+
+func (m *soundMixer) removeTrackOnThread(v *trackVoice) {
+	v.gone.Store(true)
 	for i, t := range m.tracks {
 		if t == v {
 			m.tracks = append(m.tracks[:i], m.tracks[i+1:]...)
 			break
 		}
+	}
+	if v.bin == 0 {
+		return
 	}
 	gstElementSetState(v.bin, gstStateNull)
 	if v.src != 0 && v.pad != 0 {
@@ -111,15 +145,51 @@ func (m *soundMixer) removeTrack(v *trackVoice) {
 		gstObjectUnref(v.pad)
 	}
 	gstBinRemove(m.pipeline, v.bin)
-	v.gone = true
+	v.bin, v.src, v.pad, v.appsrc, v.volume = 0, 0, 0, 0, 0
 }
 
 func (v *trackVoice) setVolume(volume float32) {
-	var value gValue
-	gValueInit(&value, gTypeDouble)
-	gValueSetDouble(&value, float64(volume))
-	gObjectSetProperty(v.volume, cstr("volume"), &value)
-	gValueUnset(&value)
+	if v == nil || v.mixer == nil || v.gone.Load() {
+		return
+	}
+	v.mixer.send(func() {
+		if v.volume == 0 || v.gone.Load() {
+			return
+		}
+		var value gValue
+		gValueInit(&value, gTypeDouble)
+		gValueSetDouble(&value, float64(volume))
+		gObjectSetProperty(v.volume, cstr("volume"), &value)
+		gValueUnset(&value)
+	})
+}
+
+func (v *trackVoice) pushBuffer(pcm []byte, start uint64, duration time.Duration) bool {
+	if v.failed.Load() || v.gone.Load() || v.mixer == nil {
+		return false
+	}
+	return v.mixer.send(func() {
+		if v.appsrc == 0 || v.gone.Load() {
+			return
+		}
+		if !pushSoundBuffer(v.appsrc, pcm, start, duration) {
+			v.failed.Store(true)
+		}
+	})
+}
+
+func (v *trackVoice) pushEOS() bool {
+	if v.failed.Load() || v.gone.Load() || v.mixer == nil {
+		return false
+	}
+	return v.mixer.send(func() {
+		if v.appsrc == 0 || v.gone.Load() {
+			return
+		}
+		if gstAppSrcEndOfStream(v.appsrc) != 0 {
+			v.failed.Store(true)
+		}
+	})
 }
 
 // trackTime is the time of n frames at the mixer's rate.
@@ -129,6 +199,9 @@ func trackTime(n int64) time.Duration {
 
 // fill queues the track from v.next until soundLoopAhead past now, wrapping to loopFrom at loopEnd, or at the end of the track when loopEnd is -1, while loop, or queuing the end of the stream otherwise. A streamed track may have no frames ready yet, as after its seek back to the loop start: the voice queues them on a later tick, from what it already queued.
 func (v *trackVoice) fill(now time.Time, track trackFrames, loop bool, loopFrom, loopEnd func() int) bool {
+	if v.failed.Load() {
+		return false
+	}
 	for !v.eos && trackTime(v.queued) < now.Sub(v.started)+soundLoopAhead {
 		n, end := trackPiece, false
 		if loop {
@@ -146,7 +219,7 @@ func (v *trackVoice) fill(now time.Time, track trackFrames, loop bool, loopFrom,
 		if end {
 			if !loop {
 				v.eos = true
-				return gstAppSrcEndOfStream(v.appsrc) == 0
+				return v.pushEOS() || !v.failed.Load()
 			}
 			if v.lap {
 				// The loop has no frames past its start.
@@ -160,8 +233,9 @@ func (v *trackVoice) fill(now time.Time, track trackFrames, loop bool, loopFrom,
 			return true
 		}
 		start := trackTime(v.queued)
-		if !pushSoundBuffer(v.appsrc, pcm, uint64(start), trackTime(v.queued+int64(n))-start) {
-			return false
+		if !v.pushBuffer(pcm, uint64(start), trackTime(v.queued+int64(n))-start) {
+			// A mixer that closes takes no more, which is no failure of the voice: the next tick plays on in a new one.
+			return !v.failed.Load()
 		}
 		v.pieces = append(v.pieces, trackVoicePiece{at: v.queued, from: v.next, count: n, lap: v.lap})
 		v.queued += int64(n)
@@ -282,12 +356,17 @@ func (p *linuxPlayer) decodeTrack() {
 	}()
 }
 
-// trackSourceURI is the URI a track decoder streams source from, staging bytes and data URLs in the player's file as GtkMediaFile does; it runs on the decoding worker.
+// trackSourceURI is the URI a track decoder streams source from, staging bytes, data URLs and MP3s mp3tag copies in the player's file as playbin's are; it runs on the decoding worker.
 func (p *linuxPlayer) trackSourceURI(source driver.ImageSource) string {
-	if len(source.Data) == 0 && !strings.HasPrefix(source.URI, "data:") {
-		return trackURI(source.URI)
-	}
 	path := p.file.name()
+	if path == "" && len(source.Data) == 0 && !strings.HasPrefix(source.URI, "data:") {
+		if path = mp3tag.Copy(localAudio(source.URI)); path == "" {
+			return trackURI(source.URI)
+		}
+		if !p.file.hold(path) {
+			return ""
+		}
+	}
 	if path == "" {
 		var code string
 		if path, code, _ = stageAudioPlayer(source); code != "" || !p.file.hold(path) {
@@ -353,39 +432,61 @@ func trackDecodedBytes(limit time.Duration) int64 {
 	return int64(limit/time.Second+1) * 48000 * 2 * 4
 }
 
-// startTrack plays the track from the player's position in a new mixer voice, which replaces a playing one. The mixer may not play yet: tick starts the voice once it does.
+// startTrack plays the track from the player's position in a new mixer voice, which replaces a playing one. The voice is attached asynchronously on the mixer's OS thread; tick retries while the mixer is still starting up.
 func (p *linuxPlayer) startTrack() {
 	p.stopTrack()
 	a := p.audio
 	a.checkOutput()
-	if a.openMixer() == nil {
+	mixer := a.openMixer()
+	if mixer == nil {
 		p.fail(driver.AudioUnavailable, "GStreamer has no audio output")
 		return
 	}
-	v := a.mixer.startTrack(p.volume)
-	if v == nil {
+	if !mixer.playing() {
 		p.buffer(true)
 		return
 	}
-	// The track's length can differ from the stream's that played before it; the voice wraps at the track's.
-	p.duration = p.trackDuration()
-	from := p.clampPosition(p.position)
-	// A loop that plays from past its loop end starts over at the loop start, as a lap, so core takes the position going back.
-	if p.loop && p.duration > 0 && from >= p.loopTo() {
-		from = p.loopFrom()
-		p.laps++
-	}
-	v.next = int(int64(from) * soundRate / int64(time.Second))
-	p.voice, p.position = v, from
-	if !p.feed(time.Now()) {
-		return
-	}
-	p.buffer(false)
-	p.lastProgress = time.Now()
-	if !p.playing {
-		p.playing = true
-		p.report(driver.AudioPlaying)
-	}
+	p.starting = mixer
+	p.buffer(true)
+	gen := p.trackGen
+	mixer.startTrackAsync(p.volume, func(v *trackVoice) {
+		posted := p.owner.post(func() {
+			if p.closed || p.trackGen != gen || !p.wanted || p.audio == nil || p.audio.mixer != mixer || p.track == nil {
+				if v != nil {
+					mixer.removeTrack(v)
+				}
+				return
+			}
+			p.starting = nil
+			if v == nil {
+				p.buffer(true)
+				return
+			}
+			// The track's length can differ from the stream's that played before it; the voice wraps at the track's.
+			p.duration = p.trackDuration()
+			from := p.clampPosition(p.position)
+			// A loop that plays from past its loop end starts over at the loop start, as a lap, so core takes the position going back.
+			if p.loop && p.duration > 0 && from >= p.loopTo() {
+				from = p.loopFrom()
+				p.laps++
+			}
+			v.next = int(int64(from) * soundRate / int64(time.Second))
+			p.voice, p.position = v, from
+			if !p.feed(time.Now()) {
+				return
+			}
+			p.buffer(false)
+			p.lastProgress = time.Now()
+			if !p.playing {
+				p.playing = true
+				p.report(driver.AudioPlaying)
+			}
+			a.ensureTick()
+		})
+		if !posted && v != nil {
+			mixer.removeTrack(v)
+		}
+	})
 }
 
 // trackDuration is the track's length, or the duration the player already knows while a streamed track cannot tell its own.
@@ -430,11 +531,13 @@ func (p *linuxPlayer) clampPosition(position time.Duration) time.Duration {
 }
 
 func (p *linuxPlayer) stopTrack() {
+	p.trackGen++
+	p.starting = nil
 	if p.voice == nil {
 		return
 	}
-	if !p.voice.gone && p.audio != nil && p.audio.mixer != nil {
-		p.audio.mixer.removeTrack(p.voice)
+	if !p.voice.gone.Load() {
+		p.voice.mixer.removeTrack(p.voice)
 	}
 	p.voice = nil
 }
@@ -449,13 +552,14 @@ func (p *linuxPlayer) restartTrack() {
 // tickTrack plays the decoded track on the audio tick: it starts the voice once the mixer plays, keeps it queued, and reports progress, laps and the end.
 func (p *linuxPlayer) tickTrack(now time.Time) bool {
 	if p.voice == nil {
-		if p.wanted && p.track != nil {
+		// A mixer that closed before it answered never does.
+		if p.wanted && p.track != nil && (p.starting == nil || p.starting != p.audio.mixer) {
 			p.startTrack()
 		}
 		return p.wanted
 	}
-	if v := p.voice; v.gone {
-		// The mixer closed under the voice, as when the system's output device changes. A new mixer plays on from where the voice was; a voice the output closed within its first second fails, so a broken output does not restart it on every tick.
+	if v := p.voice; v.gone.Load() || v.mixer != p.audio.mixer {
+		// The mixer closed under the voice, as when the system's output device changes. Its thread may still be stopping the pipeline, and the voice with it. A new mixer plays on from where the voice was; a voice the output closed within its first second fails, so a broken output does not restart it on every tick.
 		p.trackPosition(now)
 		p.voice = nil
 		if now.Sub(v.started) < trackRestartAfter {
@@ -467,9 +571,7 @@ func (p *linuxPlayer) tickTrack(now time.Time) bool {
 		}
 		return p.wanted
 	}
-	if a := p.audio; a.mixer != nil {
-		p.voice.sync(a.mixer, now)
-	}
+	p.voice.sync(p.voice.mixer, now)
 	lapped, done := p.trackPosition(now)
 	if done {
 		p.stopTrack()

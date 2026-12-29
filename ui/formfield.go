@@ -7,18 +7,20 @@ import (
 
 // FormField is a row of a FormSection that edits text: Title, then the
 // Input with no box of its own, filling the rest of the row and aligned
-// to its end. The Input's Label is Title unless it has one.
+// to its end. The Input's Label is Title unless it has one, and Title
+// takes the danger color while the Input is Invalid.
 type FormField struct {
-	Title  string
-	Input  base.Input
-	TestID string
+	Title     string
+	TitleFunc func() string
+	Input     base.Input
+	TestID    string
 }
 
 // Render implements core.Node.
 func (f FormField) Render(cx *core.Scope) core.Node {
 	in := f.Input
-	if in.Label == "" {
-		in.Label = f.Title
+	if in.Label == "" && in.LabelFunc == nil {
+		in.Label, in.LabelFunc = textPair(f.Title, f.TitleFunc)
 	}
 	row := formRowHeightFor(cx)
 	height, pad := ButtonHeight, core.Points(6)
@@ -31,7 +33,17 @@ func (f FormField) Render(cx *core.Scope) core.Node {
 	in.Style = core.Style{FlexGrow: 1, FlexShrink: core.Shrink(1), MinWidth: core.Pt(0), Height: core.Pt(height), FontSize: 13,
 		TextAlign: core.TextAlignEnd, Disabled: Dimmed(),
 		Color: core.ColorText, PlaceholderColor: ColorFaint, SelectionColor: core.ColorSelection, CaretColor: core.ColorAccent}.Merge(in.Style)
-	title := core.Text{Content: f.Title, Style: core.Style{FontSize: 13, FlexShrink: core.NoShrink, Color: core.ColorText}}
+	titleText, titleFunc := textPair(f.Title, f.TitleFunc)
+	title := core.Text{Content: titleText, ContentFunc: titleFunc, Style: core.Style{FontSize: 13, FlexShrink: core.NoShrink, Color: core.ColorText}}
+	if in.Invalid != nil {
+		// The field has no rim to show it on.
+		title.StyleFunc = func() core.Style {
+			if in.Invalid() {
+				return core.Style{Color: core.ColorDanger}
+			}
+			return core.Style{}
+		}
+	}
 	return core.View{TestID: f.TestID, Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: formRowGap,
 		MinHeight: core.Pt(row), Padding: core.Symmetric(pad, formRowPad)},
 		Children: []core.Node{title, in}}

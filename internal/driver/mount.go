@@ -2,6 +2,7 @@ package driver
 
 import (
 	"cmp"
+	"context"
 	"fmt"
 	"image"
 	"maps"
@@ -87,14 +88,17 @@ const (
 	ItemCreate ItemKind = iota + 1
 	// ItemInsert inserts or moves ID into Parent, below sibling Before
 	// (on top when 0). Siblings rather than indices, so views a platform
-	// adds of its own cannot shift positions.
+	// adds of its own cannot shift positions. The top view of a subtree
+	// the batch adds appears on the *LayoutTransition it may carry (Payload).
 	ItemInsert
 	// ItemRemove detaches ID from its parent and keeps it.
 	ItemRemove
 	// ItemDelete detaches and destroys ID; its ID may be created again
-	// later in the same batch.
+	// later in the same batch. The top view of a subtree the batch deletes
+	// keeps showing, with what it holds, while it leaves on the
+	// *LayoutTransition it may carry (Payload).
 	ItemDelete
-	// ItemFrame moves and sizes ID relative to its parent (Frame).
+	// ItemFrame moves and sizes ID relative to its parent (Frame), on the *LayoutTransition or as the LayoutContinue it may carry (Payload).
 	ItemFrame
 	// ItemViewStyle sets what any view draws (ViewStyle).
 	ItemViewStyle
@@ -103,7 +107,8 @@ const (
 	// ItemInput configures a text field (Input).
 	ItemInput
 	// ItemInputValue sets a text field's value (Value) unless the user
-	// edited it after the edit numbered Count.
+	// edited it after the edit numbered Count. On says the field is masked,
+	// so traces hide the value.
 	ItemInputValue
 	// ItemEvents sets which events the view reports (Events).
 	ItemEvents
@@ -132,10 +137,9 @@ const (
 	// ItemCanvas replaces a canvas's drawing (Drawing), in the view's
 	// coordinates.
 	ItemCanvas
-	// ItemSetClipboard puts Value on the clipboard. On marks it sensitive, a secret the platform keeps out of clipboard history, managers, other devices and its own previews where it can; Time, when positive, is how long until it expires, which platforms with a native expiration (iOS) set as well, while core sends ItemClearClipboard after it on every platform. When Count is nonzero, which core sends only where Environment.ClipboardWriteResult, EventClipboard reports the outcome.
+	// ItemSetClipboard puts Value on the clipboard, or on the primary selection when Primary is set. On marks it sensitive, a secret the platform keeps out of clipboard history, managers, other devices and its own previews where it can; Time, when positive, is how long until it expires, which platforms with a native expiration (iOS) set as well, while core sends ItemClearClipboard after it on every platform. When Count is nonzero, which core sends only where Environment.ClipboardWriteResult, EventClipboard reports the outcome. Primary is sent only where Environment.PrimarySelection is set. Payload, when set, is the same content as HTML (HTML()), which goes on the clipboard beside the text where the platform takes one.
 	ItemSetClipboard
-	// ItemReadClipboard asks for what Clipboard names; the platform
-	// answers with EventClipboard carrying Count.
+	// ItemReadClipboard asks for what Clipboard names, from the primary selection when Primary is set; the platform answers with EventClipboard carrying Count. Primary is sent only where Environment.PrimarySelection is set.
 	ItemReadClipboard
 	// ItemAnnounce has the screen reader say Value.
 	ItemAnnounce
@@ -143,7 +147,7 @@ const (
 	// with none goes back to the one it replaced, where the platform lets
 	// an app.
 	ItemInputSource
-	// ItemKeymap replaces the surface's keyboard shortcuts (Keys), and whether it reports every key going down and up (HeldKeys); the platform consumes matching key presses and reports EventKey.
+	// ItemKeymap replaces the surface's keyboard shortcuts (Keys), whether it reports every key going down and up (HeldKeys), and the text input that takes typed text while nothing in the surface has the focus (Field, 0 for none); the platform consumes matching key presses and reports EventKey. A key that types text (KeyTypes), is no auto-repeat and matches none focuses Field before it reaches an input method, and goes on to it.
 	ItemKeymap
 	// ItemStatusBar sets the status bar (StatusBar): the layers of
 	// settings merged.
@@ -184,7 +188,7 @@ const (
 	// Count.
 	ItemImageInfo
 	// ItemSelection selects Selection in text field ID, after the batch's
-	// value; the platform clamps it to the text.
+	// value; the platform clamps it to the text. With a Count, a backend drops it when the user edited the field after the edit numbered Count-1, as a value older than the edit is, or while a value waits for a composition's end.
 	ItemSelection
 	// ItemScrollBy moves scroll view ID's offset by Point without
 	// clamping it, carrying a drag or glide in flight along, so the
@@ -227,7 +231,9 @@ const (
 	ItemAppearance
 	// ItemPopupMenu shows Menu as the platform's context menu at Point,
 	// in the root's points; desktops report a chosen item with EventMenu
-	// and answer with EventMenuClosed carrying Count.
+	// and answer with EventMenuClosed carrying Count. Frame is what it
+	// opens from, whose bottom left corner is Point, empty for a point
+	// alone; the menu keeps off it, above it where it does not fit below.
 	ItemPopupMenu
 	// ItemQuit ends the app: desktops close the window and return from
 	// Run, Android finishes its activity; iOS and the web ignore it. On
@@ -324,10 +330,10 @@ const (
 	ItemTakePhoto
 	// ItemMatch has view ID, which the batch creates and inserts, move and
 	// resize from the frame view Before shows, which the batch deletes,
-	// on the batch's LayoutAnimation Update instead of appearing with its
-	// Create; Before stops showing at once (View.MatchID). It comes after
+	// on its *LayoutTransition (Payload) instead of appearing on its
+	// insert's; Before stops showing at once (View.MatchID). It comes after
 	// the round's inserts and before its deletes, so both views are in
-	// place, and only in a batch whose LayoutAnimation has an Update.
+	// place. Without a transition both views come and go as any.
 	ItemMatch
 	// ItemCheckForUpdates asks the platform's updater for a newer version
 	// of the app, in the background when On; the platform answers with
@@ -477,7 +483,8 @@ const (
 	ItemClearClipboard
 	// ItemInsertText replaces the selection in text field ID with Value, or
 	// inserts Value at a collapsed caret, as one edit obeying the field's
-	// single-line, MaxLength, Readonly and Disabled rules.
+	// single-line, MaxLength, Readonly and Disabled rules. On says the field
+	// is masked, so traces hide the text.
 	ItemInsertText
 	// ItemStartDrag begins an explicit desktop drag session configured by
 	// DragSession (*DragSessionConfig). The platform reports completion once
@@ -497,11 +504,25 @@ const (
 	ItemViewMenu
 	// ItemCommitComposition ends the input method's composition in text field ID as the user's commit would: what it composed stays in the text, then a value set during the composition applies, as at any composition's end. Nothing happens without a composition.
 	ItemCommitComposition
-	// ItemTreeOrder gives view ID's native children in the tree's order
-	// (TreeOrder), which Tab and screen readers follow, when a ZIndex has
-	// them stack in another, or nil once they stack in the tree's order
-	// again. Core sends it only where Environment.TreeOrder is set.
+	// ItemTreeOrder gives view ID's native children in the tree's order (TreeOrder), which Tab and screen readers follow, when they stack in another, by a ZIndex or as a list's cells that took other rows, or nil once they stack in the tree's order again. Core sends it only where Environment.TreeOrder is set.
 	ItemTreeOrder
+	// ItemHoldBackgroundTime asks the system to keep the app running after it leaves the screen, as hold Count, for the reason Value; ItemReleaseBackgroundTime ends hold Count, and does nothing for one that ended. A platform that grants no such time ignores both; one that does reports EventBackgroundTimeExpired when it refuses the hold or takes the time back, and by then ends it itself.
+	ItemHoldBackgroundTime
+	ItemReleaseBackgroundTime
+	// ItemPickMedia shows the system's photo-library media picker (images,
+	// videos, or both) for Media; the platform answers with EventFiles
+	// carrying Count.
+	ItemPickMedia
+	// ItemTextLoupe shows or updates (On true) or hides (On false) the
+	// platform's native text selection magnifier (UITextLoupeSession on iOS
+	// 17+, Magnifier on Android) for view ID, with Point the touch center and Frame the active caret
+	// or handle box, both in the surface's points (a zero-height Frame tracks
+	// Point directly). Platforms without a native loupe ignore it.
+	ItemTextLoupe
+	// ItemFocusStart says where Tab goes on from while nothing has the focus, once the view that had it left the tree: right after view ID in the tree's order, in native view Parent, or from the start again when ID is 0. Core sends it only where Environment.FocusStart is set.
+	ItemFocusStart
+	// ItemSaveVideo is ItemSaveFile targeting the video library on Android's pipe.
+	ItemSaveVideo
 )
 
 // EditAction is an editing action of an input's edit menus (ItemEditMenu, EventEditAction, ItemEditCommand), and a bitmask of them, such as the actions an input's EventContextMenu reports it can take.
@@ -696,10 +717,11 @@ type MountItem struct {
 	OffscreenID uint64        // ItemReleaseOffscreen
 	Bytes       int64         // ItemImageCacheLimit
 	ID          NodeID
-	Parent      NodeID // ItemInsert
+	Parent      NodeID // ItemInsert, ItemFocusStart
 	Before      NodeID // ItemInsert
 	Uncovered   NodeID // ItemBackPreview
 	Scrim       NodeID // ItemBackPreview
+	Field       NodeID // ItemKeymap
 	Count       uint32 // ItemInputValue, ItemHistory, etc.
 
 	Kind             ItemKind
@@ -714,8 +736,15 @@ type MountItem struct {
 	BackTaken        bool          // ItemHistory
 	HeldKeys         bool          // ItemKeymap
 	HeldMouseButtons bool          // ItemKeymap
-	On               bool          // ItemDock, ItemSetLaunchAtLogin, ItemCheckForUpdates, ItemOpenDirectory, ItemReleaseDirectory
+	On               bool          // ItemInputValue, ItemInsertText, ItemDock, ItemSetLaunchAtLogin, ItemCheckForUpdates, ItemOpenDirectory, ItemReleaseDirectory
+	Primary          bool          // ItemSetClipboard, ItemReadClipboard
 }
+
+// LayoutContinue is the Payload of an ItemFrame whose view may still be moving on an earlier layout animation: a view that moves goes on to the new frame on the transition it has (LayoutMotion.Redirect), and one at rest is placed. An ItemFrame without a Payload places the view at once and ends what moves it.
+type LayoutContinue struct{}
+
+// Continues reports whether an ItemFrame carries LayoutContinue.
+func (m MountItem) Continues() bool { _, ok := m.Payload.(LayoutContinue); return ok }
 
 func (m MountItem) Head() *PageHead               { v, _ := m.Payload.(*PageHead); return v }
 func (m MountItem) Address() *PageAddress         { v, _ := m.Payload.(*PageAddress); return v }
@@ -764,6 +793,7 @@ func (m MountItem) PictureInPicture() *PictureInPictureConfig {
 func (m MountItem) Video() *VideoConfig           { v, _ := m.Payload.(*VideoConfig); return v }
 func (m MountItem) Native() *NativeConfig         { v, _ := m.Payload.(*NativeConfig); return v }
 func (m MountItem) Data() any                     { return m.Payload }
+func (m MountItem) HTML() string                  { v, _ := m.Payload.(string); return v }
 func (m MountItem) Animation() []AnimationOp      { v, _ := m.Payload.([]AnimationOp); return v }
 func (m MountItem) Zoom() *ZoomRequest            { v, _ := m.Payload.(*ZoomRequest); return v }
 func (m MountItem) Sticky() []StickyCell          { v, _ := m.Payload.([]StickyCell); return v }
@@ -791,6 +821,7 @@ func (m MountItem) Permission() *PermissionRequest { v, _ := m.Payload.(*Permiss
 func (m MountItem) Awake() *KeepAwake              { v, _ := m.Payload.(*KeepAwake); return v }
 func (m MountItem) Progress() *TaskProgress        { v, _ := m.Payload.(*TaskProgress); return v }
 func (m MountItem) Files() *FilesRequest           { v, _ := m.Payload.(*FilesRequest); return v }
+func (m MountItem) Media() *MediaRequest           { v, _ := m.Payload.(*MediaRequest); return v }
 func (m MountItem) Save() *SaveRequest             { v, _ := m.Payload.(*SaveRequest); return v }
 func (m MountItem) Directories() *DirectoriesRequest {
 	v, _ := m.Payload.(*DirectoriesRequest)
@@ -903,9 +934,6 @@ type MountBatch struct {
 	Items []MountItem
 	// GeometryVersion identifies the committed tree for DevTools' native geometry snapshots. Zero when no displayed geometry was requested.
 	GeometryVersion uint64
-	// LayoutAnimation, when set, animates the batch's frame changes,
-	// insertions and removals on the platform (Scope.AnimateLayout).
-	LayoutAnimation *LayoutAnimation
 	// Sent is when the engine handed the batch to the platform, for the
 	// performance monitor's latency reading; the zero time when no monitor
 	// measures.
@@ -1217,9 +1245,10 @@ type ModalConfig struct {
 type ScreenConfig struct {
 	Title string
 	// HeaderHidden hides the header; HeaderHeight is then 0.
-	HeaderHidden      bool
-	HeaderTransparent bool
-	LargeTitle        bool
+	HeaderHidden             bool
+	HeaderTransparent        bool
+	HeaderBackgroundOnScroll bool
+	LargeTitle               bool
 	// TitleFont and LargeTitleFont override the native title fonts; zero fields keep their platform defaults.
 	TitleFont, LargeTitleFont Font
 	// RightWithLargeTitle moves Android's trailing view beside its large title, returning to the toolbar as the header collapses.
@@ -1243,6 +1272,8 @@ type ScreenConfig struct {
 	// Left, Right and TitleView are the header views, each a layout root that no view holds, or 0. Left and Right take their content's size; TitleView expands to fill the room between the bar's ends when TitleFills is set and otherwise takes its content's size bounded by that room.
 	Left, Right, TitleView NodeID
 	TitleFills             bool
+	// RightItems are the views of the header's end from its start, each a layout root as Right is, which is the first of them: iOS has a bar button for each. It is nil on other platforms, on tvOS and with RightSystemItem or RightSymbols, where Right holds them all.
+	RightItems []HeaderItem
 	// Header is the screen's own header, which a platform without a
 	// native one would show; the native header leaves it unused.
 	Header NodeID
@@ -1292,6 +1323,12 @@ func (a *ScreenSearchConfig) Equal(b *ScreenSearchConfig) bool {
 		slices.Equal(a.Scopes, b.Scopes)
 }
 
+// HeaderItem is one of the views at a header's end (ScreenConfig.RightItems). Fill says it paints a background of its own, which the bar's glass would show around.
+type HeaderItem struct {
+	View NodeID
+	Fill bool
+}
+
 // HeaderSymbol is one UIKit bar button in a screen's header
 // (ScreenConfig.RightSymbols). HasBadge distinguishes an empty-text dot badge
 // (HasBadge true, Badge "") from no badge (HasBadge false).
@@ -1305,7 +1342,8 @@ type HeaderSymbol struct {
 // Equal reports whether a and b describe the same screen header configuration.
 func (a ScreenConfig) Equal(b ScreenConfig) bool {
 	return a.Title == b.Title && a.HeaderHidden == b.HeaderHidden &&
-		a.HeaderTransparent == b.HeaderTransparent && a.LargeTitle == b.LargeTitle &&
+		a.HeaderTransparent == b.HeaderTransparent && a.HeaderBackgroundOnScroll == b.HeaderBackgroundOnScroll &&
+		a.LargeTitle == b.LargeTitle &&
 		a.TitleFont.Equal(b.TitleFont) && a.LargeTitleFont.Equal(b.LargeTitleFont) &&
 		a.RightWithLargeTitle == b.RightWithLargeTitle && a.CanGoBack == b.CanGoBack &&
 		a.BackHidden == b.BackHidden && a.BackTitle == b.BackTitle &&
@@ -1313,7 +1351,7 @@ func (a ScreenConfig) Equal(b ScreenConfig) bool {
 		a.NoPopOnBack == b.NoPopOnBack && a.Background == b.Background &&
 		a.TitleColor == b.TitleColor && a.TintColor == b.TintColor &&
 		a.Left == b.Left && a.Right == b.Right && a.TitleView == b.TitleView &&
-		a.TitleFills == b.TitleFills && a.Header == b.Header &&
+		a.TitleFills == b.TitleFills && slices.Equal(a.RightItems, b.RightItems) && a.Header == b.Header &&
 		a.RightSystemItem == b.RightSystemItem && slices.Equal(a.RightSymbols, b.RightSymbols) &&
 		a.HeaderHeight == b.HeaderHeight && a.Animation == b.Animation &&
 		a.Search.Equal(b.Search)
@@ -1448,6 +1486,17 @@ const (
 // for views whose style pointer is nil.
 var ZeroViewStyle ViewStyle
 
+// HoldSlop is how far a finger moves, in points, before HoldDelay's end for its touch to stay the scroll views'.
+const HoldSlop = 8
+
+// HoldDelay is how long a finger, not a pen or a mouse, rests anywhere in a view that claims touches before the touch is the view's, from the scroll views and pans in it and around it, with no press reported; 0 is never.
+func (p *ViewProps) HoldDelay() time.Duration {
+	if !p.TouchResponder || p.Disabled {
+		return 0
+	}
+	return p.DelayLongPress
+}
+
 // ZeroViewProps is the read-only zero value of ViewProps, shared by backends
 // for views that have received no ItemViewProps.
 var ZeroViewProps ViewProps
@@ -1476,7 +1525,9 @@ type ViewProps struct {
 	// ARIA's aria-description; Hint says what activating it does.
 	Description string
 	Hint        string
-	Disabled    bool
+	// KeyShortcuts are the shortcuts that activate the element, alternatives separated by spaces, as NormalizeKeyShortcuts writes them (ARIA's aria-keyshortcuts). They describe and bind nothing; SpellKeyShortcuts writes them for a platform.
+	KeyShortcuts string
+	Disabled     bool
 	// Selected, Checked and Indeterminate (mixed) are reported to
 	// assistive technology, and Expanded when Expandable.
 	Selected bool
@@ -1514,20 +1565,24 @@ type ViewProps struct {
 	// so ViewProps stay comparable; read it with ActionList.
 	Actions *[]AccessibilityAction
 	TestID  string
-	// WindowDrag, PanActivation and selections are decided on the main
-	// thread.
-	WindowDrag    WindowDrag
-	PanActivation PanActivation
+	// WindowDrag, PanActivation, WheelActivation and selections are decided
+	// on the main thread.
+	WindowDrag      WindowDrag
+	PanActivation   PanActivation
+	WheelActivation WheelActivation
 	// PanScrollHandoff: the view's pan shares a drag with the scroll view
 	// inside it where the drag starts, on iOS and Android (View.PanScrollHandoff).
 	PanScrollHandoff bool
-	// WheelNotchesOnly: the view's OnWheel takes only a mouse wheel's
-	// notches, leaving a touchpad's scrolls to the scroll views around it
-	// (View.WheelNotchesOnly).
-	WheelNotchesOnly bool
+	// TouchPassive: the view only watches the touches it hears, so the web
+	// leaves scroll views their drags (View.TouchPassive).
+	TouchPassive bool
 	// ScrollTarget, when non-zero, names the scroll view that scrolls starting
 	// on this view go to (View.ScrollTarget).
 	ScrollTarget NodeID
+	// TouchResponder says the view claims touches as a touch responder
+	// (View.Responder), so a press on it is the view's and selection
+	// areas behind it do not select.
+	TouchResponder bool
 	// SelectionArea is a view's, Selectable, ContinuesText and SelectionColor a text's.
 	SelectionArea  bool
 	Selectable     Selectable
@@ -1559,16 +1614,19 @@ type ViewProps struct {
 	// for the platform's views in it; AppearanceSystem follows the window.
 	Appearance Appearance
 	// PointerEvents, HitSlop and DelayLongPress are the view's; a zero
-	// DelayLongPress is the platform's 500 ms.
+	// DelayLongPress is the platform's 500 ms. With TouchResponder it is
+	// also HoldDelay.
 	PointerEvents  PointerEvents
 	HitSlop        Edges
 	DelayLongPress time.Duration
 	// Ripple is Android's press ripple, nil for none. It is shared and
 	// never changed, as Actions is.
 	Ripple *Ripple
-	// DragFiles are the absolute paths of the local files a drag on the view carries out of the app, on the desktops (core.DesktopViewProps.DragFiles), nil for none; the view's events then hold EventDragFilesEnd. The list is shared and never changed, as Actions is; read it with DragFileList. DragFilesMove lets the destination move them rather than copy them.
+	// DragFiles are the absolute paths of the local files a drag on the view carries out of the app, on the desktops and iOS (core.DesktopViewProps.DragFiles), nil for none; the view's events then hold EventDragFilesEnd. The list is shared and never changed, as Actions is; read it with DragFileList. DragFilesMove lets the destination move them rather than copy them.
 	DragFiles     *[]string
 	DragFilesMove bool
+	// LoadDragFile writes one of DragFiles once the destination asks for it (core.IOSViewProps.LoadDragFile), nil for files that are there. iOS calls it on a goroutine of its own.
+	LoadDragFile *func(ctx context.Context, path string) error
 	// AcceptsValueDrop reports whether the view accepts desktop value drops (core.DesktopViewProps.OnValueDrop != nil). DropValueTypes, when non-nil and non-empty, restricts accepted payload Type names; read it with DropValueTypeList. DropValueActions, when non-zero, restricts accepted DragActions.
 	AcceptsValueDrop bool
 	DropValueActions DragActions
@@ -1702,6 +1760,13 @@ const (
 	RoleTreeGrid
 	// RoleRowHeader is a row's cell that names it, ARIA's rowheader.
 	RoleRowHeader
+	// RoleTabPanel is the content a RoleTab shows, ARIA's tabpanel: a tab that lists it in Controls names it unless it has a name of its own.
+	RoleTabPanel
+	// RoleList holds RoleListItems, ARIA's list and listitem, which screen readers announce with their count; unlike RoleListbox its items are not picked.
+	RoleList
+	RoleListItem
+	// RoleTimer is a time that runs, such as a countdown or a clock, ARIA's timer: unlike RoleStatus it is no live region by default, so its ticks are not read out.
+	RoleTimer
 )
 
 // ScrollConfig configures a scroll view.
@@ -1773,6 +1838,43 @@ type TextLayoutRequest struct {
 type TextBatcher interface {
 	MeasureBatch(reqs []TextMeasureRequest) (sizes []Size, completed int)
 	LayoutBatch(reqs []TextLayoutRequest) []TextLayout
+}
+
+// TextPreparer is an optional TextEngine interface for backends that prepare
+// a batch of distinct texts together (for example CoreText preparing across
+// worker goroutines). PrepareBatch returns one PreparedText per entry in
+// texts, index for index.
+type TextPreparer interface {
+	PrepareBatch(texts []*AttributedText) []PreparedText
+}
+
+// InputTextEngine is an optional TextEngine interface for backends whose multiline editors do not lay lines out quite as their texts do. PrepareInput prepares text, a multiline input's value, for a display of ratio pixels per point; its Measure returns the height the input's editor gives it.
+type InputTextEngine interface {
+	PrepareInput(text *AttributedText, ratio float32) PreparedInput
+}
+
+// PreparedInput is a value an InputTextEngine prepared. Height is Measure's height alone, which a field that grows asks for with each key, without laying the text out a second time for the width.
+type PreparedInput interface {
+	PreparedText
+	Height(maxWidth Points) Points
+}
+
+// TextColorAtDraw is an optional TextEngine interface for engines whose
+// prepared state and final layout do not bake foreground colors (drawing
+// colors from the AttributedText/TextContent instead), so texts differing
+// only in color can share one PreparedText and final TextLayout.
+type TextColorAtDraw interface {
+	DrawsColorsFromText() bool
+}
+
+// SharedTextLayout is an optional TextLayout interface for layouts that
+// support atomic reference counting so core's MeasureCache can retain and
+// share one final layout across equal text nodes and across commits. Each
+// Retain must be paired with a Release; underlying resources are freed only
+// when all owners have released.
+type SharedTextLayout interface {
+	TextLayout
+	Retain()
 }
 
 // PreparedText is text a TextEngine shaped.
@@ -1859,12 +1961,13 @@ type ImageSource struct {
 	// when mounted or prepared, and custom headers are stripped across
 	// cross-origin redirects.
 	Headers map[string]string
-	Data    []byte
-	// Compressed, when set, holds a GPU block-compressed 2D texture (BC1/BC3/BC7, ETC2, or ASTC 4x4). Backends that draw images on the GPU upload it natively when the device supports Format; other backends and devices without Format decode level 0 to premultiplied RGBA once and cache it.
+	// Data is the encoded image. The app must not write to it once a source has it: the same buffer is taken for the same image, so another image needs another buffer.
+	Data []byte
+	// Compressed, when set, holds a GPU block-compressed 2D texture (BC1/BC3/BC4/BC5/BC6H/BC7, ETC2, EAC, or ASTC 4x4). Backends that draw images on the GPU upload it natively when the device supports Format; other backends and devices without Format decode level 0 to premultiplied RGBA once and cache it.
 	Compressed *CompressedImage
 	// Pixels, when set, is the image itself, premultiplied as image.RGBA is: nothing loads or decodes, and the view fires no load events and fades nothing in. The core copies it when the commit that carries a new Pixels or Version runs, so the app may write the next frame into the same buffer from then on, from its next RequestAnimationFrame callback for one. Without Size it measures its pixels in points. An Image's Source, a canvas's images and a Shader's Images take pixels; a Placeholder, which shows while a source loads, ignores them.
 	Pixels *image.RGBA
-	// Frozen promises the app never writes Pixels again, as for a decoded image it caches: the core then sends the buffer itself instead of a copy each time a view mounts it, unless its rows need packing at the origin.
+	// Frozen promises the app never writes Pixels again, as for a decoded image it caches: the core then sends the buffer itself instead of a copy each time a view mounts it or a canvas draws it, unless its rows need packing at the origin.
 	Frozen bool
 	// Offscreen, when set, is a recorded 2D drawing that platforms render once into a retained offscreen surface keyed by (ID, Version) and reuse across frames without re-executing its drawing operations. Like Pixels, it loads nothing and fires no load events.
 	Offscreen *OffscreenCanvas
@@ -2000,7 +2103,7 @@ func (s ImageSource) Density() float32 {
 	return ImageDensity(s.URI)
 }
 
-// Key returns a string naming the image s loads, for caches: its URI, a digest of its bytes or compressed blocks, an offscreen canvas's ID and version, or where its pixels are and their version. Bytes are named by what they hold, not where: a collected buffer's address can come back in a new buffer of the same length, which must not be handed the image cached for the old one (#738).
+// Key returns a string naming the image s loads, for caches: its URI, a digest of its bytes or compressed blocks, an offscreen canvas's ID and version, or where its pixels are and their version. Bytes are named by what they hold, not where: a collected buffer's address can come back in a new buffer of the same length, which must not be handed the image cached for the old one (#738). A buffer is hashed only the first time.
 func (s ImageSource) Key() string {
 	var key string
 	switch {
@@ -2013,7 +2116,7 @@ func (s ImageSource) Key() string {
 	case s.Compressed != nil:
 		key = s.Compressed.Key()
 	case len(s.Data) > 0:
-		key = fmt.Sprintf("data:%x", Sum256(s.Data))
+		key = inlineDataKey(s.Data)
 	default:
 		key = s.URI
 		if HasSchemePrefix(key, "http") || HasSchemePrefix(key, "https") {

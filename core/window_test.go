@@ -518,6 +518,40 @@ func TestWindowKeyAndOwner(t *testing.T) {
 	}
 }
 
+func TestKeyedWindowReopenWhileClosing(t *testing.T) {
+	var root *Scope
+	w := newWindows(t, func(cx *Scope) {
+		root = cx
+		cx.SetShutdownMode(ShutdownOnExplicit)
+	})
+	first := root.OpenWindow(WindowOptions{Key: "dialog"}, nil)
+	w.commit()
+	first.Scope().CloseWindow()
+	if reopened := root.OpenWindow(WindowOptions{Key: "dialog"}, nil); reopened == first {
+		t.Fatal("OpenWindow returned a window whose close is pending")
+	}
+	w.commit()
+	reopened := root.OpenWindow(WindowOptions{Key: "dialog"}, nil)
+	if got := root.OpenWindow(WindowOptions{Key: "dialog"}, nil); got != reopened {
+		t.Fatal("reopened window did not take the key")
+	}
+
+	canceled := root.OpenWindow(WindowOptions{Key: "cancel"}, nil)
+	canceled.OnClosing(root, func(c *WindowClosing) { c.Cancel() })
+	canceled.Scope().CloseWindow()
+	w.dispatch(canceled.t.ID(), driver.Event{Kind: driver.EventWindowClose})
+	if got := root.OpenWindow(WindowOptions{Key: "cancel"}, nil); got != canceled {
+		t.Fatal("a canceled close kept the window unavailable for keyed reuse")
+	}
+
+	panel := root.OpenPanel(PanelOptions{Key: "mini"}, nil)
+	w.commit()
+	panel.Scope().CloseWindow()
+	if reopenedPanel := root.OpenPanel(PanelOptions{Key: "mini"}, nil); reopenedPanel == panel {
+		t.Fatal("OpenPanel returned a panel whose close is pending")
+	}
+}
+
 func TestTrayAndPanel(t *testing.T) {
 	var chosen, clicked int
 	var panel *Window
@@ -1185,6 +1219,24 @@ func TestHotKeysWithoutWindows(t *testing.T) {
 	}
 }
 
+func TestMalformedHotKeyDoesNotRegisterAnotherShortcut(t *testing.T) {
+	w := newWindows(t, func(cx *Scope) {
+		for _, key := range []string{"ctrl+shfit+q", "ctrl++q", "ctrl+k ctrl+c"} {
+			if got := cx.RegisterHotKey(key, nil).State(); got != HotKeyUnsupported {
+				t.Errorf("RegisterHotKey(%q) = %v, want unsupported", key, got)
+			}
+		}
+		cx.RegisterHotKey("Control + Q", nil)
+	})
+	items := w.take(0, driver.ItemHotKeys)
+	if len(items) != 1 {
+		t.Fatalf("sent %d registrations, want one", len(items))
+	}
+	if keys := items[0].Keys(); len(keys) != 1 || keys[0].Key != "ctrl+q" {
+		t.Fatalf("sent %+v, want only the explicit ctrl+q", keys)
+	}
+}
+
 // TestHotKeyRegistrationState: a shortcut's handle is pending until the platform answers its ID, follows each answer, a computation reading it included, goes pending again while a change to the set registers it anew, and ignores answers for IDs no longer registered and states out of range; where the platform has no global shortcuts it is unsupported at once.
 func TestHotKeyRegistrationState(t *testing.T) {
 	var first, second *HotKey
@@ -1254,6 +1306,33 @@ func TestHotKeyRegistrationState(t *testing.T) {
 	}
 	if got := (*HotKey)(nil).State(); got != HotKeyUnsupported {
 		t.Errorf("a nil handle's state is %v, want unsupported", got)
+	}
+}
+
+// A login item needs no window of the core's: it goes to a platform that takes the app's tray icons, and to no other.
+func TestLoginItemWithoutWindows(t *testing.T) {
+	for _, own := range []bool{true, false} {
+		root := testRoot(RootOptions{Post: func(func()) {}, Clock: NewManualClock(time.Unix(0, 0)), Tray: own})
+		tree := NewTree(root, ApproxTextEngine{})
+		var answers []bool
+		tree.Mount(func(cx *Scope) Node {
+			cx.SetLaunchAtLogin(true)
+			cx.LaunchAtLogin(func(on bool) { answers = append(answers, on) })
+			return View{}
+		})
+		var set, asked bool
+		if b := tree.Commit(); b != nil {
+			for _, it := range b.Items {
+				set = set || it.Kind == driver.ItemSetLaunchAtLogin && it.On
+				asked = asked || it.Kind == driver.ItemLaunchAtLogin
+			}
+		}
+		if set != own || asked != own {
+			t.Errorf("an app's own surface %v: set %v, asked %v", own, set, asked)
+		}
+		if answered := slices.Equal(answers, []bool{false}); answered == own {
+			t.Errorf("an app's own surface %v: answered %v before the platform", own, answers)
+		}
 	}
 }
 
@@ -2272,4 +2351,71 @@ func TestMainWindowOpensMaximizedAsTheAppFunctionSets(t *testing.T) {
 			t.Fatalf("reopened = %+v, want unmaximized main window", reopened)
 		}
 	})
+}
+
+// TestWindowFocused: Window.Focused is tracked and true for the one window the platform says takes the keyboard, a closed window's false, and Env.WindowFocused the same in the window's content.
+func TestWindowFocused(t *testing.T) {
+	var app, inFirst *Scope
+	var first, second *Window
+	var seen []string
+	w := newWindows(t, func(cx *Scope) {
+		app = cx
+		first = cx.OpenWindow(WindowOptions{Title: "first"}, func(cx *Scope) Node { inFirst = cx; return View{} })
+		second = cx.OpenWindow(WindowOptions{Title: "second"}, func(*Scope) Node { return View{} })
+		cx.Effect(func() {
+			switch {
+			case first.Focused():
+				seen = append(seen, "first")
+			case second.Focused():
+				seen = append(seen, "second")
+			default:
+				seen = append(seen, "none")
+			}
+		})
+	})
+	focus := func(on *Window) {
+		app.Batch(func() {
+			for _, tree := range w.app.Surfaces() {
+				tree.SetWindowFocused(tree.Window() == on)
+			}
+		})
+	}
+	check := func(want ...string) {
+		t.Helper()
+		if !slices.Equal(seen, want) {
+			t.Fatalf("the effect saw %q, want %q", seen, want)
+		}
+	}
+	check("none")
+	focus(first)
+	check("none", "first")
+	if !Untracked(inFirst, inFirst.Env().WindowFocused) || Untracked(app, app.Env().WindowFocused) {
+		t.Fatal("Env.WindowFocused is not that of the window the scope is in")
+	}
+	// The app being active says nothing about which of its windows has the keyboard.
+	for _, tree := range w.app.Surfaces() {
+		tree.SetEnvironment(Environment{OS: OSMacOS})
+	}
+	check("none", "first")
+	focus(second)
+	check("none", "first", "second")
+	second.Close()
+	w.commit()
+	check("none", "first", "second", "none")
+	if second.Focused() || (*Window)(nil).Focused() {
+		t.Fatal("a closed window or none has the keyboard")
+	}
+}
+
+// TestWindowFocusedFollowsLifecycle: where the platform tells no windows apart, as on phones and the web, the window has the keyboard while the app is active.
+func TestWindowFocusedFollowsLifecycle(t *testing.T) {
+	var env *Env
+	h := newHost(t, Size{Width: 100, Height: 100}, func(cx *Scope) Node { env = cx.Env(); return View{} })
+	h.commit()
+	for _, life := range []Lifecycle{LifecycleActive, LifecycleInactive, LifecycleActive, LifecycleBackground} {
+		h.tree.SetEnvironment(Environment{OS: OSIOS, Lifecycle: life})
+		if got := env.WindowFocused(); got != (life == LifecycleActive) {
+			t.Fatalf("with the app %v, WindowFocused is %v", life, got)
+		}
+	}
 }

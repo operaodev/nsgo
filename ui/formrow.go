@@ -22,7 +22,7 @@ const (
 	FormRowDanger
 )
 
-// FormRow is a row of a FormSection: Leading or an Icon on a tile, Title over Detail, then Value in the muted color and the Control. With OnPress it is a button; core.RoleRadio gives it base.Radio's controlled selection and keyboard behavior within a base.RadioGroup.
+// FormRow is a row of a FormSection: Leading or an Icon on a tile, Title over Detail, then Value in the muted color and the Control. Of the text and the Value, the shorter keeps its words whole while the longer gives way, and two long ones share the row evenly. With OnPress it is a button; core.RoleRadio gives it base.Radio's controlled selection and keyboard behavior within a base.RadioGroup.
 type FormRow struct {
 	Icon func() *core.SVG
 	// TileSize is the side of the icon tile in points, 24 when zero.
@@ -54,6 +54,8 @@ type FormRow struct {
 	// LabelFunc binds an explicit accessible name; an empty name uses Title.
 	LabelFunc func() string
 	TestID    string
+	// Style merges over the row's. A pressable row has no look under the pointer unless it sets Hover; its Active replaces the press fill, and its Checked marks the chosen core.RoleRadio row.
+	Style core.Style
 }
 
 // Render implements core.Node.
@@ -81,11 +83,14 @@ func (r FormRow) Render(cx *core.Scope) core.Node {
 		},
 			Children: []core.Node{core.Icon{SVGFunc: r.Icon, Style: core.Style{Width: core.Pt(width * 14 / formIconTile), Height: core.Pt(width * 14 / formIconTile), Color: core.ColorAccentText}}}})
 	}
-	texts := []core.Node{core.Text{Content: r.Title, ContentFunc: r.TitleFunc, MaxLines: r.TitleMaxLines, Style: TypeBody.Merge(core.Style{Color: tint}).Merge(r.TitleStyle)}}
+	titleStyle := core.Style{FontSize: TypeBody.FontSize, LineHeight: TypeBody.LineHeight, Color: tint}
+	titleStyle = mergeStyle(titleStyle, r.TitleStyle)
+	texts := make([]core.Node, 1, 3)
+	texts[0] = core.Text{Content: r.Title, ContentFunc: r.TitleFunc, MaxLines: r.TitleMaxLines, Style: titleStyle}
 	if r.Detail != "" || r.DetailFunc != nil {
+		detailStyle := mergeStyle(core.Style{FontSize: 11.5, FontWeight: Regular, LineHeight: 15, Color: core.ColorTextMuted}, r.DetailStyle)
 		texts = append(texts, core.Show{When: func() bool { return textValue(r.Detail, r.DetailFunc) != "" }, Then: func(*core.Scope) core.Node {
-			return core.Text{Content: r.Detail, ContentFunc: r.DetailFunc,
-				Style: core.Style{FontSize: 11.5, FontWeight: Regular, LineHeight: 15, Color: core.ColorTextMuted}.Merge(r.DetailStyle)}
+			return core.Text{Content: r.Detail, ContentFunc: r.DetailFunc, Style: detailStyle}
 		}})
 	}
 	if r.Below != nil {
@@ -107,10 +112,19 @@ func (r FormRow) Render(cx *core.Scope) core.Node {
 	}
 	style := core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: formRowGap, MinHeight: core.Pt(cmp.Or(r.MinHeight, formRowHeightFor(cx))),
 		Padding: core.Symmetric(6, formRowPad)}
+	if r.Value != nil {
+		// A flex row would take from the title and the value by their widths, breaking a short one beside a long one. These two columns instead grow evenly up to their content, so the shorter stays whole and the longer takes what is left, and then the text's fills the row.
+		style.Display, style.GridAutoFlow, style.GridAutoColumns = core.DisplayGrid, core.FlowColumn, "max-content"
+		style.GridTemplateColumns = "minmax(0, auto) minmax(0, max-content)"
+		if width != 0 {
+			style.GridTemplateColumns = "max-content " + style.GridTemplateColumns
+		}
+	}
 	label, labelFunc := textBinding(r.Label, r.LabelFunc, r.Title, r.TitleFunc)
 	if r.Role == core.RoleRadio {
 		style.FocusVisible = FocusRing(-2)
 		style.Disabled = Dimmed()
+		style = mergeStyle(style, r.Style)
 		return base.Radio{Label: label, LabelFunc: labelFunc, TestID: r.TestID, Checked: r.Checked, Disabled: r.Disabled,
 			OnChange: func(bool) {
 				if r.OnPress != nil {
@@ -123,13 +137,13 @@ func (r FormRow) Render(cx *core.Scope) core.Node {
 		if r.Role == core.RoleNone {
 			label, labelFunc = "", nil
 		}
-		return core.View{TestID: r.TestID, Role: r.Role, Label: label, LabelFunc: labelFunc, Style: style, Children: children}
+		return core.View{TestID: r.TestID, Role: r.Role, Label: label, LabelFunc: labelFunc, Style: mergeStyle(style, r.Style), Children: children}
 	}
-	style.Active = &core.Style{Background: core.ColorSurfaceHover}
+	style.Active = &surfaceHoverStyle
 	style.FocusVisible = FocusRing(-2)
 	style.Disabled = Dimmed()
 	return base.Button{Role: r.Role, Label: label, LabelFunc: labelFunc, TestID: r.TestID, Disabled: r.Disabled, OnPress: func(core.PressEvent) { r.OnPress() },
-		Style:    style,
+		Style:    mergeStyle(style, r.Style),
 		Children: children}
 }
 

@@ -395,6 +395,19 @@ func TestRestrictedWebViewNavigationGrants(t *testing.T) {
 		t.Fatalf("page left after refused Ref.Load: %s", got)
 	}
 
+	// The backend itself refuses HTML at an ungranted base URL, which core drops before it.
+	cx.Post(func() {
+		for _, v := range s.views {
+			if v != nil && v.web != nil {
+				s.loadFrame(v, driver.WebSource{HTML: "<p>based</p>", BaseURL: "https://evil.invalid/base"})
+			}
+		}
+	})
+	wait("refused base URL", func() bool { return hasError("https://evil.invalid/base") })
+	if got := eval(`document.body.dataset.stay`); got != `"yes"` {
+		t.Fatalf("page left after a refused base URL: %s", got)
+	}
+
 	// 5. Navigating to a granted host via link succeeds cleanly and reports the destination URL.
 	cx.Post(func() { ref.InjectJavaScript(`document.getElementById("ok-link").click()`) })
 	wait("allowed navigation load", func() bool { mu.Lock(); defer mu.Unlock(); return loads >= 2 })

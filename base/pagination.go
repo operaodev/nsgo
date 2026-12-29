@@ -99,9 +99,11 @@ type Pagination struct {
 	Disabled     func() bool
 	// PreviousLabel and NextLabel are what assistive technology says for
 	// Previous and Next, and their content without RenderItem, else ‹ and ›.
-	PreviousLabel string
-	NextLabel     string
-	OnChange      func(page int)
+	PreviousLabel     string
+	PreviousLabelFunc func() string
+	NextLabel         string
+	NextLabelFunc     func() string
+	OnChange          func(page int)
 	// RenderItem draws each item's content from its state.
 	RenderItem func(item PaginationItem) core.Node
 	ItemClass  string
@@ -113,10 +115,12 @@ type Pagination struct {
 	StyleFunc     func() core.Style
 	Children      []core.Node
 	Label         string
+	LabelFunc     func() string
 	TestID        string
-	// OnLayout and Tooltip are its view's, as a core.View's.
-	OnLayout func(core.Bounds)
-	Tooltip  core.Node
+	// OnLayout, OnFocusIn, OnFocusOut and Tooltip are its view's, as a core.View's.
+	OnLayout              func(core.Bounds)
+	OnFocusIn, OnFocusOut func()
+	Tooltip               core.Node
 }
 
 // Render implements core.Node.
@@ -141,7 +145,7 @@ func (p Pagination) Render(cx *core.Scope) core.Node {
 	}
 	children = append(children, p.Children...)
 	children = append(children, p.step(cx, false, current, total, request))
-	return core.View{Class: p.Class, Style: style, StyleFunc: p.StyleFunc, Role: core.RoleNavigation, Label: p.Label, TestID: p.TestID, OnLayout: p.OnLayout, Tooltip: p.Tooltip,
+	return core.View{Class: p.Class, Style: style, StyleFunc: p.StyleFunc, Role: core.RoleNavigation, Label: p.Label, LabelFunc: p.LabelFunc, TestID: p.TestID, OnLayout: p.OnLayout, OnFocusIn: p.OnFocusIn, OnFocusOut: p.OnFocusOut, Tooltip: p.Tooltip,
 		Children: children}
 }
 
@@ -177,21 +181,30 @@ func (p Pagination) step(cx *core.Scope, previous bool, current, total *core.Mem
 		return current.Get() + 1
 	}
 	disabled := func() bool { return is(p.Disabled) || atEnd() }
-	kind, label, mark := PaginationNext, p.NextLabel, "›"
+	kind, label, labelFunc, fallback := PaginationNext, p.NextLabel, p.NextLabelFunc, "›"
 	if previous {
-		kind, label, mark = PaginationPrevious, p.PreviousLabel, "‹"
+		kind, label, labelFunc, fallback = PaginationPrevious, p.PreviousLabel, p.PreviousLabelFunc, "‹"
 	}
-	if label != "" {
-		mark = label
+	def := func() string {
+		if labelFunc != nil {
+			if l := labelFunc(); l != "" {
+				return l
+			}
+			return fallback
+		}
+		if label != "" {
+			return label
+		}
+		return fallback
 	}
 	state := func() PaginationItem { return PaginationItem{Kind: kind, Page: target(), Disabled: disabled()} }
-	return core.View{Role: core.RoleButton, Label: label, Disabled: disabled, Class: p.ItemClass, Style: p.ItemStyle, StyleFunc: p.ItemStyleFunc,
+	return core.View{Role: core.RoleButton, Label: label, LabelFunc: labelFunc, Disabled: disabled, Class: p.ItemClass, Style: p.ItemStyle, StyleFunc: p.ItemStyleFunc,
 		OnPress: func(core.PressEvent) {
 			if !core.Untracked(cx, disabled) {
 				request(core.Untracked(cx, target))
 			}
 		},
-		Children: []core.Node{p.content(nil, state, func() string { return mark })}}
+		Children: []core.Node{p.content(nil, state, def)}}
 }
 
 // place is place at of the row: a page view and, past the first, which
@@ -219,6 +232,12 @@ func (p Pagination) place(cx *core.Scope, at int, items *core.Memo[[]PaginationI
 			if p.ItemStyleFunc != nil {
 				s = p.ItemStyleFunc()
 			}
+			if is(p.Disabled) && isCurrent() {
+				// The current page stays marked, though a disabled view leaves its Selected style out.
+				if on := p.ItemStyle.Merge(s).Selected; on != nil {
+					s = s.Merge(*on)
+				}
+			}
 			if !shown() {
 				s.Display = core.DisplayNone
 			}
@@ -228,7 +247,13 @@ func (p Pagination) place(cx *core.Scope, at int, items *core.Memo[[]PaginationI
 	state := func() PaginationItem {
 		return PaginationItem{Kind: PaginationPage, Page: number(), Current: isCurrent(), Disabled: is(p.Disabled)}
 	}
-	page := core.View{Role: core.RoleButton, Disabled: p.Disabled, Selected: isCurrent, Class: p.ItemClass, Style: p.ItemStyle, StyleFunc: hide(pageShown),
+	currentPage := func() core.AccessibilityCurrent {
+		if isCurrent() {
+			return core.AccessibilityCurrentPage
+		}
+		return core.AccessibilityCurrentNone
+	}
+	page := core.View{Role: core.RoleButton, Disabled: p.Disabled, Selected: isCurrent, AccessibilityCurrent: currentPage, Class: p.ItemClass, Style: p.ItemStyle, StyleFunc: hide(pageShown),
 		OnPress: func(core.PressEvent) {
 			if n := core.Untracked(cx, number); n > 0 {
 				request(n)

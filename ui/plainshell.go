@@ -13,6 +13,7 @@ import (
 // none shows, as the content is.
 type PlainShell struct {
 	Title        string
+	TitleFunc    func() string
 	Leading      []core.Node
 	Actions      []core.Node
 	Content      []core.Node
@@ -24,9 +25,19 @@ type PlainShell struct {
 func (p PlainShell) Render(cx *core.Scope) core.Node {
 	hideTitleBar(cx)
 	lead := p.Leading
-	if lead == nil && p.Title != "" {
-		lead = []core.Node{core.Text{Content: p.Title, MaxLines: 1, Role: core.RoleHeader,
-			Style: TypeLabel.Merge(core.Style{FlexShrink: core.Shrink(1), Color: core.ColorText})}}
+	title, titleFunc := textPair(p.Title, p.TitleFunc)
+	if lead == nil && (title != "" || titleFunc != nil) {
+		t := core.Text{Content: title, ContentFunc: titleFunc, MaxLines: 1, Role: core.RoleHeader,
+			Style: TypeLabel.Merge(core.Style{FlexShrink: core.Shrink(1), Color: core.ColorText})}
+		if titleFunc != nil {
+			t.StyleFunc = func() core.Style {
+				if titleFunc() == "" {
+					return core.Style{Display: core.DisplayNone}
+				}
+				return core.Style{}
+			}
+		}
+		lead = []core.Node{t}
 	}
 	head := []core.Node{core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 8, FlexGrow: 1,
 		FlexShrink: core.Shrink(1), MinWidth: core.Pt(0), Height: core.Pct(100), Overflow: core.Hidden}, Children: lead}}

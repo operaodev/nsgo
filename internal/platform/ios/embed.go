@@ -70,6 +70,11 @@ func StartEmbedded(resources string) {
 			return engine.OpenFileStorage(data)
 		},
 	})
+	registerEmbedClasses()
+}
+
+// registerEmbedClasses registers the classes the framework's header declares.
+func registerEmbedClasses() {
 	classContext = register("NSGoComponentContext", apple.Class("NSObject"), nil, []objc.MethodDef{
 		{Cmd: sel("emit:data:"), Fn: func(self objc.ID, _ objc.SEL, name, data objc.ID) {
 			if cx := contexts[self]; cx != nil {
@@ -93,6 +98,7 @@ type embedState struct {
 	params, dataDir, locale objc.ID
 	tokens, darkTokens      objc.ID
 	onError, onOpenURL      objc.ID
+	onStopped               objc.ID
 	fontScale               float64
 	// hostStyle is the overrideUserInterfaceStyle the host set, which an
 	// appearance the app forces hides; handlers are the host's blocks,
@@ -100,6 +106,8 @@ type embedState struct {
 	hostStyle int
 	handlers  map[string]objc.ID
 	factories map[string]objc.ID
+	// moving are the stacks the host is taking to another superview.
+	moving []*navStack
 }
 
 // embedded returns the surface of an NSGoView.
@@ -148,6 +156,21 @@ func embedMethods() []objc.MethodDef {
 	}
 	return append(keyCommandMethods(), []objc.MethodDef{
 		{Cmd: sel("initWithFrame:"), Fn: embedInit},
+		// The host may take the view to another controller.
+		{Cmd: sel("willMoveToSuperview:"), Fn: func(self objc.ID, cmd objc.SEL, superview objc.ID) {
+			apple.Super(self, cmd, superview)
+			if s := embedded(self); s != nil {
+				s.embed.moving = append(s.embed.moving, s.leaveParents(self)...)
+			}
+		}},
+		{Cmd: sel("didMoveToSuperview"), Fn: func(self objc.ID, cmd objc.SEL) {
+			apple.Super(self, cmd)
+			if s := embedded(self); s != nil {
+				moved := s.embed.moving
+				s.embed.moving = nil
+				joinParents(moved)
+			}
+		}},
 		// Hardware keys reach the view while a field in it has the focus.
 		{Cmd: sel("pressesBegan:withEvent:"), Fn: pressesBegan},
 		{Cmd: sel("pressesEnded:withEvent:"), Fn: pressesEnded},
@@ -210,6 +233,8 @@ func embedMethods() []objc.MethodDef {
 		{Cmd: sel("setDarkTokens:"), Fn: setter(func(e *embedState) *objc.ID { return &e.darkTokens }, (*surface).applyTokens)},
 		{Cmd: sel("onError"), Fn: getter(func(e *embedState) objc.ID { return e.onError })},
 		{Cmd: sel("setOnError:"), Fn: setter(func(e *embedState) *objc.ID { return &e.onError }, nil)},
+		{Cmd: sel("onStopped"), Fn: getter(func(e *embedState) objc.ID { return e.onStopped })},
+		{Cmd: sel("setOnStopped:"), Fn: setter(func(e *embedState) *objc.ID { return &e.onStopped }, nil)},
 		{Cmd: sel("onOpenURL"), Fn: getter(func(e *embedState) objc.ID { return e.onOpenURL })},
 		{Cmd: sel("setOnOpenURL:"), Fn: setter(func(e *embedState) *objc.ID { return &e.onOpenURL }, (*surface).routeURLs)},
 		{Cmd: sel("preferredScreenEdgesDeferringSystemGestures"), Fn: func(self objc.ID, _ objc.SEL) uint {
@@ -283,14 +308,28 @@ func embedInit(self objc.ID, cmd objc.SEL, frame apple.CGRect) objc.ID {
 	s.embed = &embedState{handlers: map[string]objc.ID{}, factories: map[string]objc.ID{}}
 	s.host = engine.HostOptions{Channel: engine.NewHost(), Settings: &engine.HostSettings{}}
 	s.host.OnError = func(err error) {
-		apple.OnMain(func() {
-			if s.embed.onError != 0 {
-				apple.CallBlock(s.embed.onError, uintptr(apple.NSString(err.Error())))
-			}
-		})
+		if embedOpts.OnError != nil {
+			embedOpts.OnError(err)
+		}
+		s.report(&s.embed.onError, err)
 	}
+	s.host.OnStopped = func(err error) { s.report(&s.embed.onStopped, err) }
 	views[self] = &view{surface: s}
 	return self
+}
+
+// report calls the host's block in slot with err on the main thread, unless the view has closed by then.
+func (s *surface) report(slot *objc.ID, err error) {
+	apple.OnMain(func() {
+		block := *slot
+		if s.closed || block == 0 {
+			return
+		}
+		// The host may release the view here, which releases the block as it runs.
+		block.Send(sel("retain"))
+		defer block.Send(selRelease)
+		apple.CallBlock(block, uintptr(apple.NSString(err.Error())))
+	})
 }
 
 // embedMoved starts an NSGoView's app once it is in a window, and stops
@@ -337,7 +376,7 @@ func (s *surface) close() {
 		return
 	}
 	s.closed = true
-	s.releaseSpareBar()
+	s.endLoupe(nil)
 	s.dismissAppClipOverlay()
 	s.stopHapticPattern()
 	if clear, ok := nowPlayingClears.Get(); ok {
@@ -364,6 +403,9 @@ func (s *surface) close() {
 	if relAll, ok := awakeReleaseAll.Get(); ok {
 		relAll(s)
 	}
+	if relAll, ok := bgTimeReleaseAll.Get(); ok {
+		relAll(s)
+	}
 	if clearImgs, ok := canvasImageClear.Get(); ok {
 		clearImgs(s)
 	}
@@ -372,12 +414,15 @@ func (s *surface) close() {
 		s.audio.Close()
 		s.audio = nil
 	}
+	s.blockNative(nil)
 	// Its views let go of what they hold, shaders' layers and threads among it; their native views stay where they are and go with the surface's.
 	for _, v := range s.views {
 		if v != nil {
 			s.delete(v, true)
 		}
 	}
+	s.closeSheets()
+	s.treeOrders = nil
 	s.releaseGhosts()
 	// Its native objects go with it, and their addresses come back.
 	for id, v := range views {
@@ -393,7 +438,7 @@ func (s *surface) releaseEmbed() {
 	if e == nil {
 		return
 	}
-	for _, o := range []*objc.ID{&e.params, &e.dataDir, &e.locale, &e.tokens, &e.darkTokens, &e.onError, &e.onOpenURL} {
+	for _, o := range []*objc.ID{&e.params, &e.dataDir, &e.locale, &e.tokens, &e.darkTokens, &e.onError, &e.onStopped, &e.onOpenURL} {
 		if *o != 0 {
 			o.Send(selRelease)
 			*o = 0

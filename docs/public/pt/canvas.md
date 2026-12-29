@@ -33,6 +33,28 @@ d.SetFillGradient(core.CanvasLinear(0, 0, float32(size.Width), 0,
 - `FillFromView` e `StrokeFromView` pegam cores do tema.
 - `Em` dimensiona um canvas em ems da fonte, para ele acompanhar o texto.
 
+### Sombras e gradientes suaves
+
+Uma sombra ou um gradiente largo e tênue pode mostrar degraus, pois as cores de uma tela têm 256 níveis por canal. `SetDither(true)` os esconde com um padrão fixo de menos de um nível:
+
+```go
+d.Save().SetDither(true).SetShadow(core.RGBA(0x1e1b4b, 0.1), 0, 20, 60).
+	SetFillColor(core.RGB(0xffffff)).FillRect(40, 40, 240, 140).Restore()
+```
+
+Vem desativado por padrão. O que ele pontilha depende da plataforma; o resto é desenhado como sem ele:
+
+| Plataforma | Sombras | Gradientes | Preenchimentos com shader |
+| --- | --- | --- | --- |
+| Linux | Sim | Sim | Sim |
+| Plataformas da Apple | Sim | O sistema já faz | Sim |
+| Windows | Não | Não | Sim |
+| Web | Não | Depende do navegador | Sim |
+| Android, HarmonyOS, miniprogramas | Não | Não | Não |
+
+- Cores sólidas continuam exatas. Uma cor translúcida que um gradiente ou shader mantém constante pode alternar entre seus dois níveis mais próximos.
+- Nas plataformas da Apple, uma sombra só é pontilhada na operação de composição padrão, source-over.
+
 ## Texto e imagens
 
 - `FillTextBox` quebra o texto em uma largura; `MeasureText` o mede com as fontes do app.
@@ -57,16 +79,17 @@ d.DrawSVGIn(badge, 12, 12, 180, 60)
 
 ```go
 d.Node(core.CanvasNode{
-	ID:        "volume",
-	Bounds:    core.Bounds{Origin: core.Point{X: x, Y: y}, Size: core.Size{Width: w, Height: h}},
-	Role:      core.RoleAdjustable,
-	Label:     "Volume",
-	Hint:      "Swipe up or down to adjust",
-	Value:     level,
-	Min:       0,
-	Max:       100,
-	Step:      10,
-	ValueText: fmt.Sprintf("%.0f%%", level),
+	ID:          "volume",
+	Bounds:      core.Bounds{Origin: core.Point{X: x, Y: y}, Size: core.Size{Width: w, Height: h}},
+	Role:        core.RoleAdjustable,
+	Label:       "Volume",
+	Hint:        "Swipe up or down to adjust",
+	Value:       level,
+	Min:         0,
+	Max:         100,
+	Step:        10,
+	ValueText:   fmt.Sprintf("%.0f%%", level),
+	Orientation: core.AccessibilityVertical,
 })
 ```
 
@@ -140,6 +163,7 @@ core.Shader{
 ```
 
 - `RenderScale` desenha os quadros com uma fração dos pixels da view por lado, de acima de 0 a 1, esticados sobre a caixa: um fundo suave, como um degradê ou nuvens, fica igual com metade dos pixels por um quarto do trabalho da GPU.
+- `FrameRate` limita quantas vezes por segundo o `nsh.time` de um programa WGSL avança, para que um fundo lento seja redesenhado menos vezes: a animação mantém a velocidade, e uma mudança de tamanho, uniforms ou imagens continua a ser desenhada de imediato. O tempo avança nos quadros da tela, então 24 desenha 20 vezes por segundo em uma tela de 60 Hz.
 - Um canvas também pode sombrear: `d.DrawShader` sombreia um retângulo, e `d.SetShader` sombreia as imagens desenhadas depois, como glifos de um atlas de campo de distância:
 
 ```go
@@ -166,4 +190,14 @@ d.ClearShader()
 
 ## Exportar um desenho
 
-`cx.RenderDrawing(d, size, scale, done)` transforma um desenho em `image.Image` sem janela, pronto para salvar como PNG. `cx.Env().CanRenderDrawings()` diz se a plataforma oferece suporte.
+`cx.RenderDrawing(d, size, scale, done)` transforma um desenho em `image.Image` sem janela, pronto para salvar como PNG. `cx.Env().CanRenderDrawings()` diz se a plataforma oferece suporte. Grave o desenho com `cx.NewDrawing()`, que mede o texto com as fontes da plataforma como um canvas faz, para que o texto centralizado ou quebrado fique onde ficaria na tela.
+
+```go
+d := cx.NewDrawing()
+d.SetTextAlign(core.TextAlignCenter).FillText("Score 1200", 300, 50, core.Font{Size: 32})
+cx.RenderDrawing(d, core.Size{Width: 600, Height: 100}, 2, func(img image.Image, err error) {
+	if err == nil {
+		saveCard(img)
+	}
+})
+```

@@ -35,91 +35,8 @@ import (
 // column up to the first the visibility shows, each holding its column's
 // box. A column's first page gets a back button to the column before, and
 // the swipe from the edge goes back to it; either reports the column
-// ("compactColumn").
-
-// UISplitViewController's enumerations.
-const (
-	splitStyleDouble, splitStyleTriple = 1, 2
-
-	splitColumnPrimary, splitColumnSupplementary, splitColumnSecondary, splitColumnCompact = 0, 1, 2, 3
-
-	splitModeAutomatic, splitModeSecondaryOnly, splitModeOneBeside, splitModeOneOver = 0, 1, 2, 3
-	splitModeTwoBeside, splitModeTwoOver, splitModeTwoDisplace                       = 4, 5, 6
-
-	splitBehaviorTile, splitBehaviorOverlay, splitBehaviorDisplace = 1, 2, 3
-
-	sizeClassCompact, sizeClassRegular = 1, 2
-)
-
-// The visibilities, as base.ColumnVisibility orders them, and their names
-// in the component's props and events.
-const (
-	splitAll = iota
-	splitDouble
-	splitDetailOnly
-)
-
-var splitNames = []string{"all", "doubleColumn", "detailOnly"}
-
-var splitColumnNames = []string{"sidebar", "content", "detail"}
-
-// splitDisplayMode is the display mode that shows visibility with triple
-// columns, as behavior lays them out: beside the detail where the columns
-// tile, over it where they overlay, displacing it where they displace.
-func splitDisplayMode(visibility int, triple bool, behavior int) int {
-	switch {
-	case visibility == splitDetailOnly:
-		return splitModeSecondaryOnly
-	case visibility == splitAll && triple:
-		switch behavior {
-		case splitBehaviorOverlay:
-			return splitModeTwoOver
-		case splitBehaviorDisplace:
-			return splitModeTwoDisplace
-		}
-		return splitModeTwoBeside
-	case behavior == splitBehaviorOverlay:
-		// Two columns' all and three's double column: one column beside
-		// or over the detail.
-		return splitModeOneOver
-	}
-	return splitModeOneBeside
-}
-
-// splitVisibilityOf is the visibility display mode mode shows with
-// triple columns, -1 for automatic.
-func splitVisibilityOf(mode int, triple bool) int {
-	switch mode {
-	case splitModeSecondaryOnly:
-		return splitDetailOnly
-	case splitModeOneBeside, splitModeOneOver:
-		if triple {
-			return splitDouble
-		}
-		return splitAll
-	case splitModeTwoBeside, splitModeTwoOver, splitModeTwoDisplace:
-		return splitAll
-	}
-	return -1
-}
-
-// splitCompactColumns is how many columns the collapsed split's stack
-// shows for visibility: up to the first it shows.
-func splitCompactColumns(visibility int, triple bool) int {
-	switch visibility {
-	case splitDouble:
-		if triple {
-			return 2
-		}
-		return 1
-	case splitDetailOnly:
-		if triple {
-			return 3
-		}
-		return 2
-	}
-	return 1
-}
+// ("compactColumn"). While columns slide, compactNav shows the arriving
+// column's opaque background behind UIKit's rounded transition corners.
 
 // splitView is one base.SplitView's split.
 type splitView struct {
@@ -127,6 +44,9 @@ type splitView struct {
 	cx *driver.NativeContext
 	// holder is the component's view, which the controller's fills.
 	holder, controller, compactNav objc.ID
+	// compactContentPop is compactNav's iOS 26+ interactiveContentPopGestureRecognizer,
+	// and compactContentDeleg the delegate UIKit gave it before splitNavDelegate wrapped it.
+	compactContentPop, compactContentDeleg objc.ID
 	// hosts are the expanded columns' controllers and pages the collapsed
 	// stack's, by column; containers the view in each that the column's
 	// box goes in.
@@ -150,6 +70,17 @@ type splitView struct {
 	// stack.
 	collapsed    bool
 	compactCount int
+	// compactMoving: compactNav's slide transition runs, the compactGenth;
+	// compactSwiping: a finger drives it; compactSyncing: setPages or
+	// goBackColumn changes compactNav's controllers.
+	compactMoving, compactSwiping, compactSyncing bool
+	compactGen                                    int
+	// compactArriving is the column a compact slide leaves on top, -1 at
+	// rest, behind the color compactNav shows around sliding columns, and
+	// ownBehind the UIColor UIKit gave it, retained while behind replaces it.
+	compactArriving int
+	behind          driver.Color
+	ownBehind       objc.ID
 	// shown is what the expanded split showed last, -1 before it shows.
 	shown int
 	// reported is the last "layout" event's frames.
@@ -164,6 +95,8 @@ type splitView struct {
 	// split has shown, so a change of what it shows is the user's or the
 	// system's, not its first.
 	dirty, appeared, closed bool
+	// contained: the controller has its columns and is in a window, under the controller around it. The columns' stacks join their controllers only then: given columns that already have a navigation controller as a child, an iPad's split of three overflows the stack in -[UIViewController _popoverController], which calls itself for ever (#6741).
+	contained bool
 }
 
 var (
@@ -257,6 +190,11 @@ func registerSplit() {
 	})
 	classSplitNavDelegate = register("NsgoSplitNavDelegate", apple.Class("NSObject"),
 		[]*objc.Protocol{objc.GetProtocol("UINavigationControllerDelegate"), objc.GetProtocol("UIGestureRecognizerDelegate")}, []objc.MethodDef{
+			{Cmd: sel("navigationController:willShowViewController:animated:"), Fn: func(_ objc.ID, _ objc.SEL, nav, controller objc.ID, animated bool) {
+				if sp := splitsOf[nav]; sp != nil {
+					sp.compactWillShow(controller, animated)
+				}
+			}},
 			// The user went back to a column's page (the back button or the
 			// swipe).
 			{Cmd: sel("navigationController:didShowViewController:animated:"), Fn: func(_ objc.ID, _ objc.SEL, nav, _ objc.ID, _ bool) {
@@ -264,14 +202,39 @@ func registerSplit() {
 					sp.compactShown()
 				}
 			}},
-			// The swipe from the edge goes back a column only from its
-			// stack's first page: further ones go back in the column's
-			// stack, by its own swipe.
-			{Cmd: sel("gestureRecognizerShouldBegin:"), Fn: func(_ objc.ID, _ objc.SEL, g objc.ID) bool {
-				for nav, sp := range splitsOf {
-					if nav == sp.compactNav && nav.Send(sel("interactivePopGestureRecognizer")) == g {
-						return sp.canGoBackColumn()
-					}
+			// The swipe goes back a column only from its stack's first page:
+			// further ones go back in the column's stack, by its own swipe.
+			{Cmd: selShouldBegin, Fn: func(_ objc.ID, _ objc.SEL, g objc.ID) bool {
+				sp := splitForGesture(g)
+				if sp == nil {
+					return false
+				}
+				if g == sp.compactContentPop {
+					return contentPopShouldBegin(g, sp.compactContentDeleg, sp.canGoBackColumn(), sp.s)
+				}
+				return sp.canGoBackColumn()
+			}},
+			{Cmd: selShouldReceive, Fn: func(_ objc.ID, _ objc.SEL, g, touch objc.ID) bool {
+				if sp := splitForGesture(g); sp != nil && g == sp.compactContentPop {
+					return contentPopShouldReceiveTouch(g, touch, sp.compactContentDeleg)
+				}
+				return true
+			}},
+			{Cmd: selShouldRequireFail, Fn: func(_ objc.ID, _ objc.SEL, g, other objc.ID) bool {
+				if sp := splitForGesture(g); sp != nil && g == sp.compactContentPop {
+					return contentPopShouldRequireFailure(g, other, sp.compactContentDeleg)
+				}
+				return false
+			}},
+			{Cmd: selShouldBeRequired, Fn: func(_ objc.ID, _ objc.SEL, g, other objc.ID) bool {
+				if sp := splitForGesture(g); sp != nil && g == sp.compactContentPop {
+					return contentPopForwardPair(sp.compactContentDeleg, selShouldBeRequired, g, other)
+				}
+				return false
+			}},
+			{Cmd: selShouldSimul, Fn: func(_ objc.ID, _ objc.SEL, g, other objc.ID) bool {
+				if sp := splitForGesture(g); sp != nil && g == sp.compactContentPop {
+					return contentPopForwardPair(sp.compactContentDeleg, selShouldSimul, g, other)
 				}
 				return false
 			}},
@@ -279,12 +242,24 @@ func registerSplit() {
 	splitNavDelegate = objc.ID(classSplitNavDelegate).Send(selNew)
 }
 
+func splitForGesture(g objc.ID) *splitView {
+	if sp := splitsOf[g]; sp != nil {
+		return sp
+	}
+	for nav, sp := range splitsOf {
+		if nav == sp.compactNav && (nav.Send(selPopGesture) == g || sp.compactContentPop == g) {
+			return sp
+		}
+	}
+	return nil
+}
+
 // newSplitView makes a split for the native view v of surface s.
 func newSplitView(s *surface, cx *driver.NativeContext) driver.NativeComponent {
 	if classSplitController == 0 {
 		registerSplit()
 	}
-	sp := &splitView{s: s, cx: cx, shown: -1, containers: map[objc.ID]objc.ID{}, compactCount: 1}
+	sp := &splitView{s: s, cx: cx, shown: -1, compactArriving: -1, containers: map[objc.ID]objc.ID{}, compactCount: 1}
 	if s.splits == nil {
 		s.splits = map[*splitView]bool{}
 	}
@@ -309,7 +284,19 @@ func newSplitView(s *surface, cx *driver.NativeContext) driver.NativeComponent {
 	sp.compactNav = objc.ID(apple.Class("UINavigationController")).Send(selNew)
 	sp.compactNav.Send(sel("setNavigationBarHidden:"), true)
 	sp.compactNav.Send(sel("setDelegate:"), splitNavDelegate)
-	sp.compactNav.Send(sel("interactivePopGestureRecognizer")).Send(sel("setDelegate:"), splitNavDelegate)
+	s.direct(sp.compactNav.Send(sel("view")))
+	if r := sp.compactNav.Send(selPopGesture); r != 0 {
+		splitsOf[r] = sp
+		r.Send(sel("setDelegate:"), splitNavDelegate)
+	}
+	if r := contentPopGesture(sp.compactNav); r != 0 {
+		sp.compactContentPop = r
+		if d := r.Send(selDelegate); d != 0 && d != splitNavDelegate {
+			sp.compactContentDeleg = d.Send(sel("retain"))
+		}
+		splitsOf[r] = sp
+		r.Send(sel("setDelegate:"), splitNavDelegate)
+	}
 	splitsOf[sp.compactNav] = sp
 	return sp
 }
@@ -390,8 +377,22 @@ func (sp *splitView) Close() {
 	}
 	clear(sp.containers)
 	delete(splitsOf, sp.compactNav)
+	if r := sp.compactNav.Send(selPopGesture); r != 0 {
+		delete(splitsOf, r)
+		r.Send(sel("setDelegate:"), objc.ID(0))
+	}
+	if r := sp.compactContentPop; r != 0 {
+		delete(splitsOf, r)
+		r.Send(sel("setDelegate:"), sp.compactContentDeleg)
+		sp.compactContentPop = 0
+	}
+	if sp.compactContentDeleg != 0 {
+		sp.compactContentDeleg.Send(selRelease)
+		sp.compactContentDeleg = 0
+	}
 	sp.compactNav.Send(sel("setDelegate:"), objc.ID(0))
 	sp.compactNav.Send(selRelease)
+	sp.releaseOwnBehind()
 	delete(splitsOf, sp.holder)
 	sp.holder.Send(selRelease)
 }
@@ -414,10 +415,12 @@ func (sp *splitView) adopt(at int, id driver.NodeID) {
 	}
 	if old := sp.s.viewOf(sp.boxes[at]); old != nil && old.split == sp {
 		old.split = nil
-		old.native.Send(selRemoveFromSuperview)
-		if up := old.up; up != nil && sp.s.views[up.id] == up {
-			apple.Msg(up.children(), selAddSubview, uintptr(old.native))
-		}
+		sp.s.rehome(old.native, func() {
+			old.native.Send(selRemoveFromSuperview)
+			if up := old.up; up != nil && sp.s.views[up.id] == up {
+				apple.Msg(up.children(), selAddSubview, uintptr(old.native))
+			}
+		})
 	}
 	sp.boxes[at] = id
 	if v := sp.s.viewOf(id); v != nil {
@@ -443,7 +446,7 @@ func (sp *splitView) place(at int) {
 	}
 	container := sp.containers[sp.host(at)]
 	if v.native.Send(selSuperview) != container {
-		container.Send(selAddSubview, v.native)
+		sp.s.rehome(v.native, func() { container.Send(selAddSubview, v.native) })
 	}
 	sp.follow(v)
 }
@@ -529,11 +532,19 @@ func (sp *splitView) controllerForColumns() {
 		delete(splitsOf, old)
 		old.Send(selRelease)
 	}
+	sp.contained = false
+	for _, id := range sp.boxes {
+		if v := sp.s.viewOf(id); v != nil {
+			joinParents(sp.s.leaveParents(v.native))
+		}
+	}
 	c := objc.ID(classSplitController).Send(selAlloc).Send(sel("initWithStyle:"), style)
 	splitsOf[c] = sp
 	sp.controller = c
 	c.Send(sel("setDelegate:"), c)
 	c.Send(sel("setPresentsWithGesture:"), true)
+	// The pages' headers carry the sidebar button (buttonItem), and UIKit would add its own to them.
+	c.Send(sel("setDisplayModeButtonVisibility:"), splitButtonNever)
 	for at, host := range sp.hosts {
 		if at == 1 && !sp.triple {
 			continue
@@ -553,28 +564,23 @@ func (sp *splitView) controllerForColumns() {
 	sp.holder.Send(selAddSubview, view)
 	sp.appliedOK, sp.appliedWidths, sp.shown, sp.compactSet, sp.appeared = false, [2][]float64{}, -1, true, false
 	sp.collapsed = false
+	sp.restCompact()
 	for at := range sp.boxes {
 		sp.place(at)
 	}
 	sp.contain()
 }
 
-// splitColumnFor is the UISplitViewControllerColumn of column at.
-func splitColumnFor(at int) int {
-	switch at {
-	case 0:
-		return splitColumnPrimary
-	case 1:
-		return splitColumnSupplementary
-	}
-	return splitColumnSecondary
-}
-
 // contain makes the controller a child of the controller showing the
-// split, for its appearance, traits and turns, once it is in a window.
+// split, for its appearance, traits and turns, once it is in a window, and
+// then the columns' stacks children of theirs.
 func (sp *splitView) contain() {
 	c := sp.controller
-	if c == 0 || c.Send(sel("parentViewController")) != 0 || sp.holder.Send(sel("window")) == 0 {
+	if c == 0 || sp.holder.Send(sel("window")) == 0 {
+		return
+	}
+	defer sp.joinStacks()
+	if c.Send(sel("parentViewController")) != 0 {
 		return
 	}
 	var parent objc.ID
@@ -590,6 +596,18 @@ func (sp *splitView) contain() {
 	parent.Send(sel("addChildViewController:"), c)
 	c.Send(sel("didMoveToParentViewController:"), parent)
 	sp.applyCompact()
+}
+
+// joinStacks has the columns' stacks join their controllers, which they
+// waited for the split to do.
+func (sp *splitView) joinStacks() {
+	if sp.contained {
+		return
+	}
+	sp.contained = true
+	for _, st := range sp.s.navs {
+		st.joinParent()
+	}
 }
 
 // applyCompact collapses the split, or keeps it expanded, as the app's
@@ -684,6 +702,9 @@ func (sp *splitView) settle() {
 			sp.setPages(true)
 		}
 	} else {
+		if sp.compactMoving || sp.behind != 0 {
+			sp.restCompact()
+		}
 		sp.applyVisibility()
 	}
 	sp.updateButton()
@@ -692,10 +713,7 @@ func (sp *splitView) settle() {
 
 // columnsShown are the columns there are, in order.
 func (sp *splitView) columnsShown() []int {
-	if sp.triple {
-		return []int{0, 1, 2}
-	}
-	return []int{0, 2}
+	return splitColumnsShown(sp.triple)
 }
 
 // setPages gives the collapsed stack the pages of its first compactCount
@@ -703,25 +721,193 @@ func (sp *splitView) columnsShown() []int {
 func (sp *splitView) setPages(animated bool) {
 	cols := sp.columnsShown()
 	n := min(sp.compactCount, len(cols))
-	pages := objc.ID(apple.Class("NSMutableArray")).Send(selNew)
-	for _, at := range cols[:n] {
-		pages.Send(sel("addObject:"), sp.pages[at])
+	want := make([]objc.ID, n)
+	for i, at := range cols[:n] {
+		want[i] = sp.pages[at]
 	}
-	animated = animated && sp.holder.Send(sel("window")) != 0 && !sp.s.motionReduced()
-	sp.compactNav.Send(sel("setViewControllers:animated:"), pages, animated)
+	current := sp.compactNav.Send(sel("viewControllers"))
+	if int(objc.Send[uint](current, sel("count"))) == len(want) && startsWith(want, current) {
+		if !sp.compactMoving {
+			sp.restCompact()
+		}
+		return
+	}
+	pages := objc.ID(apple.Class("NSMutableArray")).Send(selNew)
+	for _, p := range want {
+		pages.Send(sel("addObject:"), p)
+	}
+	prevTop := sp.compactNav.Send(sel("topViewController"))
+	slides := animated && n > 0 && prevTop != 0 && prevTop != want[n-1] &&
+		sp.holder.Send(sel("window")) != 0 && !sp.s.motionReduced()
+	if slides {
+		sp.beginCompactSlide(cols[n-1])
+	} else {
+		sp.restCompact()
+	}
+	sp.compactNav.Send(sel("setViewControllers:animated:"), pages, slides)
+	sp.compactSyncing = false
 	pages.Send(selRelease)
+	if slides && sp.compactNav.Send(sel("transitionCoordinator")) == 0 {
+		sp.restCompact()
+	}
 }
 
-// applyVisibility shows the app's visibility while expanded, when it
-// changed since it was last applied or the component asks to show it
-// again: as the preferred display mode, animated in a window, and over
-// what the user showed by showing and hiding the columns.
+// pageColumn returns the column index whose collapsed page controller is c,
+// or -1 for none.
+func (sp *splitView) pageColumn(c objc.ID) int {
+	if c == 0 {
+		return -1
+	}
+	return slices.Index(sp.pages[:], c)
+}
+
+// beginCompactSlide records a programmatic compactNav transition arriving at
+// column at and sets the backdrop behind the sliding columns before UIKit
+// begins animating.
+func (sp *splitView) beginCompactSlide(at int) {
+	sp.compactGen++
+	sp.compactMoving, sp.compactSwiping, sp.compactSyncing = true, false, true
+	sp.compactArriving = at
+	sp.fillCompact()
+}
+
+// restCompact ends any compactNav slide and gives it back its own background
+// once columns rest or expand.
+func (sp *splitView) restCompact() {
+	sp.compactGen++
+	sp.compactMoving, sp.compactSwiping, sp.compactSyncing = false, false, false
+	sp.compactArriving = -1
+	sp.fillCompact()
+}
+
+// settleCompact ends the genth compactNav slide transition unless a newer
+// transition replaced it.
+func (sp *splitView) settleCompact(gen int) {
+	if sp.closed || gen != sp.compactGen || !sp.compactMoving {
+		return
+	}
+	sp.restCompact()
+}
+
+// compactWillShow tracks animated transitions in compactNav (programmatic and
+// interactive edge-swipe pops) so compactNav's background matches the arriving
+// column while UIKit rounds column corners, until the slide ends.
+func (sp *splitView) compactWillShow(controller objc.ID, animated bool) {
+	at := sp.pageColumn(controller)
+	co := sp.compactNav.Send(sel("transitionCoordinator"))
+	if !sp.collapsed || !animated || co == 0 || at < 0 {
+		return
+	}
+	if sp.compactSwiping {
+		// Returning to the top column after a cancelled interactive swipe.
+		sp.compactArriving = at
+		sp.fillCompact()
+		return
+	}
+	if !sp.compactSyncing {
+		sp.compactGen++
+		sp.compactMoving = true
+		sp.compactSwiping = objc.Send[bool](co, sel("isInteractive"))
+		sp.compactArriving = at
+		sp.fillCompact()
+	}
+	gen := sp.compactGen
+	if sp.compactSwiping {
+		from := sp.pageColumn(co.Send(sel("viewControllerForKey:"), apple.Global(uikitPath, "UITransitionContextFromViewControllerKey")))
+		released := objcblock.New(func(_ objc.Block, context objc.ID) {
+			if !sp.closed && gen == sp.compactGen && sp.compactSwiping && objc.Send[bool](context, sel("isCancelled")) && from >= 0 {
+				sp.compactArriving = from
+				sp.fillCompact()
+			}
+		})
+		co.Send(sel("notifyWhenInteractionChangesUsingBlock:"), released)
+		released.Release()
+	}
+	done := objcblock.New(func(objc.Block, objc.ID) {
+		sp.settleCompact(gen)
+	})
+	if !objc.Send[bool](co, sel("animateAlongsideTransition:completion:"), objc.ID(0), done) {
+		apple.OnMain(func() { sp.settleCompact(gen) })
+	}
+	done.Release()
+}
+
+// fillCompact sets compactNav's view background to the arriving column's
+// opaque background while columns slide, hiding the split's system background
+// behind UIKit's rounded corners, and gives it back UIKit's own at rest.
+func (sp *splitView) fillCompact() {
+	color := compactSplitBackdrop(sp.collapsed, sp.compactMoving, sp.compactArriving, sp.columnBackground)
+	if color == sp.behind {
+		return
+	}
+	was := sp.behind
+	sp.behind = color
+	view := sp.compactNav.Send(sel("view"))
+	if color == 0 {
+		view.Send(sel("setBackgroundColor:"), sp.ownBehind)
+		sp.releaseOwnBehind()
+		return
+	}
+	if was == 0 {
+		sp.ownBehind = view.Send(sel("backgroundColor")).Send(sel("retain"))
+	}
+	view.Send(sel("setBackgroundColor:"), uiColor(color))
+}
+
+func (sp *splitView) releaseOwnBehind() {
+	if sp.ownBehind != 0 {
+		sp.ownBehind.Send(selRelease)
+		sp.ownBehind = 0
+	}
+}
+
+// columnBackground returns the opaque background color column at shows, from
+// its box, its stack, its top screen, or a covering child.
+func (sp *splitView) columnBackground(at int) driver.Color {
+	if at < 0 || at >= len(sp.boxes) {
+		return 0
+	}
+	box := sp.s.viewOf(sp.boxes[at])
+	if box == nil {
+		return 0
+	}
+	return columnBackdropColor(sp.backdropNode(box, false))
+}
+
+func (sp *splitView) backdropNode(v *view, topScreen bool) columnBackdropNode {
+	n := columnBackdropNode{
+		Kind:      v.kind,
+		Style:     v.viewStyle(),
+		Frame:     v.frame,
+		TopScreen: topScreen,
+	}
+	if v.kind != driver.KindView {
+		return n
+	}
+	if st := sp.s.navs[v]; st != nil {
+		if top := st.top(); top != nil {
+			n.Children = []columnBackdropNode{sp.backdropNode(top, true)}
+		}
+		return n
+	}
+	inner := driver.Bounds{Size: v.frame.Size}
+	for _, child := range v.kids {
+		if child.split != nil || child.bar != nil || child.kind == driver.KindModal {
+			continue
+		}
+		if coversBounds(child.frame, inner) {
+			n.Children = append(n.Children, sp.backdropNode(child, false))
+		}
+	}
+	return n
+}
+
+// applyVisibility shows the app's visibility while expanded, when it changed since it was last applied or the component asks to show it again: as the preferred display mode, animated in a window, and by showing and hiding the columns where that leaves others showing, over what the user showed or in a window too narrow for all of them beside each other.
 func (sp *splitView) applyVisibility() {
 	request := [2]int{sp.requested, sp.revision}
 	if sp.appliedOK && sp.applied == request {
 		return
 	}
-	again := sp.appliedOK && sp.applied[0] == sp.requested
 	sp.applied, sp.appliedOK = request, true
 	c := sp.controller
 	visibility, triple := sp.requested, sp.triple
@@ -729,7 +915,7 @@ func (sp *splitView) applyVisibility() {
 	sp.shown = visibility
 	apply := func() {
 		c.Send(sel("setPreferredDisplayMode:"), mode)
-		if again && splitVisibilityOf(objc.Send[int](c, sel("displayMode")), triple) != visibility {
+		if !objc.Send[bool](c, sel("isCollapsed")) && splitVisibilityOf(objc.Send[int](c, sel("displayMode")), triple) != visibility {
 			showSplitColumns(c, visibility, triple)
 		}
 	}
@@ -799,14 +985,29 @@ func (sp *splitView) canGoBackColumn() bool {
 	}
 	top := sp.columnsShown()[sp.compactCount-1]
 	screen := sp.topScreen(top)
-	return screen == nil || !screen.bar.config.CanGoBack
+	return screen == nil || (!screen.bar.config.CanGoBack && !screen.bar.config.NoPopOnSwipe && !screen.bar.config.NoPopOnBack)
 }
 
 // goBackColumn goes back from column at's first page to the column
 // before, as the back button on it asks.
 func (sp *splitView) goBackColumn() {
-	if sp.canGoBackColumn() {
-		sp.compactNav.Send(sel("popViewControllerAnimated:"), !sp.s.motionReduced())
+	if !sp.canGoBackColumn() {
+		return
+	}
+	controllers := sp.compactNav.Send(sel("viewControllers"))
+	count := int(objc.Send[uint](controllers, sel("count")))
+	animated := count >= 2 && sp.holder.Send(sel("window")) != 0 && !sp.s.motionReduced()
+	if animated {
+		if at := sp.pageColumn(controllers.Send(sel("objectAtIndex:"), uint(count-2))); at >= 0 {
+			sp.beginCompactSlide(at)
+		} else {
+			animated = false
+		}
+	}
+	sp.compactNav.Send(sel("popViewControllerAnimated:"), animated)
+	sp.compactSyncing = false
+	if animated && sp.compactNav.Send(sel("transitionCoordinator")) == 0 {
+		sp.restCompact()
 	}
 }
 
@@ -834,11 +1035,8 @@ func (sp *splitView) topScreen(at int) *view {
 	var find func(native objc.ID) *view
 	find = func(native objc.ID) *view {
 		for _, sub := range apple.Subviews(native) {
-			if v := views[sub]; v != nil && v.bar != nil {
-				if stack := sp.s.stackOf(v); stack != nil {
-					return sp.s.topScreen(stack)
-				}
-				return v
+			if st := navStacks[sub]; st != nil {
+				return st.top()
 			}
 			if found := find(sub); found != nil {
 				return found
@@ -862,15 +1060,8 @@ func (sp *splitView) backTitle(v *view) (string, bool) {
 	if i <= 0 || i >= sp.compactCount {
 		return "", false
 	}
-	if stack := sp.s.stackOf(v); stack != nil {
-		for _, sub := range apple.Subviews(stack.children()) {
-			if o := views[sub]; o != nil && o.bar != nil {
-				if o != v {
-					return "", false
-				}
-				break
-			}
-		}
+	if st := sp.s.stackOf(v); st != nil && st.first() != v {
+		return "", false
 	}
 	if before := sp.topScreen(cols[i-1]); before != nil {
 		return before.bar.config.Title, true
@@ -927,10 +1118,10 @@ func (sp *splitView) setButton(v *view) {
 	old := sp.button
 	sp.button = v
 	if old != nil && old.bar != nil {
-		sp.s.setSplitItems(old)
+		sp.s.setSplitItems(old, false)
 	}
 	if v != nil {
-		sp.s.setSplitItems(v)
+		sp.s.setSplitItems(v, false)
 	}
 }
 
@@ -1021,18 +1212,6 @@ func (sp *splitView) report() {
 	sp.cx.Emit("layout", frames)
 }
 
-func splitFramesEqual(a, b map[string][]float64) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for k, f := range a {
-		if !slices.Equal(f, b[k]) {
-			return false
-		}
-	}
-	return true
-}
-
 // settleSplits moves each split's sidebar button and ways back to the
 // columns' top pages after a batch, which may have pushed or popped them.
 func (s *surface) settleSplits() {
@@ -1040,8 +1219,13 @@ func (s *surface) settleSplits() {
 		if sp.dirty {
 			sp.sync()
 		}
+		if sp.compactMoving {
+			// The batch may have changed the arriving column's color or page.
+			sp.fillCompact()
+		}
 		sp.updateButton()
 	}
+	s.syncStacks(nil)
 }
 
 // splitOf is the split showing screen v as a column's page, nil for none.
@@ -1060,7 +1244,7 @@ func (s *surface) refreshSplitBack(v *view) {
 	if v.bar == nil {
 		return
 	}
-	s.setSplitItems(v)
+	s.setSplitItems(v, false)
 }
 
 // splitBack is the way back screen v's header shows to the column before

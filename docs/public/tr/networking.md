@@ -60,6 +60,20 @@ core.Suspense{
 }
 ```
 
+## Sistemin proxy'si
+
+`net/http` proxy'leri yalnızca ortam değişkenlerinden okur; simgeden açılan uygulamalarda bunlar nadiren bulunur. `github.com/nsgo-dev/nsgo/systemproxy` paketindeki `systemproxy.ForRequest`, macOS, iOS, Windows, Linux ve Android'de sistem ayarlarındaki proxy'yi döndürür:
+
+```go
+transport := http.DefaultTransport.(*http.Transport).Clone()
+transport.Proxy = systemproxy.ForRequest
+client := &http.Client{Transport: transport}
+```
+
+- Ayarlardaki istisnalara, bir PAC dosyasının `DIRECT` döndürdüğü ana makinelere ve loopback adreslerine doğrudan bağlanılır.
+- Ayarlardaki bir değişiklik sonraki istekten itibaren geçerlidir.
+- Masaüstünde `HTTPS_PROXY` ve `HTTP_PROXY` ayarlıysa öncelik onlarındır. Web'de tarayıcı kendi proxy'sini kullanır.
+
 ## Ağ durumu
 
 `cx.Env().Network()`, cihazın `Online` olup olmadığını ve bağlantının `Expensive` olup olmadığını söyler. `cx.OnNetworkChange` değişiklikleri dinler. Çevrimiçi olmak belirli bir sunucunun yanıt vereceği anlamına gelmez.

@@ -73,6 +73,15 @@ func (r *rope) splice(from, to int, with []string) {
 		return
 	}
 	n := r.lines()
+	// Fast path: single-line replacement keeps chunk boundaries and starts
+	// unchanged; cloning only the touched chunk preserves snapshot safety.
+	if to == from+1 && len(with) == 1 && from >= 0 && from < n {
+		first := r.chunkOf(from)
+		chunk := slices.Clone(r.chunks[first])
+		chunk[from-r.starts[first]] = with[0]
+		r.chunks[first] = chunk
+		return
+	}
 	first := r.chunkOf(min(from, n-1))
 	last := max(first, r.chunkOf(min(max(to-1, from), n-1)))
 	base := r.starts[first]
@@ -109,7 +118,14 @@ func (r *rope) splice(from, to int, with []string) {
 
 // text is the whole text.
 func (r *rope) text() string {
+	total := max(r.lines()-1, 0)
+	for _, c := range r.chunks {
+		for _, l := range c {
+			total += len(l)
+		}
+	}
 	var b strings.Builder
+	b.Grow(total)
 	for i, c := range r.chunks {
 		for j, l := range c {
 			if i > 0 || j > 0 {

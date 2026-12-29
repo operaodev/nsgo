@@ -3,7 +3,6 @@ package layout
 import (
 	"fmt"
 	"math"
-	"strings"
 )
 
 // This file parses CSS grid values (track lists and placements) the way
@@ -35,21 +34,34 @@ type cssToken struct {
 	// being its value saturated to int32.
 	isInt    bool
 	intValue int32
-	// block holds the tokens inside a function or a [] block.
-	block []cssToken
-	delim byte
+	// blockStart..blockEnd indexes the tokens inside a function or a [] block
+	// within the flat token arena.
+	blockStart int
+	blockEnd   int
+	delim      byte
 }
 
 // tokenizeCSS splits a value into tokens, dropping whitespace.
 func tokenizeCSS(s string) ([]cssToken, error) {
-	toks, rest, err := tokenizeUntil(s, 0)
+	var arena []cssToken
+	start, end, err := tokenizeCSSInto(s, &arena)
 	if err != nil {
 		return nil, err
 	}
-	if rest != "" {
-		return nil, fmt.Errorf("unbalanced %q", s)
+	return arena[start:end], nil
+}
+
+// tokenizeCSSInto splits a value into tokens using arena (which may be
+// stack-backed) and returns the top-level token range [start:end] in arena.
+func tokenizeCSSInto(s string, arena *[]cssToken) (int, int, error) {
+	start, end, rest, err := tokenizeRange(s, 0, arena)
+	if err != nil {
+		return 0, 0, err
 	}
-	return toks, nil
+	if rest != "" {
+		return 0, 0, fmt.Errorf("unbalanced %q", s)
+	}
+	return start, end, nil
 }
 
 func isNameStart(c byte) bool {
@@ -85,33 +97,51 @@ func startsNumber(s string) bool {
 	return isDigit(c) || (c == '.' && len(s) > 1 && isDigit(s[1]))
 }
 
-func tokenizeUntil(s string, closer byte) ([]cssToken, string, error) {
-	var toks []cssToken
+func trimCSSSpaceLeft(s string) string {
+	i := 0
+	for i < len(s) {
+		switch s[i] {
+		case ' ', '\t', '\n', '\r', '\f':
+			i++
+		default:
+			return s[i:]
+		}
+	}
+	return ""
+}
+
+func tokenizeRange(s string, closer byte, arena *[]cssToken) (int, int, string, error) {
+	var localBuf [8]cssToken
+	local := localBuf[:0]
 	for {
-		s = strings.TrimLeft(s, " \t\n\r\f")
+		s = trimCSSSpaceLeft(s)
 		if s == "" {
 			if closer != 0 {
-				return nil, "", fmt.Errorf("missing %q", closer)
+				return 0, 0, "", fmt.Errorf("missing %q", closer)
 			}
-			return toks, "", nil
+			start := len(*arena)
+			*arena = append(*arena, local...)
+			return start, len(*arena), "", nil
 		}
 		c := s[0]
 		switch {
 		case c == closer:
-			return toks, s[1:], nil
+			start := len(*arena)
+			*arena = append(*arena, local...)
+			return start, len(*arena), s[1:], nil
 		case c == ',':
-			toks = append(toks, cssToken{kind: cssComma})
+			local = append(local, cssToken{kind: cssComma})
 			s = s[1:]
 		case c == '[':
-			inner, rest, err := tokenizeUntil(s[1:], ']')
+			bs, be, rest, err := tokenizeRange(s[1:], ']', arena)
 			if err != nil {
-				return nil, "", err
+				return 0, 0, "", err
 			}
-			toks = append(toks, cssToken{kind: cssSquareBlock, block: inner})
+			local = append(local, cssToken{kind: cssSquareBlock, blockStart: bs, blockEnd: be})
 			s = rest
 		case startsNumber(s):
 			tok, rest := consumeNumeric(s)
-			toks = append(toks, tok)
+			local = append(local, tok)
 			s = rest
 		case startsIdent(s):
 			i := 1
@@ -121,17 +151,17 @@ func tokenizeUntil(s string, closer byte) ([]cssToken, string, error) {
 			name := s[:i]
 			s = s[i:]
 			if s != "" && s[0] == '(' {
-				inner, rest, err := tokenizeUntil(s[1:], ')')
+				bs, be, rest, err := tokenizeRange(s[1:], ')', arena)
 				if err != nil {
-					return nil, "", err
+					return 0, 0, "", err
 				}
-				toks = append(toks, cssToken{kind: cssFunction, ident: name, block: inner})
+				local = append(local, cssToken{kind: cssFunction, ident: name, blockStart: bs, blockEnd: be})
 				s = rest
 			} else {
-				toks = append(toks, cssToken{kind: cssIdent, ident: name})
+				local = append(local, cssToken{kind: cssIdent, ident: name})
 			}
 		default:
-			toks = append(toks, cssToken{kind: cssDelim, delim: c})
+			local = append(local, cssToken{kind: cssDelim, delim: c})
 			s = s[1:]
 		}
 	}
@@ -215,14 +245,22 @@ func consumeNumeric(s string) (cssToken, string) {
 
 // cssSingle tokenizes s and requires it to be a single token.
 func cssSingle(s string) (cssToken, error) {
-	toks, err := tokenizeCSS(s)
+	tok, _, err := cssSingleArena(s)
+	return tok, err
+}
+
+// cssSingleArena tokenizes s into a single token and returns the backing token arena.
+func cssSingleArena(s string) (cssToken, []cssToken, error) {
+	var arenaBuf [16]cssToken
+	arena := arenaBuf[:0]
+	start, end, err := tokenizeCSSInto(s, &arena)
 	if err != nil {
-		return cssToken{}, err
+		return cssToken{}, nil, err
 	}
-	if len(toks) != 1 {
-		return cssToken{}, fmt.Errorf("want one token in %q", s)
+	if end-start != 1 {
+		return cssToken{}, nil, fmt.Errorf("want one token in %q", s)
 	}
-	return toks[0], nil
+	return arena[start], arena, nil
 }
 
 // lengthFrom parses a px dimension or a percentage token. A unitless 0 is
@@ -266,11 +304,11 @@ func trackLengthFrom(tok cssToken) (Length, bool) {
 }
 
 // fitContentFrom parses fit-content(<length-percentage>).
-func fitContentFrom(tok cssToken) (Length, bool) {
-	if tok.kind != cssFunction || tok.ident != "fit-content" || len(tok.block) != 1 {
+func fitContentFrom(tok cssToken, arena []cssToken) (Length, bool) {
+	if tok.kind != cssFunction || tok.ident != "fit-content" || tok.blockEnd-tok.blockStart != 1 {
 		return Length{}, false
 	}
-	arg := tok.block[0]
+	arg := arena[tok.blockStart]
 	switch {
 	case arg.kind == cssPercentage && isNonNegativeFinite32(arg.value):
 		return FitContentPercent(canonicalNonNeg32(arg.value)), true
@@ -283,7 +321,7 @@ func fitContentFrom(tok cssToken) (Length, bool) {
 }
 
 // maxTrackFrom parses a max track sizing function.
-func maxTrackFrom(tok cssToken) (Length, bool) {
+func maxTrackFrom(tok cssToken, arena []cssToken) (Length, bool) {
 	if l, ok := trackLengthFrom(tok); ok {
 		return l, true
 	}
@@ -302,7 +340,7 @@ func maxTrackFrom(tok cssToken) (Length, bool) {
 			return MaxContent, true
 		}
 	case cssFunction:
-		return fitContentFrom(tok)
+		return fitContentFrom(tok, arena)
 	}
 	return Length{}, false
 }
@@ -326,17 +364,17 @@ func minTrackFrom(tok cssToken) (Length, bool) {
 }
 
 // trackFrom parses a track sizing function: minmax() or a single size.
-func trackFrom(tok cssToken) (TrackSizing, bool) {
+func trackFrom(tok cssToken, arena []cssToken) (TrackSizing, bool) {
 	if tok.kind == cssFunction && tok.ident == "minmax" {
-		b := tok.block
+		b := arena[tok.blockStart:tok.blockEnd]
 		if len(b) != 3 || b[1].kind != cssComma {
 			return TrackSizing{}, false
 		}
 		min, ok1 := minTrackFrom(b[0])
-		max, ok2 := maxTrackFrom(b[2])
+		max, ok2 := maxTrackFrom(b[2], arena)
 		return MinMax(min, max), ok1 && ok2
 	}
-	max, ok := maxTrackFrom(tok)
+	max, ok := maxTrackFrom(tok, arena)
 	if !ok {
 		return TrackSizing{}, false
 	}
@@ -346,20 +384,41 @@ func trackFrom(tok cssToken) (TrackSizing, bool) {
 // trackListFrom parses tracks with line name groups, as Taffy's
 // GridTemplateTracks: one name group per line, empty when unnamed. With
 // repeat, entries may be repeat() functions.
-func trackListFrom(toks []cssToken, repeat bool) ([]GridTemplateComponent, [][]string, error) {
-	var comps []GridTemplateComponent
-	var names [][]string
+func trackListFrom(toks, arena []cssToken, repeat bool) ([]GridTemplateComponent, [][]string, error) {
+	nTracks := 0
+	totalLineNames := 0
+	for i := range toks {
+		if toks[i].kind == cssSquareBlock {
+			totalLineNames += toks[i].blockEnd - toks[i].blockStart
+		} else {
+			nTracks++
+		}
+	}
+	if nTracks == 0 {
+		return nil, nil, fmt.Errorf("empty track list")
+	}
+	comps := make([]GridTemplateComponent, 0, nTracks)
+	names := make([][]string, 0, nTracks+1)
+	var namePool []string
+	if totalLineNames > 0 {
+		namePool = make([]string, 0, totalLineNames)
+	}
 	lineNames := func() []string {
 		if len(toks) > 0 && toks[0].kind == cssSquareBlock {
-			var group []string
-			for _, t := range toks[0].block {
-				if t.kind != cssIdent {
+			block := arena[toks[0].blockStart:toks[0].blockEnd]
+			start := len(namePool)
+			for i := range block {
+				if block[i].kind != cssIdent {
+					namePool = namePool[:start]
 					return nil
 				}
-				group = append(group, t.ident)
+				namePool = append(namePool, block[i].ident)
 			}
 			toks = toks[1:]
-			return group
+			if len(namePool) == start {
+				return nil
+			}
+			return namePool[start:len(namePool):len(namePool)]
 		}
 		return nil
 	}
@@ -368,13 +427,13 @@ func trackListFrom(toks []cssToken, repeat bool) ([]GridTemplateComponent, [][]s
 		tok := toks[0]
 		toks = toks[1:]
 		if repeat && tok.kind == cssFunction && tok.ident == "repeat" {
-			r, err := repetitionFrom(tok.block)
+			r, err := repetitionFrom(arena[tok.blockStart:tok.blockEnd], arena)
 			if err != nil {
 				return nil, nil, err
 			}
 			comps = append(comps, GridTemplateComponent{Repeat: r})
 		} else {
-			t, ok := trackFrom(tok)
+			t, ok := trackFrom(tok, arena)
 			if !ok {
 				return nil, nil, fmt.Errorf("bad track %+v", tok)
 			}
@@ -389,7 +448,7 @@ func trackListFrom(toks []cssToken, repeat bool) ([]GridTemplateComponent, [][]s
 }
 
 // repetitionFrom parses the arguments of repeat().
-func repetitionFrom(toks []cssToken) (*Repetition, error) {
+func repetitionFrom(toks, arena []cssToken) (*Repetition, error) {
 	if len(toks) < 3 || toks[1].kind != cssComma {
 		return nil, fmt.Errorf("bad repeat()")
 	}
@@ -404,53 +463,61 @@ func repetitionFrom(toks []cssToken) (*Repetition, error) {
 	default:
 		return nil, fmt.Errorf("bad repeat() count")
 	}
-	comps, names, err := trackListFrom(toks[2:], false)
+	comps, names, err := trackListFrom(toks[2:], arena, false)
 	if err != nil {
 		return nil, err
 	}
-	r := &Repetition{Count: count, LineNames: names}
-	for _, c := range comps {
-		r.Tracks = append(r.Tracks, c.Track)
+	tracks := make([]TrackSizing, len(comps))
+	for i := range comps {
+		tracks[i] = comps[i].Track
 	}
-	return r, nil
+	return &Repetition{Count: count, Tracks: tracks, LineNames: names}, nil
 }
 
 // ParseGridTemplate parses grid-template-rows or grid-template-columns into
 // tracks and line names.
 func ParseGridTemplate(s string) ([]GridTemplateComponent, [][]string, error) {
-	toks, err := tokenizeCSS(s)
+	var arenaBuf [32]cssToken
+	arena := arenaBuf[:0]
+	start, end, err := tokenizeCSSInto(s, &arena)
 	if err != nil {
 		return nil, nil, err
 	}
-	return trackListFrom(toks, true)
+	return trackListFrom(arena[start:end], arena, true)
 }
 
 // ParseGridAutoTracks parses grid-auto-rows or grid-auto-columns.
 func ParseGridAutoTracks(s string) ([]TrackSizing, error) {
-	toks, err := tokenizeCSS(s)
+	var arenaBuf [16]cssToken
+	arena := arenaBuf[:0]
+	start, end, err := tokenizeCSSInto(s, &arena)
 	if err != nil {
 		return nil, err
 	}
-	var tracks []TrackSizing
+	toks := arena[start:end]
+	if len(toks) == 0 {
+		return nil, fmt.Errorf("empty track list")
+	}
+	tracks := make([]TrackSizing, 0, len(toks))
 	for _, tok := range toks {
-		t, ok := trackFrom(tok)
+		t, ok := trackFrom(tok, arena)
 		if !ok {
 			return nil, fmt.Errorf("bad track %q", s)
 		}
 		tracks = append(tracks, t)
-	}
-	if len(tracks) == 0 {
-		return nil, fmt.Errorf("empty track list")
 	}
 	return tracks, nil
 }
 
 // ParseGridPlacement parses grid-row-start or one of its siblings.
 func ParseGridPlacement(s string) (GridPlacement, error) {
-	toks, err := tokenizeCSS(s)
+	var arenaBuf [8]cssToken
+	arena := arenaBuf[:0]
+	start, end, err := tokenizeCSSInto(s, &arena)
 	if err != nil {
 		return GridPlacement{}, err
 	}
+	toks := arena[start:end]
 	span := false
 	var number *int32
 	var ident *string

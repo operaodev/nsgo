@@ -3,8 +3,7 @@ package shader
 import (
 	"bytes"
 	"fmt"
-	"regexp"
-	"strconv"
+	"strings"
 
 	"github.com/nsgo-dev/nsgo/internal/shaderir"
 )
@@ -36,19 +35,53 @@ const MaxImages = 4
 // pixels.
 func BridgeLanes(p *shaderir.Program) int { return 3 + 2*p.TextureCount }
 
+var imageCallPrefix = []byte("image")
+
+func isWordByte(b byte) bool {
+	return b == '_' || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
 // imagesOf returns how many images src reads: one more than the highest
 // index of an image function it calls.
 func imagesOf(src []byte) (int, error) {
 	n := 0
-	// Compiled here, not at package level, so apps that compile no shader
-	// link no regular expressions for it.
-	imageCall := regexp.MustCompile(`\bimage([0-9])(At|Size)\b`)
-	for _, m := range imageCall.FindAllSubmatch(src, -1) {
-		i, _ := strconv.Atoi(string(m[1]))
+	pos := 0
+	for pos < len(src) {
+		off := bytes.Index(src[pos:], imageCallPrefix)
+		if off < 0 {
+			break
+		}
+		idx := pos + off
+		pos = idx + len(imageCallPrefix)
+		if idx > 0 && isWordByte(src[idx-1]) {
+			continue
+		}
+		if pos >= len(src) {
+			break
+		}
+		d := src[pos]
+		if d < '0' || d > '9' {
+			continue
+		}
+		rest := src[pos+1:]
+		var end int
+		switch {
+		case len(rest) >= 2 && rest[0] == 'A' && rest[1] == 't':
+			end = pos + 3
+		case len(rest) >= 4 && rest[0] == 'S' && rest[1] == 'i' && rest[2] == 'z' && rest[3] == 'e':
+			end = pos + 5
+		default:
+			continue
+		}
+		if end < len(src) && isWordByte(src[end]) {
+			continue
+		}
+		i := int(d - '0')
 		if i >= MaxImages {
 			return 0, fmt.Errorf("shader: image%d: a shader reads %d images at most", i, MaxImages)
 		}
 		n = max(n, i+1)
+		pos = end
 	}
 	return n, nil
 }
@@ -117,13 +150,15 @@ func CompileFragment(src []byte) (*shaderir.Program, error) {
 	if err != nil {
 		return nil, err
 	}
+	bridge := bridgeSource()
+	end := strings.LastIndex(bridge, InternalRegionEnd)
+	imgSrc := imageBridge(images)
 	var b bytes.Buffer
+	b.Grow(len(src) + len(bridge) + len(imgSrc))
 	b.Write(src)
 	// One internal region holds the bridge and the image functions.
-	bridge := bridgeSource()
-	end := bytes.LastIndex([]byte(bridge), []byte(InternalRegionEnd))
 	b.WriteString(bridge[:end])
-	b.WriteString(imageBridge(images))
+	b.WriteString(imgSrc)
 	b.WriteString(bridge[end:])
 	p, err := Compile(b.Bytes(), vertexEntry, Entry, images)
 	if err != nil {

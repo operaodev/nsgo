@@ -57,10 +57,20 @@ type webInput struct {
 	scrollReported bool
 	// quiet is where scrollInputTo put the textarea.
 	quiet *[2]float64
+	// glide is the wheel's over the textarea (wheel.go).
+	glide *glide
 	// inserting suppresses the synchronous DOM input event during ItemInsertText
 	// so insertInput reports one change and selection update after any fallback.
 	inserting bool
-	// refocusing is commitComposition taking the focus away and back, which the app does not hear.
+	// soft is whether the last key down named no key, as Android's software keyboards say, whose edits fieldTyped reports as keys.
+	soft bool
+	// deleted is whether the last key down reported a Backspace already.
+	deleted bool
+	// composed is the text the input method composed last.
+	composed string
+	// composition is what the input method composes, and where.
+	composition composition
+	// refocusing is commitComposition or setFieldElement taking the focus away and back, which the app does not hear.
 	refocusing bool
 	// doc is the custom editor's document the field shows in place of its value (docfield.go), nil for none.
 	doc *fieldDoc
@@ -68,16 +78,24 @@ type webInput struct {
 
 // createInput puts an <input> in v's element.
 func (s *surface) createInput(v *view) {
-	v.input = &webInput{fs: field.State{ID: v.id, Dispatch: s.engine.Dispatch}}
+	v.input = &webInput{fs: field.State{ID: v.id, Dispatch: s.engine.Dispatch, Inline: true}}
 	s.setFieldElement(v, "input")
 }
 
-// setFieldElement makes v's field an element of tag, keeping its text.
+// setFieldElement makes v's field an element of tag, keeping its text and, while it has the focus, the focus and the selection, which the app does not hear.
 func (s *surface) setFieldElement(v *view, tag string) {
 	in := v.input
 	value := ""
+	focused := false
+	var selection [3]any
 	if !v.inner.IsUndefined() && !v.inner.IsNull() {
+		if in.fs.Composing() {
+			s.compose(v, false, "")
+		}
+		s.dropGlide(v)
 		value = v.inner.Get("value").String()
+		focused = v.inner.Equal(s.doc.Get("activeElement"))
+		selection = [3]any{v.inner.Get("selectionStart"), v.inner.Get("selectionEnd"), v.inner.Get("selectionDirection")}
 		in.listeners.release()
 		v.inner.Call("remove")
 	}
@@ -96,6 +114,9 @@ func (s *surface) setFieldElement(v *view, tag string) {
 	in.scrollReported = false
 	el.Set("value", value)
 	v.inner = el
+	if v.tabOff {
+		setAttr(el, "tabindex", "-1")
+	}
 	setAttr(el, "id", v.accessPrefix+strconv.FormatUint(uint64(v.id), 10))
 	// Keep the field beneath any overlay children such as a Scrollbar host.
 	v.el.Call("insertBefore", el, v.el.Get("firstChild"))
@@ -106,16 +127,31 @@ func (s *surface) setFieldElement(v *view, tag string) {
 		setViewProps(v, in.props)
 	}
 	on := func(name string, fn func(e js.Value)) { in.listeners.on(el, name, fn) }
+	// Typing and selecting take over from the wheel's glide, whose next frame would scroll the caret away again.
+	for _, kind := range []string{"keydown", "pointerdown"} {
+		on(kind, func(js.Value) { s.dropGlide(v) })
+	}
 	on("input", func(js.Value) {
 		if in.inserting {
 			return
 		}
 		s.fieldEdited(v)
 		s.fieldSelection(v)
+		s.composedSelection(v, true)
 	})
-	on("compositionstart", func(e js.Value) { s.compose(v, true, eventData(e)) })
-	on("compositionupdate", func(e js.Value) { s.compose(v, true, eventData(e)) })
-	on("compositionend", func(js.Value) {
+	on("beforeinput", func(e js.Value) { s.fieldTyped(v, e) })
+	for _, name := range []string{"compositionstart", "compositionupdate"} {
+		on(name, func(e js.Value) {
+			text := eventData(e)
+			start, end, _ := selectionOf(el)
+			in.composition.update(name == "compositionstart", text, start, end)
+			s.compose(v, true, text)
+		})
+	}
+	on("compositionend", func(e js.Value) {
+		if text := eventData(e); !in.soft && text != "" {
+			in.fs.Key(text)
+		}
 		// The committed text goes first; browsers differ in whether its
 		// input event comes before or after this.
 		s.fieldEdited(v)
@@ -123,7 +159,8 @@ func (s *surface) setFieldElement(v *view, tag string) {
 	})
 	on("keydown", func(e js.Value) {
 		key := e.Get("key").String()
-		composing := e.Get("isComposing").Bool() || e.Get("keyCode").Int() == 229
+		composing := composingKey(e)
+		in.soft, in.deleted = key == "Unidentified", false
 		switch {
 		case key == "Enter":
 			if composing {
@@ -139,8 +176,10 @@ func (s *surface) setFieldElement(v *view, tag string) {
 			if blur {
 				el.Call("blur")
 			}
-		case key == "Backspace" || key == "Escape" || len([]rune(key)) == 1 && !composing:
-			in.fs.Key(key)
+		case key == "Backspace" && !composing && !in.fs.Config.Readonly:
+			// Text comes with beforeinput (fieldTyped), but a Backspace that deletes nothing has only its key.
+			in.fs.Key("Backspace")
+			in.deleted = true
 		}
 	})
 	for _, name := range []string{"select", "keyup", "pointerup"} {
@@ -177,6 +216,50 @@ func (s *surface) setFieldElement(v *view, tag string) {
 			s.send(v, driver.Event{Kind: driver.EventBlur})
 		}
 	})
+	if focused {
+		if selection[0].(js.Value).Type() == js.TypeNumber {
+			el.Call("setSelectionRange", selection[:]...)
+		}
+		in.refocusing = true
+		el.Call("focus", map[string]any{"preventScroll": true})
+		in.refocusing = false
+	}
+}
+
+// fieldTyped reports the key behind an edit about to happen, which a shortcut and a read-only field never make. An input method's text is one key as it commits (compositionend), except a software keyboard's, which composes each word as it is typed: its keydowns say no key, so each change of the composition is one.
+func (s *surface) fieldTyped(v *view, e js.Value) {
+	in, el := v.input, v.inner
+	if in.inserting || in.fs.Config.Readonly {
+		return
+	}
+	text := eventData(e)
+	composed := in.composed
+	in.composed = ""
+	switch e.Get("inputType").String() {
+	case "insertText":
+		replaced := 0
+		if start := el.Get("selectionStart"); start.Type() == js.TypeNumber {
+			replaced = el.Get("selectionEnd").Int() - start.Int()
+		}
+		if text != "" {
+			in.fs.Insert(el.Get("value").String(), replaced, text)
+		}
+	case "insertCompositionText":
+		in.composed = text
+		if !in.soft {
+			return
+		}
+		if n, was := len([]rune(text)), len([]rune(composed)); n > was {
+			in.fs.Key(string([]rune(text)[was:]))
+		} else if n < was {
+			in.fs.Key("Backspace")
+		}
+	case "deleteContentBackward":
+		if !in.deleted {
+			in.fs.Key("Backspace")
+		}
+		in.deleted = false
+	}
 }
 
 func eventData(e js.Value) string {
@@ -188,17 +271,69 @@ func eventData(e js.Value) string {
 
 func (s *surface) compose(v *view, composing bool, text string) {
 	el := v.inner
+	if !composing {
+		v.input.composition = composition{}
+	}
+	selection := v.input.composition.selection
 	if in := v.input; in.doc != nil {
 		// A value the app set meanwhile is the document's, which comes in now.
-		in.fs.Compose(composing, text, nil, in.fs.Known())
+		in.fs.Compose(composing, text, selection, nil, in.fs.Known())
 		if !composing {
 			s.showDocument(v)
 		}
 		return
 	}
-	if value, apply := v.input.fs.Compose(composing, text, nil, el.Get("value").String()); apply && el.Get("value").String() != value {
-		el.Set("value", value)
+	if value, apply := v.input.fs.Compose(composing, text, selection, nil, el.Get("value").String()); apply {
+		s.setFieldValue(v, value)
 	}
+}
+
+// composedSelection reports the selection in what an input method composes in v's field, from the edit's input event or a selectionchange.
+func (s *surface) composedSelection(v *view, input bool) {
+	in, el := v.input, v.inner
+	if !in.fs.Composing() {
+		return
+	}
+	if start, end, ok := selectionOf(el); ok && in.composition.selected(el.Get("value").String(), start, end, input) {
+		s.compose(v, true, in.composition.text)
+	}
+}
+
+// selectionOf returns the selection of a text field's element, in UTF-16 units, or false for one of a type without any, such as an email field in Chrome.
+func selectionOf(el js.Value) (start, end int, ok bool) {
+	from, to := el.Get("selectionStart"), el.Get("selectionEnd")
+	if from.Type() != js.TypeNumber || to.Type() != js.TypeNumber {
+		return 0, 0, false
+	}
+	return from.Int(), to.Int(), true
+}
+
+// setFieldValue puts the app's text in v's field, whose caret the browser would move to the end, and keeps a focused field's caret where driver.CaretAfter puts it. Setting the text the field shows would move the caret too.
+func (s *surface) setFieldValue(v *view, text string) {
+	el := v.inner
+	old := el.Get("value").String()
+	if old == text {
+		return
+	}
+	caret := el.Get("selectionEnd")
+	if caret.Type() != js.TypeNumber || !el.Equal(s.doc.Get("activeElement")) {
+		el.Set("value", text)
+		return
+	}
+	// Browsers forget the undo history of a field whose value is set, so the one the user types in takes the part that differs as an edit.
+	if in := v.input; !in.fs.Config.Masked && !in.fs.Config.Readonly && !in.fs.Config.Disabled {
+		start, end, insert := field.Replaced(old, text)
+		in.inserting = true
+		el.Call("setSelectionRange", start, end)
+		s.execInsert(el, insert)
+		in.inserting = false
+	}
+	if el.Get("value").String() != text {
+		el.Set("value", text)
+	}
+	at := driver.CaretAfter(old, caret.Int(), text)
+	el.Call("setSelectionRange", at, at)
+	v.input.fs.SetSelection(driver.TextRange{Start: at, End: at})
 }
 
 // fieldSelection reports the selection the user left.
@@ -253,12 +388,13 @@ func (s *surface) setFieldDocument(v *view, d *driver.AccessibilityDocument) {
 		}
 		return
 	}
-	focused := v.inner.Truthy() && v.inner.Equal(s.doc.Get("activeElement"))
 	if d == nil {
 		in.doc = nil
 	} else {
 		in.doc = &fieldDoc{latest: d}
 	}
+	// A document's field edits its value by the document, which takes in the value at the composition's end.
+	in.fs.Inline = in.doc == nil
 	if in.config != nil {
 		s.setInput(v, in.config)
 	}
@@ -269,11 +405,6 @@ func (s *surface) setFieldDocument(v *view, d *driver.AccessibilityDocument) {
 		v.inner.Call("setSelectionRange", r.Start, r.End)
 	} else {
 		s.showDocument(v)
-	}
-	if focused && !v.inner.Equal(s.doc.Get("activeElement")) {
-		in.refocusing = true
-		v.inner.Call("focus", map[string]any{"preventScroll": true})
-		in.refocusing = false
 	}
 }
 
@@ -303,9 +434,8 @@ func (s *surface) inputValue(v *view, text string, count uint32) {
 		}
 		return
 	}
-	// Setting the text the field shows would move the caret.
-	if v.input.fs.Value(text, count) && v.inner.Get("value").String() != text {
-		v.inner.Set("value", text)
+	if v.input.fs.Value(text, count) {
+		s.setFieldValue(v, text)
 	}
 }
 
@@ -321,6 +451,7 @@ func (s *surface) selectInput(v *view, r driver.TextRange) {
 		start, end = f.Start, f.End
 	}
 	v.inner.Call("setSelectionRange", start, end)
+	s.revealInputCaret(v)
 }
 
 // commitComposition is ItemCommitComposition. What the input method composes is in the field's value already. A value the app set during the composition applies now, as setting a field's value ends its composition; otherwise, as no API ends a composition but leaving the field, where the input method commits it, the field takes the focus back at once, and the app hears neither.
@@ -379,15 +510,7 @@ func (s *surface) insertInput(v *view, text string) {
 	if ss, se := el.Get("selectionStart"), el.Get("selectionEnd"); ss.Type() != js.TypeNumber || se.Type() != js.TypeNumber || ss.Int() != edit.Start || se.Int() != edit.End {
 		el.Call("setSelectionRange", edit.Start, edit.End)
 	}
-	usedExec := false
-	if el.Equal(s.doc.Get("activeElement")) && s.doc.Get("execCommand").Type() == js.TypeFunction {
-		if edit.Text == "" {
-			usedExec = s.doc.Call("execCommand", "delete", false, nil).Bool()
-		} else {
-			usedExec = s.doc.Call("execCommand", "insertText", false, edit.Text).Bool()
-		}
-	}
-	if !usedExec || el.Get("value").String() != edit.Value {
+	if !s.execInsert(el, edit.Text) || el.Get("value").String() != edit.Value {
 		if el.Get("value").String() == current && el.Get("setRangeText").Type() == js.TypeFunction {
 			el.Call("setRangeText", edit.Text, edit.Start, edit.End, "end")
 		}
@@ -400,6 +523,7 @@ func (s *surface) insertInput(v *view, text string) {
 		el.Call("setSelectionRange", edit.Caret, edit.Caret)
 	}
 	in.inserting = false
+	s.revealInputCaret(v)
 	in.fs.Edited(el.Get("value").String())
 	if in.fs.Events.Has(driver.EventSelectionChange) {
 		s.fieldSelection(v)
@@ -407,6 +531,17 @@ func (s *surface) insertInput(v *view, text string) {
 		in.fs.SetSelection(driver.TextRange{Start: edit.Caret, End: edit.Caret})
 	}
 	s.caretMoved(v)
+}
+
+// execInsert replaces the selection of el, when it has the focus, with text through the browser's editing command, which keeps the undo history, and reports whether the browser took it.
+func (s *surface) execInsert(el js.Value, text string) bool {
+	if !el.Equal(s.doc.Get("activeElement")) || s.doc.Get("execCommand").Type() != js.TypeFunction {
+		return false
+	}
+	if text == "" {
+		return s.doc.Call("execCommand", "delete", false, nil).Bool()
+	}
+	return s.doc.Call("execCommand", "insertText", false, text).Bool()
 }
 
 // insertDocumentInput is insertInput in a field showing a document: the edit is the value's, made where the value stands in the document.
@@ -437,6 +572,7 @@ func (s *surface) insertDocumentInput(v *view, text string) {
 	in.fs.SetSelection(caret)
 	c := in.doc.toField(caret, in.fs.Known())
 	el.Call("setSelectionRange", c.Start, c.End)
+	s.revealInputCaret(v)
 	s.caretMoved(v)
 }
 
@@ -459,8 +595,13 @@ func (s *surface) setInput(v *view, c *driver.InputConfig) {
 	if v.kind != driver.KindInput {
 		return
 	}
-	v.input.config = c
 	in := v.input
+	if (c.Readonly || c.Disabled) && in.fs.Composing() {
+		// The browser drops the composition without a word.
+		s.fieldEdited(v)
+		s.compose(v, false, "")
+	}
+	in.config = c
 	tag := "input"
 	if c.Multiline || in.doc != nil {
 		tag = "textarea"
@@ -558,6 +699,14 @@ func (s *surface) setInput(v *view, c *driver.InputConfig) {
 	} else {
 		classes.Call("remove", "nsgo-no-bar")
 	}
+	if inputShowsNothing(c) {
+		// An editor's hidden text sink is not a user-scrollable box: a
+		// textarea's default overflow: auto promotes each narrow sink into
+		// composited scroller layers. Hidden overflow keeps it uncomposited
+		// while the browser still scrolls it to keep the IME caret in view.
+		css["opacity"] = "0"
+		css["overflow"] = "hidden"
+	}
 	s.setClass(el, &in.look, s.sortedCSS(css))
 	if in.doc != nil {
 		s.showDocument(v)
@@ -606,6 +755,7 @@ func (s *surface) scrollInputTo(v *view, to driver.Point, animated bool) {
 	if in == nil || in.config == nil || !in.config.Multiline || v.inner.IsUndefined() || v.inner.IsNull() {
 		return
 	}
+	s.dropGlide(v)
 	el := v.inner
 	_, maxY := s.inputScrollMetrics(v)
 	y := min(max(float64(to.Y), 0), float64(maxY))

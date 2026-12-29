@@ -17,8 +17,9 @@ func NewSelection(cx *core.Scope, multiple bool) *Selection { return base.NewSel
 // ringed. Give it a height, or let it fill what the app sizes.
 type List struct {
 	Count func() int
-	// Key, Row, Selection, OnSelectionChange, OnActivate, TapSelects, RowLabel and Columns are base.List's.
+	// Key, RowType, Row, Selection, OnSelectionChange, OnActivate, TapSelects, RowLabel and Columns are base.List's.
 	Key               func(i int) any
+	RowType           func(i int) any
 	Row               func(cx *core.Scope, row core.ListRow) core.Node
 	Selection         *Selection
 	OnSelectionChange func(s *Selection)
@@ -35,11 +36,18 @@ type List struct {
 	Empty core.Node
 	// OnLoadMore runs as the end of the rows comes near, for the next page.
 	OnLoadMore func()
+	// OnRefresh and Refreshing add pull to refresh, as core.Scroll's do.
+	OnRefresh  func()
+	Refreshing func() bool
+	// OnLoadMoreAtStart and LoadMoreAtStartThreshold are base.List's.
+	OnLoadMoreAtStart        func()
+	LoadMoreAtStartThreshold float32
 	// Label names the list for assistive technology.
-	Label  string
-	Ref    *core.Ref
-	TestID string
-	Style  core.Style
+	Label     string
+	LabelFunc func() string
+	Ref       *core.Ref
+	TestID    string
+	Style     core.Style
 	// ListStyle merges over the scrolled list of rows', whose padding is the content's: give padding here, so the scroll bar keeps to the list's edge. ListStyleFunc merges over that whenever what it reads changes, without remounting the list.
 	ListStyle     core.Style
 	ListStyleFunc func() core.Style
@@ -49,13 +57,19 @@ type List struct {
 	RowStyleFunc func() core.Style
 }
 
+var (
+	listRowFocusStyle = core.Style{OutlineWidth: 2, OutlineColor: core.ColorFocus, OutlineOffset: -2}
+	listBaseStyle     = core.Style{CornerRadius: RadiusControl, FocusVisible: FocusRing(2)}
+	listPaddingStyle  = core.Style{Padding: core.All(4)}
+)
+
 // rowLook is a row's colors in a List or a Tree: the chosen rows' and the
 // ring of the keyboard's cursor.
 func rowLook(interactive bool) core.Style {
 	s := core.Style{Color: core.ColorText}
 	if interactive {
-		s.Selected = &core.Style{Background: Alpha(core.ColorText, 0.1)}
-		s.Focus = &core.Style{OutlineWidth: 2, OutlineColor: ColorInfo, OutlineOffset: -2}
+		s.Selected = &listSelectedStyle
+		s.Focus = &listRowFocusStyle
 	}
 	return s
 }
@@ -64,20 +78,23 @@ func rowLook(interactive bool) core.Style {
 func (l List) Render(cx *core.Scope) core.Node {
 	interactive := l.Selection != nil || l.OnActivate != nil
 	row := core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 8, MinHeight: core.Pt(RowHeight - 8),
-		Padding: core.Symmetric(4, 10), CornerRadius: RadiusControl, MinWidth: core.Pt(0)}
+		Padding: core.Symmetric(4, 10), CornerRadius: RadiusControl, MinWidth: core.Pt(0), Color: core.ColorText}
 	if interactive {
 		row.Cursor = core.CursorDefault
+		row.Selected = &listSelectedStyle
+		row.Focus = &listRowFocusStyle
 	}
-	row = row.Merge(rowLook(interactive)).Merge(l.RowStyle)
+	row = mergeStyle(row, l.RowStyle)
 	size := l.EstimatedSize
 	if size == 0 {
 		size = RowHeight
 	}
-	return base.List{Count: l.Count, Key: l.Key, Row: l.Row, Selection: l.Selection, OnSelectionChange: l.OnSelectionChange, OnActivate: l.OnActivate, TapSelects: l.TapSelects,
+	label, labelFunc := textPair(l.Label, l.LabelFunc)
+	return base.List{Count: l.Count, Key: l.Key, RowType: l.RowType, Row: l.Row, Selection: l.Selection, OnSelectionChange: l.OnSelectionChange, OnActivate: l.OnActivate, TapSelects: l.TapSelects,
 		RowLabel: l.RowLabel, Columns: l.Columns, EstimatedSize: size, Gap: l.Gap, Header: l.Header, Footer: l.Footer, Empty: l.Empty,
-		OnLoadMore: l.OnLoadMore, Label: l.Label, Ref: l.Ref, TestID: l.TestID,
-		Style:         core.Style{CornerRadius: RadiusControl, FocusVisible: FocusRing(2)}.Merge(l.Style),
-		ListStyle:     core.Style{Padding: core.All(4)}.Merge(l.ListStyle),
+		OnLoadMore: l.OnLoadMore, OnRefresh: l.OnRefresh, Refreshing: l.Refreshing, OnLoadMoreAtStart: l.OnLoadMoreAtStart, LoadMoreAtStartThreshold: l.LoadMoreAtStartThreshold, Label: label, LabelFunc: labelFunc, Ref: l.Ref, TestID: l.TestID,
+		Style:         mergeStyle(listBaseStyle, l.Style),
+		ListStyle:     mergeStyle(listPaddingStyle, l.ListStyle),
 		ListStyleFunc: l.ListStyleFunc,
 		ItemStyle:     row,
 		ItemStyleFunc: l.RowStyleFunc}

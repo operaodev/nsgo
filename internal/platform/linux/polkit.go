@@ -6,8 +6,6 @@ import (
 	"errors"
 	"os"
 	"strconv"
-	"strings"
-	"sync"
 )
 
 // A Debian or Arch package installs through pkexec, which asks polkit for administrator rights, and polkit asks the user through the authentication agent of their session: GNOME Shell's, KDE's, or one a window manager starts. A container, WSL or a bare window manager may run none, and pkexec then fails only once the package downloaded, with "No authentication agent found". elevationReady finds that out before a check offers the package and before an install runs pkexec, so the app offers the release's page instead.
@@ -52,113 +50,18 @@ func polkitReady(a polkitAuthority) error {
 	return errNoPolkitAgent
 }
 
-var bindPolkit = sync.OnceFunc(func() {
-	bindInputSources()
-	bindGlobalHotKeys()
-	bindSecrets()
-})
-
-// errNoGLib says the process loaded no GLib to reach D-Bus with, which leaves telling whether pkexec can get administrator rights to pkexec.
-var errNoGLib = errors.New("updater: GLib is not loaded")
-
-var (
-	systemBusMu  sync.Mutex
-	systemBusVal uintptr
-)
-
-// systemBus is the shared connection to the system bus: errNoGLib for a process that loaded no GLib, errNoPolkit where it reaches no system bus, and polkit with it.
-func systemBus() (uintptr, error) {
-	if gioLib == 0 || glibLib == 0 || gErrorFree == nil {
-		return 0, errNoGLib
-	}
-	systemBusMu.Lock()
-	defer systemBusMu.Unlock()
-	if systemBusVal == 0 {
-		bindPolkit()
-		const busSystem = 1
-		var gerr uintptr
-		bus := gBusGetSync(busSystem, 0, &gerr)
-		if gerr != 0 {
-			gErrorFree(gerr)
-			return 0, errNoPolkit
-		}
-		systemBusVal = bus
-	}
-	return systemBusVal, nil
-}
-
 // systemPolkit asks polkit and logind on the system bus; a process that loaded no GLib, or reaches no system bus, finds no polkit.
 func systemPolkit() polkitAuthority {
-	const name, path, iface = "org.freedesktop.PolicyKit1", "/org/freedesktop/PolicyKit1/Authority", "org.freedesktop.PolicyKit1.Authority"
-	const agentPath = "/dev/nsgo/UpdaterAgentProbe"
-	// call calls method with args, the text form of a tuple of signature, and returns its reply.
-	call := func(name, path, iface, method, signature, args string) (uintptr, error) {
-		bus, err := systemBus()
-		if err != nil {
-			return 0, err
-		}
-		params := portalVariant(signature, args)
-		if params == 0 {
-			return 0, errors.New("updater: invalid D-Bus arguments " + args)
-		}
-		defer gVariantUnref(params)
-		var gerr uintptr
-		reply := gDBusConnectionCallSync(bus, cstr(name), cstr(path), cstr(iface), cstr(method), params, 0, 0, 5000, 0, &gerr)
-		if gerr != 0 {
-			defer gErrorFree(gerr)
-			message := goString((*gError)(cPointer(gerr)).message)
-			if strings.Contains(message, "org.freedesktop.DBus.Error.ServiceUnknown") || strings.Contains(message, "org.freedesktop.DBus.Error.NameHasNoOwner") {
-				return 0, errNoPolkit
-			}
-			return 0, errors.New(message)
-		}
-		return reply, nil
-	}
-	child := func(v uintptr, i int) uintptr { return gVariantGetChildValue(v, uintptr(i)) }
 	subject := "('unix-process', {'pid': <uint32 " + strconv.Itoa(os.Getpid()) + ">, 'start-time': <uint64 0>})"
 	return polkitAuthority{
 		authorize: func() (bool, bool, error) {
-			reply, err := call(name, path, iface, "CheckAuthorization", "((sa{sv})sa{ss}us)", "("+subject+", 'org.freedesktop.policykit.exec', @a{ss} {}, uint32 0, '')")
-			if err != nil {
-				return false, false, err
+			answer, err := polkitCheck(subject, "org.freedesktop.policykit.exec", 0, "", systemCallTimeout)
+			if errors.Is(err, errPolkitMissing) {
+				err = errNoPolkit
 			}
-			defer gVariantUnref(reply)
-			result := child(reply, 0)
-			defer gVariantUnref(result)
-			flag := func(i int) bool {
-				v := child(result, i)
-				defer gVariantUnref(v)
-				return gVariantGetBool(v) != 0
-			}
-			return flag(0), flag(1), nil
+			return answer.authorized, answer.challenge, err
 		},
-		session: func() (string, error) {
-			// logind's "auto" session is the caller's, else its user's display session, the one polkit falls back to as well.
-			reply, err := call("org.freedesktop.login1", "/org/freedesktop/login1/session/auto", "org.freedesktop.DBus.Properties", "Get", "(ss)", "('org.freedesktop.login1.Session', 'Id')")
-			if err != nil {
-				return "", err
-			}
-			defer gVariantUnref(reply)
-			boxed := child(reply, 0)
-			defer gVariantUnref(boxed)
-			id := gVariantGetVariant(boxed)
-			defer gVariantUnref(id)
-			if goString(gVariantGetTypeString(id)) != "s" {
-				return "", errors.New("updater: logind's session ID is not a string")
-			}
-			return goString(gVariantGetString(id, 0)), nil
-		},
-		register: func(session string) error {
-			subject := "('unix-session', {'session-id': <" + portalQuote(session) + ">})"
-			reply, err := call(name, path, iface, "RegisterAuthenticationAgent", "((sa{sv})ss)", "("+subject+", 'C', '"+agentPath+"')")
-			if err != nil {
-				return err
-			}
-			gVariantUnref(reply)
-			if reply, err := call(name, path, iface, "UnregisterAuthenticationAgent", "((sa{sv})s)", "("+subject+", '"+agentPath+"')"); err == nil {
-				gVariantUnref(reply)
-			}
-			return nil
-		},
+		session:  loginSession,
+		register: probePolkitAgent,
 	}
 }

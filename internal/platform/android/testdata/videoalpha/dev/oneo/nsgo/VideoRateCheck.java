@@ -1,0 +1,221 @@
+package dev.oneo.nsgo;
+
+import android.content.Context;
+import android.media.MediaPlayer;
+import android.os.Handler;
+import android.util.Log;
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.io.IOException;
+import java.util.ArrayList;
+import java.util.List;
+
+/**
+ * Verifies that VideoNode does not crash when MediaPlayer rejects playback rate changes
+ * in apply() or platformPlay(), keeps playing at the previous valid speed, preserves
+ * progress/play event reporting, and recovers when a supported rate is later configured (#7211).
+ */
+public final class VideoRateCheck {
+    private static void require(boolean ok, String why) {
+        if (!ok) throw new AssertionError(why);
+    }
+
+    private static DataInputStream config(String source, boolean paused, float volume, float rate) throws IOException {
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        DataOutputStream out = new DataOutputStream(bytes);
+        Protocol.writeString(out, source);
+        int flags = (paused ? 1 : 0) | (1 << 1); // paused, muted
+        out.writeByte(flags);
+        out.writeFloat(volume);
+        out.writeFloat(rate);
+        out.writeByte(Protocol.RESIZE_CONTAIN);
+        out.writeInt(250);
+        out.writeByte(0);
+        out.writeInt(0);
+        out.flush();
+        return new DataInputStream(new ByteArrayInputStream(bytes.toByteArray()));
+    }
+
+    public static void main(String[] args) throws Exception {
+        unsupportedRateOnPreparedKeepsPlaying();
+        unsupportedRateOnConfigurePreservesPreviousSpeedAndRecovers();
+        unsupportedRateInPlatformPlayStillStartsAndReports();
+        illegalStateAndUnsupportedOperationDoNotCrash();
+        nonFiniteRatesAreIgnored();
+    }
+
+    private static void unsupportedRateOnPreparedKeepsPlaying() throws Exception {
+        Log.warnings.clear();
+        Handler ui = new Handler();
+        List<Integer> events = new ArrayList<>();
+        VideoNode node = new VideoNode(new Context(), ui, new VideoNode.Reporter() {
+            @Override public boolean wants(int kind) { return true; }
+            @Override public void report(int kind, String text, long time, long duration,
+                    int width, int height, int index, boolean buffering) {
+                events.add(kind);
+            }
+        });
+
+        node.configure(config("https://example.com/high-rate.mp4", false, 1.0f, 8.0f));
+        MediaPlayer mp = MediaPlayer.lastInstance;
+        mp.maxSupportedRate = 2.0f;
+        mp.triggerPrepared();
+
+        require(mp.isPlaying(), "player must stay playing when onPrepared rate is unsupported");
+        require(mp.getPlaybackParams().getSpeed() == 1.0f,
+                "player must keep default 1.0x speed, got " + mp.getPlaybackParams().getSpeed());
+        require(ui.postDelayedCalls > 0, "progress timer must still be scheduled after rate failure");
+        require(!events.contains(Protocol.EVENT_ERROR), "unsupported rate must not emit EVENT_ERROR: " + events);
+        require(events.contains(Protocol.EVENT_LOAD), "expected EVENT_LOAD: " + events);
+        require(Log.warnings.size() == 1, "expected one warning log, got " + Log.warnings);
+        node.destroy();
+    }
+
+    private static void unsupportedRateOnConfigurePreservesPreviousSpeedAndRecovers() throws Exception {
+        Log.warnings.clear();
+        Handler ui = new Handler();
+        List<Integer> events = new ArrayList<>();
+        VideoNode node = new VideoNode(new Context(), ui, new VideoNode.Reporter() {
+            @Override public boolean wants(int kind) { return true; }
+            @Override public void report(int kind, String text, long time, long duration,
+                    int width, int height, int index, boolean buffering) {
+                events.add(kind);
+            }
+        });
+
+        node.configure(config("https://example.com/live-rate.mp4", false, 1.0f, 1.5f));
+        MediaPlayer mp = MediaPlayer.lastInstance;
+        mp.maxSupportedRate = 2.0f;
+        mp.triggerPrepared();
+        require(mp.getPlaybackParams().getSpeed() == 1.5f, "expected 1.5x before unsupported rate");
+
+        // Jump to unsupported 4.0x: must keep 1.5x and stay playing.
+        ui.postDelayedCalls = 0;
+        node.configure(config("https://example.com/live-rate.mp4", false, 1.0f, 4.0f));
+        require(mp.isPlaying(), "player must stay playing after unsupported rate update");
+        require(mp.getPlaybackParams().getSpeed() == 1.5f,
+                "player must keep previous 1.5x speed, got " + mp.getPlaybackParams().getSpeed());
+        require(ui.postDelayedCalls > 0, "progress timer must still be scheduled on configure");
+        require(!events.contains(Protocol.EVENT_ERROR), "unsupported rate update must not emit EVENT_ERROR");
+        require(Log.warnings.size() == 1, "expected one warning for 4.0x, got " + Log.warnings);
+
+        // Unrelated volume update at the same unsupported rate must not spam warnings.
+        node.configure(config("https://example.com/live-rate.mp4", false, 0.5f, 4.0f));
+        require(Log.warnings.size() == 1, "repeated configure with same unsupported rate must not spam warnings");
+
+        // Changing back to a supported rate must succeed.
+        node.configure(config("https://example.com/live-rate.mp4", false, 0.5f, 2.0f));
+        require(mp.getPlaybackParams().getSpeed() == 2.0f,
+                "player must apply subsequent supported rate 2.0x, got " + mp.getPlaybackParams().getSpeed());
+        node.destroy();
+    }
+
+    private static void unsupportedRateInPlatformPlayStillStartsAndReports() throws Exception {
+        Log.warnings.clear();
+        Handler ui = new Handler();
+        List<Integer> events = new ArrayList<>();
+        VideoNode node = new VideoNode(new Context(), ui, new VideoNode.Reporter() {
+            @Override public boolean wants(int kind) { return true; }
+            @Override public void report(int kind, String text, long time, long duration,
+                    int width, int height, int index, boolean buffering) {
+                events.add(kind);
+            }
+        });
+
+        node.configure(config("https://example.com/paused-high-rate.mp4", true, 1.0f, 8.0f));
+        MediaPlayer mp = MediaPlayer.lastInstance;
+        mp.maxSupportedRate = 2.0f;
+        mp.triggerPrepared();
+        require(!mp.isPlaying(), "paused video must not start on prepared");
+
+        events.clear();
+        ui.postDelayedCalls = 0;
+        node.start(); // MediaController / audio-focus path -> platformPlay()
+
+        require(mp.isPlaying(), "platformPlay must start playback even when rate is unsupported");
+        require(mp.getPlaybackParams().getSpeed() == 1.0f,
+                "platformPlay must keep 1.0x speed, got " + mp.getPlaybackParams().getSpeed());
+        require(ui.postDelayedCalls > 0, "platformPlay must schedule progress even when rate fails");
+        require(events.contains(Protocol.EVENT_VIDEO_PLAY),
+                "platformPlay must still report EVENT_VIDEO_PLAY, got " + events);
+        require(!events.contains(Protocol.EVENT_ERROR),
+                "platformPlay rate failure must not emit EVENT_ERROR, got " + events);
+        node.destroy();
+    }
+
+    private static void illegalStateAndUnsupportedOperationDoNotCrash() throws Exception {
+        Log.warnings.clear();
+        Handler ui = new Handler();
+        List<Integer> events = new ArrayList<>();
+        VideoNode node = new VideoNode(new Context(), ui, new VideoNode.Reporter() {
+            @Override public boolean wants(int kind) { return true; }
+            @Override public void report(int kind, String text, long time, long duration,
+                    int width, int height, int index, boolean buffering) {
+                events.add(kind);
+            }
+        });
+
+        node.configure(config("https://example.com/state-errors.mp4", false, 1.0f, 1.0f));
+        MediaPlayer mp = MediaPlayer.lastInstance;
+        mp.triggerPrepared();
+
+        // IllegalStateException from getPlaybackParams in apply() and platformPlay().
+        mp.getParamsFailure = new IllegalStateException("player not initialized");
+        node.configure(config("https://example.com/state-errors.mp4", false, 1.0f, 1.5f));
+        require(mp.isPlaying(), "apply must keep playing on getPlaybackParams IllegalStateException");
+        node.pause();
+        events.clear();
+        node.start();
+        require(mp.isPlaying() && events.contains(Protocol.EVENT_VIDEO_PLAY),
+                "platformPlay must keep playing and report on getPlaybackParams IllegalStateException");
+
+        // IllegalStateException from setPlaybackParams.
+        mp.getParamsFailure = null;
+        mp.setParamsFailure = new IllegalStateException("invalid player state");
+        node.configure(config("https://example.com/state-errors.mp4", false, 1.0f, 1.75f));
+        require(mp.isPlaying() && mp.getPlaybackParams().getSpeed() == 1.0f,
+                "apply must keep playing at 1.0x on setPlaybackParams IllegalStateException");
+
+        // UnsupportedOperationException from setPlaybackParams in apply() and platformPlay().
+        mp.setParamsFailure = new UnsupportedOperationException("speed change unsupported");
+        node.configure(config("https://example.com/state-errors.mp4", false, 1.0f, 1.25f));
+        require(mp.isPlaying() && mp.getPlaybackParams().getSpeed() == 1.0f,
+                "apply must keep playing at 1.0x on UnsupportedOperationException");
+        node.pause();
+        events.clear();
+        node.start();
+        require(mp.isPlaying() && events.contains(Protocol.EVENT_VIDEO_PLAY),
+                "platformPlay must keep playing and report on UnsupportedOperationException");
+
+        // Once the error clears, a subsequent apply succeeds.
+        mp.setParamsFailure = null;
+        node.configure(config("https://example.com/state-errors.mp4", false, 1.0f, 1.25f));
+        require(mp.getPlaybackParams().getSpeed() == 1.25f,
+                "expected rate 1.25x once player accepts playback params again");
+        require(!events.contains(Protocol.EVENT_ERROR), "must not emit EVENT_ERROR on rate exceptions");
+        node.destroy();
+    }
+
+    private static void nonFiniteRatesAreIgnored() throws Exception {
+        Handler ui = new Handler();
+        VideoNode node = new VideoNode(new Context(), ui, new VideoNode.Reporter() {
+            @Override public boolean wants(int kind) { return false; }
+            @Override public void report(int kind, String text, long time, long duration,
+                    int width, int height, int index, boolean buffering) {}
+        });
+
+        node.configure(config("https://example.com/nonfinite.mp4", false, 1.0f, 1.0f));
+        MediaPlayer mp = MediaPlayer.lastInstance;
+        mp.triggerPrepared();
+        int before = mp.setParamsCalls;
+
+        node.configure(config("https://example.com/nonfinite.mp4", false, 1.0f, Float.POSITIVE_INFINITY));
+        node.configure(config("https://example.com/nonfinite.mp4", false, 1.0f, Float.NaN));
+        require(mp.setParamsCalls == before, "non-finite rates must not call setPlaybackParams");
+        require(mp.isPlaying() && mp.getPlaybackParams().getSpeed() == 1.0f,
+                "player must remain playing at 1.0x for non-finite rates");
+        node.destroy();
+    }
+}

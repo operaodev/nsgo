@@ -29,7 +29,8 @@ type appleOS struct {
 	minimum string // MinimumOSVersion
 	device  string // what names its devices and simulators, "iPhone"
 	// families are TARGETED_DEVICE_FAMILY and UIDeviceFamily; idioms are
-	// actool's target devices.
+	// actool's target devices, one to a family. An iOS app's own are those of
+	// them apple.devices names (project.appleDevices).
 	families []int
 	idioms   []string
 	// platform is CFBundleSupportedPlatforms' devices' name; the
@@ -96,13 +97,49 @@ func (sys *appleOS) platformName(simulator bool) string {
 	return sys.platform + "OS"
 }
 
-// familyList is TARGETED_DEVICE_FAMILY's value, "1,2".
-func (sys *appleOS) familyList() string {
-	parts := make([]string, len(sys.families))
-	for i, f := range sys.families {
+// appleDevices returns the device families and idioms p's bundles for sys
+// support: sys's, less those apple.devices leaves out of iOS.
+func (p *project) appleDevices(sys *appleOS) (families []int, idioms []string) {
+	if sys != iOS {
+		return sys.families, sys.idioms
+	}
+	for i, idiom := range sys.idioms {
+		if p.IOSSupports(idiom) {
+			families, idioms = append(families, sys.families[i]), append(idioms, idiom)
+		}
+	}
+	return families, idioms
+}
+
+// familyList is TARGETED_DEVICE_FAMILY's value for p on sys, "1,2".
+func (p *project) familyList(sys *appleOS) string {
+	families, _ := p.appleDevices(sys)
+	parts := make([]string, len(families))
+	for i, f := range families {
 		parts[i] = strconv.Itoa(f)
 	}
 	return strings.Join(parts, ",")
+}
+
+// IOSDeviceFamilies is UIDeviceFamily of the iOS app, its extensions and its
+// App Clip.
+func (p *project) IOSDeviceFamilies() []any {
+	families, _ := p.appleDevices(iOS)
+	out := make([]any, len(families))
+	for i, f := range families {
+		out[i] = int64(f)
+	}
+	return out
+}
+
+// simulatorDevice names the simulators p runs on when none is asked for: an
+// iPad's for an iOS app that supports no iPhone, else sys's device. An iPad
+// runs an iPhone's app, but not the other way around.
+func (p *project) simulatorDevice(sys *appleOS) string {
+	if sys == iOS && !p.IOSSupports("iphone") {
+		return "iPad"
+	}
+	return sys.device
 }
 
 // iosEnv is the environment go builds for sys's devices or simulator in:
@@ -119,8 +156,7 @@ func iosEnv(ctx context.Context, sys *appleOS, simulator bool) ([]string, error)
 	}
 	flags := "-isysroot " + sdk + " -target " + sys.triple(simulator)
 	goarch, _ := appleArch(runtime.GOARCH, simulator)
-	return []string{"GOOS=ios", "GOARCH=" + goarch, "CGO_ENABLED=1",
-		"CC=" + clang + " " + flags, "CGO_CFLAGS=" + flags, "CGO_LDFLAGS=" + flags}, nil
+	return append([]string{"GOOS=ios", "GOARCH=" + goarch}, appleCgoEnv(clang, flags)...), nil
 }
 
 // appleBuildInfo returns the toolchain metadata Xcode writes into a device bundle's Info.plist, which App Store Connect reads to tell the SDK and Xcode an upload was built with (#889), and the arm64 requirement it asks of an app. Simulator bundles go to no store and leave it out.
@@ -278,8 +314,13 @@ func buildIOSApp(ctx context.Context, p *project, sys *appleOS, dir string, simu
 	if err := addIOSAgeRange(ctx, p, sys, app, simulator); err != nil {
 		return "", err
 	}
-	if widgets {
+	if widgets || sys == iOS && len(p.Intents) > 0 {
 		if err := addIOSWidgets(ctx, p, app, simulator); err != nil {
+			return "", err
+		}
+	}
+	if sys == iOS {
+		if err := addIOSIntents(ctx, p, app); err != nil {
 			return "", err
 		}
 	}
@@ -402,7 +443,7 @@ var iosPlist = template.Must(template.New("ios").Parse(iosPlistHead + `	<key>Min
 {{- if .IOSHasIPadOrientations}}
 	<key>UISupportedInterfaceOrientations~ipad</key>{{.IOSIPadOrientationsPlist}}
 {{- end}}
-	<key>UIDeviceFamily</key><array><integer>1</integer><integer>2</integer></array>
+	<key>UIDeviceFamily</key>{{.InfoValue .IOSDeviceFamilies}}
 {{- if eq .Appearance "light"}}
 	<key>UIUserInterfaceStyle</key><string>Light</string>
 {{- else if eq .Appearance "dark"}}
@@ -427,7 +468,9 @@ var iosPlist = template.Must(template.New("ios").Parse(iosPlistHead + `	<key>Min
 // tvosPlist is iosPlist for an Apple TV, which keeps an app light unless
 // it says it follows the system's appearance.
 var tvosPlist = template.Must(template.New("tvos").Parse(iosPlistHead + `	<key>MinimumOSVersion</key><string>{{.TVOSMinimum}}</string>
+{{- if not (.SetsInfo "UILaunchScreen")}}
 	<key>UILaunchScreen</key><dict/>
+{{- end}}
 	<key>UIDeviceFamily</key><array><integer>3</integer></array>
 	<key>UIUserInterfaceStyle</key><string>{{if eq .Appearance "light"}}Light{{else if eq .Appearance "dark"}}Dark{{else}}Automatic{{end}}</string>
 	<key>UIApplicationSceneManifest</key>
@@ -466,7 +509,7 @@ func iosSession(sys *appleOS, opts devOptions) session {
 			return err
 		},
 		start: func(ctx context.Context, p *project) (app, error) {
-			udid, err := bootSimulator(ctx, sys, opts.device)
+			udid, err := bootSimulator(ctx, sys, p.simulatorDevice(sys), opts.device)
 			if err != nil {
 				return app{}, err
 			}
@@ -724,7 +767,7 @@ func iosProjectData(p *project, sys *appleOS, team string) map[string]any {
 		"SDK":         sys.sdk,
 		"Deployment":  sys.deployment,
 		"Minimum":     sys.minimum,
-		"Families":    sys.familyList(),
+		"Families":    p.familyList(sys),
 		"ProductType": "com.apple.product-type.application",
 	}
 	if minimum, err := p.appleMinimum(sys); err == nil {
@@ -1115,9 +1158,10 @@ func runtimeVersion(rt string) int {
 
 // pickSimulator chooses the simulator wanted names, by name or UDID (a
 // booted one of that name first, then the newest runtime's), or without a
-// name the booted one, else the newest of sys's device, an iPhone or an
-// Apple TV.
-func pickSimulator(sys *appleOS, sims []simulator, wanted string) (simulator, error) {
+// name the booted one, else the newest of device, an iPhone, an iPad or an
+// Apple TV. When device is not sys's own, as for an iPad's app, only a booted
+// one of device's counts.
+func pickSimulator(sys *appleOS, device string, sims []simulator, wanted string) (simulator, error) {
 	var match []simulator
 	for _, s := range sims {
 		if wanted == "" || s.UDID == wanted || strings.EqualFold(s.Name, wanted) {
@@ -1125,12 +1169,12 @@ func pickSimulator(sys *appleOS, sims []simulator, wanted string) (simulator, er
 		}
 	}
 	for _, s := range match {
-		if s.State == "Booted" {
+		if s.State == "Booted" && (wanted != "" || device == sys.device || strings.Contains(s.Name, device)) {
 			return s, nil
 		}
 	}
 	for _, s := range match {
-		if wanted != "" || strings.Contains(s.Name, sys.device) {
+		if wanted != "" || strings.Contains(s.Name, device) {
 			return s, nil
 		}
 	}
@@ -1143,16 +1187,16 @@ func pickSimulator(sys *appleOS, sims []simulator, wanted string) (simulator, er
 		}
 		return simulator{}, fmt.Errorf("no simulator named %q; Xcode has %s", wanted, strings.Join(names, ", "))
 	}
-	return simulator{}, fmt.Errorf("no %s simulator is installed; add one in Xcode", sys.device)
+	return simulator{}, fmt.Errorf("no %s simulator is installed; add one in Xcode", device)
 }
 
-// bootSimulator boots the simulator wanted names (or picks one) unless it runs, shows its window (showSimulators) and returns its UDID.
-func bootSimulator(ctx context.Context, sys *appleOS, wanted string) (string, error) {
+// bootSimulator boots the simulator wanted names (or picks one of device, as pickSimulator does) unless it runs, shows its window (showSimulators) and returns its UDID.
+func bootSimulator(ctx context.Context, sys *appleOS, device, wanted string) (string, error) {
 	sims, err := simulators(ctx, sys)
 	if err != nil {
 		return "", err
 	}
-	sim, err := pickSimulator(sys, sims, wanted)
+	sim, err := pickSimulator(sys, device, sims, wanted)
 	if err != nil {
 		return "", err
 	}

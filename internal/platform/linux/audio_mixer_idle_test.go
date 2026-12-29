@@ -12,9 +12,7 @@ import (
 
 // TestLinuxAudioMixerStaysOpenWhenIdle keeps the mixer between plays, as NSH's does (sound.rs:345-365, closed only with the engine at :493-498): closing it runs on the GTK thread, and PipeWire need not answer there.
 func TestLinuxAudioMixerStaysOpenWhenIdle(t *testing.T) {
-	if !loadSound() {
-		t.Skip("GStreamer audio is unavailable")
-	}
+	requireAudio(t, loadSound())
 	w := startTestWindow(t, func(*core.Scope) core.Node { return core.View{} }, Options{Title: t.Name(), Width: 200, Height: 100})
 	var mixer *soundMixer
 	w.onLoop(t, func() {
@@ -53,22 +51,21 @@ func TestLinuxAudioMixerStaysOpenWhenIdle(t *testing.T) {
 		if w.audio.mixer != mixer {
 			t.Fatal("the play opened a new mixer")
 		}
-		if len(mixer.voices) != 1 {
-			t.Fatalf("the play left %d voices on the open mixer, want 1", len(mixer.voices))
+		if v := mixer.voicesSnapshot(); len(v) != 1 {
+			t.Fatalf("the play left %d voices on the open mixer, want 1", len(v))
 		}
 	})
 }
 
 // TestLinuxAudioSilenceBetweenPlaysIsNotAGap ports NSH's the_silence_between_plays_is_not_a_gap (sound.rs:816-825): an audio sink drops a gap rather than writing it, which loses its place in the output and cuts the first milliseconds of the next play.
 func TestLinuxAudioSilenceBetweenPlaysIsNotAGap(t *testing.T) {
-	if !loadSound() {
-		t.Skip("GStreamer audio is unavailable")
-	}
+	requireAudio(t, loadSound())
 	mixer := soundMixerTo("appsink name=output max-buffers=0")
 	if mixer == nil {
 		t.Fatal("the native mixer did not open its test output")
 	}
 	defer mixer.close()
+	mixer.sync()
 	sink := gstBinGetByName(mixer.pipeline, cstr("output"))
 	if sink == 0 {
 		t.Fatal("the mixer has no test output")

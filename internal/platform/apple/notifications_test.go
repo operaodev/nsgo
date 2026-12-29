@@ -28,6 +28,30 @@ func TestNotificationDelegateRegistersOnce(t *testing.T) {
 	}
 }
 
+// Whoever shows or closes a notification goes on at once, also while the system's notification service answers nothing, and the calls still reach it in order.
+func TestNotificationCallsWaitForNoOne(t *testing.T) {
+	var q callQueue
+	stuck, done := make(chan struct{}), make(chan int, 3)
+	q.do(func() { <-stuck; done <- 1 })
+	q.do(func() { done <- 2 })
+	q.do(func() { done <- 3 })
+	select {
+	case n := <-done:
+		t.Fatalf("call %d ran before the one that is stuck", n)
+	default:
+	}
+	close(stuck)
+	for want := 1; want <= 3; want++ {
+		if got := <-done; got != want {
+			t.Fatalf("call %d ran in place of %d", got, want)
+		}
+	}
+	q.do(func() { done <- 4 })
+	if got := <-done; got != 4 {
+		t.Fatalf("call %d ran after the queue was empty", got)
+	}
+}
+
 func TestStageNotificationImage(t *testing.T) {
 	ctx := context.Background()
 

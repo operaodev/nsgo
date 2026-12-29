@@ -32,9 +32,10 @@ type Radio struct {
 	TestID    string
 	// HitSlop is how far outside the radio presses count.
 	HitSlop core.Edges
-	// OnLayout and Tooltip are its view's, as a core.View's.
-	OnLayout func(core.Bounds)
-	Tooltip  core.Node
+	// OnLayout, OnFocusIn, OnFocusOut and Tooltip are its view's, as a core.View's.
+	OnLayout              func(core.Bounds)
+	OnFocusIn, OnFocusOut func()
+	Tooltip               core.Node
 }
 
 // Render implements core.Node.
@@ -44,10 +45,16 @@ func (r Radio) Render(cx *core.Scope) core.Node {
 			r.OnChange(true)
 		}
 	}
-	return rovingView(cx, core.View{Class: r.Class, Style: r.Style, StyleFunc: r.StyleFunc, Ref: r.Ref, LabelledBy: r.LabelledBy, Role: core.RoleRadio, Label: r.Label, LabelFunc: r.LabelFunc, Hint: r.Hint, HintFunc: r.HintFunc, TestID: r.TestID, OnLayout: r.OnLayout, Tooltip: r.Tooltip, HitSlop: r.HitSlop,
+	invalid := r.Invalid
+	// The radios take the focus, not the group, so each reports its
+	// group's Invalid too.
+	if g := rovingKey.Use(cx); g != nil && g.invalid != nil {
+		invalid = func() bool { return is(r.Invalid) || g.invalid() }
+	}
+	return rovingView(cx, core.View{Class: r.Class, Style: r.Style, StyleFunc: r.StyleFunc, Ref: r.Ref, LabelledBy: r.LabelledBy, Role: core.RoleRadio, Label: r.Label, LabelFunc: r.LabelFunc, Hint: r.Hint, HintFunc: r.HintFunc, TestID: r.TestID, OnLayout: r.OnLayout, OnFocusIn: r.OnFocusIn, OnFocusOut: r.OnFocusOut, Tooltip: r.Tooltip, HitSlop: r.HitSlop,
 		// Checked and selected both: some screen readers read one, some
 		// the other, as gpui-base's Radio states toggled and selected.
-		Disabled: r.Disabled, Invalid: r.Invalid, Checked: r.Checked, Selected: r.Checked,
+		Disabled: r.Disabled, Invalid: invalid, Checked: r.Checked, Selected: r.Checked,
 		OnPress:  func(core.PressEvent) { check() },
 		Children: r.Children}, r.Checked, check)
 }
@@ -58,7 +65,8 @@ func (r Radio) Render(cx *core.Scope) core.Node {
 // and next enabled radio, around the ends, and check it. It holds no
 // value: each radio is told whether it is checked.
 type RadioGroup struct {
-	// Invalid is core.View.Invalid, for accessibility and aria-invalid styles.
+	// Invalid is core.View.Invalid, for accessibility and aria-invalid
+	// styles, on the group and on each of its radios, which take the focus.
 	Invalid   func() bool
 	Class     string
 	Style     core.Style
@@ -67,14 +75,16 @@ type RadioGroup struct {
 	Label     string
 	LabelFunc func() string
 	TestID    string
-	// OnLayout and Tooltip are its view's, as a core.View's.
-	OnLayout func(core.Bounds)
-	Tooltip  core.Node
+	// OnLayout, OnFocusIn, OnFocusOut and Tooltip are its view's, as a core.View's.
+	OnLayout              func(core.Bounds)
+	OnFocusIn, OnFocusOut func()
+	Tooltip               core.Node
 }
 
 // Render implements core.Node.
 func (g RadioGroup) Render(cx *core.Scope) core.Node {
 	group := newRoving(cx, false)
-	return core.View{Class: g.Class, Style: g.Style, StyleFunc: g.StyleFunc, Role: core.RoleRadioGroup, Invalid: g.Invalid, Label: g.Label, LabelFunc: g.LabelFunc, TestID: g.TestID, OnLayout: g.OnLayout, Tooltip: g.Tooltip,
+	group.invalid = g.Invalid
+	return core.View{Class: g.Class, Style: g.Style, StyleFunc: g.StyleFunc, Role: core.RoleRadioGroup, Invalid: g.Invalid, Label: g.Label, LabelFunc: g.LabelFunc, TestID: g.TestID, OnLayout: g.OnLayout, OnFocusIn: g.OnFocusIn, OnFocusOut: g.OnFocusOut, Tooltip: g.Tooltip,
 		Children: append(slices.Clip(g.Children), group.keys())}
 }

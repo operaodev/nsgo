@@ -22,7 +22,7 @@ The menu opens and closes itself; `Open` and `OnOpenChange` let the app control 
 
 - `ui.MenuItem`: `Text`, `Icon`, `Shortcut` and `OnSelect`. `Checked` shows a check; `Disabled` turns it off; `ui.MenuItemDanger` marks it destructive.
 - `ui.MenuLabel` heads a group; `ui.MenuSeparator` divides groups.
-- `ui.Submenu` holds more items. `TextFunc` changes its text in place; `Key` keeps it open when the row holding it renders again.
+- `ui.Submenu` holds more items. `TextFunc` changes its text in place, and `BackFunc` the label that returns from it on a sheet; `Key` keeps it open when the row holding it renders again.
 
 ```go preview=menu/checked height=320
 ui.Menu{Trigger: ui.Button{Text: "View", Variant: ui.ButtonGhost}, Children: []core.Node{
@@ -39,7 +39,7 @@ ui.Menu{Trigger: ui.Button{Text: "View", Variant: ui.ButtonGhost}, Children: []c
 
 ## Context menus
 
-`ui.ContextMenu` opens items on a right-click, or a long press on touch screens:
+`ui.ContextMenu` opens items on a right-click, or a long press on touch screens (`NoLongPress` turns the touch hold off, and `AnchorAt` places a menu opened through `Open`):
 
 ```go preview=menu/context height=220
 ui.ContextMenu{Trigger: fileRow, Children: []core.Node{
@@ -48,11 +48,13 @@ ui.ContextMenu{Trigger: fileRow, Children: []core.Node{
 }}
 ```
 
+The Menu key and Shift+F10 open it too on Windows, Linux and the web, and Control+Return from macOS 15, when nothing else takes them. On a view with `OnPress`, Control+Return presses it instead. The menu comes from the focused view or the nearest view around it that has one, opens beside that view or the selected row of a list, tree or table, and focuses its first item.
+
 A text field in the trigger opens these items in place of the platform's edit menu ([Input](input.md#focus-and-events)).
 
 ## System menus
 
-`base.MenuButton` opens the system's own menu from its content: UIKit's menu on iOS, the popup menu on Android and the context menu on macOS, Windows and Linux. It takes `core.MenuItem`s (including an optional `Subtitle` shown under the label on iOS and macOS 14.4+), as `desktop.PopupMenu` does, and lists them in their order wherever the menu opens. The web shows none, so give it a `ui.Menu` there.
+`base.MenuButton` opens the system's own menu from its content: UIKit's menu on iOS, the popup menu on Android, the context menu on macOS, Windows and Linux, and on the web one NSGo draws over the page. It takes `core.MenuItem`s (including an optional `Symbol` for SF Symbols on macOS and iOS, and `Subtitle` shown under the label on iOS and macOS 14.4+), as `desktop.PopupMenu` does, and lists them in their order wherever the menu opens. An item's `Icon` shows beside it on macOS, Windows, Linux, iOS and Android 10 and later; the web's menu shows no icons or shortcuts. With `GlassEffect` in its style, its glass and content morph into the menu on iOS 26 and later, as the system's buttons do, unless content such as a badge reaches outside it.
 
 ```go
 base.MenuButton{Label: "Sort", Children: []core.Node{sortLabel}, Items: func() []core.MenuItem {
@@ -65,6 +67,6 @@ base.MenuButton{Label: "Sort", Children: []core.Node{sortLabel}, Items: func() [
 
 ## Keyboard
 
-Escape or a press outside closes a menu unless `NoCloseOnPressOutside` is set (which still reports `OnCancel` on desktops). Arrow keys move through items, Right opens a submenu, and Return chooses.
+Escape or a press outside closes a menu unless `NoCloseOnPressOutside` is set (which still reports `OnCancel` on desktops); `ConsumeOutsidePress` closes a popup menu on an outside press without passing that press through to what is underneath. Arrow keys move through items, Right opens a submenu, and Return chooses.
 
 Need your own look? Use [`base.Menu`](../authoring/base.md#menu).

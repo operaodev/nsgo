@@ -17,7 +17,7 @@ build:
   targets: [macos, windows, linux, ios, android_arm64, web]
 ```
 
-`nsgo` refuses unknown keys, so typos fail. Free-form maps such as `apple.info` stay open. Go tools can read the file with `project.Load(dir)` from `github.com/nsgo-dev/nsgo/project`.
+`nsgo` refuses unknown keys, so typos fail. Free-form maps such as `apple.info` stay open. `apple.info` refuses keys NSGo writes itself, such as `UIDeviceFamily`, and names the setting to use instead. Go tools can read the file with `project.Load(dir)` from `github.com/nsgo-dev/nsgo/project`.
 
 ## Targets
 
@@ -38,18 +38,18 @@ The floors are macOS 13.0, iOS 15.0, tvOS 17.0 and watchOS 26.0. Raise them with
 
 ## Icons
 
-- `icon.png` covers every target without its own.
-- An iPhone or iPad icon taken from `icon.png` is made full bleed, since iOS draws transparent pixels black: a tile inset on transparent corners, as macOS draws it, is cropped to the tile, and artwork on a transparent background is laid on white. For other artwork, give `icon.apple` an `.icon`.
+- `icon.png` or `icon.svg` covers every target without its own (set one, not both). SVG icons are rasterized in pure Go via `image/svg` onto a centered 1024×1024 canvas without external tools.
+- An iPhone or iPad icon taken from `icon.png` or `icon.svg` is made full bleed, since iOS draws transparent pixels black: a tile inset on transparent corners, as macOS draws it, is cropped to the tile, and artwork on a transparent background is laid on white. For other artwork, give `icon.apple` an `.icon`.
 - `icon.apple` takes an Icon Composer `.icon` (Xcode 26) or `.icns`.
-- `icon.windows` and `icon.linux` take square PNGs.
-- `icon.tvos` takes a `.brandassets` or a wide image; `icon.watchos` a circle-ready `.icon` or square PNG.
-- `icon.android.foreground` and `background` make an adaptive icon: a 432 px layer with the logo in the center 264 px. `monochrome` is the shape Android 13 tints.
+- `icon.windows` and `icon.linux` take square PNGs or SVGs.
+- `icon.tvos` takes a `.brandassets` or a wide PNG/SVG; `icon.watchos` a circle-ready `.icon` or square PNG/SVG.
+- `icon.android.foreground` and `background` make an adaptive icon: a 432 px layer with the logo in the center 264 px (PNG or SVG). `monochrome` is the shape Android 13 tints.
 
-Files named `assets/IconWindows.png`, `assets/AppIconTV.*` and so on are picked up by default. `dev.icon` sets a separate icon for development builds.
+Files named `assets/Icon.png`, `assets/Icon.svg`, `assets/IconWindows.png`, `assets/AppIconTV.*` and so on are picked up by default. `dev.icon` sets a separate icon for development builds.
 
-### Generating an icon from SVG
+### Generating PNG assets from SVG
 
-Keep `assets/logo.svg` as the source and `icon.png: assets/Icon.png` as the build input. Add `//go:generate go run ./cmd/genicon` on its own line in the app's `main.go`, then save this as `cmd/genicon/main.go`:
+For apps that want a direct SVG app icon without generated files, set `icon.svg: assets/logo.svg` (or place `assets/Icon.svg`) directly in `nsgo.yaml`. If you also need to rasterize SVG assets to PNG from Go code, use `github.com/nsgo-dev/nsgo/image/svg`:
 
 ```go
 package main
@@ -82,7 +82,7 @@ func main() {
 }
 ```
 
-Run `go generate .` from the app directory before `go tool nsgo build`, including in CI. Commit the SVG and generator and ignore `assets/Icon.png`. The build still takes a PNG, not an SVG, and makes the target sizes and the full-bleed iOS icon as usual.
+Run `go generate .` from the app directory when you need a standalone PNG file.
 
 Use a square `viewBox` for a square logo. `svg.Rasterize` fits it by `preserveAspectRatio` (centered by default), with transparent margins and black for `currentColor` unless the SVG sets `color`. It reads paths, basic shapes, groups, local references, transforms, solid strokes, gradients, markers, user-space clips and simple CSS selectors. Convert text and dashed strokes to paths. Unsupported features such as images, masks, patterns, filters and animation return errors. The limit is 16 MiB of SVG after decompression, 8192 pixels per side and 16,777,216 pixels in all.
 
@@ -128,6 +128,7 @@ build_number: 1         # CFBundleVersion and Android's versionCode; else from v
 # licenses: { unknown: error, copyleft: warn, allow: [example.org/reviewed-module], notices: [{ path: THIRD_PARTY_NOTICES.md }, { name: Fox model, license: CC-BY-4.0, author: Example Studio, source: https://example.com/fox }] }  # license checks and extra non-Go asset notices bundled into THIRD_PARTY_NOTICES.txt and core.ThirdPartyNotices()
 # appearance: dark      # light or dark whatever the system's
 # single_instance: strict  # for data two processes must never share: dev builds also take the one-copy lock, quitting beside a running copy, the app does not start without the lock, and nsgo dev stops the old process before a reload starts the new one
+# resources: [resources, ../shared/resources]  # the directories whose files ship, instead of resources/ alone (files.md#bundled-assets)
 # i18n: { dir: locales, source: en, coverage: warn }  # coverage: off allows dependency translations to fall back without a warning
 icon:
   apple: assets/AppIcon.icon  # macOS, iOS and watchOS, or an .icns for macOS
@@ -168,37 +169,43 @@ build:
 # apple: { purchases: true }  # StoreKit's library, which in-app purchases go through, in macOS, iOS and tvOS packages
 # ios: { declared_age_range: true }  # Apple Declared Age Range helper framework and com.apple.developer.declared-age-range entitlement on iOS 26+
 # apple: { privacy: { accessed_apis: { NSPrivacyAccessedAPICategoryDiskSpace: [E174.1] }, tracking: false } }  # add required-reason APIs and tracking declarations to PrivacyInfo.xcprivacy
+# apple: { devices: [iphone] }  # the devices the iOS app, its extensions and its App Clip support; both iphone and ipad when left out
 # apple: { requires_full_screen: false }  # let an iPad run the app in Split View, Slide Over and Stage Manager, in all four orientations
 # apple: { orientations: [portrait, landscape_left] }  # the orientations a full-screen app takes on an iPad
 # apple: { multiple_scenes: true }  # let an iPad open more than one window of the app, each showing the main view with its own state
 # apple: { info: { UIBackgroundModes: [audio] } }  # background playback for iOS Picture in Picture
 # background: { refresh: true, processing: true }  # core.OnBackgroundRefresh and core.OnBackgroundProcessing on iOS, tvOS and Android: BGTaskScheduler tasks/modes in Info.plist, BackgroundRefreshService in the Android manifest (background.md)
-# shortcuts: [{ id: new, title: New Note, subtitle: Blank note, icon: square.and.pencil, link: myapp://notes/new }]  # static home-screen quick actions on iOS (UIApplicationShortcutItems) and Android (res/xml/shortcuts.xml)
+# shortcuts: [{ id: new, title: New Note, subtitle: Blank note, icon: square.and.pencil, link: myapp://notes/new }]  # static shortcuts on iOS (UIApplicationShortcutItems), Android (res/xml/shortcuts.xml), macOS Dock, Windows Jump Lists and Linux .desktop Actions
 # android: { permissions: [REQUEST_INSTALL_PACKAGES] }  # manifest permissions beyond the runtime's
 # android: { recording: true }  # the microphone service microphone.RecordWAV records in, with RECORD_AUDIO, the foreground-service permissions and POST_NOTIFICATIONS, which RecordWAV asks for so its notification shows from Android 13; a refusal still records
 # android: { uses_cleartext_traffic: true }  # allow plain HTTP to any host in the APK and App Bundle
 # android: { background_downloads: true }  # dataSync foreground service for cx.Download
 # android: { data_sync: true }  # generic dataSync foreground service for mobile.StartDataSync
 # android: { media_playback: true }  # mediaPlayback foreground service for cx.SetNowPlaying and background playback
+# android: { push: unifiedpush }  # messages from the app's server through the UnifiedPush distributor the user installs, such as ntfy, for mobile.OnPush (push.md)
+# android: { fcm: { vapid: B..., endpoint: https://fcm.googleapis.com/fcm/send/ } }  # Google Play services or microG as one more distributor, over FCM Web Push directly or through a gateway (push.md)
 # android: { background_motion: true }  # explicit finite motion shortService; streams also need a notification title
 # android: { loopback_cleartext: true }  # allow plain HTTP to loopback in the APK and App Bundle
 # android: { allow_backup: false }  # keep the app's data out of Android's backups and device-to-device transfers (android:allowBackup="false" and data extraction rules)
 # android: { min_sdk: 30 }  # the oldest API level the APK, App Bundle and development host install on (minSdkVersion), from 28, the default, to target_sdk
 # android: { screen_orientation: landscape }  # the launcher activity's android:screenOrientation from a cold launch, one of Android's values such as portrait, sensorLandscape or fullUser
+# harmonyos: { min_sdk: 23, orientation: landscape }  # the HAP's minimum API version (compatibleSdkVersion, 20 to 26) and EntryAbility's launch orientation, such as portrait or auto_rotation_landscape
 # android: { play_integrity_project: 123456789012 }  # Google Cloud project number for attest.IntegrityToken (Play Integrity Standard API)
 # android: { play_games: { server_client_id: 1234567890-abc.apps.googleusercontent.com } }  # OAuth 2.0 web client ID for gameservices.IdentityProof on Android
 # android: { channels: { appgallery: { app_id: "100123456" }, xiaomi: { min_sdk: 29, exclude_resources: [play-only/] }, oppo: {}, vivo: {}, taptap: {} } }  # per-store Android APK channels for -android-channel and mobile.InstallChannel
 # commands: [{ name: hello-cli, package: ./cmd/hello-cli }]  # command-line programs the desktop packages ship beside the app: see Commands
-# macos: { entitlements: { com.apple.security.hypervisor: true } }  # macOS entitlements applied in nsgo dev, nsgo test -target macos, and nsgo build (ad hoc, Developer ID, and Mac App Store; see Signing)
+# macos: { entitlements: { com.apple.security.hypervisor: true } }  # macOS entitlements applied in nsgo dev, nsgo test -target macos, and signed nsgo build (or written beside unsigned .app; see Signing)
+# dev: { ignore: [../shared, generated] }  # files or directories nsgo dev skips when watching for hot reload
 # windows: { command_line: true }  # add <name>.com, a console companion that forwards arguments and streams to <name>.exe; not in store builds
 # windows: { path: true }  # the installer puts the app's folder on the user's Path, so consoles find its commands
 # windows: { publisher: Example Ltd }  # the company the Windows executable's details, its installer and the uninstall entry name; else windows.store.publisher_name
 # windows: { before_uninstall: [--restore] }  # the uninstaller runs <name>.exe --restore before it removes the app
 # windows: { remove_on_uninstall: [cache/pages] }  # delete this subtree under %APPDATA%\<id> on uninstall
+# windows: { remove_cache_on_uninstall: [games, WebView2] }  # delete these subtrees under %LOCALAPPDATA%\<id> on uninstall
 # windows: { portable: true }  # also release the executable alone, which updates itself where the user put it; the package must hold nothing else
 # linux: { maintainer: "Jane Doe <jane@example.com>" }  # the Linux packages' maintainer, else the app's name
 # linux: { categories: [Office, Dictionary] }  # the freedesktop menu categories of the app's desktop entry, at least one a main category such as Office, Utility or Game, else menus file it under Other; your own start with X-
-# linux: { desktop: { DBusActivatable: "true", Implements: org.freedesktop.Terminal1, X-TerminalArgExec: "-e" } }  # extra freedesktop Desktop Entry keys emitted across staged, deb, Arch, AppImage and Flatpak .desktop files; NSGo-owned keys are refused
+# linux: { desktop: { DBusActivatable: "true", Implements: org.freedesktop.Terminal1, X-TerminalArgExec: "-e" } }  # extra freedesktop Desktop Entry keys emitted across staged, deb, Arch, AppImage and Flatpak .desktop files; NSGo-owned keys are refused, and a package without a D-Bus service leaves out its activation: see Installers
 # linux: { share: packaging/share }  # files the .deb and Arch package install under /usr/share and the AppImage in its usr/share, such as metainfo/<id>.metainfo.xml or bash-completion/completions/<command>
 # linux: { depends: { deb: [gstreamer1.0-plugins-good], arch: [gst-plugins-good] }, recommends: { deb: [gstreamer1.0-libav], arch: ["gst-libav: H.264 and AAC video"] } }  # packages the .deb and Arch package also depend on and recommend, after GTK 4 and WebKitGTK 6, each as dpkg or pacman writes it
 # linux: { packages: [deb, appimage] }  # the Linux installers to write: deb, arch and appimage; all when omitted

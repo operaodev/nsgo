@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"reflect"
 	"runtime"
 	"slices"
 	"strconv"
@@ -311,6 +312,18 @@ func TestTargetPostsRunOnTheEngineAndSettleWhatTheyPost(t *testing.T) {
 	}
 }
 
+func TestTargetAdvanceRunsPostsInItsFirstFrame(t *testing.T) {
+	tg, _, _ := engineFixture(t)
+	tg.a.Clock = core.NewManualClock(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
+	var posted, seen atomic.Bool
+	tg.a.Clock.AfterFunc(time.Second, func() { seen.Store(posted.Load()) })
+	tg.a.Post(func() { posted.Store(true) })
+	tg.advance(2*time.Second, true)
+	if !seen.Load() {
+		t.Fatal("a timer a second later ran before the post")
+	}
+}
+
 func currentGoroutineForTest() uint64 {
 	var buf [64]byte
 	fields := strings.Fields(string(buf[:runtime.Stack(buf[:], false)]))
@@ -335,6 +348,39 @@ func (s *recordingSurface) Drag(path []driver.Point) error {
 }
 
 func (s *recordingSurface) Sync() {}
+
+func TestTargetPressesTheCharactersASelectorNames(t *testing.T) {
+	a := Start(t, func(*core.Scope) core.Node {
+		return core.View{Style: core.Style{Padding: core.All(20)}, Children: []core.Node{
+			core.Text{TestID: "note", Style: core.Style{Width: core.Pt(300)}, Spans: []core.Span{
+				{Content: "See "}, {Content: "the notes", OnPress: func(core.PressEvent) {}, OnLongPress: func(core.PressEvent) {}}, {Content: "."},
+			}},
+		}}
+	}, Size(400, 200))
+	surf := &recordingSurface{}
+	a.target = &target{a: a, surface: surf}
+	defer func() { a.target = nil }()
+
+	v := a.Find("id:note")
+	a.Press("text:the notes")
+	a.Press("text:/notes/")
+	a.Press("id:note")
+	if len(surf.presses) != 3 {
+		t.Fatalf("presses = %v, want three", surf.presses)
+	}
+	link := v.Spans[1]
+	for i, at := range surf.presses[:2] {
+		if got := v.textIndexAt(at); got < link.Start || got >= link.End {
+			t.Errorf("press %d at %v lands on byte %d, outside the link", i, at, got)
+		}
+	}
+	if surf.presses[0].X >= surf.presses[1].X {
+		t.Errorf("presses at %v, want the second on the later word", surf.presses)
+	}
+	if _, middle := v.center(); surf.presses[2] != middle {
+		t.Errorf("a selector that names the view presses %v, want its middle %v", surf.presses[2], middle)
+	}
+}
 
 type pinchRecordingSurface struct {
 	recordingSurface
@@ -630,6 +676,106 @@ func TestTargetAnswersOnlyThePermissionsTheTestAnswers(t *testing.T) {
 	}
 	if len(tg.taken) != 0 {
 		t.Fatalf("taken = %v, want none left once applied", tg.taken)
+	}
+}
+
+// A target answers every URL the app opens as the test says, rather than show it in the browser of whoever runs the test (#5995).
+func TestTargetAnswersTheURLsTheAppOpens(t *testing.T) {
+	a := Start(t, func(*core.Scope) core.Node { return core.View{} })
+	tg := &target{a: a}
+	a.target = tg
+	defer func() { a.target = nil }()
+	var got []driver.Event
+	open := func(id uint32, url string) {
+		t.Helper()
+		it := driver.MountItem{Kind: driver.ItemOpenURL, Count: id, Value: url}
+		if !tg.take(0, &it, func(ev driver.Event) { got = append(got, ev) }) {
+			t.Fatalf("the platform was left to open %s", url)
+		}
+		tg.observe(0, &driver.MountBatch{Items: []driver.MountItem{it}})
+		tg.drain()
+	}
+	open(3, "https://example.com/a")
+	a.OpenURL = func(string) bool { return false }
+	open(4, "https://example.com/b")
+	want := []driver.Event{{Kind: driver.EventOpenURL, Count: 3, Finished: true}, {Kind: driver.EventOpenURL, Count: 4}}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("answers = %+v, want %+v", got, want)
+	}
+	if !slices.Equal(a.OpenedURLs, []string{"https://example.com/a", "https://example.com/b"}) {
+		t.Errorf("opened = %q", a.OpenedURLs)
+	}
+}
+
+// A target answers the files the app opens, reveals and trashes as the test says, rather than hand them to the apps, the file manager and the Trash of whoever runs the test.
+func TestTargetAnswersTheFilesTheAppOpens(t *testing.T) {
+	a := Start(t, func(*core.Scope) core.Node { return core.View{} })
+	tg := &target{a: a}
+	a.target = tg
+	defer func() { a.target = nil }()
+	var got []driver.Event
+	ask := func(kind driver.ItemKind, id uint32, path string) {
+		t.Helper()
+		it := driver.MountItem{Kind: kind, Count: id, Payload: &driver.SharedFile{Path: path}}
+		if !tg.take(0, &it, func(ev driver.Event) { got = append(got, ev) }) {
+			t.Fatalf("the platform was left to answer %v of %s", kind, path)
+		}
+		tg.observe(0, &driver.MountBatch{Items: []driver.MountItem{it}})
+		tg.drain()
+	}
+	ask(driver.ItemOpenFile, 3, "/a")
+	ask(driver.ItemRevealFile, 4, "/a")
+	ask(driver.ItemTrashFile, 5, "/a")
+	a.OpenFile = func(driver.SharedFile) bool { return false }
+	a.RevealFile = func(string) bool { return false }
+	a.TrashFile = func(string) (string, error) { return "", core.ErrNoTrash }
+	ask(driver.ItemOpenFile, 6, "/b")
+	ask(driver.ItemRevealFile, 7, "/b")
+	ask(driver.ItemTrashFile, 8, "/b")
+	want := []driver.Event{
+		{Kind: driver.EventFiles, Count: 3, Finished: true},
+		{Kind: driver.EventFiles, Count: 4, Finished: true},
+		{Kind: driver.EventFiles, Count: 5, Finished: true},
+		{Kind: driver.EventFiles, Count: 6},
+		{Kind: driver.EventFiles, Count: 7},
+		{Kind: driver.EventFiles, Count: 8, Text: driver.NoTrash},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("answers = %+v, want %+v", got, want)
+	}
+	both := []string{"/a", "/b"}
+	if len(a.OpenedFiles) != 2 || !slices.Equal(a.RevealedFiles, both) || !slices.Equal(a.TrashedFiles, both) {
+		t.Errorf("opened %+v, revealed %q, trashed %q", a.OpenedFiles, a.RevealedFiles, a.TrashedFiles)
+	}
+}
+
+// A target answers whether the app starts at login from the model, rather than register the test as a login item of whoever runs it.
+func TestTargetAnswersLaunchAtLogin(t *testing.T) {
+	a := Start(t, func(*core.Scope) core.Node { return core.View{} })
+	tg := &target{a: a}
+	a.target = tg
+	defer func() { a.target = nil }()
+	var got []driver.Event
+	do := func(it driver.MountItem) {
+		t.Helper()
+		if !tg.take(0, &it, func(ev driver.Event) { got = append(got, ev) }) {
+			t.Fatalf("the platform was left to do %v", it.Kind)
+		}
+		tg.observe(0, &driver.MountBatch{Items: []driver.MountItem{it}})
+		tg.drain()
+	}
+	do(driver.MountItem{Kind: driver.ItemLaunchAtLogin, Count: 3})
+	do(driver.MountItem{Kind: driver.ItemSetLaunchAtLogin, On: true})
+	do(driver.MountItem{Kind: driver.ItemLaunchAtLogin, Count: 4})
+	want := []driver.Event{
+		{Kind: driver.EventLaunchAtLogin, Count: 3},
+		{Kind: driver.EventLaunchAtLogin, Count: 4, Finished: true},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("answers = %+v, want %+v", got, want)
+	}
+	if len(tg.taken) != 0 {
+		t.Errorf("%d requests taken and never answered", len(tg.taken))
 	}
 }
 
@@ -1060,7 +1206,7 @@ func TestTargetPressWhileSynchronizesOnPressDownWithoutSleeping(t *testing.T) {
 		tg := &target{a: a, surface: surf}
 
 		start := time.Now()
-		tg.pressWhile(driver.Point{X: 10, Y: 10}, 2*time.Second, func() {
+		tg.pressWhile(driver.Point{X: 10, Y: 10}, 2*time.Second, func(bool) {
 			surf.order = append(surf.order, "during")
 		})
 		if elapsed := time.Since(start); elapsed >= 500*time.Millisecond {
@@ -1097,7 +1243,7 @@ func TestTargetPressWhileSynchronizesOnPressDownWithoutSleeping(t *testing.T) {
 			sync: func() { record("sync") },
 		}
 
-		tg.pressWhile(driver.Point{X: 10, Y: 10}, 60*time.Millisecond, func() {
+		tg.pressWhile(driver.Point{X: 10, Y: 10}, 60*time.Millisecond, func(bool) {
 			record("during")
 			close(duringRan)
 		})
@@ -1114,7 +1260,7 @@ func TestTargetPressWhileSynchronizesOnPressDownWithoutSleeping(t *testing.T) {
 
 		ran := false
 		start := time.Now()
-		tg.pressWhile(driver.Point{X: 5, Y: 5}, 2*time.Second, func() { ran = true })
+		tg.pressWhile(driver.Point{X: 5, Y: 5}, 2*time.Second, func(bool) { ran = true })
 		if !ran {
 			t.Fatal("during did not run")
 		}
@@ -1189,6 +1335,116 @@ func TestTargetTakeFramesDoesNotFreezeWallClockItemAnimations(t *testing.T) {
 	want := driver.Point{X: 60, Y: 32}
 	if center != want {
 		t.Fatalf("child center = %v, want %v", center, want)
+	}
+}
+
+// A step on a target takes the frames of a transition that waits as it starts, unless ManualFrames was set or the step before could not see the end of it.
+func TestTargetStepEndsPendingTransitionsFirst(t *testing.T) {
+	t0 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	start := func() (*App, *target) {
+		clk := core.NewManualClock(t0)
+		app := &App{t: t, Clock: clk, start: t0, views: map[driver.NodeID]*View{}, edits: map[driver.NodeID]uint32{}, anim: driver.NewAnimator(func(driver.Event) {})}
+		tg := &target{a: app, surface: settlingSurface{sync: func() {}}}
+		tg.source, app.target = tg.surface, tg
+		return app, tg
+	}
+	app, tg := start()
+	tg.transitionsEnding = func() bool { return app.Clock.Now().Sub(t0) < 200*time.Millisecond }
+	app.step("press")
+	if took := app.Clock.Now().Sub(t0); took < 200*time.Millisecond || took > 200*time.Millisecond+driver.FrameInterval {
+		t.Fatalf("the step acts after %v of the clock, want the transition's 200ms", took)
+	}
+
+	app, tg = start()
+	app.manualFrames = true
+	tg.transitionsEnding = func() bool { return true }
+	app.step("press")
+	if took := app.Clock.Now().Sub(t0); took != 0 {
+		t.Fatalf("with ManualFrames the step moved the clock by %v", took)
+	}
+
+	app, tg = start()
+	tg.transitionsEnding = func() bool { return true }
+	tg.takeFrames()
+	began := app.Clock.Now()
+	app.step("press")
+	if took := app.Clock.Now().Sub(began); took != 0 {
+		t.Fatalf("the step waited %v of the clock for transitions that never end", took)
+	}
+}
+
+func TestTargetTakeFramesStepsZeroOpacityStartingTransition(t *testing.T) {
+	t0 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	clk := core.NewManualClock(t0)
+	app := &App{
+		t:     t,
+		Clock: clk,
+		start: clk.Now(),
+		size:  driver.Size{Width: 400, Height: 200},
+		views: map[driver.NodeID]*View{},
+		edits: map[driver.NodeID]uint32{},
+		anim:  driver.NewAnimator(func(driver.Event) {}),
+	}
+	tg := &target{
+		a:       app,
+		surface: settlingSurface{sync: func() {}},
+	}
+	tg.source = tg.surface
+	app.target = tg
+
+	// Mount a toast in its frame-0 StartingStyle (Opacity: 0 with a style
+	// Transition) and no OnTransitionEnd (transitionsEnding returns false).
+	entering := &driver.ViewStyle{Opacity: 0, Transition: driver.Transition{Duration: 300 * time.Millisecond}}
+	shown := &driver.ViewStyle{Opacity: 1, Transition: driver.Transition{Duration: 300 * time.Millisecond}}
+	tg.observe(0, &driver.MountBatch{
+		Root: 1,
+		Items: []driver.MountItem{
+			{Kind: driver.ItemCreate, ID: 1, View: driver.KindView},
+			{Kind: driver.ItemFrame, ID: 1, Frame: driver.Bounds{Size: driver.Size{Width: 400, Height: 200}}},
+			{Kind: driver.ItemCreate, ID: 2, View: driver.KindView},
+			{Kind: driver.ItemInsert, ID: 2, Parent: 1},
+			{Kind: driver.ItemViewStyle, ID: 2, ViewStyle: entering},
+		},
+	})
+	tg.drain()
+
+	// At the rate the app asks for, a frame less than a thirtieth of a second after the last one is not due.
+	tg.observeFrameRate(0, core.FrameRateRange{Preferred: 30})
+	steps := 0
+	tg.transitionsEnding = func() bool { return false }
+	tg.stepFrames = func() bool {
+		steps++
+		if gap := clk.Now().Sub(t0); gap < time.Second/30 {
+			t.Fatalf("the frame comes %v after the last one, want at least %v", gap, time.Second/30)
+		}
+		tg.observe(0, &driver.MountBatch{
+			Items: []driver.MountItem{
+				{Kind: driver.ItemViewStyle, ID: 2, ViewStyle: shown},
+			},
+		})
+		return true
+	}
+
+	tg.takeFrames()
+	if steps != 1 {
+		t.Fatalf("stepFrames calls = %d, want 1", steps)
+	}
+	if got := app.views[2].Style.Opacity; got != 1 {
+		t.Fatalf("toast opacity after takeFrames = %v, want 1", got)
+	}
+
+	// Once entered (Opacity == 1), a subsequent takeFrames does not step again.
+	tg.takeFrames()
+	if steps != 1 {
+		t.Fatalf("stepFrames calls after entered = %d, want 1", steps)
+	}
+
+	// A view shown between two steps enters as the next one starts, for there was no step to take its frame.
+	tg.observe(0, &driver.MountBatch{Items: []driver.MountItem{{Kind: driver.ItemViewStyle, ID: 2, ViewStyle: entering}}})
+	tg.settle()
+	app.step("press(%s)", "id:toast")
+	if got := app.views[2].Style.Opacity; steps != 2 || got != 1 {
+		t.Fatalf("as a step starts: %d frames and opacity %v, want 2 and 1", steps, got)
 	}
 }
 
@@ -1907,5 +2163,200 @@ func TestTargetSettleIgnoresOngoingProgressOnlyCommits(t *testing.T) {
 	}
 	if took < 140*time.Millisecond || took >= time.Second {
 		t.Fatalf("delayed commit: settle took %v, want ~150ms (50ms delay + quietFor)", took)
+	}
+}
+
+// A styled text inside the view that takes the press, such as a line of an editor, is pressed at its middle.
+func TestTargetPressesTheMiddleOfATextInAPressable(t *testing.T) {
+	a := Start(t, func(*core.Scope) core.Node {
+		return core.View{TestID: "line", OnPress: func(core.PressEvent) {}, Children: []core.Node{
+			core.Text{Style: core.Style{Width: core.Pt(300)}, Spans: []core.Span{{Content: "Some "}, {Content: "bold", Style: core.Style{FontWeight: 700}}, {Content: " text"}}},
+		}}
+	}, Size(400, 200))
+	surf := &recordingSurface{}
+	a.target = &target{a: a, surface: surf}
+	defer func() { a.target = nil }()
+
+	a.Press("text:Some bold text")
+	if _, middle := a.Find("text:Some bold text").center(); len(surf.presses) != 1 || surf.presses[0] != middle {
+		t.Errorf("presses at %v, want one at the middle %v", surf.presses, middle)
+	}
+}
+
+// restingSurface reports the platform's long press once a finger has rested for delay of real time.
+type restingSurface struct {
+	noSurface
+	delay time.Duration
+	long  func()
+}
+
+func (s *restingSurface) Sync() {}
+
+func (s *restingSurface) PressWhile(_ driver.Point, _ time.Duration, _ driver.Modifiers, during func()) error {
+	timer := time.AfterFunc(s.delay, s.long)
+	defer timer.Stop()
+	during()
+	return nil
+}
+
+// TestTargetLongPressKeepsTheClockWithTheFinger has the platform time a long press that comes well before a timer of the app's, such as a context menu's hold: the app's must not run first.
+func TestTargetLongPressKeepsTheClockWithTheFinger(t *testing.T) {
+	if onTarget() {
+		t.Skip("stands in for the platform")
+	}
+	a := Start(t, func(*core.Scope) core.Node {
+		return core.View{TestID: "pad", OnLongPress: func(core.PressEvent) {},
+			Style: core.Style{Width: core.Pt(100), Height: core.Pt(100)}}
+	})
+	began := a.Clock.Now()
+	var moved atomic.Int64
+	moved.Store(-1)
+	a.target = &target{a: a, surface: &restingSurface{delay: 50 * time.Millisecond, long: func() {
+		moved.Store(int64(a.Clock.Now().Sub(began)))
+	}}}
+	defer func() { a.target = nil }()
+	a.LongPress("id:pad")
+	if at := time.Duration(moved.Load()); at < 0 || at > 300*time.Millisecond {
+		t.Errorf("the app's clock had moved %v as the platform's long press came after 50ms", at)
+	}
+	if rested := a.Clock.Now().Sub(began); rested < defaultLongPress {
+		t.Errorf("the app's clock moved %v over the whole press, want at least %v", rested, defaultLongPress)
+	}
+}
+
+// quietSurface presses a view that hears no press-down, as a phone does: the target learns of the press as it ends.
+type quietSurface struct{ noSurface }
+
+func (quietSurface) Sync() {}
+
+func (quietSurface) Press(_ driver.Point, hold time.Duration, _ driver.Modifiers) error {
+	time.Sleep(hold)
+	return nil
+}
+
+// TestTargetLongPressHoldsOnce has the app's clock catch up at once with a finger that has already lifted, rather than rest as long again.
+func TestTargetLongPressHoldsOnce(t *testing.T) {
+	if onTarget() {
+		t.Skip("stands in for the platform")
+	}
+	a := Start(t, func(*core.Scope) core.Node {
+		return core.View{TestID: "pad", DelayLongPress: 2 * time.Second, OnLongPress: func(core.PressEvent) {},
+			Style: core.Style{Width: core.Pt(100), Height: core.Pt(100)}}
+	})
+	a.target = &target{a: a, surface: quietSurface{}}
+	defer func() { a.target = nil }()
+	began, start := a.Clock.Now(), time.Now()
+	a.LongPress("id:pad")
+	if took := time.Since(start); took > 4*time.Second {
+		t.Errorf("a hold of 2.2s took %v", took)
+	}
+	if moved := a.Clock.Now().Sub(began); moved < 2*time.Second {
+		t.Errorf("the app's clock moved %v over the press, want its whole hold", moved)
+	}
+}
+
+// refusedTB keeps apart what a host's refusal reports, which leaves the test running, and what ends it.
+type refusedTB struct {
+	testing.TB
+	reported, ended string
+}
+
+func (r *refusedTB) Helper() {}
+func (r *refusedTB) Errorf(format string, args ...any) {
+	r.reported = fmt.Sprintf(format, args...)
+}
+func (r *refusedTB) Fatalf(format string, args ...any) {
+	r.ended = fmt.Sprintf(format, args...)
+	runtime.Goexit()
+}
+
+// capturingSurface counts the captures and presses the platform was asked for.
+type capturingSurface struct {
+	noSurface
+	asked atomic.Int64
+}
+
+func (*capturingSurface) Sync() {}
+func (s *capturingSurface) Screenshot() ([]byte, error) {
+	s.asked.Add(1)
+	return []byte("blank"), nil
+}
+func (s *capturingSurface) Press(driver.Point, time.Duration, driver.Modifiers) error {
+	s.asked.Add(1)
+	return nil
+}
+
+// TestTargetRefusalEndsTheNextStep has the host refuse an operation on its own thread: the test fails there, and ends where its goroutine next asks for something, with the first operation refused (#6767).
+func TestTargetRefusalEndsTheNextStep(t *testing.T) {
+	if onTarget() {
+		t.Skip("stands in for the platform")
+	}
+	for _, c := range []struct {
+		name string
+		next func(*App)
+	}{
+		{"screenshot", func(a *App) { a.Screenshot("input") }},
+		{"capture", func(a *App) { a.CapturePNG() }},
+		{"press", func(a *App) { a.Press("id:button") }},
+		{"find", func(a *App) { a.Find("id:button") }},
+		{"exists", func(a *App) { a.Exists("id:button") }},
+		{"find mounted", func(a *App) { a.FindMounted("id:button") }},
+		{"advance", func(a *App) { a.Advance(time.Millisecond) }},
+		{"fast forward", func(a *App) { a.FastForward(time.Millisecond) }},
+		{"wait", func(a *App) { a.WaitUntil(time.Minute, func() bool { return false }) }},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			a := Start(t, func(*core.Scope) core.Node {
+				return core.View{TestID: "button", OnPress: func(core.PressEvent) {},
+					Style: core.Style{Width: core.Pt(100), Height: core.Pt(40)}}
+			}, Size(240, 200))
+			surf := &capturingSurface{}
+			tg := &target{a: a, surface: surf, source: surf}
+			tb := &refusedTB{TB: t}
+			a.t, a.target = tb, tg
+			defer func() { a.t, a.target = t, nil }()
+
+			run := func(fn func()) {
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					fn()
+				}()
+				<-done
+			}
+			run(func() {
+				tg.refuse("nsgotest: %s is unavailable with -offscreen", "ItemCreate input")
+				tg.refuse("nsgotest: %s is unavailable with -offscreen", "ItemMenu")
+			})
+			if tb.reported == "" || tb.ended != "" {
+				t.Fatalf("the refusal reported %q and ended the test with %q, want only a report", tb.reported, tb.ended)
+			}
+			run(func() { c.next(a) })
+			if !strings.Contains(tb.ended, "ItemCreate input is unavailable with -offscreen") {
+				t.Errorf("the next step ended the test with %q, want the first operation refused", tb.ended)
+			}
+			if n := surf.asked.Load(); n != 0 {
+				t.Errorf("the platform was asked for %d captures or presses after the refusal, want none", n)
+			}
+		})
+	}
+}
+
+// TestTargetRefusalReachesEverySurface has a step on a second window's model end the test for what the host refused, as the root target keeps it.
+func TestTargetRefusalReachesEverySurface(t *testing.T) {
+	if onTarget() {
+		t.Skip("stands in for the platform")
+	}
+	root := &target{}
+	tb := &refusedTB{TB: t}
+	second := &App{t: tb}
+	second.target = &target{a: second, owner: root, surfaceID: 7, surface: noSurface{}}
+	if err := second.target.refusal(); err != nil {
+		t.Fatalf("refusal before any = %v", err)
+	}
+	root.a = &App{t: tb}
+	root.refuse("nsgotest: %s is unavailable with -offscreen", "ItemCreate input")
+	if err := second.target.refusal(); err == nil || !strings.Contains(err.Error(), "ItemCreate input") {
+		t.Errorf("refusal on the second surface = %v, want the operation", err)
 	}
 }

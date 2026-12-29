@@ -192,6 +192,17 @@ func (v *view) beginPress() {
 		long.Kind, long.ID = driver.EventLongPress, v.id
 		time.AfterFunc(v.longPressDelay(), func() {
 			if v.pressing.Load() && !v.pressMoved.Load() && v.longFired.CompareAndSwap(false, true) {
+				if v.events.Has(driver.EventTouch) {
+					// Pre-emptively inhibit enclosing scroll views and sheet
+					// pull-to-dismiss on the main thread so moving the finger
+					// immediately after long-press sweeps smoothly instead of
+					// losing a race to UIScrollViewPanGestureRecognizer.
+					apple.OnMain(func() {
+						if v.pressing.Load() && v.surface != nil && !v.surface.closed && !v.surface.ending && v.surface.views[v.id] == v {
+							v.surface.blockNative(v)
+						}
+					})
+				}
 				e.Dispatch(long)
 			}
 		})
@@ -201,21 +212,41 @@ func (v *view) beginPress() {
 // focusable reports whether v may take the focus.
 func (v *view) focusable() bool {
 	if v.native == 0 || !v.viewProps().FocusStop(v.events) ||
-		v.kind == driver.KindInput || v.native.Send(sel("window")) == 0 || hiddenWithin(v.native) {
+		v.kind == driver.KindInput || v.native.Send(sel("window")) == 0 || hiddenWithin(v.native) || v.inDisabledView() {
 		return false
 	}
 	capture := v.surface.topmostCapture()
 	inCapture := capture != nil && objc.Send[bool](v.native, sel("isDescendantOfView:"), capture.native)
 	top := v.surface.topModal()
 	inModal := top != nil && objc.Send[bool](v.native, sel("isDescendantOfView:"), top.native)
-	return tvFocusAllowed(inCapture, capture != nil, inModal, top != nil, v.inTopmostOverlay())
+	return tvFocusAllowed(inCapture, capture != nil, inModal, top != nil, top != nil && v.above(top))
 }
 
-// inTopmostOverlay reports whether v lies inside a Topmost overlay.
-func (v *view) inTopmostOverlay() bool {
-	for n := v.native; n != 0 && n != v.surface.native; n = n.Send(selSuperview) {
-		if o := views[n]; o != nil && o.viewProps().Topmost {
+// inDisabledView reports whether a view around v is disabled.
+func (v *view) inDisabledView() bool {
+	if v.native == 0 {
+		return false
+	}
+	for n := v.native.Send(selSuperview); n != 0 && n != v.surface.native; n = n.Send(selSuperview) {
+		if o := views[n]; o != nil && o.viewProps().Disabled {
 			return true
+		}
+	}
+	return false
+}
+
+// above reports whether v shows above modal m though it is not in it, as a sheet the page opens over a dialog does: where their native views' paths to the root part, v's branch comes after m's.
+func (v *view) above(m *view) bool {
+	for n := m.native; n != 0 && n != v.surface.native; n = n.Send(selSuperview) {
+		up := n.Send(selSuperview)
+		for p := v.native; p != 0 && up != 0; p = p.Send(selSuperview) {
+			if p == n {
+				return false
+			}
+			if p.Send(selSuperview) == up {
+				subs, index := up.Send(sel("subviews")), sel("indexOfObjectIdenticalTo:")
+				return objc.Send[uint](subs, index, p) > objc.Send[uint](subs, index, n)
+			}
 		}
 	}
 	return false

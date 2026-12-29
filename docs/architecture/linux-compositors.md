@@ -32,7 +32,8 @@ Status meanings match `CapabilityState` in `internal/platform/linux/compositor_c
 | `SkipTaskbar` | **Unsupported** | **Unsupported** | **Unsupported** | **Unsupported** | **Supported** (`gdk_x11_surface_set_skip_taskbar_hint`) | **Supported** (`gdk_x11_surface_set_skip_taskbar_hint`) |
 | `PanelDock` | **Unsupported** (Mutter omits `zwlr_layer_shell_v1`) | **Supported** (`zwlr_layer_shell_v1` v1+ and `libgtk4-layer-shell` loaded before `libwayland-client`) | **Supported** (`zwlr_layer_shell_v1` v1+ and `libgtk4-layer-shell` loaded before `libwayland-client`) | **Unsupported** | **Supported** (override-redirect X11 panel) | **Supported** (override-redirect X11 panel) |
 | `TransparentWindow` | **Supported** (Wayland alpha surface) | **Supported** (Wayland alpha surface) | **Supported** (Wayland alpha surface) | **Supported** (when composited) | **Supported** (when composited RGBA) | **Supported** when composited RGBA; **Unsupported** on uncomposited X11 / bare Xvfb |
-| `BackdropBlur` | **Unsupported** unless `ext_background_effect_v1` v1+ and GTK 4.22+ | **Supported** when `ext_background_effect_v1` v1+ (KWin 6.4+) and GTK 4.22+ | **Supported** if compositor advertises `ext_background_effect_v1` v1+ and GTK 4.22+ | **Unsupported** | **Unsupported** (material degrades to translucent tint) | **Unsupported** (material degrades to translucent tint) |
+| `BackdropBlur` | **Supported** when `ext_background_effect_manager_v1` v1+ and GTK 4.24+ | **Supported** when `ext_background_effect_manager_v1` v1+ (KWin 6.4+) and GTK 4.24+ | **Supported** if compositor advertises `ext_background_effect_manager_v1` v1+ and GTK 4.24+ | **Unsupported** | **Unsupported** (material stays opaque) | **Unsupported** (material stays opaque) |
+| `PopupBlur` | **Supported** when `ext_background_effect_manager_v1` v1+ (any GTK 4.14+); **Unsupported** by default | **Supported** (`ext_background_effect_manager_v1` v1+ on KWin 6.4+, else `org_kde_kwin_blur_manager` v1+) | **Supported** if compositor advertises `ext_background_effect_manager_v1` v1+ or `org_kde_kwin_blur_manager` v1+ | **Unsupported** | **Supported** when composited and `_KDE_NET_WM_BLUR_BEHIND_REGION` in `_NET_SUPPORTED` (e.g. KWin) | **Supported** when composited RGBA and `_KDE_NET_WM_BLUR_BEHIND_REGION` in `_NET_SUPPORTED`; **Unsupported** on uncomposited X11 / bare Xvfb |
 | `HDR` | **Supported** (`wp_color_manager_v1` v1+, GNOME 48+) | **Supported** (`wp_color_manager_v1` v1+, Plasma 6.3+) | **Supported** when compositor advertises `wp_color_manager_v1` v1+ (e.g. Hyprland) | **Unsupported** | **Unsupported** | **Unsupported** |
 | `GlobalShortcuts` | **Supported** (`org.freedesktop.portal.GlobalShortcuts`, GNOME 48+) | **Supported** (`org.freedesktop.portal.GlobalShortcuts`) | **Supported** if portal backend implements `GlobalShortcuts` (e.g. `xdg-desktop-portal-hyprland`) | **Unsupported** without portal | **Supported** only via `GlobalShortcuts` portal; never `XGrabKey` | **Supported** (`XGrabKey` on root window, or `GlobalShortcuts` portal) |
 | `PointerLock` | **Supported** (`zwp_relative_pointer_manager_v1` + `zwp_pointer_constraints_v1`) | **Supported** (`zwp_relative_pointer_manager_v1` + `zwp_pointer_constraints_v1`) | **Supported** (`zwp_relative_pointer_manager_v1` + `zwp_pointer_constraints_v1`) | **Unsupported** | **Supported** (`XInput2` + `XGrabPointer`) | **Supported** (`XInput2` + `XGrabPointer`) |
@@ -51,7 +52,8 @@ Status meanings match `CapabilityState` in `internal/platform/linux/compositor_c
 | `org_kde_plasma_window_management` | `1` | `compositor_caps.go` | Detected for KWin identification; not bound by NSGo, so KWin Wayland reports `FrontmostApp` unsupported. |
 | `ext_idle_notifier_v1` | `1` | `compositor_caps.go` | Emits fixed-timeout `idled`/`resumed` notifications (`IdleNotify`). Does not expose pre-registration elapsed idle duration and is never used to synthesize `IdleTime`. |
 | `wp_color_manager_v1` | `1` | `hdr_wayland.go` | Per-output HDR luminance (`HDR`, `HDRHeadroom`, `SDRWhiteLevel`, `MaxLuminance`) and HDR surface color spaces. |
-| `ext_background_effect_v1` | `1` | `material.go` | Requires GTK 4.22+ (`gtk_get_minor_version() >= 22`) for CSS `backdrop-filter` forwarding to the compositor. |
+| `ext_background_effect_manager_v1` | `1` | `material.go`, `popupblur.go` | Window `BackdropBlur` requires GTK 4.24+ for CSS `backdrop-filter` forwarding; `PopupBlur` (`Env.PopupMaterials`) binds it directly via `wl_region` on GTK < 4.24 and uses CSS `backdrop-filter` child regions on GTK 4.24+ so it never duplicates GTK's per-surface object. Requires the `blur` capability bit. |
+| `org_kde_kwin_blur_manager` | `1` | `popupblur.go` | Fallback behind-popup Wayland blur (`PopupBlur` / `Env.PopupMaterials`) on KWin < 6.4 and compatible compositors without `ext_background_effect_manager_v1`. |
 | `zwlr_layer_shell_v1` | `1` | `layershell.go` | Requires `libgtk4-layer-shell.so.0` to be loaded before `libwayland-client.so.0` for symbol interposition. |
 | `zwp_relative_pointer_manager_v1` + `zwp_pointer_constraints_v1` | `1` + `1` | `pointerlock_wayland.go` | Both globals are required together for `CanLockPointer`. |
 | `zxdg_exporter_v2` / `zxdg_exporter_v1` | `1` | `parent_wayland.go` | Used by GTK's `gdk_wayland_toplevel_export_handle` for `Window.PortalParent`. |
@@ -60,6 +62,7 @@ Status meanings match `CapabilityState` in `internal/platform/linux/compositor_c
 | `org.gnome.Mutter.IdleMonitor` | D-Bus | `idle.go` | First-priority `IdleTime` source on GNOME (both Wayland and Xorg). |
 | `org.freedesktop.ScreenSaver` | D-Bus | `idle.go` | `GetSessionIdleTime` (served by KDE Plasma; probed explicitly because GNOME's proxy refuses the call). |
 | EWMH `_NET_ACTIVE_WINDOW` | X11 | `frontmost.go` | Verified in `_NET_SUPPORTED` via `gdk_x11_screen_supports_net_wm_hint`; bare X11 servers without an EWMH WM report `FrontmostApp` unsupported. |
+| `_KDE_NET_WM_BLUR_BEHIND_REGION` | X11 | `popupblur.go` | Verified in `_NET_SUPPORTED` on composited RGBA X11/XWayland displays (`PopupBlur` / `Env.PopupMaterials`); sets `CARDINAL` `[x, y, w, h, ...]` physical-pixel rectangles on `GtkPopover` XIDs. |
 | X11 `MIT-SCREEN-SAVER` (`libXss.so.1`) | X11 | `idle.go` | Used only in native X11 sessions; explicitly skipped under XWayland. |
 
 ## Unavailable semantics
@@ -70,7 +73,7 @@ Status meanings match `CapabilityState` in `internal/platform/linux/compositor_c
    - When `IdleTime` is unsupported (such as Sway/Hyprland exposing only `ext_idle_notifier_v1`), `CanReadIdleTime` is `false` and `ItemIdleTime` dispatches `EventIdleTime{Duration: 0, Finished: false}`.
    - Under `XWayland`, desktop-wide X11 APIs (`_NET_ACTIVE_WINDOW`, `MIT-SCREEN-SAVER`, `XInput2` raw root events, `XQueryPointer`, `XGrabKey`) are refused even if the Xwayland server answers them, because they observe only X11 clients and would lie about native Wayland apps.
 2. **Fast-path registry gating**:
-   - `probeWaylandGlobals()` in `wayland.go` performs a single private-queue `wl_registry` roundtrip per `GdkWaylandDisplay` so callers (`watchWaylandFrontmost`, `ensureWaylandColorServer`, `ProbeCompositorCapabilities`) check advertised global versions directly without triggering GTK callbacks or extra compositor roundtrips when a protocol is absent.
+   - `probeWaylandGlobals()` in `wayland.go` performs one private-queue `wl_registry` roundtrip per `GdkWaylandDisplay` so capability and watcher callers read advertised global versions without GTK callbacks or extra roundtrips when a protocol is absent.
 
 ## Verification across compositors
 
@@ -82,7 +85,7 @@ Status meanings match `CapabilityState` in `internal/platform/linux/compositor_c
 go tool nsgo test ./internal/platform/linux -- -race -count=1 -run 'Test(DeriveCompositorCapabilitiesMatrix|ProtocolVersionGatingAndFallbacks|CompositorCapabilitiesImmutabilityAndConcurrency)'
 ```
 
-It verifies GNOME/Mutter (with and without `IdleMonitor` / AppIndicator / GTK 4.22), KDE Plasma/KWin (with and without `libgtk4-layer-shell`), Sway and Hyprland (wlroots), bare/minimal Wayland compositors, full EWMH X11, bare Xvfb X11, XWayland isolation, and protocol version gates.
+It verifies GNOME/Mutter (with and without `IdleMonitor` / AppIndicator / GTK 4.24), KDE Plasma/KWin (with and without `libgtk4-layer-shell`), Sway and Hyprland (wlroots), bare/minimal Wayland compositors, full EWMH X11, bare Xvfb X11, XWayland isolation, and protocol version gates.
 
 ### Live compositor tests on Linux
 
@@ -96,4 +99,4 @@ It verifies GNOME/Mutter (with and without `IdleMonitor` / AppIndicator / GTK 4.
   xvfb-run -a sh -c 'openbox & sleep 1; NSGO_FRONTMOST_X11_NATIVE=1 go tool nsgo test ./internal/platform/linux -- -run "^TestX11FrontmostTracksPlayerState$"'
   ```
 - **GNOME Wayland and KDE Plasma Wayland**:
-  Run `ProbeCompositorCapabilities(appID)` inside a live GNOME or KDE Wayland session (or inspect `Env.CanReadFrontmostApp`, `Env.CanReadIdleTime`, `Env.WindowCapabilities`, and `Env.Displays[*].HDRSupported`) to verify live registry globals, D-Bus `Mutter.IdleMonitor` / `org.freedesktop.ScreenSaver`, `StatusNotifierWatcher`, and `GlobalShortcuts` / `Screenshot` portal versions.
+  Run `ProbeCompositorCapabilities(appID)` inside a live GNOME or KDE Wayland session to verify registry globals, D-Bus `IdleMonitor` / `ScreenSaver`, `StatusNotifierWatcher`, and `GlobalShortcuts` / `Screenshot` portal versions.

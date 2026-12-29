@@ -193,6 +193,14 @@ final class Protocol {
                 return true;
             case EXT_ASSET_PACKS:
                 return true;
+            case EXT_IMAGE_DECODE:
+                return true;
+            case EXT_DECODERS:
+                return true;
+            case EXT_SYSTEM_PROXY:
+                return true;
+            case EXT_REMOVABLE_STORAGE:
+                return true;
             default:
                 return false;
         }
@@ -307,7 +315,7 @@ final class Protocol {
     static final int EXT_ENGINE_HANDSHAKE = 21;
     /** Carries an in-app purchase request as JSON to the embedded host's NsgoBillingBridge (purchases.go, Purchases), answered by PURCHASE_REPLY. */
     static final int EXT_PURCHASE = 22;
-    /** Puts text on the clipboard, marked sensitive or not, or clears it if it still holds the text this runtime last put there (Services.setClipboardText, clipboard.go); sent where FEAT_CLIPBOARD was negotiated. */
+    /** Puts text on the clipboard, with its HTML or not, marked sensitive or not, and answers in CLIPBOARD_REPLY when flag bit 2 carries surface and count, or clears it if it still holds the text this runtime last put there (Clipboard, clipboard.go); sent where FEAT_CLIPBOARD or CAP_CLIPBOARD_WRITE_RESULT is set. */
     static final int EXT_CLIPBOARD = 23;
     /** EXT_CLIPBOARD's operations (clipboardSet and clipboardClear in clipboard.go). */
     static final int CLIPBOARD_SET = 1;
@@ -328,6 +336,16 @@ final class Protocol {
     static final int EXT_ASSET_PACKS = 30;
     static final int ASSET_PACKS_WATCH = 0;
     static final int ASSET_PACKS_FETCH = 1;
+    /** Asks ImageDecoder (ImageDecode) to decode or probe an image for core.DecodeImage and core.ProbeImage: request ID, flags (probe, from a file), maximum edge, maximum source pixels, then the file's path or the image's bytes, answered by IMAGE_DECODE_REPLY. */
+    static final int EXT_IMAGE_DECODE = 31;
+    /** Asks for MediaCodecList's decoders and the types ImageDecoder reads (Decoders) for core.CanPlayMedia, core.MediaDecoders and core.NativeRuntime: request ID, answered by DECODERS_REPLY. */
+    static final int EXT_DECODERS = 32;
+    /** Asks ProxySelector (SystemProxy) for the proxies of a URL for package systemproxy: request ID and URL, answered by SYSTEM_PROXY_REPLY. */
+    static final int EXT_SYSTEM_PROXY = 33;
+    /** Starts or stops watching removable storage volumes and USB mass-storage devices (RemovableStorage), answered by REMOVABLE_STORAGE. */
+    static final int EXT_REMOVABLE_STORAGE = 34;
+    static final int REMOVABLE_STORAGE_STOP = 0;
+    static final int REMOVABLE_STORAGE_WATCH = 1;
 
     // Engine protocol version handshake constants (kept in sync with handshake.go).
     static final int PROTOCOL_VERSION = 2;
@@ -359,10 +377,68 @@ final class Protocol {
     static final long FEAT_COMMIT_COMPOSITION = 1L << 14;
     /** Reads an input's highlight color after its padding (InputField.configure; featSelectionHighlight in handshake.go). */
     static final long FEAT_SELECTION_HIGHLIGHT = 1L << 15;
+    /** Reads KeyframeAnimation.FrameRate after the keyframe steps (Keyframes.read; featKeyframeFrameRate in handshake.go). */
+    static final long FEAT_KEYFRAME_FRAME_RATE = 1L << 16;
+    /** Answers TEXT_WORD_BREAK with BreakIterator UTF-16 word boundaries (featWordBreak in handshake.go). */
+    static final long FEAT_WORD_BREAK = 1L << 17;
+    /** Reads EXT_IMAGE_DECODE and answers with IMAGE_DECODE_REPLY (featImageDecode in handshake.go). */
+    static final long FEAT_IMAGE_DECODE = 1L << 18;
+    /** Reads EXT_DECODERS and answers with DECODERS_REPLY (featDecoders in handshake.go). */
+    static final long FEAT_DECODERS = 1L << 19;
+    /** Reads ITEM_CLEAR_TEXT_SELECTION in mount batches (featClearTextSelection in handshake.go). */
+    static final long FEAT_CLEAR_TEXT_SELECTION = 1L << 20;
+    /** Reads WheelActivation.Source and WheelActivation.MinHorizontalRatio at the end of ViewProps (NsgoView.props, WheelScroll.scroll; featWheelActivation in handshake.go). */
+    static final long FEAT_WHEEL_ACTIVATION = 1L << 21;
+    /** Reads Effects.Mask after ClipPath in ITEM_VIEW_STYLE (NsgoView.readDecor; featMaskImage in handshake.go). */
+    static final long FEAT_MASK_IMAGE = 1L << 22;
+    /** Reads the trailing modal/sheet preview node ID on ITEM_BACK_PREVIEW (ModalBackPreview; featModalBackPreview in handshake.go). */
+    static final long FEAT_MODAL_BACK_PREVIEW = 1L << 23;
+    /** Reads the offset of the style's shadow and the view's elevation after the keyframes in ITEM_VIEW_STYLE (NsgoView.style; featStyleShadow in handshake.go). */
+    static final long FEAT_STYLE_SHADOW = 1L << 24;
+    /** Reads KeyframeAnimation.Fill after the keyframe steps and any frame rate (Keyframes.read; featKeyframeFill in handshake.go). */
+    static final long FEAT_KEYFRAME_FILL = 1L << 25;
+    /** Reads AudioPlay's offset and loop region after its loop flag (Audio.command; featSoundRegion in handshake.go). */
+    static final long FEAT_SOUND_REGION = 1L << 26;
+    /** Reads the done token after an EXT_GPU_FRAME's flags and answers it in GPU_FRAME_DONE once the GPU has finished the frame or the frame was dropped (featGPUFrameDone in handshake.go). */
+    static final long FEAT_GPU_FRAME_DONE = 1L << 27;
+    /** Reads the clip path's flag byte and 12 points after the filter fields (NsgoView.readDecor; featClipPath in handshake.go). */
+    static final long FEAT_CLIP_PATH = 1L << 28;
+    /** Reads a mip level and an array layer after the texture of each bind group entry in EXT_GPU_FRAME (GpuView; featGPUBindGroupSubresource in handshake.go). */
+    static final long FEAT_GPU_BIND_GROUP_SUBRESOURCE = 1L << 29;
+    /** Reads EXT_SYSTEM_PROXY and answers with SYSTEM_PROXY_REPLY (featSystemProxy in handshake.go). */
+    static final long FEAT_SYSTEM_PROXY = 1L << 30;
+    /** Reads AudioOpen's and AudioSeek's positions and loop points in microseconds, not milliseconds (Audio.command; featAudioMicros in handshake.go). */
+    static final long FEAT_AUDIO_MICROS = 1L << 31;
+    /** Reads ITEM_TEXT_LOUPE in mount batches (NsgoView.magnify; featTextLoupe in handshake.go). */
+    static final long FEAT_TEXT_LOUPE = 1L << 32;
+    /** Go reads a composition's selection and clauses in EVENT_COMPOSITION_CHANGE's data (ComposingSpans; featCompositionDetail in handshake.go). */
+    static final long FEAT_COMPOSITION_DETAIL = 1L << 35;
+    /** Reads the size of the frame a menu opens from after ITEM_POPUP_MENU's point (NsgoView.popupMenu; featPopupAnchor in handshake.go). */
+    static final long FEAT_POPUP_ANCHOR = 1L << 33;
+    /** Reads where a text's lines break at the end of TEXT_PREPARE (TextCache.prepare; featLineBreak in handshake.go). */
+    static final long FEAT_LINE_BREAK = 1L << 34;
+    /** Reads LayoutTransition.CONTINUES for a frame's transition in ITEM_FRAME and turns the motion the view is in toward the frame (NsgoView.setFrame; featLayoutContinue in handshake.go). */
+    static final long FEAT_LAYOUT_CONTINUE = 1L << 36;
+    /** Reads the transition at the end of ITEM_INSERT, ITEM_DELETE and ITEM_MATCH (NsgoView.motion; featItemMotion in handshake.go). */
+    static final long FEAT_ITEM_MOTION = 1L << 37;
+    /** Reads each entry's icon after its flags in ITEM_POPUP_MENU (NsgoView.readMenu; featMenuIcons in handshake.go). */
+    static final long FEAT_MENU_ICONS = 1L << 38;
+    /** Go reads what each text of a selection area has selected in EVENT_SELECTION_CHANGE's data (Selection.Report.detail; featSelectionDetail in handshake.go). */
+    static final long FEAT_SELECTION_DETAIL = 1L << 39;
+    /** Reads a selection area's own actions at the end of the view props and offers them in its toolbar (Selection.showToolbar; featSelectionActions in handshake.go). */
+    static final long FEAT_SELECTION_ACTIONS = 1L << 40;
+    /** Reads EXT_REMOVABLE_STORAGE and reports removable storage snapshots in REMOVABLE_STORAGE (RemovableStorage, removablestorage.go; featRemovableStorage in handshake.go). */
+    static final long FEAT_REMOVABLE_STORAGE = 1L << 41;
     static final long SUPPORTED_FEATURES = FEAT_EXTENDED_MESSAGES | FEAT_BULK_TRANSFER | FEAT_MULTI_SURFACE
             | FEAT_GENERATION_FENCING | FEAT_PROCESS_CHANNEL | FEAT_NATIVE_CHECKPOINT | FEAT_TEXT_BATCH | FEAT_CLIPBOARD
             | FEAT_APP_SHORTCUTS | FEAT_VIDEO_FRAMES | FEAT_INSERT_TEXT | FEAT_EDIT_COMMAND | FEAT_ASSET_PACKS
-            | FEAT_POPUP_MENU | FEAT_COMMIT_COMPOSITION | FEAT_SELECTION_HIGHLIGHT;
+            | FEAT_POPUP_MENU | FEAT_COMMIT_COMPOSITION | FEAT_SELECTION_HIGHLIGHT | FEAT_KEYFRAME_FRAME_RATE
+            | FEAT_WORD_BREAK | FEAT_IMAGE_DECODE | FEAT_DECODERS | FEAT_CLEAR_TEXT_SELECTION | FEAT_WHEEL_ACTIVATION
+            | FEAT_MASK_IMAGE | FEAT_MODAL_BACK_PREVIEW | FEAT_STYLE_SHADOW | FEAT_KEYFRAME_FILL | FEAT_SOUND_REGION
+            | FEAT_GPU_FRAME_DONE | FEAT_CLIP_PATH | FEAT_GPU_BIND_GROUP_SUBRESOURCE | FEAT_SYSTEM_PROXY
+            | FEAT_AUDIO_MICROS | FEAT_TEXT_LOUPE | FEAT_COMPOSITION_DETAIL | FEAT_POPUP_ANCHOR
+            | FEAT_LINE_BREAK | FEAT_LAYOUT_CONTINUE | FEAT_ITEM_MOTION | FEAT_MENU_ICONS | FEAT_SELECTION_DETAIL
+            | FEAT_SELECTION_ACTIONS | FEAT_REMOVABLE_STORAGE;
 
     /** Decoded Go reply to ENGINE_HANDSHAKE (EXT_ENGINE_HANDSHAKE payload after the sub-kind byte). */
     static final class HandshakeReply {
@@ -507,6 +583,14 @@ final class Protocol {
     static final int CAP_ACCESSIBILITY_DOCUMENT = 64;
     /** The environment's seventh capability byte's bit for a runtime that reads FadingEdge.Start and FadingEdge.End at the end of ITEM_SCROLL_CONFIG and the Pinned flag on each ITEM_STICKY_CELLS entry (capScrollFadingAndPin in protocol.go). */
     static final int CAP_SCROLL_FADING_AND_PIN = 128;
+    /** The environment's eighth capability byte's bit, written after the short date pattern, for a runtime that reads EXT_CLIPBOARD's reply flag (bit 2) with its surface and count and answers CLIPBOARD_SET in CLIPBOARD_REPLY with whether ClipboardManager.setPrimaryClip took the text (capClipboardWriteResult in protocol.go). */
+    static final int CAP_CLIPBOARD_WRITE_RESULT = 1;
+    /** The environment's eighth capability byte's bit for a runtime that reads View.AccessibilityCurrent after ViewProps's wheel activation fields and reports its localized state word to TalkBack (capAccessibilityCurrent in protocol.go). */
+    static final int CAP_ACCESSIBILITY_CURRENT = 2;
+    /** The environment's eighth capability byte's bit for a runtime that reads ITEM_TREE_ORDER in mount batches and orders accessibility children by the logical tree order (capTreeOrder in protocol.go). */
+    static final int CAP_TREE_ORDER = 4;
+    /** The environment's eighth capability byte's bit for a runtime whose CanvasNode, CanvasSplit and CanvasDamage read bit 4 of DRAW_FILL_TEXT and DRAW_STROKE_TEXT's flags byte and the trailing language tag, setting Paint.setTextLocale from it (capCanvasTextLanguage in protocol.go). */
+    static final int CAP_CANVAS_TEXT_LANGUAGE = 8;
     /** What follows the seventh capability byte, ending the environment: no dynamic colors, Material 3's roles in light and dark (Android 14 and later), or the five tonal palettes they come from (Android 12 and 13), as DynamicColors writes them (dynamicColors* in protocol.go). */
     static final int DYNAMIC_COLORS_NONE = 0;
     static final int DYNAMIC_COLORS_ROLES = 1;
@@ -642,6 +726,18 @@ final class Protocol {
     static final int VIDEO_FRAME_REPLY = 54;
     /** Lists Play's downloaded asset packs: a count, then each pack's name and assets directory, then the name of the pack whose download Play failed or canceled, or an empty string (AssetPacks, assetpacks_play.go). */
     static final int ASSET_PACKS = 55;
+    /** Answers EXT_IMAGE_DECODE: request ID, error ("" for none), upright width and height, then the pixels' width, height and row stride and their premultiplied RGBA rows, none for a probe (ImageDecode, imagedecode.go); in bulk fragments when longer than one. */
+    static final int IMAGE_DECODE_REPLY = 56;
+    /** Answers EXT_DECODERS: request ID, error ("" for none), then MediaCodecList's decoders, each a name and the MediaCodec types it decodes, then the types ImageDecoder reads (Decoders, mediasupport.go). */
+    static final int DECODERS_REPLY = 57;
+    /** Answers an EXT_GPU_FRAME's done token, a long, once the GPU has finished the frame or the frame was dropped (GpuView, gpu_runtime.go). */
+    static final int GPU_FRAME_DONE = 58;
+    /** Answers an EXT_CLIPBOARD CLIPBOARD_SET that asked (flag bit 2): surface, request count and error ("" for none). */
+    static final int CLIPBOARD_REPLY = 59;
+    /** Answers EXT_SYSTEM_PROXY: request ID, error ("" for none), then the proxies' URLs in the order to try them (SystemProxy, systemproxy.go). */
+    static final int SYSTEM_PROXY_REPLY = 60;
+    /** Reports attached removable storage volumes and USB mass-storage devices after EXT_REMOVABLE_STORAGE starts watching (RemovableStorage, removablestorage.go). */
+    static final int REMOVABLE_STORAGE = 61;
 
     // MemoryPressure levels, matching driver.MemoryPressure.
     static final int MEMORY_PRESSURE_WARNING = 1;
@@ -688,6 +784,7 @@ final class Protocol {
     static final int TEXT_LAYOUT_LINES = 4;
     static final int TEXT_CARETS = 5;
     static final int TEXT_BATCH = 6;
+    static final int TEXT_WORD_BREAK = 7;
 
     /** Writes a message's part after its head. */
     interface Body {
@@ -784,6 +881,7 @@ final class Protocol {
     static final int CALL_CALL = 1;
     static final int CALL_OPEN_URL = 2;
     static final int CALL_ERROR = 3;
+    static final int CALL_STOPPED = 4;
 
     // The parts of an image request an IMAGE message carries.
     static final int IMAGE_PLACEHOLDER = 0;
@@ -934,9 +1032,13 @@ final class Protocol {
     static final int ITEM_EDIT_MENU = 126;
     static final int ITEM_CAPTURE = 132;
     static final int ITEM_SAVE_PHOTO = 136;
+    static final int ITEM_CLEAR_TEXT_SELECTION = 142;
     static final int ITEM_INSERT_TEXT = 144;
     static final int ITEM_EDIT_COMMAND = 147;
     static final int ITEM_COMMIT_COMPOSITION = 150;
+    static final int ITEM_TREE_ORDER = 151;
+    static final int ITEM_TEXT_LOUPE = 155;
+    static final int ITEM_SAVE_VIDEO = 157;
 
     // Bitmask carried in ITEM_EDIT_MENU, EVENT_EDIT_ACTION, ITEM_EDIT_COMMAND and an input's EVENT_CONTEXT_MENU, as driver.EditAction.
     static final int EDIT_CUT = 1;
@@ -1047,6 +1149,7 @@ final class Protocol {
     static final int EVENT_FIRST_FRAME = 53;
     static final int EVENT_VIEW_DRAG = 54;
     static final int VIEW_DRAG_EXIT = 1;
+    static final int EVENT_WEB_FULL_SCREEN = 56;
 
     // Non-mask event kinds (>= 64), as in internal/driver/events.go.
     static final int EVENT_BACK = 64;
@@ -1078,8 +1181,10 @@ final class Protocol {
     static final int EVENT_SAVE_PREFLIGHT = 116;
     static final int EVENT_SHARED = 119;
     static final int EVENT_EDIT_ACTION = 123;
+    static final int EVENT_SELECTION_ACTION = 129;
     static final int EVENT_SCREEN_SEARCH = 139;
     static final int EVENT_BACK_PROGRESS = 145;
+    static final int EVENT_WEB_DOWNLOAD_START = 149;
 
     // Starting edge carried in Index of predictive back events, as driver.BackEdge*.
     static final int BACK_EDGE_LEFT = 0;
@@ -1144,6 +1249,8 @@ final class Protocol {
     static final int WEB_LOAD = 8;
     /** Renders the page: the value, then the request's count and its flags (bit 0 the whole document), answered with CAPTURE_REPLY. Go sends it only to a runtime that sets CAP_WEB_SNAPSHOT. */
     static final int WEB_SNAPSHOT = 9;
+    /** Says where the download an EVENT_WEB_DOWNLOAD_START told of saves: its ID as the value, then the file's path, or "" to drop it. */
+    static final int WEB_DECIDE_DOWNLOAD = 10;
     /** How a WEB_SNAPSHOT that Android cannot render answers, as driver.NoWebSnapshot, which Go reports unavailable. */
     static final String NO_WEB_SNAPSHOT = "this platform cannot render a web view's page";
 
@@ -1205,6 +1312,15 @@ final class Protocol {
     static final int ACCESSIBLE_YES = 1;
     static final int ACCESSIBLE_NO = 2;
 
+    // View.AccessibilityCurrent values, as driver.AccessibilityCurrent.
+    static final int CURRENT_NONE = 0;
+    static final int CURRENT_TRUE = 1;
+    static final int CURRENT_PAGE = 2;
+    static final int CURRENT_STEP = 3;
+    static final int CURRENT_LOCATION = 4;
+    static final int CURRENT_DATE = 5;
+    static final int CURRENT_TIME = 6;
+
     // The words ITEM_DIRECTION carries, in the language the app shows, for what TalkBack has no word of its own: roles and states, by their index, as protocol.go's spoken words.
     static final int SPOKEN_LINK = 0;
     static final int SPOKEN_TAB = 1;
@@ -1239,6 +1355,12 @@ final class Protocol {
     static final int SPOKEN_BUSY = 30;
     static final int SPOKEN_TREE_GRID = 31;
     static final int SPOKEN_ROW_HEADER = 32;
+    static final int SPOKEN_CURRENT = 33;
+    static final int SPOKEN_CURRENT_PAGE = 34;
+    static final int SPOKEN_CURRENT_STEP = 35;
+    static final int SPOKEN_CURRENT_LOCATION = 36;
+    static final int SPOKEN_CURRENT_DATE = 37;
+    static final int SPOKEN_CURRENT_TIME = 38;
 
     // Keyboard types, as in core/mount.go.
     static final int KEYBOARD_EMAIL = 1;
@@ -1351,6 +1473,10 @@ final class Protocol {
     static final int ELLIPSIZE_MIDDLE = 3;
     static final int ELLIPSIZE_CLIP = 4;
 
+    /** Where a text's lines break when not where Android breaks them (driver.LineBreak). */
+    static final int LINE_BREAK_SPACES = 2;
+    static final int LINE_BREAK_ANYWHERE = 3;
+
     // Decoration styles, as in core/style.go; 0 and Solid are solid.
     static final int DECORATION_SOLID = 1;
     static final int DECORATION_DOUBLE = 2;
@@ -1396,6 +1522,41 @@ final class Protocol {
         out.write(bytes);
     }
 
+    /** Returns the done token an encoded EXT_GPU_FRAME, past its sub-kind byte, carries after its flags (the flags' second bit), or 0 for none. */
+    static long gpuDoneToken(byte[] frame) {
+        if (frame == null || frame.length < 21 || !flag(frame[12] & 0xff, 1)) return 0;
+        return ((long) readIntAt(frame, 13) << 32) | (readIntAt(frame, 17) & 0xffffffffL);
+    }
+
+    /** Encodes a CLIPBOARD_REPLY payload: surface, request count and error ("" when written). */
+    static byte[] encodeClipboardReply(int surface, int count, String error) {
+        java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream(16);
+        DataOutputStream out = new DataOutputStream(bytes);
+        try {
+            out.writeInt(surface);
+            out.writeInt(count);
+            writeString(out, error == null ? "" : error);
+        } catch (IOException impossible) {
+            throw new AssertionError(impossible);
+        }
+        return bytes.toByteArray();
+    }
+
+    /** Encodes a CLIPBOARD_REPLY for an unrouted EXT_CLIPBOARD payload (starting at offset, past the sub-kind byte) when it asked for a reply, or null when none was requested. */
+    static byte[] unroutedClipboardReply(byte[] payload, int offset, String error) throws IOException {
+        if (payload == null || payload.length <= offset + 2) return null;
+        DataInputStream in = new DataInputStream(new java.io.ByteArrayInputStream(payload, offset, payload.length - offset));
+        int op = in.readUnsignedByte();
+        int flags = in.readUnsignedByte();
+        if (op != CLIPBOARD_SET || !flag(flags, 2)) return null;
+        readString(in);
+        if (flag(flags, 1)) readString(in);
+        int from = in.readInt();
+        int count = in.readInt();
+        if (count == 0) return null;
+        return encodeClipboardReply(from, count, error);
+    }
+
     /** Whether bit i of a flags byte is set; Go writes the first flag lowest. */
     static boolean flag(int flags, int i) {
         return (flags & (1 << i)) != 0;
@@ -1423,6 +1584,27 @@ final class Protocol {
                 .append('\n');
     }
 
+    /**
+     * The name a file from another app gets in a directory of ours: name, with no separators, control characters or
+     * special names that would leave it, an extension if it has none and no longer than file systems take.
+     */
+    static String fileName(String name, String extension) {
+        String clean = name == null ? "" : name.replaceAll("[/\\\\\\p{Cntrl}]", "_").trim();
+        if (clean.isEmpty() || clean.equals(".") || clean.equals("..")) clean = "file";
+        if (extension != null && !extension.isEmpty() && clean.lastIndexOf('.') <= 0) clean += '.' + extension;
+        // 255 bytes is the most a name takes; leave some for a number that tells two of one name apart.
+        int dot = clean.lastIndexOf('.');
+        String end = dot > 0 && clean.length() - dot <= 16 ? clean.substring(dot) : "";
+        String stem = clean.substring(0, Math.min(clean.length() - end.length(), 240));
+        // Half a surrogate pair has no UTF-8, which would name another file to Go.
+        stem = new String(stem.getBytes(StandardCharsets.UTF_8), StandardCharsets.UTF_8);
+        end = new String(end.getBytes(StandardCharsets.UTF_8), StandardCharsets.UTF_8);
+        while ((stem + end).getBytes(StandardCharsets.UTF_8).length > 240) {
+            stem = stem.substring(0, stem.offsetByCodePoints(stem.length(), -1));
+        }
+        return stem + end;
+    }
+
     /** Replaces tab and line-break characters so an untrusted field cannot split or forge records. */
     static String sanitizeField(String s) {
         if (s == null) return "";
@@ -1436,14 +1618,13 @@ final class Protocol {
                 .append(sanitizeField(path)).append('\n');
     }
 
-    /** Encodes a prepared picked image as a tab-separated line in EventPick's data, as Go's readPicked reads it. */
+    /** Encodes a prepared picked image as a tab-separated line in EventPick's data, as Go's readPicked reads it; content is "file:" and the path of the file in FILES_DIR that holds its bytes, or the bytes in base64. */
     static void appendPickedImage(StringBuilder data, String name, String mime, int width, int height,
-            long modifiedMillis, byte[] bytes) {
+            long modifiedMillis, String content) {
         data.append(sanitizeField(name)).append('\t')
                 .append(sanitizeField(mime)).append('\t')
                 .append(width).append('\t').append(height).append('\t')
                 .append(modifiedMillis).append('\t')
-                .append(java.util.Base64.getEncoder().encodeToString(bytes == null ? new byte[0] : bytes))
-                .append('\n');
+                .append(sanitizeField(content)).append('\n');
     }
 }

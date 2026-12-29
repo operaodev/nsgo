@@ -79,7 +79,7 @@ func addIOSAssetDownloader(ctx context.Context, p *project, app string, simulato
 	info["CFBundleVersion"] = p.BundleVersion()
 	info["CFBundleSupportedPlatforms"] = []any{iOS.platformName(simulator)}
 	info["MinimumOSVersion"] = "26.0"
-	info["UIDeviceFamily"] = []any{1, 2}
+	info["UIDeviceFamily"] = p.IOSDeviceFamilies()
 	info["EXAppExtensionAttributes"] = map[string]any{"EXExtensionPointIdentifier": "com.apple.background-asset-downloader-extension"}
 	if err := os.WriteFile(filepath.Join(appex, "Info.plist"), encodePlist(info), 0o644); err != nil {
 		return err

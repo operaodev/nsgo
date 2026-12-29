@@ -39,6 +39,36 @@ func eachItems(n int) []int {
 	return out
 }
 
+func TestEagerRowsBuildPendingRowsAndLetNewOnesWaitAgain(t *testing.T) {
+	var all *Signal[bool]
+	var items *Signal[[]int]
+	built := map[int]int{}
+	h := newHost(t, Size{Width: 200, Height: 300}, func(cx *Scope) Node {
+		all = NewSignal(cx, false)
+		items = NewSignalFunc(cx, eachItems(100), nil)
+		ProvideEagerRows(cx, all.Get)
+		return eachScrollApp(items.Get, func(i int) { built[i]++ })(cx)
+	})
+	h.commit()
+	h.paced()
+	if built[99] != 0 {
+		t.Fatal("the last row was built before the query")
+	}
+	all.Set(true)
+	h.commit()
+	h.paced()
+	if len(built) != 100 || built[0] != 1 || built[99] != 1 {
+		t.Fatalf("expected each row once, got %v", built)
+	}
+	all.Set(false)
+	items.Set(eachItems(200))
+	h.commit()
+	h.paced()
+	if built[199] != 0 || built[0] != 1 {
+		t.Fatal("new rows should wait again and the first row should keep its state")
+	}
+}
+
 func TestEachInScrollBuildsOnlyRowsNearTheViewport(t *testing.T) {
 	items := eachItems(1000)
 	var built []int
@@ -685,4 +715,71 @@ func TestEachRowsBuiltWhileSettlingKeepTheirNestedEachSizers(t *testing.T) {
 	if !sized[region] {
 		t.Fatal("the inner Each of outer row 39 lost its placeholder sizer")
 	}
+}
+
+func TestEachRevealSettlesAfterPlaceholderReflow(t *testing.T) {
+	rowStyle := Style{Height: Pt(44), Margin: Edges{Top: 6}, FlexShrink: NoShrink}
+
+	t.Run("kept_row_after_unfilter", func(t *testing.T) {
+		all := eachItems(100)
+		var filtered *Signal[bool]
+		var target Ref
+		h := newHost(t, Size{Width: 200, Height: 300}, func(cx *Scope) Node {
+			filtered = NewSignal(cx, true)
+			return Scroll{TestID: "scroll", Style: Style{Height: Pt(300)}, Children: []Node{
+				Each(func() []int {
+					if filtered.Get() {
+						return []int{99}
+					}
+					return all
+				}, func(i int) int { return i }, func(cx *Scope, item func() int, _ func() int) Node {
+					i := item()
+					v := View{TestID: "row " + strconv.Itoa(i), Style: rowStyle}
+					if i == 99 {
+						v.Ref = &target
+					}
+					return v
+				}),
+			}}
+		})
+		h.commit()
+		h.paced()
+		if !h.has("row 99") {
+			t.Fatal("row 99 was not built while filtered to [99]")
+		}
+
+		filtered.Set(false)
+		target.Reveal(RevealOptions{Vertical: ScrollAlignNearest})
+		h.commit()
+		h.paced()
+
+		scroll := h.find("scroll").scroll
+		if got, want := scroll.Offset.Y, scroll.content.Height-300; got != want {
+			t.Fatalf("scroll offset Y = %v, want %v (content height %v)", got, want, scroll.content.Height)
+		}
+	})
+
+	t.Run("sibling_after_each", func(t *testing.T) {
+		all := eachItems(100)
+		var footer Ref
+		h := newHost(t, Size{Width: 200, Height: 300}, func(cx *Scope) Node {
+			return Scroll{TestID: "scroll", Style: Style{Height: Pt(300)}, Children: []Node{
+				Each(func() []int { return all }, func(i int) int { return i }, func(cx *Scope, item func() int, _ func() int) Node {
+					return View{TestID: "row " + strconv.Itoa(item()), Style: rowStyle}
+				}),
+				View{TestID: "footer", Ref: &footer, Style: rowStyle},
+			}}
+		})
+		h.commit()
+		h.paced()
+
+		footer.Reveal(RevealOptions{Vertical: ScrollAlignNearest})
+		h.commit()
+		h.paced()
+
+		scroll := h.find("scroll").scroll
+		if got, want := scroll.Offset.Y, scroll.content.Height-300; got != want {
+			t.Fatalf("scroll offset Y = %v, want %v (content height %v)", got, want, scroll.content.Height)
+		}
+	})
 }

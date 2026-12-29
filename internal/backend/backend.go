@@ -34,6 +34,8 @@ func (restarter) RestartApp(args []string) error { return restart.Start(args) }
 // Options are what nsgo.Run's and nsgo.NewView's options set.
 type Options struct {
 	Components core.NativeComponents
+	// OnError hears the failures Run's app does not catch (nsgo.OnError).
+	OnError func(error)
 	// Fonts are the font files to register, under the app's resources.
 	Fonts []string
 	// Monitor shows the performance monitor over the app: --nsgo-fps.
@@ -70,6 +72,8 @@ type Options struct {
 	TitleBarHeight core.Points
 	// NativeInactiveAppearance is the main window's (nsgo.WindowNativeInactiveAppearance).
 	NativeInactiveAppearance bool
+	// MinimalControls has iPadOS put a window's controls above the app (nsgo.WindowMinimalControls).
+	MinimalControls bool
 	// Parent is the window NewView's view is made in (Windows).
 	Parent uintptr
 }

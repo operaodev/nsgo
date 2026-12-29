@@ -49,6 +49,9 @@ func ingestNSGoFPSLog(data []byte, profile, workload, markFilter string, refresh
 	if refreshHz <= 0 {
 		refreshHz = 60
 	}
+	if bytes.IndexByte(data, '\r') >= 0 {
+		data = bytes.ReplaceAll(data, []byte{'\r'}, []byte{'\n'})
+	}
 	scanner := bufio.NewScanner(bytes.NewReader(data))
 	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
 

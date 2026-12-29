@@ -4,6 +4,7 @@ package linux
 
 import (
 	"image"
+	"image/draw"
 	"image/png"
 	"os"
 	"runtime"
@@ -82,6 +83,34 @@ func TestCanvasShading(t *testing.T) {
 	sdf, solid, uv := shadingPrograms(t)
 	s := canvastest.Shading(nil, sdf, solid, uv)
 	for _, f := range s.Check(playShaded(t, s.Name, s.Drawing, s.Width, s.Height)) {
+		t.Error(f)
+	}
+}
+
+// TestCanvasShadingOffscreen shades offscreen images without a display
+// (#5759).
+func TestCanvasShadingOffscreen(t *testing.T) {
+	(*window)(nil).EnableCanvasShaders()
+	if startHeadlessCanvasGL() == nil {
+		t.Skip("no headless GL context for canvases")
+	}
+	var progs []*driver.ShaderProgram
+	for _, src := range []string{canvastest.TurnShader, canvastest.MaskShader} {
+		ir, err := shader.CompileFragment([]byte(src))
+		if err != nil {
+			t.Fatal(err)
+		}
+		progs = append(progs, &driver.ShaderProgram{IR: ir})
+	}
+	s := canvastest.ShadingOffscreen(nil, progs[0], progs[1])
+	img, err := RenderDrawing(s.Drawing, driver.Size{Width: driver.Points(s.Width), Height: driver.Points(s.Height)}, canvastest.Scale)
+	if err != nil {
+		t.Fatal(err)
+	}
+	over := image.NewRGBA(img.Rect)
+	draw.Draw(over, over.Rect, image.White, image.Point{}, draw.Src)
+	draw.Draw(over, over.Rect, img, image.Point{}, draw.Over)
+	for _, f := range s.Check(over) {
 		t.Error(f)
 	}
 }

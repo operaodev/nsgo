@@ -10,6 +10,7 @@
 package diff
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"maps"
@@ -21,7 +22,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -187,6 +187,10 @@ type DiffView struct {
 	// NoLineNumbers hides the numbers; SoftWrap wraps long lines at the
 	// side's width.
 	NoLineNumbers, SoftWrap bool
+	// SoftWrapFunc replaces SoftWrap and wraps or unwraps in place when the
+	// signals it reads change: the line at the top of the view stays there,
+	// and expanded gaps, selected lines and annotations stay.
+	SoftWrapFunc func() bool
 	// FitContent sizes the view to its rows, the annotations under them,
 	// their wrapping and the gaps expanded included, and leaves scrolling
 	// to the scroll views around it, so several views stack in one
@@ -199,11 +203,13 @@ type DiffView struct {
 	// Selectable lets the user select and copy each column's text, its
 	// numbers and separators left out.
 	Selectable bool
-	// FontFamily (the monospaced font when empty), FontSize (13) and
-	// LineHeight (20). SeparatorHeight is the height of separators and
-	// file headers, LineHeight when 0.
+	// FontFamily (the monospaced font when empty), FontSize (13) and LineHeight (20). SeparatorHeight is the height of separators and file headers, LineHeight when 0. The three sizes follow the user's text size as a core.Text's do.
+	// FontSizeFunc and LineHeightFunc replace FontSize and LineHeight while set.
+	// They are tracked, and a change lays the mounted view out again with the
+	// new size, keeping its place.
 	FontFamily                            string
 	FontSize, LineHeight, SeparatorHeight core.Points
+	FontSizeFunc, LineHeightFunc          func() core.Points
 	// RenderFileHeader draws a patch's file headers, a header above a
 	// patch of one file too; its controls call Ref.ToggleFile. Without it
 	// a header shows the file's path and counts, and a press toggles it.
@@ -247,6 +253,11 @@ type DiffView struct {
 	// OnChange receives the texts after a change was reverted or kept.
 	OnChange          func(Change)
 	OnLineNumberPress func(Line)
+	// OnLinePress receives a press on a line's text, all its wrapped lines
+	// one target, as OnLineNumberPress does one on its number. It selects no
+	// line, and a press that scrolls or selects text is none. The lines of
+	// a side are one Tab stop, between which Up and Down move.
+	OnLinePress func(Line)
 	// OnLineSelectionChange receives the lines selected on the numbers, nil
 	// for none: a press selects a line, a Shift-press extends to it, and a
 	// mouse drag over the numbers selects those it goes over.
@@ -260,6 +271,11 @@ type DiffView struct {
 	OnScroll func(core.ScrollEvent)
 	// OnHunkBoundsChange receives each change's box when one moves.
 	OnHunkBoundsChange func([]HunkBounds)
+	// OnVisibleRangeChange receives the lines in view, as
+	// Ref.VisibleRange, from the first layout on, and again when a scroll,
+	// a resize or other rows change them, for an app that decorates only
+	// those.
+	OnVisibleRangeChange func(VisibleRange)
 	// OnError receives a patch that cannot be read.
 	OnError func(error)
 }
@@ -313,24 +329,49 @@ type row struct {
 	first, last bool
 }
 
+type hlState uint8
+
+const (
+	hlIdle hlState = iota
+	hlPending
+	hlDone
+)
+
+type hlChunk struct {
+	state  hlState
+	cancel context.CancelFunc
+}
+
 // segment is a file's part of the joined texts.
 type segment struct {
 	file             File
 	oldAt, newAt     int
 	oldLen, newLen   int
 	hunk0, hunk1     int
+	row0, row1       int // [row0, row1) rows in dv.rows
 	oldNums, newNums []int
 	starts           [][2]int // a patch's hunks' first lines, file-local
 	headers          []string
 	lexer            chroma.Lexer
 	app              Highlighter
 	patch            bool
-	hlStarted        bool
+	hlState          hlState
+	hlCancel         context.CancelFunc
+	hlOldChunks      []hlChunk
+	hlNewChunks      []hlChunk
+	oldStripped      []string
+	newStripped      []string
+}
+
+func (s *segment) chunked(fitContent bool) bool {
+	return !fitContent && (s.oldLen > hlChunkLines || s.newLen > hlChunkLines)
 }
 
 type dv struct {
 	// looks are the parts' styles, Styles or what StylesFunc returns.
 	looks        *core.Memo[*Styles]
+	wordAdded    *core.Memo[*core.Style]
+	wordDeleted  *core.Memo[*core.Style]
 	p            DiffView
 	cx           *core.Scope
 	m            *model
@@ -346,9 +387,9 @@ type dv struct {
 	vs           *core.Ref
 	window       *core.Memo[[2]int]
 	font         core.Font
-	charW, lh    float32
-	// sepH is the height of separators and file headers.
-	sepH float32
+	// metrics is what the view laid out with, and scale is the user's text size, at which charW, lh and sepH, the height of separators and file headers, are laid out. font stays as the app wrote it, which core scales as it lays texts out.
+	metrics                fontMetrics
+	scale, charW, lh, sepH float32
 	// widest is the widest line's columns; wide is the columns of each
 	// character past ASCII measured so far.
 	widest float32
@@ -361,8 +402,7 @@ type dv struct {
 	nav      *nav
 	job      int
 	ctx      context.Context
-	hlCtx    context.Context
-	hlCancel context.CancelFunc
+	hl       *hlJob
 	// decorations are the app's decorations and their resolved per-line pieces.
 	decorations []Decoration
 	decoOld     []decoPiece
@@ -374,8 +414,10 @@ type dv struct {
 	rowGeo          rowGeometry
 	geo             *core.Signal[int]
 	geoPending      bool
+	boxRef          core.Ref // on the box of the rows, mounted as long as the view
 	geoBumpCount    int
 	layoutRowsCount int
+	spanBuildCount  int
 	wrapCols        int
 	// oldRow and newRow are the row showing each line, -1 for none;
 	// hunkRow is the first row showing each change, -1 when hidden.
@@ -385,15 +427,23 @@ type dv struct {
 	hs      []*core.Ref
 	scrollX float32
 	// The lines selected on the numbers and the press they extend from.
-	sel     *LineRange
-	anchor  int
-	selRev  *core.Signal[int]
+	sel    *LineRange
+	anchor int
+	selRev *core.Signal[int]
+	// gutterRow is one more than the row whose number a press is on, 0 for
+	// none (dragsNumbers).
+	gutterRow int
+	// lines are the keyboard focus's lines of each column while the app
+	// takes presses on their text.
+	lines   [2]*lineStop
 	hovered *core.Signal[LineRange]
 	// rowSel is the rows the text selection touches. onActions says the
 	// pointer is on the region's actions, which a press on would clear
 	// the selection under, and cleared that it did.
 	rowSel             *core.Signal[[2]int]
 	onActions, cleared bool
+	// reveal is a RevealLine waiting for the first layout.
+	reveal *lineReveal
 	// hoverStop ends the hover a moment after the pointer left.
 	hoverStop   func() bool
 	annotations []Annotation
@@ -405,6 +455,8 @@ type dv struct {
 	lang        string
 	unified     bool
 	unifiedSig  *core.Signal[bool]
+	// wraps says long lines wrap: SoftWrap, or what SoftWrapFunc returns.
+	wraps bool
 }
 
 // Render implements core.Node.
@@ -413,7 +465,11 @@ func (p DiffView) Render(cx *core.Scope) core.Node {
 	if p.Ref != nil {
 		vs = p.Ref.Scroll()
 	}
-	v := &dv{p: p, cx: cx, looks: stylesMemo(cx, p.Styles, p.StylesFunc), rev: core.NewSignal(cx, 0), hlRev: core.NewSignal(cx, 0),
+	looks := stylesMemo(cx, p.Styles, p.StylesFunc)
+	v := &dv{p: p, cx: cx, looks: looks,
+		wordAdded:   wordTextStyleMemo(cx, looks, func(s *Styles) *core.Style { return &s.WordAdded }),
+		wordDeleted: wordTextStyleMemo(cx, looks, func(s *Styles) *core.Style { return &s.WordDeleted }),
+		rev:         core.NewSignal(cx, 0), hlRev: core.NewSignal(cx, 0),
 		scrollY: core.NewSignal(cx, core.Points(0)), viewport: core.NewSignal(cx, core.Size{}), vs: vs,
 		expand: map[int][2]int{}, collapsed: map[string]bool{}, m: &model{},
 		geo: core.NewSignal(cx, 0), selRev: core.NewSignal(cx, 0), hovered: core.NewSignal(cx, LineRange{Start: -1, End: -1}),
@@ -426,15 +482,9 @@ func (p DiffView) Render(cx *core.Scope) core.Node {
 	if v.font.Size == 0 {
 		v.font.Size = 13
 	}
-	v.lh = float32(p.LineHeight)
-	if v.lh == 0 {
-		v.lh = 20
-	}
-	v.sepH = float32(p.SeparatorHeight)
-	if v.sepH == 0 {
-		v.sepH = v.lh
-	}
-	v.charW = max(cx.MeasureText("0000000000", v.font).Width/10, 1)
+	var m fontMetrics
+	cx.Untrack(func() { m = v.readMetrics() })
+	v.setMetrics(m)
 	v.ctx = cx.Context()
 	cx.Cleanup(v.cancelHighlight)
 	if p.Ref != nil {
@@ -452,16 +502,28 @@ func (p DiffView) Render(cx *core.Scope) core.Node {
 	}
 	v.unified = initialUnified
 	v.unifiedSig = core.NewSignal(cx, initialUnified)
+	v.wraps = p.SoftWrap
+	if p.SoftWrapFunc != nil {
+		v.wraps = core.Untracked(cx, p.SoftWrapFunc)
+	}
 	v.window = core.NewMemo(cx, v.measureWindow)
+	if p.OnLinePress != nil {
+		v.lines = [2]*lineStop{v.newLineStop(int(Old)), v.newLineStop(int(New))}
+	}
+	v.followMetrics()
 	v.followWidth()
 	if p.Annotations != nil {
 		cx.Effect(func() {
 			list := p.Annotations()
 			cx.Untrack(func() {
-				v.annotations = list
+				if slices.Equal(v.annotations, list) {
+					return
+				}
+				v.annotations = slices.Clone(list)
 				v.annRow = nil
 				if v.rows != nil {
 					v.relayout()
+					v.reaim()
 				}
 			})
 		})
@@ -470,7 +532,10 @@ func (p DiffView) Render(cx *core.Scope) core.Node {
 		cx.Effect(func() {
 			list := p.Decorations()
 			cx.Untrack(func() {
-				v.decorations = list
+				if decorationsEqual(v.decorations, list) {
+					return
+				}
+				v.decorations = slices.Clone(list)
 				if v.m != nil {
 					v.resolveDecorations()
 					v.hlRev.Update(func(n int) int { return n + 1 })
@@ -489,9 +554,6 @@ func (p DiffView) Render(cx *core.Scope) core.Node {
 				if off {
 					v.cancelHighlight()
 					v.hlOld, v.hlNew = make([][]syntax.Tok, len(v.m.old)), make([][]syntax.Tok, len(v.m.new))
-					for i := range v.segs {
-						v.segs[i].hlStarted = false
-					}
 					v.hlRev.Update(func(n int) int { return n + 1 })
 					return
 				}
@@ -536,6 +598,7 @@ func (p DiffView) Render(cx *core.Scope) core.Node {
 			}
 		})
 	})
+	v.followHighlight()
 	if p.UnifiedFunc != nil {
 		cx.Effect(func() {
 			u := p.UnifiedFunc()
@@ -545,15 +608,7 @@ func (p DiffView) Render(cx *core.Scope) core.Node {
 				}
 				v.unified = u
 				v.scrollX = 0
-				if v.p.SoftWrap {
-					if vw := v.viewWidth(); vw > 0 {
-						sw := v.halfWidth()
-						if u {
-							sw = vw
-						}
-						v.wrapCols = max(int((sw-v.gutterWidth()-16)/v.charW), 8)
-					}
-				}
+				v.fitWrap()
 				cx.Batch(func() {
 					v.unifiedSig.Set(u)
 					if v.m != nil {
@@ -563,7 +618,15 @@ func (p DiffView) Render(cx *core.Scope) core.Node {
 			})
 		})
 	}
+	if p.SoftWrapFunc != nil {
+		cx.Effect(func() {
+			on := p.SoftWrapFunc()
+			cx.Untrack(func() { v.setSoftWrap(on) })
+		})
+	}
 	v.reportPosition()
+	v.reportVisibleRange()
+	v.followReveal()
 	if p.FitContent {
 		return core.View{
 			Class: p.Class, Style: p.Style, StyleFunc: p.StyleFunc, TestID: p.TestID, OnLayout: p.OnLayout, Tooltip: p.Tooltip,
@@ -721,13 +784,8 @@ func (v *dv) load(oldText, newText, patch string) {
 	}
 	v.inl = map[[2]int][2][][2]int{}
 	v.widest = 0
-	if !v.p.SoftWrap {
-		for _, l := range oldLines {
-			v.widest = max(v.widest, v.lineColumns(l))
-		}
-		for _, l := range newLines {
-			v.widest = max(v.widest, v.lineColumns(l))
-		}
+	if !v.wraps {
+		v.measureWidest()
 	}
 	v.build()
 	v.highlight()
@@ -736,6 +794,15 @@ func (v *dv) load(oldText, newText, patch string) {
 		v.p.OnStatsChange(st)
 	}
 	v.stats, v.reported = st, true
+}
+
+// measureWidest measures the widest line, which only unwrapped lines need.
+func (v *dv) measureWidest() {
+	for _, lines := range [][]string{v.m.old, v.m.new} {
+		for _, l := range lines {
+			v.widest = max(v.widest, v.lineColumns(l))
+		}
+	}
 }
 
 // appHighlighter is the app's highlighter for lang, nil for none.
@@ -787,7 +854,7 @@ func (v *dv) runeColumns(r rune) float32 {
 		return c
 	}
 	var c float32
-	v.cx.Untrack(func() { c = v.cx.MeasureText(string(r), v.font).Width / v.charW })
+	v.cx.Untrack(func() { c = v.measureText(string(r)).Width / v.charW })
 	if v.wide == nil {
 		v.wide = map[rune]float32{}
 	}
@@ -811,18 +878,20 @@ func (v *dv) build() {
 	var rows []row
 	many := len(v.segs) > 1
 	gap := 0
-	for fi, s := range v.segs {
+	for fi := range v.segs {
+		s := &v.segs[fi]
+		s.row0 = len(rows)
 		if many || s.patch && v.p.RenderFileHeader != nil {
 			rows = append(rows, row{kind: rowFile, file: fi, old: -1, new: -1, hunk: -1})
 		}
-		if s.file.Collapsed {
-			continue
+		if !s.file.Collapsed {
+			if s.patch {
+				rows = v.patchRows(rows, *s, &gap)
+			} else {
+				rows = v.textRows(rows, *s, &gap)
+			}
 		}
-		if s.patch {
-			rows = v.patchRows(rows, s, &gap)
-			continue
-		}
-		rows = v.textRows(rows, s, &gap)
+		s.row1 = len(rows)
 	}
 	v.rows = rows
 	v.oldRow, v.newRow = lineRows(v.oldRow, len(v.m.old)), lineRows(v.newRow, len(v.m.new))
@@ -981,20 +1050,52 @@ func (v *dv) setLanguage(lang string) {
 }
 
 const (
-	hlMaxWorkers    = 4
-	hlFlushInterval = 16 * time.Millisecond
+	hlMaxWorkers      = 4
+	hlFlushInterval   = 16 * time.Millisecond
+	hlMinOverscanRows = 16
+	hlChunkLines      = 128
+	hlLookBackLines   = 32
 )
 
+type hlTaskKey struct {
+	seg   int
+	side  int // -1 for whole segment, int(Old) or int(New) for chunked side
+	chunk int
+}
+
 type hlTask struct {
+	seg          int
+	side         int // -1 for whole segment (old+new), int(Old) or int(New) for chunked side
+	chunk        int
+	ctx          context.Context
 	oldAt, newAt int
 	old, new     []string
+	lines        []string
+	from, to     int
+	trim         int
 	lexer        chroma.Lexer
 	app          Highlighter
 }
 
 type hlResult struct {
+	seg          int
+	side         int
+	chunk        int
 	oldAt, newAt int
 	old, new     [][]syntax.Tok
+}
+
+type hlJob struct {
+	v         *dv
+	id        int
+	ctx       context.Context
+	cancel    context.CancelFunc
+	mu        sync.Mutex
+	queue     []hlTask
+	workers   int
+	pending   []hlResult
+	flushSent bool
+	lastFlush time.Time
 }
 
 func highlightWorkers(tasks int) int {
@@ -1004,30 +1105,318 @@ func highlightWorkers(tasks int) int {
 
 func (v *dv) cancelHighlight() {
 	v.job++
-	if v.hlCancel != nil {
-		v.hlCancel()
-		v.hlCancel = nil
+	if v.hl != nil {
+		v.hl.cancel()
+		v.hl = nil
 	}
-	v.hlCtx = nil
+	for i := range v.segs {
+		s := &v.segs[i]
+		s.hlCancel = nil
+		s.hlState = hlIdle
+		s.hlOldChunks = nil
+		s.hlNewChunks = nil
+		s.oldStripped = nil
+		s.newStripped = nil
+	}
+}
+
+func (v *dv) cancelSegmentHighlight(seg int) {
+	s := &v.segs[seg]
+	changed := false
+	if s.hlState == hlPending {
+		if s.hlCancel != nil {
+			s.hlCancel()
+			s.hlCancel = nil
+		}
+		s.hlState = hlIdle
+		changed = true
+	}
+	for i := range s.hlOldChunks {
+		if s.hlOldChunks[i].state == hlPending {
+			if s.hlOldChunks[i].cancel != nil {
+				s.hlOldChunks[i].cancel()
+				s.hlOldChunks[i].cancel = nil
+			}
+			s.hlOldChunks[i].state = hlIdle
+			changed = true
+		}
+	}
+	for i := range s.hlNewChunks {
+		if s.hlNewChunks[i].state == hlPending {
+			if s.hlNewChunks[i].cancel != nil {
+				s.hlNewChunks[i].cancel()
+				s.hlNewChunks[i].cancel = nil
+			}
+			s.hlNewChunks[i].state = hlIdle
+			changed = true
+		}
+	}
+	if changed && v.hl != nil {
+		v.hl.remove(seg)
+	}
+}
+
+func (v *dv) ensureHighlightJob() *hlJob {
+	if v.hl == nil {
+		parent := v.ctx
+		if parent == nil {
+			parent = context.Background()
+		}
+		ctx, cancel := context.WithCancel(parent)
+		v.hl = &hlJob{
+			v:         v,
+			id:        v.job,
+			ctx:       ctx,
+			cancel:    cancel,
+			lastFlush: time.Now(),
+		}
+	}
+	return v.hl
+}
+
+func (v *dv) highlightActive() bool {
+	if v.hl == nil {
+		return false
+	}
+	v.hl.mu.Lock()
+	active := v.hl.workers > 0 || len(v.hl.queue) > 0 || len(v.hl.pending) > 0 || v.hl.flushSent
+	v.hl.mu.Unlock()
+	return active
+}
+
+func (j *hlJob) remove(seg int) {
+	j.mu.Lock()
+	n := 0
+	for _, t := range j.queue {
+		if t.seg != seg {
+			j.queue[n] = t
+			n++
+		}
+	}
+	clear(j.queue[n:])
+	j.queue = j.queue[:n]
+	j.mu.Unlock()
+}
+
+func (j *hlJob) enqueue(tasks []hlTask, keep func(hlTaskKey) bool) (evicted []hlTaskKey) {
+	j.mu.Lock()
+	if len(j.queue) > 0 {
+		kept := j.queue[:0]
+		for _, t := range j.queue {
+			key := hlTaskKey{seg: t.seg, side: t.side, chunk: t.chunk}
+			if keep(key) {
+				kept = append(kept, t)
+			} else {
+				evicted = append(evicted, key)
+			}
+		}
+		clear(j.queue[len(kept):])
+		j.queue = kept
+	}
+	// Place newly scheduled tasks (ordered visible-first) ahead of any older
+	// overscan tasks still waiting in the queue.
+	if len(j.queue) == 0 {
+		j.queue = append(j.queue, tasks...)
+	} else {
+		combined := make([]hlTask, len(tasks)+len(j.queue))
+		copy(combined, tasks)
+		copy(combined[len(tasks):], j.queue)
+		j.queue = combined
+	}
+	if j.workers == 0 {
+		j.lastFlush = time.Now()
+	}
+	want := highlightWorkers(len(j.queue) + j.workers)
+	spawn := max(want-j.workers, 0)
+	j.workers += spawn
+	j.mu.Unlock()
+
+	for range spawn {
+		go j.runWorker()
+	}
+	return evicted
+}
+
+func (j *hlJob) postFlush() {
+	j.v.cx.Post(func() {
+		j.mu.Lock()
+		batch := j.pending
+		j.pending = nil
+		j.flushSent = false
+		j.mu.Unlock()
+		v := j.v
+		if v.job != j.id || j.ctx.Err() != nil || len(batch) == 0 {
+			return
+		}
+		applied := false
+		for _, r := range batch {
+			if r.seg < 0 || r.seg >= len(v.segs) {
+				continue
+			}
+			s := &v.segs[r.seg]
+			if s.file.Collapsed {
+				continue
+			}
+			if r.side < 0 {
+				if s.hlState != hlPending {
+					continue
+				}
+				if s.hlCancel != nil {
+					s.hlCancel()
+					s.hlCancel = nil
+				}
+				s.hlState = hlDone
+				copy(v.hlOld[r.oldAt:], r.old)
+				copy(v.hlNew[r.newAt:], r.new)
+				applied = true
+				continue
+			}
+			var chunks []hlChunk
+			if r.side == int(Old) {
+				chunks = s.hlOldChunks
+			} else {
+				chunks = s.hlNewChunks
+			}
+			if r.chunk < 0 || r.chunk >= len(chunks) || chunks[r.chunk].state != hlPending {
+				continue
+			}
+			if chunks[r.chunk].cancel != nil {
+				chunks[r.chunk].cancel()
+				chunks[r.chunk].cancel = nil
+			}
+			chunks[r.chunk].state = hlDone
+			if r.side == int(Old) {
+				copy(v.hlOld[r.oldAt:], r.old)
+			} else {
+				copy(v.hlNew[r.newAt:], r.new)
+			}
+			applied = true
+		}
+		if applied {
+			v.hlRev.Update(func(n int) int { return n + 1 })
+		}
+	})
+}
+
+func (j *hlJob) runWorker() {
+	for {
+		j.mu.Lock()
+		if j.ctx.Err() != nil || len(j.queue) == 0 {
+			j.workers--
+			needFlush := j.workers == 0 && len(j.pending) > 0 && !j.flushSent && j.ctx.Err() == nil
+			if needFlush {
+				j.flushSent = true
+				j.lastFlush = time.Now()
+			}
+			j.mu.Unlock()
+			if needFlush {
+				j.postFlush()
+			}
+			return
+		}
+		t := j.queue[0]
+		copy(j.queue, j.queue[1:])
+		j.queue[len(j.queue)-1] = hlTask{}
+		j.queue = j.queue[:len(j.queue)-1]
+		j.mu.Unlock()
+
+		if t.ctx.Err() != nil {
+			continue
+		}
+
+		var res hlResult
+		if t.side < 0 {
+			var o, n [][]syntax.Tok
+			var ok bool
+			if t.app != nil {
+				o, ok = highlightAppContext(t.ctx, t.app, t.old)
+				if !ok {
+					continue
+				}
+				n, ok = highlightAppContext(t.ctx, t.app, t.new)
+				if !ok {
+					continue
+				}
+			} else {
+				o, ok = syntax.LexLinesContext(t.ctx, t.lexer, t.old, maxLineHighlightBytes)
+				if !ok {
+					continue
+				}
+				n, ok = syntax.LexLinesContext(t.ctx, t.lexer, t.new, maxLineHighlightBytes)
+				if !ok {
+					continue
+				}
+			}
+			res = hlResult{seg: t.seg, side: -1, oldAt: t.oldAt, newAt: t.newAt, old: o, new: n}
+		} else {
+			var toks [][]syntax.Tok
+			var ok bool
+			if t.app != nil {
+				toks, ok = highlightAppRangeContext(t.ctx, t.app, t.lines, t.from, t.to)
+				if !ok {
+					continue
+				}
+			} else {
+				toks, ok = syntax.LexLinesContext(t.ctx, t.lexer, t.lines, maxLineHighlightBytes)
+				if !ok {
+					continue
+				}
+				if t.trim > 0 {
+					if t.trim <= len(toks) {
+						toks = toks[t.trim:]
+					} else {
+						toks = nil
+					}
+				}
+			}
+			res = hlResult{seg: t.seg, side: t.side, chunk: t.chunk, oldAt: t.oldAt, newAt: t.newAt}
+			if t.side == int(Old) {
+				res.old = toks
+			} else {
+				res.new = toks
+			}
+		}
+		if t.ctx.Err() != nil {
+			continue
+		}
+
+		j.mu.Lock()
+		if j.ctx.Err() == nil && t.ctx.Err() == nil {
+			j.pending = append(j.pending, res)
+		}
+		needFlush := !j.flushSent && len(j.pending) > 0 && time.Since(j.lastFlush) >= hlFlushInterval
+		if needFlush {
+			j.flushSent = true
+			j.lastFlush = time.Now()
+		}
+		j.mu.Unlock()
+		if needFlush {
+			j.postFlush()
+		}
+	}
 }
 
 func highlightAppContext(ctx context.Context, app Highlighter, lines []string) ([][]syntax.Tok, bool) {
+	return highlightAppRangeContext(ctx, app, lines, 0, len(lines))
+}
+
+func highlightAppRangeContext(ctx context.Context, app Highlighter, lines []string, from, to int) ([][]syntax.Tok, bool) {
 	if ctx.Err() != nil {
 		return nil, false
 	}
-	if len(lines) == 0 {
+	if from >= to {
 		return nil, true
 	}
 	const chunk = 512
-	out := make([][]syntax.Tok, len(lines))
-	for start := 0; start < len(lines); start += chunk {
+	out := make([][]syntax.Tok, to-from)
+	for start := from; start < to; start += chunk {
 		if ctx.Err() != nil {
 			return nil, false
 		}
-		end := min(start+chunk, len(lines))
+		end := min(start+chunk, to)
 		part := syntax.HighlightLines(app, lines, start, end)
 		for i, ts := range part {
-			out[start+i] = flattenToks(ts)
+			out[start-from+i] = flattenToks(ts)
 		}
 	}
 	if ctx.Err() != nil {
@@ -1096,14 +1485,25 @@ func flattenToks(toks []syntax.Tok) []syntax.Tok {
 	return out
 }
 
-// highlight resets cached tokens and schedules highlighting for all
+// followHighlight schedules highlighting for expanded segments as layout,
+// scrolling, or row structure brings them near the viewport.
+func (v *dv) followHighlight() {
+	v.cx.Effect(func() {
+		v.rev.Get()
+		v.geo.Get()
+		v.viewport.Get()
+		v.scrollY.Get()
+		v.cx.Untrack(func() {
+			v.scheduleHighlight(false)
+		})
+	})
+}
+
+// highlight resets cached tokens and schedules highlighting for visible
 // non-collapsed segments when built-in highlighting is enabled.
 func (v *dv) highlight() {
 	v.hlOld, v.hlNew = make([][]syntax.Tok, len(v.m.old)), make([][]syntax.Tok, len(v.m.new))
 	v.cancelHighlight()
-	for i := range v.segs {
-		v.segs[i].hlStarted = false
-	}
 	if v.noHighlight {
 		v.hlRev.Update(func(n int) int { return n + 1 })
 		return
@@ -1111,133 +1511,308 @@ func (v *dv) highlight() {
 	v.scheduleHighlight(true)
 }
 
-// scheduleHighlight lexes every expanded segment that has not been scheduled
-// yet under the current highlight job, skipping collapsed files until they are
-// expanded.
+func stripTrailingNewlines(lines []string) []string {
+	if len(lines) == 0 {
+		return nil
+	}
+	needsStrip := false
+	for _, l := range lines {
+		if len(l) > 0 && l[len(l)-1] == '\n' {
+			needsStrip = true
+			break
+		}
+	}
+	if !needsStrip {
+		return lines
+	}
+	out := make([]string, len(lines))
+	for i, l := range lines {
+		out[i] = strings.TrimSuffix(l, "\n")
+	}
+	return out
+}
+
+// highlightRowWindow returns the visible row range [visFirst, visLast) and the
+// overscan range [winFirst, winLast) around the viewport.
+func (v *dv) highlightRowWindow() (visFirst, visLast, winFirst, winLast int) {
+	n := len(v.rows)
+	if n == 0 {
+		return 0, 0, 0, 0
+	}
+	if v.p.FitContent {
+		return 0, n, 0, n
+	}
+	vp := v.viewport.GetUntracked()
+	if vp.Height <= 0 {
+		return 0, 0, 0, 0
+	}
+	y := float32(v.scrollY.GetUntracked())
+	h := float32(vp.Height)
+	visFirst = v.rowAt(y)
+	visLast = min(v.rowAt(y+h)+1, n)
+	overscan := max(h, float32(hlMinOverscanRows)*v.lh)
+	winFirst = v.rowAt(max(y-overscan, 0))
+	winLast = min(v.rowAt(y+h+overscan)+1, n)
+	return visFirst, visLast, winFirst, winLast
+}
+
+// scheduleHighlight lexes expanded segments (or line chunks for large
+// scrollable segments) intersecting the viewport and a nearby overscan buffer
+// that have not been scheduled yet under the current highlight job,
+// prioritizing visible work first and deferring far-offscreen lines until
+// scrolling brings them near the viewport.
 func (v *dv) scheduleHighlight(bumpIfEmpty bool) {
 	if v.noHighlight {
 		return
 	}
-	strip := func(lines []string) []string {
-		if len(lines) == 0 {
-			return nil
-		}
-		out := make([]string, len(lines))
-		for i, l := range lines {
-			out[i] = strings.TrimSuffix(l, "\n")
-		}
-		return out
-	}
-
-	var tasks []hlTask
-	for i := range v.segs {
-		s := &v.segs[i]
-		if s.file.Collapsed || s.hlStarted || (s.lexer == nil && s.app == nil) {
-			continue
-		}
-		s.hlStarted = true
-		tasks = append(tasks, hlTask{
-			oldAt: s.oldAt,
-			newAt: s.newAt,
-			old:   strip(v.m.old[s.oldAt : s.oldAt+s.oldLen]),
-			new:   strip(v.m.new[s.newAt : s.newAt+s.newLen]),
-			lexer: s.lexer,
-			app:   s.app,
-		})
-	}
-	if len(tasks) == 0 {
+	visFirst, visLast, winFirst, winLast := v.highlightRowWindow()
+	if winFirst >= winLast {
 		if bumpIfEmpty {
 			v.hlRev.Update(func(n int) int { return n + 1 })
 		}
 		return
 	}
 
-	if v.hlCtx == nil {
-		parent := v.ctx
-		if parent == nil {
-			parent = context.Background()
-		}
-		v.hlCtx, v.hlCancel = context.WithCancel(parent)
+	type hlCandidate struct {
+		key  hlTaskKey
+		dist int
 	}
-	ctx := v.hlCtx
-	job := v.job
+	var visible, overscan []hlCandidate
+	var neededBuf [16]hlTaskKey
+	neededChunks := neededBuf[:0]
 
-	workers := highlightWorkers(len(tasks))
-	var next atomic.Int64
-	var (
-		mu        sync.Mutex
-		pending   []hlResult
-		remaining = len(tasks)
-		scheduled bool
-		lastFlush = time.Now()
-	)
-	flush := func() {
-		v.cx.Post(func() {
-			mu.Lock()
-			batch := pending
-			pending = nil
-			scheduled = false
-			mu.Unlock()
-			if v.job != job || ctx.Err() != nil || len(batch) == 0 {
+	firstSeg := sort.Search(len(v.segs), func(i int) bool { return v.segs[i].row1 > winFirst })
+	for i := firstSeg; i < len(v.segs) && v.segs[i].row0 < winLast; i++ {
+		s := &v.segs[i]
+		if s.file.Collapsed || (s.lexer == nil && s.app == nil) || (s.oldLen == 0 && s.newLen == 0) {
+			continue
+		}
+		if !s.chunked(v.p.FitContent) {
+			if s.hlState != hlIdle {
+				continue
+			}
+			key := hlTaskKey{seg: i, side: -1}
+			if s.row1 > visFirst && s.row0 < visLast {
+				visible = append(visible, hlCandidate{key: key})
+			} else {
+				dist := 0
+				if s.row1 <= visFirst {
+					dist = visFirst - s.row1
+				} else if s.row0 >= visLast {
+					dist = s.row0 - visLast
+				}
+				overscan = append(overscan, hlCandidate{key: key, dist: dist})
+			}
+			continue
+		}
+
+		if s.oldLen > 0 && s.hlOldChunks == nil {
+			s.hlOldChunks = make([]hlChunk, (s.oldLen+hlChunkLines-1)/hlChunkLines)
+		}
+		if s.newLen > 0 && s.hlNewChunks == nil {
+			s.hlNewChunks = make([]hlChunk, (s.newLen+hlChunkLines-1)/hlChunkLines)
+		}
+
+		type seenChunk struct {
+			key     hlTaskKey
+			visible bool
+			dist    int
+		}
+		var seenBuf [16]seenChunk
+		seen := seenBuf[:0]
+		record := func(side, line, base, length int, vis bool, dist int) {
+			if line < base || line >= base+length {
 				return
 			}
-			for _, r := range batch {
-				copy(v.hlOld[r.oldAt:], r.old)
-				copy(v.hlNew[r.newAt:], r.new)
+			ci := (line - base) / hlChunkLines
+			key := hlTaskKey{seg: i, side: side, chunk: ci}
+			for j := range seen {
+				if seen[j].key == key {
+					if vis {
+						seen[j].visible = true
+						seen[j].dist = 0
+					} else if !seen[j].visible && dist < seen[j].dist {
+						seen[j].dist = dist
+					}
+					return
+				}
 			}
+			seen = append(seen, seenChunk{key: key, visible: vis, dist: dist})
+		}
+
+		r0 := max(winFirst, s.row0)
+		r1 := min(winLast, s.row1)
+		for ri := r0; ri < r1; ri++ {
+			r := v.rows[ri]
+			if r.kind == rowFile || r.kind == rowSeparator {
+				continue
+			}
+			vis := ri >= visFirst && ri < visLast
+			dist := 0
+			if ri < visFirst {
+				dist = visFirst - ri
+			} else if ri >= visLast {
+				dist = ri - visLast + 1
+			}
+			record(int(Old), r.old, s.oldAt, s.oldLen, vis, dist)
+			record(int(New), r.new, s.newAt, s.newLen, vis, dist)
+		}
+
+		for _, sc := range seen {
+			neededChunks = append(neededChunks, sc.key)
+			var chunks []hlChunk
+			if sc.key.side == int(Old) {
+				chunks = s.hlOldChunks
+			} else {
+				chunks = s.hlNewChunks
+			}
+			if chunks[sc.key.chunk].state != hlIdle {
+				continue
+			}
+			if sc.visible {
+				visible = append(visible, hlCandidate{key: sc.key})
+			} else {
+				overscan = append(overscan, hlCandidate{key: sc.key, dist: sc.dist})
+			}
+		}
+	}
+
+	total := len(visible) + len(overscan)
+	if total == 0 {
+		if bumpIfEmpty {
 			v.hlRev.Update(func(n int) int { return n + 1 })
+		}
+		return
+	}
+
+	if len(overscan) > 1 {
+		slices.SortFunc(overscan, func(a, b hlCandidate) int {
+			if a.dist != b.dist {
+				return a.dist - b.dist
+			}
+			if a.key.seg != b.key.seg {
+				return a.key.seg - b.key.seg
+			}
+			if a.key.chunk != b.key.chunk {
+				return a.key.chunk - b.key.chunk
+			}
+			return a.key.side - b.key.side
 		})
 	}
 
-	for range workers {
-		go func() {
-			for {
-				if ctx.Err() != nil {
-					return
-				}
-				idx := int(next.Add(1) - 1)
-				if idx >= len(tasks) {
-					return
-				}
-				t := tasks[idx]
-				var o, n [][]syntax.Tok
-				var ok bool
-				if t.app != nil {
-					o, ok = highlightAppContext(ctx, t.app, t.old)
-					if !ok {
-						return
-					}
-					n, ok = highlightAppContext(ctx, t.app, t.new)
-					if !ok {
-						return
-					}
-				} else {
-					o, ok = syntax.LexLinesContext(ctx, t.lexer, t.old, maxLineHighlightBytes)
-					if !ok {
-						return
-					}
-					n, ok = syntax.LexLinesContext(ctx, t.lexer, t.new, maxLineHighlightBytes)
-					if !ok {
-						return
-					}
-				}
-				if ctx.Err() != nil {
-					return
-				}
-				mu.Lock()
-				pending = append(pending, hlResult{oldAt: t.oldAt, newAt: t.newAt, old: o, new: n})
-				remaining--
-				needFlush := !scheduled && (remaining == 0 || time.Since(lastFlush) >= hlFlushInterval)
-				if needFlush {
-					scheduled = true
-					lastFlush = time.Now()
-				}
-				mu.Unlock()
-				if needFlush {
-					flush()
-				}
+	job := v.ensureHighlightJob()
+	tasks := make([]hlTask, 0, total)
+	addTask := func(key hlTaskKey) {
+		s := &v.segs[key.seg]
+		taskCtx, taskCancel := context.WithCancel(job.ctx)
+		if key.side < 0 {
+			s.hlState = hlPending
+			s.hlCancel = taskCancel
+			tasks = append(tasks, hlTask{
+				seg:   key.seg,
+				side:  -1,
+				ctx:   taskCtx,
+				oldAt: s.oldAt,
+				newAt: s.newAt,
+				old:   stripTrailingNewlines(v.m.old[s.oldAt : s.oldAt+s.oldLen]),
+				new:   stripTrailingNewlines(v.m.new[s.newAt : s.newAt+s.newLen]),
+				lexer: s.lexer,
+				app:   s.app,
+			})
+			return
+		}
+		cStart := key.chunk * hlChunkLines
+		var cEnd, dstAt int
+		var raw []string
+		var stripped *[]string
+		var chunks []hlChunk
+		if key.side == int(Old) {
+			cEnd = min(cStart+hlChunkLines, s.oldLen)
+			dstAt = s.oldAt + cStart
+			raw = v.m.old[s.oldAt : s.oldAt+s.oldLen]
+			stripped = &s.oldStripped
+			chunks = s.hlOldChunks
+		} else {
+			cEnd = min(cStart+hlChunkLines, s.newLen)
+			dstAt = s.newAt + cStart
+			raw = v.m.new[s.newAt : s.newAt+s.newLen]
+			stripped = &s.newStripped
+			chunks = s.hlNewChunks
+		}
+		chunks[key.chunk].state = hlPending
+		chunks[key.chunk].cancel = taskCancel
+		t := hlTask{
+			seg:   key.seg,
+			side:  key.side,
+			chunk: key.chunk,
+			ctx:   taskCtx,
+			lexer: s.lexer,
+			app:   s.app,
+		}
+		if key.side == int(Old) {
+			t.oldAt = dstAt
+		} else {
+			t.newAt = dstAt
+		}
+		if s.app != nil {
+			if *stripped == nil && len(raw) > 0 {
+				*stripped = stripTrailingNewlines(raw)
 			}
-		}()
+			t.lines = *stripped
+			t.from = cStart
+			t.to = cEnd
+		} else {
+			lexStart := max(cStart-hlLookBackLines, 0)
+			t.lines = stripTrailingNewlines(raw[lexStart:cEnd])
+			t.trim = cStart - lexStart
+		}
+		tasks = append(tasks, t)
+	}
+	for _, c := range visible {
+		addTask(c.key)
+	}
+	for _, c := range overscan {
+		addTask(c.key)
+	}
+
+	evicted := job.enqueue(tasks, func(key hlTaskKey) bool {
+		if key.seg < 0 || key.seg >= len(v.segs) {
+			return false
+		}
+		s := v.segs[key.seg]
+		if s.file.Collapsed {
+			return false
+		}
+		if key.side < 0 {
+			return s.row1 > winFirst && s.row0 < winLast
+		}
+		return slices.Contains(neededChunks, key)
+	})
+	for _, key := range evicted {
+		s := &v.segs[key.seg]
+		if key.side < 0 {
+			if s.hlState == hlPending {
+				if s.hlCancel != nil {
+					s.hlCancel()
+					s.hlCancel = nil
+				}
+				s.hlState = hlIdle
+			}
+			continue
+		}
+		var chunks []hlChunk
+		if key.side == int(Old) {
+			chunks = s.hlOldChunks
+		} else {
+			chunks = s.hlNewChunks
+		}
+		if key.chunk >= 0 && key.chunk < len(chunks) && chunks[key.chunk].state == hlPending {
+			if chunks[key.chunk].cancel != nil {
+				chunks[key.chunk].cancel()
+				chunks[key.chunk].cancel = nil
+			}
+			chunks[key.chunk].state = hlIdle
+		}
 	}
 }
 
@@ -1353,30 +1928,183 @@ func (v *dv) sideWidth() float32 {
 func (v *dv) textWidth() float32 {
 	v.rev.Get()
 	room := v.sideWidth() - v.gutterWidth()
-	if v.p.SoftWrap {
+	if v.wraps {
 		return room
 	}
 	return max(v.widest*v.charW+16, room)
 }
 
-// followWidth wraps the lines at the text's width with SoftWrap.
+// colsIn is the columns lines wrap at in a side w wide.
+func (v *dv) colsIn(w float32) int { return max(int((w-v.gutterWidth()-16)/v.charW), 8) }
+
+// fontMetrics is what the view lays its rows out with: the font's size, the user's text size, the line height and the font's character width at it.
+type fontMetrics struct {
+	scale, charW         float32
+	fontSize, lineHeight core.Points
+}
+
+// fontSize is the view's font size before the user's text size (tracked).
+func (v *dv) fontSize() core.Points {
+	size := v.p.FontSize
+	if v.p.FontSizeFunc != nil {
+		size = v.p.FontSizeFunc()
+	}
+	if size == 0 {
+		size = 13
+	}
+	return size
+}
+
+// lineHeight is the view's line height before the user's text size (tracked).
+func (v *dv) lineHeight() core.Points {
+	lh := v.p.LineHeight
+	if v.p.LineHeightFunc != nil {
+		lh = v.p.LineHeightFunc()
+	}
+	return cmp.Or(lh, 20)
+}
+
+// readMetrics is the user's text size and the font's size and character width at it (tracked).
+func (v *dv) readMetrics() fontMetrics {
+	scale := v.cx.Env().FontScale()
+	fontSize, lh := v.fontSize(), v.lineHeight()
+	font := v.font
+	font.Size = fontSize
+	font.Size *= core.Points(scale)
+	return fontMetrics{scale: scale, charW: max(v.cx.MeasureText("0000000000", font).Width/10, 1), fontSize: fontSize, lineHeight: lh}
+}
+
+func (v *dv) setMetrics(m fontMetrics) {
+	v.metrics = m
+	v.font.Size = m.fontSize
+	v.scale, v.charW, v.wide = m.scale, m.charW, nil
+	v.lh = float32(m.lineHeight) * m.scale
+	v.sepH = v.lh
+	if v.p.SeparatorHeight != 0 {
+		v.sepH = float32(v.p.SeparatorHeight) * m.scale
+	}
+}
+
+// measureText measures text in the view's font as core lays it out, at the user's text size.
+func (v *dv) measureText(text string) core.TextMetrics {
+	font := v.font
+	font.Size *= core.Points(v.scale)
+	return v.cx.MeasureText(text, font)
+}
+
+// styleHeight is the line height a style gives a text for core to lay it out h tall.
+func (v *dv) styleHeight(h float32) core.Points { return core.Points(h / v.scale) }
+
+// followMetrics lays the rows out again as the user's text size, the font sizes or the fonts available change, keeping the first row on show.
+func (v *dv) followMetrics() {
+	v.cx.Effect(func() {
+		m := v.readMetrics()
+		v.cx.Untrack(func() {
+			if m == v.metrics {
+				return
+			}
+			y := float32(v.scrollY.GetUntracked())
+			row := v.rowAt(y)
+			offset := y - v.rowTop(row)
+			v.setMetrics(m)
+			v.fitWrap()
+			v.cx.Batch(func() {
+				v.rev.Update(func(n int) int { return n + 1 })
+				v.relayout()
+				if !v.p.FitContent {
+					y = max(min(v.rowTop(row)+offset, max(v.height()-float32(v.viewport.GetUntracked().Height), 0)), 0)
+					if v.nav != nil {
+						v.nav.y = y
+					}
+					v.vs.ScrollTo(core.Point{Y: core.Points(y)}, false)
+					v.scrollY.Set(core.Points(y))
+				}
+			})
+		})
+	})
+}
+
+// followWidth wraps the lines at the text's width while they wrap.
 func (v *dv) followWidth() {
-	if !v.p.SoftWrap {
+	if !v.p.SoftWrap && v.p.SoftWrapFunc == nil {
 		return
 	}
 	v.cx.Effect(func() {
-		if v.viewWidth() <= 0 {
-			return
-		}
-		w := v.sideWidth() - v.gutterWidth() - 16
+		v.viewport.Get()
 		v.cx.Untrack(func() {
-			cols := max(int(w/v.charW), 8)
-			if cols != v.wrapCols {
-				v.wrapCols = cols
+			if v.fitWrap() {
 				v.relayout()
 			}
 		})
 	})
+}
+
+// fitWrap sets the columns wrapped lines take to those a side has room for,
+// once the view has a width, and says whether they changed.
+func (v *dv) fitWrap() bool {
+	if !v.wraps || v.viewWidth() <= 0 {
+		return false
+	}
+	w := v.halfWidth()
+	if v.unified {
+		w = v.viewWidth()
+	}
+	cols := v.colsIn(w)
+	if cols == v.wrapCols {
+		return false
+	}
+	v.wrapCols = cols
+	return true
+}
+
+// setSoftWrap wraps or unwraps the lines in place, the row at the top of the
+// view staying there.
+func (v *dv) setSoftWrap(on bool) {
+	if on == v.wraps {
+		return
+	}
+	y := float32(v.scrollY.GetUntracked())
+	row := v.rowAt(y)
+	y -= v.rowTop(row)
+	lines := v.linesHeight(row)
+	v.cx.Batch(func() {
+		v.wraps = on
+		if on {
+			v.fitWrap()
+			v.scrollX = 0
+			for _, r := range v.hs {
+				r.ScrollTo(core.Point{}, false)
+			}
+		} else if v.widest == 0 {
+			v.measureWidest()
+		}
+		v.relayout()
+		if v.p.FitContent {
+			// The scroll view around it holds the reader's place.
+			return
+		}
+		switch now := v.linesHeight(row); {
+		case y >= lines:
+			// In the annotations under the lines.
+			y += now - lines
+		case now != lines:
+			y = float32(math.Mod(float64(y), float64(v.lh)))
+		}
+		y = max(min(v.rowTop(row)+y, v.height()-float32(v.viewport.GetUntracked().Height)), 0)
+		if v.nav != nil {
+			v.nav.y = y
+		}
+		v.vs.ScrollTo(core.Point{Y: core.Points(y)}, false)
+		v.scrollY.Set(core.Points(y))
+	})
+}
+
+// linesHeight is row i's height without its annotations.
+func (v *dv) linesHeight(i int) float32 {
+	if i >= v.rowGeo.n {
+		return 0
+	}
+	return v.rowGeo.base[i]
 }
 
 // relayout places the rows again: wrapping or the annotation list changed.
@@ -1387,20 +2115,20 @@ func (v *dv) relayout() {
 	v.geo.Update(func(n int) int { return n + 1 })
 }
 
-// scheduleGeoBump coalesces incremental annotation height updates within one
-// layout pass into a single geo signal bump.
+// scheduleGeoBump coalesces incremental annotation height updates within one layout pass into a single geo signal bump, once the pass's reports are all in. The bump is in the same commit, so the rows move with the annotation that grew, not a commit behind it.
 func (v *dv) scheduleGeoBump() {
 	if v.geoPending {
 		return
 	}
 	v.geoPending = true
-	v.cx.Post(func() {
+	v.boxRef.Measure(func(_, _ core.Bounds, _ bool) {
 		if !v.geoPending {
 			return
 		}
 		v.geoPending = false
 		v.geoBumpCount++
 		v.geo.Update(func(n int) int { return n + 1 })
+		v.reaim()
 	})
 }
 
@@ -1417,6 +2145,7 @@ func (v *dv) box() core.Node {
 		},
 	}
 	return core.View{
+		Ref: &v.boxRef,
 		StyleFunc: func() core.Style {
 			v.rev.Get()
 			v.geo.Get()
@@ -1430,7 +2159,7 @@ func (v *dv) box() core.Node {
 const barWidth = 4
 
 // rowsOf is the rows in the window, made by piece in a column of a side.
-func (v *dv) rowsOf(piece func(i int, r row) core.Node) core.Node {
+func (v *dv) rowsOf(piece func(cx *core.Scope, i int, r row) core.Node) core.Node {
 	return core.Each(func() []int {
 		s, e := v.windowRows()
 		out := make([]int, e-s)
@@ -1445,7 +2174,7 @@ func (v *dv) rowsOf(piece func(i int, r row) core.Node) core.Node {
 			if i() >= len(v.rows) || v.rows[i()].kind == rowSeparator || v.rows[i()].kind == rowFile {
 				return core.Group{}
 			}
-			return piece(i(), v.rows[i()])
+			return piece(cx, i(), v.rows[i()])
 		})
 	})
 }
@@ -1466,32 +2195,42 @@ func (v *dv) side(side int) core.Node {
 			v.rev.Get()
 			return merge(core.Style{Width: core.Pt(core.Points(v.gutterWidth())), FlexShrink: core.NoShrink}, v.styles().Gutter)
 		},
-		Children: []core.Node{v.rowsOf(func(i int, r row) core.Node { return v.gutterPiece(i, r, side) })},
+		Children: []core.Node{v.rowsOf(func(_ *core.Scope, i int, r row) core.Node { return v.gutterPiece(i, r, side) })},
 	}
 	if desktop {
-		// A drag over the numbers selects the lines it goes over.
-		gutter.Responder = &core.Responder{Claims: []core.TouchClaim{{OnMove: true}},
+		// A drag over the numbers selects the lines it goes over. The touch
+		// starts before its press is reported, so its start forgets the
+		// press before.
+		gutter.Responder = &core.Responder{
+			Claims: []core.TouchClaim{
+				{Capture: true, Ask: func(core.ResponderEvent) bool { v.gutterRow = 0; return false }},
+				{OnMove: true, Ask: v.dragsNumbers}},
 			OnMove: func(ev core.ResponderEvent) { v.dragLines(float32(ev.Position.Y)) }}
 	}
 	rows := core.View{
 		TestID:     "diff-rows",
-		Selectable: v.p.Selectable || v.p.RenderRegionActions != nil,
+		Selectable: v.selectable(),
 		StyleFunc: func() core.Style {
 			v.geo.Get()
 			return core.Style{Width: core.Pt(core.Points(v.textWidth())), Height: core.Pt(core.Points(v.height()))}
 		},
-		Children: []core.Node{v.rowsOf(func(i int, r row) core.Node { return v.textPiece(i, r, side) })},
+		Children: []core.Node{v.rowsOf(func(cx *core.Scope, i int, r row) core.Node { return v.textPiece(cx, i, r, side) })},
 	}
 	if v.p.RenderRegionActions != nil {
 		rows.OnTextSelection = v.textSelected
 	}
 	var text core.Node
-	if v.p.SoftWrap {
+	if v.p.SoftWrap && v.p.SoftWrapFunc == nil {
 		text = core.View{Style: core.Style{FlexGrow: 1, FlexShrink: core.Shrink(1)}, Children: []core.Node{rows}}
 	} else {
 		ref := &core.Ref{}
 		v.hs = append(v.hs, ref)
 		text = core.Scroll{Horizontal: true, Ref: ref, Style: core.Style{FlexGrow: 1, FlexShrink: core.Shrink(1)},
+			// Wrapped lines are as wide as the side: they scroll as the View they have with SoftWrap, not at all.
+			BehaviorFunc: func() core.ScrollBehavior {
+				v.geo.Get()
+				return core.ScrollBehavior{NoScroll: v.wraps}
+			},
 			OnScroll: func(e core.ScrollEvent) { v.scrolledX(ref, float32(e.Offset.X)) }, Children: []core.Node{rows}}
 	}
 	return core.View{
@@ -1591,7 +2330,7 @@ func (v *dv) gutterPiece(i int, r row, side int) core.Node {
 		numClass, tint, class = joinClasses(numClass, c.LineNumberDeleted), c.IndicatorDeleted, joinClasses(class, c.LineDeleted)
 	}
 	numPlace := core.Style{Width: core.Pt(core.Points(v.numberWidth())), TextAlign: core.TextAlignEnd,
-		Padding: core.Edges{Right: core.Points(4 + v.charW/2)}, LineHeight: core.Points(v.lh)}
+		Padding: core.Edges{Right: core.Points(4 + v.charW/2)}, LineHeight: v.styleHeight(v.lh)}
 	numStyle := func() core.Style {
 		st := s().LineNumber
 		if added {
@@ -1640,11 +2379,14 @@ func (v *dv) gutterPiece(i int, r row, side int) core.Node {
 			return core.Style{}
 		}
 		children = append(children, core.Text{Content: mark, Class: tint, Style: core.Style{Width: core.Pt(core.Points(v.indicatorWidth())),
-			LineHeight: core.Points(v.lh)}, StyleFunc: st})
+			LineHeight: v.styleHeight(v.lh)}, StyleFunc: st})
 	}
 	desktop := core.Untracked(v.cx, v.cx.Env().Desktop)
 	sd, line := r.pieceSide(side)
-	press := func(ev core.PressEvent) { v.selectLine(sd, line, ev.Modifiers.Shift) }
+	press := func(ev core.PressEvent) {
+		v.gutterRow = i + 1
+		v.selectLine(sd, line, ev.Modifiers.Shift)
+	}
 	view := core.View{
 		Class:     class,
 		ClassFunc: v.selectedClass(r, side),
@@ -1675,7 +2417,7 @@ func (v *dv) gutterPiece(i int, r row, side int) core.Node {
 }
 
 // textPiece is row r's text in column side: a Text per wrapped line.
-func (v *dv) textPiece(i int, r row, side int) core.Node {
+func (v *dv) textPiece(cx *core.Scope, i int, r row, side int) core.Node {
 	s, c := v.styles, &v.p.Classes
 	sd, line := r.pieceSide(side)
 	added, deleted := v.tints(r, side)
@@ -1721,7 +2463,7 @@ func (v *dv) textPiece(i int, r row, side int) core.Node {
 			},
 		})
 		starts := []int{0}
-		if v.p.SoftWrap {
+		if v.wraps {
 			starts = v.wrapped(isOld, line)
 		}
 		full := len(strings.TrimSuffix(v.lineText(isOld, line), "\n"))
@@ -1735,10 +2477,14 @@ func (v *dv) textPiece(i int, r row, side int) core.Node {
 				ContinuesText: k > 0,
 				Style: core.Style{
 					WhiteSpace: core.WhiteSpaceNoWrap,
-					LineHeight: core.Points(v.lh),
+					LineHeight: v.styleHeight(v.lh),
 					Height:     core.Pt(core.Points(v.lh)),
 				},
 				SpansFunc: func() []core.Span { return v.spans(r, isOld, line, a, b) },
+			}
+			if v.p.OnLinePress != nil && v.selectable() {
+				// The web selects no text of a pressable view otherwise.
+				text.Selectable = core.SelectableOn
 			}
 			texts = append(texts, v.wordBoxes(r, isOld, line, a, b, text))
 		}
@@ -1758,6 +2504,7 @@ func (v *dv) textPiece(i int, r row, side int) core.Node {
 		},
 		Children: texts,
 	}
+	v.pressableLine(cx, &view, i, r, side)
 	v.hoverable(&view, r, side)
 	return view
 }
@@ -1823,7 +2570,7 @@ func (v *dv) widthOf(s string) float32 {
 		return float32(columns(s)) * v.charW
 	}
 	// The 0 keeps the white space that ends s.
-	return v.cx.MeasureText(strings.ReplaceAll(s, "\t", "    ")+"0", v.font).Width - v.charW
+	return v.measureText(strings.ReplaceAll(s, "\t", "    ")+"0").Width - v.charW
 }
 
 // selectedClass is LineSelected's class while row r is selected in
@@ -1956,8 +2703,10 @@ func (v *dv) number(side Side, at int) int {
 // state, tabs as four spaces, with the app's decorations layered over them.
 func (v *dv) spans(r row, isOld bool, line, from, to int) []core.Span {
 	v.hlRev.Get()
+	v.spanBuildCount++
 	palette := syntax.Palette(v.cx)
-	text, toks, word := v.lineText(isOld, line), []syntax.Tok(nil), v.styles().WordDeleted
+	text := strings.TrimSuffix(v.lineText(isOld, line), "\n")
+	var toks []syntax.Tok
 	if isOld {
 		if !v.noHighlight && line < len(v.hlOld) {
 			toks = v.hlOld[line]
@@ -1966,15 +2715,20 @@ func (v *dv) spans(r row, isOld bool, line, from, to int) []core.Span {
 		if !v.noHighlight && line < len(v.hlNew) {
 			toks = v.hlNew[line]
 		}
-		word = v.styles().WordAdded
 	}
-	// The word's box draws these (wordBoxes).
-	word.Background, word.Gradients, word.CornerRadius = 0, nil, 0
-	text = strings.TrimSuffix(text, "\n")
+	marks := v.marks(r, isOld)
+	var word core.Style
+	if len(marks) > 0 {
+		if isOld {
+			word = *v.wordDeleted.Get()
+		} else {
+			word = *v.wordAdded.Get()
+		}
+	}
 	if pieces := v.lineDecorations(isOld, line); len(pieces) > 0 {
-		return buildDecoratedSpans(text, toks, v.marks(r, isOld), pieces, v.decorations, palette, word, from, to)
+		return buildDecoratedSpans(text, toks, marks, pieces, v.decorations, palette, word, from, to)
 	}
-	return buildSpans(text, toks, v.marks(r, isOld), palette, word, from, to)
+	return buildSpans(text, toks, marks, palette, word, from, to)
 }
 
 // buildSpans merges sorted non-overlapping syntax tokens and inline diff
@@ -2022,9 +2776,10 @@ func buildSpans(text string, toks []syntax.Tok, marks [][2]int, palette *[syntax
 	}
 
 	out := make([]core.Span, count)
-	wordZero := word.IsZero()
-	var merged [syntax.Kinds]core.Style
-	var mergedOK [syntax.Kinds]bool
+	if !word.IsZero() {
+		fillSpansWithWord(out, text, toks, marks, palette, word, from, to, ti0, mi0)
+		return out
+	}
 
 	ti, mi = ti0, mi0
 	idx := 0
@@ -2051,17 +2806,7 @@ func buildSpans(text string, toks []syntax.Tok, marks [][2]int, palette *[syntax
 
 		sp := &out[idx]
 		sp.Content = expandTabs(text[pos:next])
-		if inMark && !wordZero {
-			kind := syntax.Plain
-			if inTok {
-				kind = toks[ti].Kind
-			}
-			if !mergedOK[kind] {
-				merged[kind] = palette[kind].Merge(word)
-				mergedOK[kind] = true
-			}
-			sp.Style = merged[kind]
-		} else if inTok {
+		if inTok {
 			// syntax.Light and syntax.Dark only populate Color, FontStyle and
 			// FontWeight; writing those fields avoids copying all of core.Style.
 			p := &palette[toks[ti].Kind]
@@ -2073,6 +2818,60 @@ func buildSpans(text string, toks []syntax.Tok, marks [][2]int, palette *[syntax
 		pos = next
 	}
 	return out
+}
+
+// fillSpansWithWord populates out when word carries text styling, isolating
+// the [syntax.Kinds]core.Style scratch array off buildSpans's common zero-word path.
+//
+//go:noinline
+func fillSpansWithWord(out []core.Span, text string, toks []syntax.Tok, marks [][2]int, palette *[syntax.Kinds]core.Style, word core.Style, from, to, ti0, mi0 int) {
+	var merged [syntax.Kinds]core.Style
+	var mergedOK [syntax.Kinds]bool
+
+	ti, mi := ti0, mi0
+	idx := 0
+	for pos := from; pos < to; {
+		for ti < len(toks) && toks[ti].End <= pos {
+			ti++
+		}
+		for mi < len(marks) && marks[mi][1] <= pos {
+			mi++
+		}
+		inTok := ti < len(toks) && toks[ti].Start <= pos
+		inMark := mi < len(marks) && marks[mi][0] <= pos
+		next := to
+		if inTok {
+			next = min(next, toks[ti].End)
+		} else if ti < len(toks) {
+			next = min(next, toks[ti].Start)
+		}
+		if inMark {
+			next = min(next, marks[mi][1])
+		} else if mi < len(marks) {
+			next = min(next, marks[mi][0])
+		}
+
+		sp := &out[idx]
+		sp.Content = expandTabs(text[pos:next])
+		if inMark {
+			kind := syntax.Plain
+			if inTok {
+				kind = toks[ti].Kind
+			}
+			if !mergedOK[kind] {
+				merged[kind] = palette[kind].Merge(word)
+				mergedOK[kind] = true
+			}
+			sp.Style = merged[kind]
+		} else if inTok {
+			p := &palette[toks[ti].Kind]
+			sp.Style.Color = p.Color
+			sp.Style.FontStyle = p.FontStyle
+			sp.Style.FontWeight = p.FontWeight
+		}
+		idx++
+		pos = next
+	}
 }
 
 func expandTabs(s string) string {
@@ -2156,21 +2955,23 @@ func (v *dv) toggleFile(path string) {
 	for i := range v.segs {
 		if v.segs[i].file.Path == path {
 			v.segs[i].file.Collapsed = v.collapsed[path]
+			if v.collapsed[path] {
+				v.cancelSegmentHighlight(i)
+			}
 			if v.p.OnFileToggle != nil {
 				v.p.OnFileToggle(v.segs[i].file)
 			}
 		}
 	}
 	v.build()
-	if !v.collapsed[path] {
-		v.scheduleHighlight(false)
-	}
+	v.scheduleHighlight(false)
 }
 
-// nav is the change gone to last, while the view stays where it went:
-// y is where, and reached whether the view got there.
+// nav is the change or line gone to last, while the view stays where it
+// went: y is where, and reached whether the view got there.
 type nav struct {
-	hunk    int
+	hunk    int // -1 for a line
+	line    *lineAim
 	y       float32
 	reached bool
 }
@@ -2178,6 +2979,8 @@ type nav struct {
 // goTo scrolls row i to the top, as far as the rows go, going to change
 // hunk (-1 for none).
 func (v *dv) goTo(i, hunk int) {
+	// The last jump wins.
+	v.reveal = nil
 	rowTop := v.rowTop(i)
 	if v.p.FitContent {
 		v.nav = nil
@@ -2493,17 +3296,6 @@ func (r *Ref) ScrollToFile(path string) {
 			}
 		}
 	}
-}
-
-// stylesMemo holds the parts' styles: styles, or what fn returns as it
-// changes. Reading it is tracked, so a part's style follows.
-func stylesMemo(cx *core.Scope, styles Styles, fn func() Styles) *core.Memo[*Styles] {
-	return core.NewMemoFunc(cx, func() *Styles {
-		if fn == nil {
-			return &styles
-		}
-		return new(fn())
-	}, nil)
 }
 
 // styles are the parts' styles, read where a part is styled.

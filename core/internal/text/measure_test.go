@@ -123,3 +123,142 @@ func TestMeasureCacheHashIgnoresColorsAndTracksLayoutProps(t *testing.T) {
 		t.Fatal("Hash ignored Font.Features")
 	}
 }
+
+type stubSharedLayout struct {
+	refs  int
+	freed *int
+}
+
+func (l *stubSharedLayout) Retain() { l.refs++ }
+func (l *stubSharedLayout) Release() {
+	l.refs--
+	if l.refs == 0 {
+		*l.freed++
+	}
+}
+
+func TestMeasureCacheOverwriteDoesNotRotateOlderGeneration(t *testing.T) {
+	c := NewMeasureCache()
+	freed := 0
+	// Fill current generation completely, then rotate once so sentinel moves to old gen.
+	sentinelText := &driver.AttributedText{Text: "sentinel"}
+	sentinelHash := c.Hash(sentinelText)
+	sentinel := &stubSharedLayout{refs: 1, freed: &freed}
+	c.PutLaid(sentinelHash, driver.Size{Width: 80, Height: 20}, sentinelText, sentinel)
+	sentinel.Release()
+
+	for i := range LaidCacheSize {
+		at := &driver.AttributedText{Text: fmt.Sprintf("fill-%d", i)}
+		l := &stubSharedLayout{refs: 1, freed: &freed}
+		c.PutLaid(c.Hash(at), driver.Size{Width: 80, Height: 20}, at, l)
+		l.Release()
+	}
+	// Now sentinel is in old gen and now gen has 1 entry; fill now gen to capacity - 1,
+	// then overwrite an existing key in now gen repeatedly — must NOT rotate old gen!
+	overwriteText := &driver.AttributedText{Text: "fill-0"}
+	overwriteHash := c.Hash(overwriteText)
+	for i := range LaidCacheSize - 2 {
+		at := &driver.AttributedText{Text: fmt.Sprintf("gen2-%d", i)}
+		l := &stubSharedLayout{refs: 1, freed: &freed}
+		c.PutLaid(c.Hash(at), driver.Size{Width: 80, Height: 20}, at, l)
+		l.Release()
+	}
+	for range 10 {
+		l := &stubSharedLayout{refs: 1, freed: &freed}
+		c.PutLaid(overwriteHash, driver.Size{Width: 80, Height: 20}, overwriteText, l)
+		l.Release()
+	}
+	got := c.LaidOut(sentinelHash, driver.Size{Width: 80, Height: 20}, sentinelText, true)
+	if got == nil {
+		t.Fatal("overwriting existing key in current generation rotated and evicted older generation")
+	}
+	got.Release()
+	c.Clear()
+}
+
+func TestSharedPreparedAndLaidCachesBoundedAndReleaseCleanly(t *testing.T) {
+	c := NewMeasureCache()
+	freedLayouts := 0
+	for i := range LaidCacheSize * 3 {
+		at := &driver.AttributedText{Text: fmt.Sprintf("laid-%d", i)}
+		l := &stubSharedLayout{refs: 1, freed: &freedLayouts}
+		c.PutLaid(c.Hash(at), driver.Size{Width: 100, Height: 20}, at, l)
+		l.Release()
+	}
+	if got := len(c.laidNow) + len(c.laidOld); got > 2*LaidCacheSize {
+		t.Fatalf("laid cache size = %d, want <= %d", got, 2*LaidCacheSize)
+	}
+	c.ClearLaid()
+	if freedLayouts != LaidCacheSize*3 {
+		t.Fatalf("freed layouts = %d, want %d (leaked)", freedLayouts, LaidCacheSize*3)
+	}
+
+	measures := 0
+	for i := range SharedPreparedSize * 3 {
+		at := &driver.AttributedText{Text: fmt.Sprintf("prep-%d", i)}
+		lease := NewPreparedLease(stubPrepared{measures: &measures})
+		c.PutSharedPrepared(c.Hash(at), at, lease)
+		lease.Release()
+	}
+	if got := len(c.sharedNow) + len(c.sharedOld); got > 2*SharedPreparedSize {
+		t.Fatalf("shared prepared cache size = %d, want <= %d", got, 2*SharedPreparedSize)
+	}
+	c.ClearSharedPrepared()
+	if len(c.sharedNow) != 0 || len(c.sharedOld) != 0 {
+		t.Fatal("ClearSharedPrepared did not empty cache")
+	}
+}
+
+func TestMeasureCacheHashWithStyleMatchesHashAndZeroAllocs(t *testing.T) {
+	c := NewMeasureCache()
+	plain := driver.AttributedText{
+		Text:      "quote 123.45",
+		Style:     driver.TextStyle{Font: driver.Font{Size: 14}, Color: 0x112233ff},
+		MaxLines:  1,
+		Ellipsize: driver.EllipsizeTail,
+	}
+	sh := c.StyleHash(plain.Style)
+	if got, want := c.HashWithStyle(&plain, sh), c.Hash(&plain); got != want {
+		t.Fatalf("HashWithStyle(plain) = %x, want %x", got, want)
+	}
+	rich := plain
+	rich.Spans = []driver.TextSpan{{Start: 0, End: 5, Style: plain.Style}}
+	if got, want := c.HashWithStyle(&rich, sh), c.Hash(&rich); got != want {
+		t.Fatalf("HashWithStyle(rich) = %x, want %x", got, want)
+	}
+	if c.Hash(&plain) == c.Hash(&rich) {
+		t.Fatal("plain and span-bearing texts collided")
+	}
+
+	// Warm slab capacities once, then verify steady-state shared prepared & laid
+	// cache operations allocate zero heap objects.
+	measures, freed := 0, 0
+	prep := &stubPrepared{measures: &measures}
+	layout := &stubSharedLayout{refs: 1, freed: &freed}
+	h := c.HashWithStyle(&plain, sh)
+	c.PutLaid(h, driver.Size{Width: 100, Height: 20}, &plain, layout)
+	lease := c.NewLease(prep)
+	c.PutSharedPrepared(h, &plain, lease)
+	lease.Release()
+	c.ClearSharedPrepared()
+
+	allocs := testing.AllocsPerRun(100, func() {
+		hh := c.HashWithStyle(&plain, sh)
+		l := c.NewLease(prep)
+		c.PutSharedPrepared(hh, &plain, l)
+		if hit := c.GetSharedPrepared(hh, &plain, true); hit != nil {
+			hit.Release()
+		}
+		l.Release()
+		c.ClearSharedPrepared()
+		c.PutLaid(hh, driver.Size{Width: 100, Height: 20}, &plain, layout)
+		if got := c.LaidOut(hh, driver.Size{Width: 100, Height: 20}, &plain, true); got != nil {
+			got.Release()
+		}
+	})
+	layout.Release()
+	c.Clear()
+	if allocs != 0 {
+		t.Fatalf("steady-state MeasureCache operations allocated %v objects/op, want 0", allocs)
+	}
+}

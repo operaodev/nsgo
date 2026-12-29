@@ -36,6 +36,9 @@ final class Host {
     final Map<String, NsgoComponent.Factory> components = new HashMap<>();
     NsgoView.OpenUrlHandler openUrl;
     NsgoView.ErrorListener errors;
+    NsgoView.StoppedListener stops;
+    /** The app has stopped for good, which the host hears once. */
+    private boolean stopped;
     String params = "";
 
     Host(NsgoView view) {
@@ -138,6 +141,13 @@ final class Host {
             }
             default:
         }
+    }
+
+    /** Tells the host that the app has stopped for good, with why when that is known, on the UI thread; again it does nothing. */
+    void stopped(String reason) {
+        if (stopped) return;
+        stopped = true;
+        if (stops != null) stops.onStopped(reason);
     }
 
     /** Runs the host's handler of a call; a post's answer goes nowhere. */

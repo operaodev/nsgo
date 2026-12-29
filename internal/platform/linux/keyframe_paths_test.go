@@ -19,7 +19,9 @@ func TestPaintPathsPlaceWithoutTheDrawnKeyframe(t *testing.T) {
 	checked := map[string]bool{
 		"placeWith": true, "placedMatrix": true, "snapshotView": true, "snapshotChildWidget": true,
 		"snapshotScrollLayerChildren": true, "snapshotScrollContent": true, "snapshotSurface": true,
-		"snapshotBehind": true, "snapshotBackdrop": true, "backdropPath": true, "walkChild": true,
+		"snapshotBehind": true, "snapshotBehindCluster": true, "snapshotBackdrop": true,
+		"backdropPath": true, "backdropHostCandidate": true, "viewReachesBackdropRect": true,
+		"keepShareableBackdrops": true, "walkChild": true,
 		"walkView": true, "snapshotCaption": true, "snapshotPerf": true,
 	}
 	files, err := filepath.Glob("*.go")

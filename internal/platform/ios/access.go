@@ -4,6 +4,7 @@ package ios
 
 import (
 	"runtime"
+	"slices"
 	"strings"
 	"unsafe"
 
@@ -12,6 +13,7 @@ import (
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
 	"github.com/nsgo-dev/nsgo/internal/platform/apple"
+	"github.com/nsgo-dev/nsgo/internal/platform/viewtree"
 )
 
 // Accessibility: VoiceOver reads each view's UIAccessibility properties,
@@ -91,6 +93,7 @@ func accessMethods() []objc.MethodDef {
 		{Cmd: selCustomAction, Fn: accessibilityCustom},
 		{Cmd: sel("accessibilityLabel"), Fn: accessibilityLabel},
 		{Cmd: sel("accessibilityAttributedLabel"), Fn: accessibilityAttributedLabel},
+		{Cmd: sel("accessibilityElements"), Fn: accessibilityElements},
 	}
 }
 
@@ -152,8 +155,31 @@ func (v *view) spokenLabel() string {
 		return l
 	}
 	var parts []string
-	collectText(v.native, &parts)
+	collectViewText(v, &parts)
 	return strings.Join(parts, " ")
+}
+
+func collectViewText(v *view, out *[]string) {
+	if v == nil || len(v.kids) == 0 {
+		if v != nil {
+			collectText(v.native, out)
+		}
+		return
+	}
+	for _, c := range v.treeChildren() {
+		if c == nil || c.native == 0 || c.axHidden || objc.Send[bool](c.native, sel("isHidden")) ||
+			objc.Send[bool](c.native, sel("accessibilityElementsHidden")) {
+			continue
+		}
+		if l := c.label(); l != "" {
+			*out = append(*out, l)
+			continue
+		}
+		if c.kind == driver.KindText {
+			continue
+		}
+		collectViewText(c, out)
+	}
 }
 
 func collectText(native objc.ID, out *[]string) {
@@ -163,6 +189,73 @@ func collectText(native objc.ID, out *[]string) {
 		}
 		return "", false
 	})
+}
+
+// treeChildren returns v's children in the tree's order, which VoiceOver
+// follows where a ZIndex or list cell reuse stacks them in another.
+func (v *view) treeChildren() []*view {
+	if v.surface == nil || len(v.surface.treeOrders) == 0 {
+		return v.kids
+	}
+	return driver.InTreeOrder(v.kids, v.surface.treeOrders[v], func(c *view) driver.NodeID { return c.id })
+}
+
+// accessibilityElements orders v's subviews in the tree's order when
+// ItemTreeOrder says they stack in another, keeping non-element container
+// subviews so VoiceOver traverses into their accessible descendants.
+func accessibilityElements(self objc.ID, cmd objc.SEL) objc.ID {
+	v := views[self]
+	if v == nil || v.id == 0 || self != v.native || len(v.axNodes) > 0 || v.surface == nil {
+		return apple.SendSuper[objc.ID](self, cmd)
+	}
+	if v.axElement || objc.Send[bool](self, sel("isAccessibilityElement")) {
+		return 0
+	}
+	order := v.surface.treeOrders[v]
+	if len(order) == 0 {
+		return apple.SendSuper[objc.ID](self, cmd)
+	}
+	var hosted []objc.ID
+	addHosted := func(sub objc.ID) {
+		if sub == 0 || objc.Send[bool](sub, sel("isHidden")) || objc.Send[bool](sub, sel("accessibilityElementsHidden")) {
+			return
+		}
+		hosted = append(hosted, sub)
+	}
+	if v.sc != nil && v.sc.refresh != 0 {
+		addHosted(v.sc.refresh)
+	}
+	if v.input != nil && v.input.field != 0 {
+		addHosted(v.input.field)
+	}
+	if v.componentView != 0 {
+		addHosted(v.componentView)
+	}
+	candidates := make([]treeOrderedChild[objc.ID], len(v.kids))
+	for i, c := range v.kids {
+		if c == nil {
+			continue
+		}
+		element, vis := c.native, !c.axHidden && c.sheet == nil && c.split == nil
+		if c.bar != nil && c.bar.stack != nil {
+			// The stack's holder has the header beside its top screen.
+			element, vis = c.bar.stack.holder, c == c.bar.stack.top()
+		}
+		vis = vis && element != 0 &&
+			!objc.Send[bool](element, sel("isHidden")) &&
+			!objc.Send[bool](element, sel("accessibilityElementsHidden")) &&
+			objc.Send[bool](element, sel("isDescendantOfView:"), self)
+		candidates[i] = treeOrderedChild[objc.ID]{
+			nodeID:  c.id,
+			element: element,
+			visible: vis,
+		}
+	}
+	els, ok := treeOrderedElements(false, false, hosted, candidates, order)
+	if !ok {
+		return apple.SendSuper[objc.ID](self, cmd)
+	}
+	return nsArray(els)
 }
 
 // accessibilityLabel answers VoiceOver with spokenLabel, read when asked
@@ -207,7 +300,7 @@ func (v *view) textChanged(text string) {
 				text = p.label()
 				if text == "" {
 					var parts []string
-					collectText(p.native, &parts)
+					collectViewText(p, &parts)
 					text = strings.Join(parts, " ")
 				}
 			}
@@ -255,52 +348,136 @@ func (v *view) announceActiveDescendant(prevActive driver.NodeID) {
 	}
 }
 
+// keepVoiceOver has VoiceOver keep to a dialog while it shows, unless something shows above the newest modal, which VoiceOver would then not reach: coverAccessibility hides what that modal covers.
+func (v *view) keepVoiceOver() {
+	p, s := v.viewProps(), v.surface
+	modal := p.Role == driver.RoleDialog || p.Role == driver.RoleAlertDialog
+	if s != nil {
+		if modal && !slices.Contains(s.axDialogs, v) {
+			s.axDialogs = append(s.axDialogs, v)
+		}
+		modal = modal && !s.axTopped
+	}
+	if modal == v.axModal {
+		return
+	}
+	v.axModal = modal
+	var m uintptr
+	if modal {
+		m = 1
+	}
+	apple.Msg(v.native, selSetAccessibilityViewIsModal, m)
+}
+
+// coverAccessibility hides the views the newest modal shown covers, and all in them, from VoiceOver, and shows those no modal covers any longer. What is above the modal, such as a sheet the page opened over it, stays.
+func (s *surface) coverAccessibility() {
+	if len(s.modals) == 0 && len(s.axCovers) == 0 && !s.axTopped {
+		return
+	}
+	was, topped := s.axCovers, s.axTopped
+	s.axCovers, s.axTopped = nil, false
+	if modal := s.topModal(); modal != nil && !hiddenWithin(modal.native) {
+		parent := func(n objc.ID) objc.ID {
+			if n == s.native {
+				return 0
+			}
+			return n.Send(selSuperview)
+		}
+		children := func(n objc.ID) []objc.ID {
+			subs := n.Send(sel("subviews"))
+			out := make([]objc.ID, objc.Send[uint](subs, sel("count")))
+			for i := range out {
+				out[i] = subs.Send(sel("objectAtIndex:"), uint(i))
+			}
+			return out
+		}
+		viewtree.Covered(modal.native, parent, children, func(n objc.ID) {
+			if v := views[n]; v != nil && v.surface == s {
+				s.axCovers = append(s.axCovers, v)
+			}
+		})
+		s.axTopped = viewtree.Topped(modal.native, parent, children, func(n objc.ID) bool {
+			v := views[n]
+			return v != nil && v.surface == s && !objc.Send[bool](n, sel("isHidden"))
+		})
+	}
+	for _, v := range was {
+		v.axCovered = false
+	}
+	for _, v := range s.axCovers {
+		v.axCovered = true
+	}
+	for _, v := range slices.Concat(was, s.axCovers) {
+		if s.views[v.id] == v {
+			v.updateAccessibility()
+		}
+	}
+	s.axDialogs = slices.DeleteFunc(s.axDialogs, func(v *view) bool { return s.views[v.id] != v })
+	if s.axTopped != topped {
+		for _, v := range s.axDialogs {
+			v.keepVoiceOver()
+		}
+	}
+}
+
+// CanvasDrawing implements viewtree.LiveNode.
+func (v *view) CanvasDrawing() *driver.Drawing { return v.drawing }
+
+// AccessParent implements viewtree.LiveNode.
+func (v *view) AccessParent() *view { return v.up }
+
+// HidesAccess implements viewtree.LiveNode.
+func (v *view) HidesAccess() bool {
+	return v.viewProps().ElementsHidden || v.viewStyle().Hidden || v.axCovered
+}
+
 // updateAccessibility sets v's properties from its props, events and text.
 func (v *view) updateAccessibility() {
 	native, p := v.native, v.viewProps()
+	if hidden := p.ElementsHidden || v.axCovered; hidden != v.axHidden {
+		v.axHidden = hidden
+		var h uintptr
+		if hidden {
+			h = 1
+		}
+		apple.Msg(native, selSetAccessibilityElementsHidden, h)
+	}
 	if sw := switchViewOf(v.component); sw != 0 {
 		native.Send(selSetIsAccessibilityElement, false)
 		v.axElement = false
 		sw.Send(sel("setAccessibilityLabel:"), nsOrNil(p.Label))
 		return
 	}
-	// VoiceOver keeps to a dialog while it shows.
-	if modal := p.Role == driver.RoleDialog || p.Role == driver.RoleAlertDialog; modal != v.axModal {
-		v.axModal = modal
-		var m uintptr
-		if modal {
-			m = 1
-		}
-		apple.Msg(native, selSetAccessibilityViewIsModal, m)
-	}
-	if p.ElementsHidden != v.axHidden {
-		v.axHidden = p.ElementsHidden
-		var h uintptr
-		if p.ElementsHidden {
-			h = 1
-		}
-		apple.Msg(native, selSetAccessibilityElementsHidden, h)
-	}
-	const noContainer, semanticGroup = 0, 4
+	v.keepVoiceOver()
+	// UIAccessibilityContainerType's none, list and semantic group.
+	const noContainer, list, semanticGroup = 0, 2, 4
 	pressable := !p.LabelPress && (v.events.Has(driver.EventPress) || v.events.Has(driver.EventLongPress))
 	var t uint64
 	role := p.Role
-	if role == driver.RoleStatus && v.kind == driver.KindText {
-		// A status that is a text is read as one, not a container of none.
+	switch {
+	case (role == driver.RoleStatus || role == driver.RoleTimer) && v.kind == driver.KindText:
+		// A status or timer that is a text is read as one, not a container of none.
 		role = driver.RoleText
+	case role == driver.RoleListItem:
+		// UIKit has no list item; one is a plain view in its list, whose contents VoiceOver reads one by one.
+		role = driver.RoleNone
 	}
 	switch role {
-	case driver.RoleRadioGroup, driver.RoleTabList, driver.RoleMenu, driver.RoleDialog, driver.RoleAlertDialog, driver.RoleAlert, driver.RoleStatus,
+	case driver.RoleRadioGroup, driver.RoleTabList, driver.RoleMenu, driver.RoleDialog, driver.RoleAlertDialog, driver.RoleAlert, driver.RoleStatus, driver.RoleTimer,
 		driver.RoleTable, driver.RoleGrid, driver.RoleTreeGrid, driver.RoleRowGroup, driver.RoleRow, driver.RoleListbox, driver.RoleGroup,
-		driver.RoleRegion, driver.RoleNavigation, driver.RoleTree, driver.RoleToolbar:
-		// Groups are containers, so their children stay accessible.
+		driver.RoleRegion, driver.RoleNavigation, driver.RoleTree, driver.RoleToolbar, driver.RoleTabPanel, driver.RoleList:
+		// Groups are containers, so their children stay accessible; VoiceOver tells when it enters and leaves a list.
 		if v.axElement {
 			apple.Msg(native, selSetIsAccessibilityElement, 0)
 			v.axElement = false
 		}
-		if v.axContainer != semanticGroup {
-			v.axContainer = semanticGroup
-			apple.Msg(native, selSetAccessibilityContainerType, semanticGroup)
+		container := uint8(semanticGroup)
+		if role == driver.RoleList {
+			container = list
+		}
+		if v.axContainer != container {
+			v.axContainer = container
+			apple.Msg(native, selSetAccessibilityContainerType, uintptr(container))
 		}
 		if p.Role == driver.RoleTabList {
 			apple.Msg(native, selSetAccessibilityTraits, uintptr(traits["TabBar"]))
@@ -338,14 +515,14 @@ func (v *view) updateAccessibility() {
 	if p.Selected || p.Pressed {
 		t |= traits["Selected"]
 	}
-	if p.Busy {
+	if p.Busy || p.Role == driver.RoleTimer {
 		t |= traits["UpdatesFrequently"]
 	}
 	if p.Disabled {
 		t |= traits["NotEnabled"]
 	}
-	element := p.Role != driver.RoleNone || v.kind == driver.KindText || pressable || p.Label != "" ||
-		p.Accessible == driver.AccessibleYes
+	element := role != driver.RoleNone || v.kind == driver.KindText || pressable || p.Label != "" ||
+		p.Accessible == driver.AccessibleYes || p.Current != driver.AccessibilityCurrentNone
 	// An input's editor is its element, whatever its role (editorAccess): a combobox's field stays a text field.
 	if p.Accessible == driver.AccessibleNo || p.Role == driver.RoleTextField || v.input != nil {
 		element = false
@@ -372,7 +549,11 @@ func (v *view) updateAccessibility() {
 		v.axHint = hint
 		apple.Msg(native, selSetAccessibilityHint, uintptr(nsOrNil(hint)))
 	}
-	if val := spokenValue(p); val != v.axValue {
+	var lang string
+	if v.surface != nil {
+		lang = v.surface.language
+	}
+	if val := spokenValueIn(p, lang); val != v.axValue {
 		v.axValue = val
 		apple.Msg(native, selSetAccessibilityValue, uintptr(nsOrNil(val)))
 	}
@@ -449,7 +630,11 @@ func editorAccess() []objc.MethodDef {
 				return own
 			}
 			text := apple.GoString(own)
-			if value := editorValue(text, v.viewProps()); value != text {
+			var lang string
+			if v.surface != nil {
+				lang = v.surface.language
+			}
+			if value := editorValueIn(text, v.viewProps(), lang); value != text {
 				return apple.NSString(value)
 			}
 			return own

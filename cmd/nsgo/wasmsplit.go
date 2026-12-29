@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"go/ast"
 	"go/parser"
+	"go/scanner"
 	"go/token"
 	"io/fs"
 	"os"
@@ -114,6 +115,124 @@ type webWasmChunkFile struct {
 	WasmSize   int64  `json:"wasmSize"`
 	WasmGzip   string `json:"wasmGzip,omitempty"`
 	WasmBrotli string `json:"wasmBrotli,omitempty"`
+	Dict       string `json:"dict,omitempty"`
+	DictGzip   string `json:"dictGzip,omitempty"`
+	DictBrotli string `json:"dictBrotli,omitempty"`
+}
+
+const woffChunkName = "woff"
+
+// woffLazyChunkSpec describes the automatic on-demand WebAssembly chunk
+// holding NSGo's WOFF/WOFF2 font decoder and Brotli decompressor when a web
+// app ships no WOFF font at startup.
+func woffLazyChunkSpec() wasmsplit.LazyChunkSpec {
+	return wasmsplit.LazyChunkSpec{
+		Name:     woffChunkName,
+		Packages: []string{"github.com/nsgo-dev/nsgo/internal/brotli"},
+		Symbols: []string{
+			"github.com/nsgo-dev/nsgo/internal/driver.DecodeWOFF",
+			"github.com/nsgo-dev/nsgo/internal/driver.decodeWOFF2",
+			"github.com/nsgo-dev/nsgo/internal/driver.buildWOFF2Font",
+			"github.com/nsgo-dev/nsgo/internal/driver.reconstructWOFF2Glyf",
+			"github.com/nsgo-dev/nsgo/internal/driver.reconstructWOFF2Hmtx",
+			"github.com/nsgo-dev/nsgo/internal/driver.woff2Trailer",
+			"github.com/nsgo-dev/nsgo/internal/driver.woff2Read255UInt16",
+			"github.com/nsgo-dev/nsgo/internal/driver.woff2ReadBase128",
+		},
+	}
+}
+
+func hasLazyChunkSpec(specs []wasmsplit.LazyChunkSpec, name string) bool {
+	for _, s := range specs {
+		if s.Name == name {
+			return true
+		}
+	}
+	return false
+}
+
+// webHasShippedWOFF reports whether p's resources directories contain a WOFF 1.0
+// or WOFF2 font (detected by extension or "wOFF"/"wOF2" signature). Apps that
+// ship a WOFF font keep the decoder in their primary module so startup needs
+// no extra round trip.
+func webHasShippedWOFF(p *project) bool {
+	if p == nil || p.Dir == "" {
+		return false
+	}
+	found := false
+	for _, root := range p.resourceRoots() {
+		_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+			if err != nil || d.IsDir() {
+				return nil
+			}
+			switch strings.ToLower(filepath.Ext(d.Name())) {
+			case ".woff", ".woff2":
+				found = true
+				return fs.SkipAll
+			}
+			f, err := os.Open(path)
+			if err != nil {
+				return nil
+			}
+			var hdr [4]byte
+			n, _ := f.Read(hdr[:])
+			_ = f.Close()
+			if n == 4 && (string(hdr[:]) == "wOFF" || string(hdr[:]) == "wOF2") {
+				found = true
+				return fs.SkipAll
+			}
+			return nil
+		})
+	}
+	return found
+}
+
+// webNeedsNoWOFF reports whether a release of p for the web can leave the WOFF and WOFF2 decoder out: its resources hold no WOFF font, and none of the packages it links names RegisterFont, the one way to load another at run time. What the scan cannot see keeps the decoder: an app with plugins, whose files are not all in the packages go list gives, and a list or a file that cannot be read. A WOFF font that reaches a build without the decoder anyway fails with an error that says so (internal/driver/woff_off.go).
+func (p *project) webNeedsNoWOFF(ctx context.Context, env []string) bool {
+	if !p.Release || p.devClient || p.testBinary || len(p.Plugins) > 0 || webHasShippedWOFF(p) {
+		return false
+	}
+	tags, err := goTags(ctx, p, env, "nsgo_release")
+	if err != nil {
+		return false
+	}
+	// A failure here is go build's to report.
+	pkgs, err := listLicensePackages(ctx, "go", p.Dir, append(os.Environ(), env...), tags, nil, "", []string{"."})
+	return err == nil && len(pkgs) > 0 && !listedPackagesRegisterFonts(pkgs)
+}
+
+// listedPackagesRegisterFonts reports whether a package in pkgs may register a font at run time: whether a Go file outside the standard library and NSGo's own implementation of core.Scope.RegisterFont names RegisterFont outside its comments, in any way, even in a package that does not import NSGo and calls it through an interface. A file that cannot be read counts.
+func listedPackagesRegisterFonts(pkgs []licensePackage) bool {
+	for _, pkg := range pkgs {
+		if pkg.Standard || pkg.DepOnly && (pkg.ImportPath == corePath || pkg.ImportPath == nsgoModule || strings.HasPrefix(pkg.ImportPath, nsgoModule+"/internal/")) {
+			continue
+		}
+		for _, name := range slices.Concat(pkg.GoFiles, pkg.CgoFiles) {
+			data, err := os.ReadFile(filepath.Join(pkg.Dir, name))
+			if err != nil || codeNames(data, "RegisterFont") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// codeNames reports whether the Go source src has name in an identifier or a literal. A comment does not count: a package may document an API it does not use.
+func codeNames(src []byte, name string) bool {
+	if !bytes.Contains(src, []byte(name)) {
+		return false
+	}
+	var s scanner.Scanner
+	s.Init(token.NewFileSet().AddFile("", -1, len(src)), src, nil, 0)
+	for {
+		_, tok, lit := s.Scan()
+		if tok == token.EOF {
+			return false
+		}
+		if strings.Contains(lit, name) {
+			return true
+		}
+	}
 }
 
 type webDataChunkFile struct {
@@ -373,6 +492,36 @@ func shouldSplitWeb(p *project, lazySpecs []wasmsplit.LazyChunkSpec) bool {
 		return true
 	}
 	return len(lazySpecs) > 0 || p.Wasm.MaxChunkBytes > 0 || p.Wasm.ExternalizeData
+}
+
+// wasmExecWithSplitFallback extends Go's wasm_exec.js so hosts that instantiate
+// a split primary module directly with go.importObject (without nsgo.js, such
+// as loaderless hosts and dedicated web workers) supply the __nsgo.unloadedTrap
+// import required by the split primary module. nsgo.js still overrides __nsgo
+// with the full trap-table diagnostic handler when it mounts the app.
+func wasmExecWithSplitFallback(js []byte) []byte {
+	const suffix = `
+;(() => {
+	const BaseGo = globalThis.Go;
+	if (typeof BaseGo !== "function") return;
+	globalThis.Go = class extends BaseGo {
+		constructor(...args) {
+			super(...args);
+			if (this.importObject && !this.importObject.__nsgo) {
+				this.importObject.__nsgo = {
+					unloadedTrap(slot) {
+						console.error("nsgo: called function in unloaded wasm chunk (slot " + slot + ")");
+					},
+				};
+			}
+		}
+	};
+})();
+`
+	out := make([]byte, 0, len(js)+len(suffix))
+	out = append(out, js...)
+	out = append(out, suffix...)
+	return out
 }
 
 // shouldSplitMiniProgram reports whether a mini program build should split

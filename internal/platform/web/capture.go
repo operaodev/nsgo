@@ -84,7 +84,7 @@ func (s *surface) captureFrame(id driver.NodeID, answer func([]byte, error)) {
 	canvas.Set("height", math.Ceil((bottom-top)*ratio))
 	ctx := canvas.Call("getContext", "2d")
 	ctx.Call("scale", ratio, ratio)
-	p := painter{ctx: ctx, x0: left, y0: top, includeEffects: true, pictures: pictures}
+	p := painter{s: s, ctx: ctx, x0: left, y0: top, includeEffects: true, pictures: pictures}
 	p.element(root, 1)
 	p.lang.Done(ctx)
 	var result js.Func

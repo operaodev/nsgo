@@ -5,6 +5,7 @@ import (
 	"slices"
 
 	"github.com/nsgo-dev/nsgo/internal/layout"
+	"github.com/nsgo-dev/nsgo/internal/logging"
 )
 
 // Layout runs NSGo's port of Taffy (core/internal/layout): CSS flexbox,
@@ -30,15 +31,23 @@ func ceil(p Points, ratio float32) Points {
 	return Points(up)
 }
 
+// floor rounds a width down to a device pixel of ratio pixels per point. One that is a whole pixel but for float32 stays that pixel, as in ceil.
+func floor(p Points, ratio float32) Points {
+	if ratio <= 0 {
+		ratio = 1
+	}
+	return Points(float32(math.Floor(float64(float32(p)*ratio+1e-3))) / ratio)
+}
+
 // borders returns the border widths layout uses.
 func (s *Style) borders() Edges {
 	if s.BorderStyle == BorderNone || s.BorderStyle == BorderHidden {
 		return Edges{}
 	}
 	if s.Borders != (Edges{}) {
-		return s.Borders
+		return validEdges(s.Borders, false)
 	}
-	return All(s.BorderWidth)
+	return All(validEdge(s.BorderWidth, false))
 }
 
 // The layout.Node methods.
@@ -89,6 +98,7 @@ func (n *node) Style() *layout.Style {
 	if n.lstyle == nil {
 		ls := n.layoutStyle()
 		if n.owner != nil {
+			n.reportIgnoredMinimum()
 			n.lstyle = n.owner.rt.internLayoutStyle(&ls)
 		} else {
 			cp := ls
@@ -122,7 +132,7 @@ func (n *node) Measure(known layout.Size[layout.Opt], available layout.Size[layo
 		if !width.IsAuto() {
 			width = max(width, 0)
 		}
-		if n.text.prepared != nil {
+		if n.text.resolved {
 			m = n.text.size(width)
 		}
 		m = Size{Width: ceil(m.Width, n.text.ratio), Height: ceil(m.Height, n.text.ratio)}
@@ -332,8 +342,7 @@ func (n *node) layoutStyle() layout.Style {
 	case Static:
 		l.Position = layout.PositionStatic
 	case Fixed:
-		// A fixed node is the layout root of its layer, placed in it
-		// absolutely (fixedRoot).
+		// A fixed node is a layout root, placed absolutely in its host.
 		l.Position = layout.PositionAbsolute
 	}
 	direction := s.Direction
@@ -358,6 +367,8 @@ func (n *node) layoutStyle() layout.Style {
 	}
 	if s.FlexGrow > 0 && isFinite32(s.FlexGrow) {
 		l.FlexGrow = s.FlexGrow
+	} else if n.scroll != nil {
+		l.FlexGrow = n.scroll.contentGrow
 	}
 	l.FlexShrink = layout.Some(n.defaultFlexShrink())
 	l.FlexBasis = sizeLayout(s.FlexBasis)
@@ -379,7 +390,7 @@ func (n *node) layoutStyle() layout.Style {
 		// Its insets are where it sticks, not offsets.
 		l.Inset = layout.Rect[layout.Length]{}
 	}
-	l.Margin = edgesLayout(s.Margin, s.MarginPercent)
+	l.Margin = edgesLayout(s.Margin, s.MarginPercent, true)
 	for _, side := range [...]struct {
 		bit Sides
 		dst *layout.Length
@@ -388,12 +399,12 @@ func (n *node) layoutStyle() layout.Style {
 			*side.dst = layout.Auto
 		}
 	}
-	l.Padding = edgesLayout(s.Padding, s.PaddingPercent)
+	l.Padding = edgesLayout(s.Padding, s.PaddingPercent, false)
 	if sc := n.screen; sc != nil && sc.pad > 0 {
 		// The content goes below the system header.
-		l.Padding.Top = layout.Px(float32(s.Padding.Top + sc.pad))
+		l.Padding.Top = layout.Px(float32(validEdge(s.Padding.Top, false) + sc.pad))
 	}
-	l.Border = edgesLayout(s.borders(), 0)
+	l.Border = edgesLayout(s.borders(), 0, false)
 	rowGap, colGap := s.Gap, s.Gap
 	if s.RowGap != 0 {
 		rowGap = s.RowGap
@@ -506,10 +517,21 @@ func (n *node) layoutStyle() layout.Style {
 
 	// Right to left, left and right swap, as in React Native. A horizontal
 	// scroll view lays its content out left to right with its own sides as
-	// written, and its children's frames are mirrored.
+	// written, and its children's frames are mirrored: that swaps the
+	// children's sides already, so layout gets each on the other one.
 	if n.rtl {
 		l.Margin.Left, l.Margin.Right = mirroredOr(l.Margin.Left, l.Margin.Right, layout.Px(0), s.PhysicalEdges.Margin)
 		l.Inset.Left, l.Inset.Right = mirroredOr(l.Inset.Left, l.Inset.Right, layout.Auto, s.PhysicalEdges.Inset)
+	}
+	if !n.isRoot {
+		if p := n.nativeParent(); p != nil && p.mirrorsContent() {
+			l.Margin.Left, l.Margin.Right = l.Margin.Right, l.Margin.Left
+		}
+		if b := n.insetParent(); b != nil && b.mirrorsContent() {
+			l.Inset.Left, l.Inset.Right = l.Inset.Right, l.Inset.Left
+		}
+	}
+	if n.rtl {
 		if !horizontalScroll {
 			l.Direction = layout.RTL
 			l.Padding.Left, l.Padding.Right = mirroredOr(l.Padding.Left, l.Padding.Right, layout.Px(0), s.PhysicalEdges.Padding)
@@ -517,11 +539,12 @@ func (n *node) layoutStyle() layout.Style {
 		}
 	}
 
-	// Roots are placed by core: the root view and modals fill their host,
-	// overlays size to their content.
+	// Roots are placed by core: the root view and modals fill their host, overlays size to their content. A fixed view keeps its position and insets, which layout.Compute resolves against its host as for an absolute child.
 	if n.isRoot {
-		l.Position = layout.PositionRelative
-		l.Inset = layout.Rect[layout.Length]{}
+		if n.hoist == nil || !n.hoist.fixed {
+			l.Position = layout.PositionRelative
+			l.Inset = layout.Rect[layout.Length]{}
+		}
 		if n.fill != nil {
 			l.Size = layout.Size[layout.Length]{Width: layout.Px(float32(n.fill.Width)), Height: layout.Px(float32(n.fill.Height))}
 			l.MinSize, l.MaxSize = layout.Size[layout.Length]{}, layout.Size[layout.Length]{}
@@ -530,6 +553,12 @@ func (n *node) layoutStyle() layout.Style {
 			// A max height of its own below the room stays.
 			if m := l.MaxSize.Height; m.Unit != layout.UnitPx || m.Value > float32(h.held) {
 				l.MaxSize.Height = layout.Px(float32(h.held))
+			}
+		}
+		if h := n.hoist; h != nil && h.heldWidth > 0 {
+			// A max width of its own within the room stays.
+			if m := l.MaxSize.Width; m.Unit != layout.UnitPx || m.Value > float32(h.heldWidth) {
+				l.MaxSize.Width = layout.Px(float32(h.heldWidth))
 			}
 		}
 		if a := n.accessory; a != nil {
@@ -588,6 +617,24 @@ func sizeLayout(l Length) layout.Length {
 	return layout.Auto
 }
 
+// reportIgnoredMinimum logs once that a minimum size is an intrinsic keyword where layout measures none, outside flex items.
+func (n *node) reportIgnoredMinimum() {
+	s := n.style
+	intrinsic := func(l Length) bool { return l == MinContent || l == MaxContent || l == FitContent }
+	if !intrinsic(s.MinWidth) && !intrinsic(s.MinHeight) {
+		return
+	}
+	p := n.nativeParent()
+	if !n.isRoot && s.Position != Absolute && s.Position != Fixed && p != nil && (p.style.Display == 0 || p.style.Display == DisplayFlex) {
+		return
+	}
+	const key = "minimum\x00intrinsic"
+	if _, seen := n.owner.rt.reported.Get(key); !seen {
+		n.owner.rt.reported.Put(key, true)
+		logging.Warnf("core: MinWidth and MinHeight ignore MinContent, MaxContent and FitContent on views that are not flex items, such as a grid's children and absolute views")
+	}
+}
+
 // lengthMinLayout maps a minimum size: unset (and invalid negative/non-finite
 // values) is 0, as in Yoga, and AutoMinimum is CSS's automatic minimum.
 func lengthMinLayout(l Length) layout.Length {
@@ -603,8 +650,28 @@ func lengthMinLayout(l Length) layout.Length {
 	return layout.Px(0)
 }
 
-func edgesLayout(e Edges, percent Sides) layout.Rect[layout.Length] {
+// validEdge is a side of a margin, padding or border, or 0 for one CSS drops:
+// a non-finite one, such as Auto, or a negative one unless negative allows it,
+// as margins do.
+func validEdge(p Points, negative bool) Points {
+	if !isFinite32(float32(p)) || p < 0 && !negative {
+		return 0
+	}
+	return p
+}
+
+func validEdges(e Edges, negative bool) Edges {
+	return Edges{
+		Top:    validEdge(e.Top, negative),
+		Right:  validEdge(e.Right, negative),
+		Bottom: validEdge(e.Bottom, negative),
+		Left:   validEdge(e.Left, negative),
+	}
+}
+
+func edgesLayout(e Edges, percent Sides, negative bool) layout.Rect[layout.Length] {
 	length := func(p Points, side Sides) layout.Length {
+		p = validEdge(p, negative)
 		if percent&side != 0 {
 			return layout.Percent(float32(p) / 100)
 		}
@@ -689,7 +756,8 @@ func (j Justify) layout() layout.AlignContent {
 // layout lays the root view out at the surface size, then the overlays
 // and modals it hosts, then those its frames host.
 func (t *Tree) layout() {
-	if relaid := t.relayoutBoundaries(); relaid {
+	relaid := t.relayoutBoundaries()
+	if relaid {
 		t.layoutRuns++
 		t.cull.dirty = true
 		clear(t.cull.cols)
@@ -704,7 +772,7 @@ func (t *Tree) layout() {
 		}
 	}
 	if !t.view.layoutDirty {
-		t.placeFollowers(false)
+		t.placeFollowers(relaid)
 		t.layoutPictureInPictures()
 		t.layoutAccessories()
 		if t.nav != nil {
@@ -755,10 +823,20 @@ func (t *Tree) layoutRoot(root *node, space Size, fill bool) {
 	if space.Width != maxContentWidth {
 		t.batchMeasureTexts(root, space, fill)
 	}
-	layout.Compute(root, layout.Size[layout.AvailableSpace]{
+	available := layout.Size[layout.AvailableSpace]{
 		Width:  rootWidth(space.Width),
 		Height: layout.Definite(float32(space.Height)),
-	})
+	}
+	if root.hoist != nil && root.hoist.fixed {
+		// Its parent's direction places it, whatever its own, as an absolute child's.
+		direction := layout.LTR
+		if root.parent.rtl {
+			direction = layout.RTL
+		}
+		layout.ComputeIn(root, available, direction)
+	} else {
+		layout.Compute(root, available)
+	}
 	layout.Round(root, t.ratio)
 }
 
@@ -796,7 +874,7 @@ func (t *Tree) syncFramesWalk(n *node, ancestorMoved bool) {
 	if n.style.Position != Static {
 		ancestorMoved = false
 	}
-	mirror := n.rtl && n.scroll != nil && n.scroll.config.Horizontal
+	mirror := n.mirrorsContent()
 	for _, c := range n.flatChildren() {
 		l := c.roundedLayout()
 		f := Bounds{
@@ -809,10 +887,17 @@ func (t *Tree) syncFramesWalk(n *node, ancestorMoved bool) {
 		if c.style.Position == Absolute {
 			// Layout placed it in its containing block, past the static
 			// views around it; its frame is in its parent's.
-			for p := n; p.style.Position == Static && !p.isRoot && p.parent != nil; p = p.nativeParent() {
-				f.Origin.X -= p.frame.Origin.X
-				f.Origin.Y -= p.frame.Origin.Y
+			p := n
+			var past Point
+			for ; p.style.Position == Static && !p.isRoot && p.parent != nil; p = p.nativeParent() {
+				past.X += p.frame.Origin.X
+				past.Y += p.frame.Origin.Y
 			}
+			if p != n && p.mirrorsContent() {
+				f.Origin.X = p.scroll.content.Width - f.Origin.X - f.Size.Width
+			}
+			f.Origin.X -= past.X
+			f.Origin.Y -= past.Y
 		}
 		// As NSH's frame walk does, a hidden subtree gets empty frames and
 		// content boxes, whatever its layout kept.
@@ -854,6 +939,24 @@ func (t *Tree) syncFramesWalk(n *node, ancestorMoved bool) {
 	}
 }
 
+// mirrorsContent reports whether n is a horizontal scroll view right to
+// left, whose content layout places left to right and syncFrames mirrors.
+func (n *node) mirrorsContent() bool {
+	return n.rtl && n.scroll != nil && n.scroll.config.Horizontal
+}
+
+// insetParent is the view n's insets are from the sides of: its parent, or
+// for an absolute view its containing block, past the static views around it.
+func (n *node) insetParent() *node {
+	p := n.nativeParent()
+	if n.style.Position == Absolute {
+		for p != nil && p.style.Position == Static && !p.isRoot {
+			p = p.nativeParent()
+		}
+	}
+	return p
+}
+
 // syncContent sets what n's layout decides inside it: where its text goes
 // and how far its content scrolls. It reports whether that changed.
 func (t *Tree) syncContent(n *node) bool {
@@ -893,8 +996,9 @@ func (t *Tree) syncContent(n *node) bool {
 		default:
 			c = Size{Width: Points(l.Size.Width), Height: Points(l.Size.Height + l.ScrollHeight())}
 		}
-		if end := Points(l.ScrollableOverflow.Bottom); c != n.scroll.content || end != n.scroll.contentEnd {
+		if end := Points(l.ScrollableOverflow.Bottom + l.Border.Top + l.Border.Bottom); c != n.scroll.content || end != n.scroll.contentEnd {
 			n.scroll.content, n.scroll.contentEnd = c, end
+			t.invalidatePageOrigins()
 			t.mark(n)
 			return true
 		}
@@ -945,18 +1049,6 @@ func (n *node) centeredZoomContent(l *layout.Layout) Size {
 	}
 }
 
-// setFrame sets n's frame, marking n when it moved or resized, and
-// reports whether it did.
-func (t *Tree) setFrame(n *node, f Bounds) bool {
-	if f == n.frame {
-		return false
-	}
-	n.frame = f
-	t.framesMoved = true
-	t.mark(n)
-	return true
-}
-
 // contentBox is the box inside a layout's padding and border.
 func contentBox(l *layout.Layout) Bounds {
 	return Bounds{
@@ -986,6 +1078,7 @@ const (
 	scrollAxisX     uint8 = 1 << iota // subtree has an unconstrained horizontal Scroll
 	scrollAxisY                       // subtree has an unconstrained vertical Scroll
 	scrollParentRow                   // container's flex main axis was horizontal on last sync
+	scrollMirrored                    // container mirrored its content on last sync
 	scrollSynced                      // scrollAxes has been synced at least once
 )
 
@@ -1013,15 +1106,18 @@ func syncScrollAxes(n *node) uint8 {
 	wasSynced := n.scrollAxes&scrollSynced != 0
 	wasRow := n.scrollAxes&scrollParentRow != 0
 	axisFlipped := wasSynced && row != wasRow
+	mirrored := n.mirrorsContent()
+	mirrorFlipped := mirrored != (n.scrollAxes&scrollMirrored != 0)
 
 	var childAxes uint8
 	for _, c := range n.flatChildren() {
-		if axisFlipped && !c.style.FlexShrink.set && c.lstyle != nil {
+		if (axisFlipped && !c.style.FlexShrink.set || mirrorFlipped) && c.lstyle != nil {
 			c.lstyle = nil
 			c.invalidateLayout()
 		}
 		childAxes |= syncScrollAxes(c)
 	}
+	n.syncContentGrow()
 
 	var own uint8
 	s := n.style
@@ -1049,6 +1145,9 @@ func syncScrollAxes(n *node) uint8 {
 	if row {
 		next |= scrollParentRow
 	}
+	if mirrored {
+		next |= scrollMirrored
+	}
 	if prev := n.scrollAxes & (scrollAxisX | scrollAxisY); prev != own {
 		n.lstyle = nil
 		n.invalidateLayout()
@@ -1057,23 +1156,55 @@ func syncScrollAxes(n *node) uint8 {
 	return own
 }
 
+// syncContentGrow refreshes the growth scroll view n takes from its children while it has FlexContent and its style gives it no size along its scroll axis: the sum of theirs, at least 1 while one is a percentage of the room.
+func (n *node) syncContentGrow() {
+	if n.scroll == nil {
+		return
+	}
+	horizontal := n.scroll.config.Horizontal
+	along := func(s *Style) Length {
+		if horizontal {
+			return s.Width
+		}
+		return s.Height
+	}
+	var grow float32
+	if n.scroll.flexContent && horizontal == n.flexMainIsRow() && along(n.style).IsAuto() {
+		for _, c := range n.flatChildren() {
+			s := c.style
+			if s.Display == DisplayNone && !c.covered || s.Position == Absolute || s.Position == Fixed {
+				continue
+			}
+			if s.FlexGrow > 0 && isFinite32(s.FlexGrow) {
+				grow += s.FlexGrow
+			} else if _, percent := along(s).Percent(); percent {
+				grow = max(grow, 1)
+			}
+		}
+	}
+	if n.scroll.contentGrow != grow {
+		n.scroll.contentGrow = grow
+		n.lstyle = nil
+		n.invalidateLayout()
+	}
+}
+
 // defaultFlexShrink resolves n's flex-shrink factor: explicit values always
 // win; direct children of a Scroll along its scroll axis default to 0 so
 // scrollable content keeps its size; growing items, Scroll views along their
-// scroll axis, and auto-sized wrappers around them default to 1; everything
-// else defaults to 0.
+// scroll axis, and auto-sized wrappers around them default to 1, those two in
+// a Scroll with FlexContent too; everything else defaults to 0.
 func (n *node) defaultFlexShrink() float32 {
 	s := n.style
 	if s.FlexShrink.set && isFinite32(s.FlexShrink.value) && s.FlexShrink.value >= 0 {
 		return s.FlexShrink.value
 	}
 	p := n.nativeParent()
-	if p != nil && p.scroll != nil {
-		if p.scroll.config.Horizontal == p.flexMainIsRow() {
-			return 0
-		}
+	scrolled := p != nil && p.scroll != nil && p.scroll.config.Horizontal == p.flexMainIsRow()
+	if scrolled && !p.scroll.flexContent {
+		return 0
 	}
-	if s.FlexGrow > 0 && isFinite32(s.FlexGrow) {
+	if !scrolled && s.FlexGrow > 0 && isFinite32(s.FlexGrow) {
 		return 1
 	}
 	if p == nil {

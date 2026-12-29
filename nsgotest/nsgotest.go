@@ -39,6 +39,7 @@ import (
 	"io"
 	"maps"
 	"math"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -77,7 +78,8 @@ func Storage(entries map[string]string) Option {
 // function receives the validated slash-separated resource path and a progress
 // callback (nil when the caller did not pass OnProgress), and may call progress
 // incrementally before returning the asset's bytes or an error (fs.ErrNotExist
-// becomes core.ErrAssetNotFound).
+// becomes core.ErrAssetNotFound). core.Scope.OpenAsset serves its bytes from
+// memory.
 func AssetReader(read func(ctx context.Context, path string, progress func(loaded, total int64)) ([]byte, error)) Option {
 	return func(a *App) { a.readAsset = read }
 }
@@ -132,7 +134,7 @@ func UpdaterOrigin(origin core.UpdaterOrigin) Option {
 	}
 }
 
-// Environment starts the app in env from its first frame. Under `nsgo test -target` it pins appearance, dynamic colors, reduced motion, increased contrast, captions, mono audio, differentiate without color, dim flashing lights, switch control, camera, code scanner, camera preview, timed haptic and hardware keyboard support, thermal state, low-power mode, battery, the login launch reason and frontmost app and its availability, even to zero values. It also pins locale, text size, device name and model, vertical bar edge, network, displays (with DisplayID) and cameras when set. Other fields, such as the OS, idiom, safe area and header heights, stay the platform's.
+// Environment starts the app in env from its first frame. Under `nsgo test -target` it pins appearance, dynamic colors, reduced motion, increased contrast, captions, mono audio, differentiate without color, dim flashing lights, switch control, camera, code scanner, camera preview, timed haptic and hardware keyboard support, primary selection and primary paste, thermal state, low-power mode, battery, the login launch reason and frontmost app and its availability, even to zero values. It also pins locale, text size, double-click interval, device name and model, vertical bar edge, network, displays (with DisplayID) and cameras when set. Other fields, such as the OS, idiom, safe area and header heights, stay the platform's.
 func Environment(env driver.Environment) Option {
 	env.AudioPlaybackControls = env.Audio
 	return func(a *App) { a.env, a.envGiven = &env, true }
@@ -214,6 +216,11 @@ func NoCaretMoves() Option {
 	return func(a *App) { a.noCaretMoves = true }
 }
 
+// InlineComposition has Compose put what an input method composes into the field's text as it is composed, as macOS, iOS, Android and the web do: OnCompositionChange hears it first, then OnChange hears the text holding it. By default OnChange hears only what is committed, as on Windows and Linux. Under nsgo test -target it does nothing, as the platform decides.
+func InlineComposition() Option {
+	return func(a *App) { a.inlineComposition = true }
+}
+
 // Trace writes each batch the app commits to w under the step that made it, as nsgo test -trace prints them: its items, the commit's time and what it followed from, the lines that wrote signals and the computations that ran, which the process records, as DevTools do, until the test ends.
 func Trace(w io.Writer) Option {
 	return func(a *App) { a.trace = w }
@@ -231,6 +238,14 @@ func ManualFrames() Option {
 // display frames.
 func DisplayRate(hz float64) Option {
 	return func(a *App) { a.displayRate, a.displayRateSet = hz, true }
+}
+
+// ViewPacing keeps lazy row placeholders and native view culling active in
+// headless tests. By default view pacing is disabled so steps reach every
+// view. Under `nsgo test -target` it skips, because test hosts disable view
+// pacing while observing batches.
+func ViewPacing() Option {
+	return func(a *App) { a.viewPacing = true }
 }
 
 // Measure runs the app as it runs for its users, for a measurement on a target: on the system's clock, so Advance waits as long as it moves, with its own commits unchecked, whose check otherwise lays every node out again, and with steps that wait only for what animates to rest, not for the app to stop committing. Headless, it does nothing.
@@ -326,6 +341,8 @@ type App struct {
 	diskSpace         driver.DiskSpaceResult
 	userDirs          map[core.StandardDir]string
 	userDirsPinned    bool
+	// launch is what the system started the app for (LaunchedWith).
+	launch Launch
 
 	t    testing.TB
 	size driver.Size
@@ -334,15 +351,17 @@ type App struct {
 	// modality is the input modality last reported, as a platform reports
 	// a key or a press before what it causes (inputBy).
 	modality                  uint32
+	focusStart, focusStartIn  driver.NodeID // driver.ItemFocusStart
 	pipSupported, pipPossible bool
 	// report takes what the app reports failing (Errors).
 	report func(error)
-	// Clipboard is the clipboard's text, ClipboardImage its image as the
+	// Clipboard is the clipboard's text, PrimarySelection the primary selection's, ClipboardImage its image as the
 	// app last set it or reads it (a read of what is no PNG fails), and ClipboardFiles the file: URLs it
 	// holds; Announced what screen readers were asked to say.
-	Clipboard      string
-	ClipboardImage []byte
-	ClipboardFiles []string
+	Clipboard        string
+	PrimarySelection string
+	ClipboardImage   []byte
+	ClipboardFiles   []string
 	// ClipboardItems and ClipboardChangeCount track representation writes and the changes made to the test's clipboard.
 	ClipboardItems       []core.ClipboardItem
 	ClipboardChangeCount int64
@@ -372,11 +391,15 @@ type App struct {
 	Voices []core.VoiceInfo
 	// microphone is MicrophoneInput's fake recorder.
 	microphone *Microphone
-	widgets    *widgetServices
+	// systemProxy is SystemProxy's stand-in for the system's proxy settings.
+	systemProxy func(target *url.URL) *url.URL
+	widgets     *widgetServices
 	// background is the BackgroundRefresh option's model of the system's schedule.
 	background *backgroundRefresh
 	// backgroundProcessing is the BackgroundProcessing option's model of BGProcessingTask / constrained JobScheduler runs.
 	backgroundProcessing *backgroundProcessing
+	// push is the Push option's model of the device's distributors.
+	push *pushModel
 	// searchIndex is the SearchIndex option's model of Spotlight search indexing.
 	searchIndex *searchIndexModel
 	// appShortcuts is the AppShortcuts option's model of static and dynamic app shortcuts.
@@ -390,7 +413,8 @@ type App struct {
 	mediaTree     *core.Tree
 	mediaRevision uint32
 	// OpenedURLs are the URLs the app opened, oldest first. OpenURL
-	// answers whether each opens; every one does when it is nil.
+	// answers whether each opens; every one does when it is nil. A
+	// target opens none of them, so a test never reaches the browser.
 	OpenedURLs []string
 	OpenURL    func(url string) bool
 	// AuthSessions are the auth sessions the app opened, oldest first. The model catches the app's scheme as macOS's and iOS's session does, and serves a redirect without one on AuthLoopback, as desktops do. AuthAnswer answers each as it opens with the URL the provider redirects to, or an error: core.AuthCancelled for a user who closes it, another for a failure. Without AuthAnswer, or with neither, the session stays open until the app cancels it or its timeout passes.
@@ -407,6 +431,8 @@ type App struct {
 	UpdateChecks   []bool
 	UpdateRequests []core.UpdateRequest
 	Update         func(background bool) core.UpdateCheck
+	// DownloadUpdate answers each update download the app starts headless (updater.Download, or an update the user or automatic downloads approved): progress reports the bytes read so far, and it returns nil once the package is there, or why the download failed, such as updater.ErrGone or context.Canceled. It runs on a goroutine of its own, as the platform's downloader does, so it may block on a channel while the test looks at a download under way, and WaitUntil waits for what the app hears; ctx ends once the download is given up, as when the test ends. With none each download succeeds at once. The package staged is an empty file named as UpdateCheck.Download, which Installs then lists, and InstallPackage answers its install.
+	DownloadUpdate func(ctx context.Context, update core.UpdateCheck, progress func(loaded, total int64)) error
 	// Picks are the photo picks the app asked for, oldest first. PickImages answers each with the files the user picks; with none the user cancels. It answers headless and under `nsgo test -target` macos, windows and linux, in place of the system's picker; on the other targets the system's picker shows and PickImages is not asked.
 	Picks      []ImagePick
 	PickImages func(r ImagePick) []core.PickedFile
@@ -426,6 +452,13 @@ type App struct {
 	// other targets the system's picker shows and PickFiles is not asked.
 	FilePicks []FilePick
 	PickFiles func(r FilePick) []core.File
+	// MediaPicks are the media picks the app asked for, oldest first.
+	// PickMedia answers each with the files the user picks; with none
+	// the user cancels. It answers headless and under `nsgo test -target`
+	// macos, windows and linux, in place of the system's picker; on the
+	// other targets the system's picker shows and PickMedia is not asked.
+	MediaPicks []MediaPick
+	PickMedia  func(r MediaPick) []core.File
 	// DirectoryPicks are the folder picks the app asked for, oldest first. PickDirectories answers each with the folders the user picks; with none the user cancels. It answers headless and under `nsgo test -target` macos, windows and linux, in place of the system's picker; on the other targets the system's picker shows and PickDirectories is not asked. Answer a pick with a temporary folder, core.Directory{Path: t.TempDir()}, and the app writes into it when it asked with PickDirectoriesOptions.Write (DirectoryPick.Write), as into the user's folder.
 	DirectoryPicks  []DirectoryPick
 	PickDirectories func(r DirectoryPick) []core.Directory
@@ -436,13 +469,17 @@ type App struct {
 	ReleasedDirectories  []string
 	// Saves are the saves the app asked for, oldest first. Headless and
 	// on macOS, Windows and Linux, SaveFile supplies the path to write
-	// after any preflight check. A nil hook or "" cancels the save.
-	Saves            []FileSave
-	SaveFile         func(r FileSave) string
+	// after any preflight check. A nil hook or "" cancels the save, and
+	// SetPickError makes it fail, as it does the picks above.
+	Saves    []FileSave
+	SaveFile func(r FileSave) string
+	// pickErr is what SetPickError set.
+	pickErr          error
 	saveDestinations map[saveKey]saveDestination
 	// OpenedFiles are the files the app opened in other apps, oldest
 	// first. OpenFile answers whether an app opens each; every one does
-	// when it is nil.
+	// when it is nil. A target opens, reveals and trashes none, so a test
+	// never reaches the apps, the file manager or the trash.
 	OpenedFiles []driver.SharedFile
 	OpenFile    func(f driver.SharedFile) bool
 	// RevealedFiles records paths shown in the system file manager. RevealFile
@@ -473,8 +510,12 @@ type App struct {
 	// or an error. target is the captured *View, or nil for the whole surface.
 	// When nil, headless capture answers core.CodeUnavailable.
 	CaptureSurface func(target *View) ([]byte, error)
-	// SnapshotWeb answers headless core.Ref.Snapshot requests of the web view target with PNG bytes or an error. When nil, headless snapshots answer core.CodeUnavailable.
+	// SnapshotWeb answers headless core.Ref.Snapshot requests of the web view target with PNG or PDF bytes, as opts asks, or an error. When nil, headless snapshots answer core.CodeUnavailable.
 	SnapshotWeb func(target *View, opts core.WebSnapshot) ([]byte, error)
+	// FindWeb answers headless core.Ref.Find requests of the web view target, a find with no Text, which ends the search, included. When nil, headless finds answer core.CodeUnavailable.
+	FindWeb        func(target *View, find core.WebFind) (core.WebFindResult, error)
+	webDownloadSeq int
+	webDownloads   map[string]*simWebDownload
 	// LookUps are the dictionary panels the app showed (desktop.LookUp), oldest first, where the environment sets CanLookUp.
 	LookUps []LookUp
 	// ReviewRequests counts the in-app store rating prompts the app asked for (core.Scope.RequestReview), where the environment sets CanRequestReview.
@@ -551,8 +592,12 @@ type App struct {
 	Awake         []AwakeHold
 	AwakeHolds    []AwakeHold
 	AwakeReleases []uint32
+	// BackgroundTimeHolds is the background time the app holds (core.Scope.HoldBackgroundTime), oldest first, each gone once released or expired. ExpireBackgroundTime takes it back.
+	BackgroundTimeHolds []BackgroundTimeHold
 	// SystemGestures is the main surface's current system gesture request.
 	SystemGestures core.SystemGestureOptions
+	// Haptics lists the haptics the app played with mobile.PlayHaptic, oldest first. Only an iOS or Android environment plays them.
+	Haptics []core.Haptic
 	// HapticPatterns lists the timed haptics the app played. A nil entry is a cancellation.
 	HapticPatterns []core.HapticPattern
 	// OverlayPermission is what the platform answers whether the app may show overlays over other apps with (mobile.OverlayPermission), denied at first, as Android's special access is. A request while denied opens the setting, which OverlaySettings counts, and makes it OverlayAnswer, which the test sets to OverlayGranted for a user who grants it. Overlay is the overlay the app opened last, kept once it closed; RevokeOverlayPermission takes the grant away.
@@ -591,12 +636,17 @@ type App struct {
 	Restarts      int
 	BackUnhandled int
 	backPreview   BackPreview
+	// LaunchAtLogin is whether the system starts the app at login: what desktop.SetLaunchAtLogin set last and desktop.LaunchAtLogin answers. A test sets it for a user who changes it in the system's settings. RefuseLaunchAtLogin leaves it as it is whatever the app asks, as a system does whose user or policy turned the login item off. A target changes no login item, so a test never registers itself on the computer of whoever runs it.
+	LaunchAtLogin       bool
+	RefuseLaunchAtLogin bool
 	// PopupMenu is the context menu the app shows with PopupMenu, at PopupAt, or a tray icon's menu, with a zero PopupAt; nil once it closed.
 	PopupMenu []MenuItem
 	PopupAt   core.Point
 	popupID   uint32
 	// EditMenu is the touch edit menu an input opened with Ref.OpenEditMenu; nil when none shows.
 	EditMenu *EditMenu
+	// TextLoupe is the text selection magnifier a view opened with Ref.ShowTextLoupe; nil when none shows.
+	TextLoupe *TextLoupe
 	// AccessibilityFocus is the view the app last moved the screen
 	// reader's focus to.
 	AccessibilityFocus *View
@@ -621,9 +671,6 @@ type App struct {
 	// ImageSizes are the pixel sizes of the images the model's platform
 	// loads, by URI, which answer Scope.ImageSize; others fail to load.
 	ImageSizes map[string]driver.Size
-	// RenderDrawing, when set in a headless test, answers Scope.RenderDrawing
-	// instead of calling Render.
-	RenderDrawing func(d *core.Drawing, size core.Size, scale float64) (*image.RGBA, error)
 	// ImageBytes are the encoded byte sizes of URI images the model's platform loads, by URI or ImageSource.Key, used when modeling SetImageCacheLimit. Inline ImageSource.Data sources automatically count len(Data) bytes.
 	ImageBytes map[string]int64
 	// ImageCacheLimit is the encoded image cache memory budget last set with core.Scope.SetImageCacheLimit, defaulting to core.DefaultImageCacheLimit.
@@ -650,6 +697,8 @@ type App struct {
 	clear         map[uint32]bool
 	maximized     map[uint32]bool
 	panels        map[uint32]*panelModel
+	// focusOrder are the shown windows and panels that take the keyboard, the frontmost first (reportFocus).
+	focusOrder []*core.Tree
 	// own are the changes SetWindowEnvironment made to one window's environment, by surface, which surfaceEnv applies over the app's until SetEnvironment sets every window's again.
 	own     map[uint32][]func(*driver.Environment)
 	root    *core.Scope
@@ -659,7 +708,7 @@ type App struct {
 	Clock *core.ManualClock
 	// wallTime is what the WallTime option sets.
 	wallTime *time.Time
-	// Secrets is the app's secure store, in memory: what Scope.Secrets keeps, by item, for a test to read or change, so no test touches the machine's keychain, also on a target. seedSecrets are what the Secrets option starts it with.
+	// Secrets is the app's secure store, in memory: what Scope.Secrets keeps, by item, for a test to read or change, so no test touches the machine's keychain, also on a target. Its Fail makes the store fail, also from the first build when an Option calls it. seedSecrets are what the Secrets option starts it with.
 	Secrets     *core.MemorySecrets
 	seedSecrets map[string]string
 	readAsset   func(context.Context, string, func(loaded, total int64)) ([]byte, error)
@@ -672,13 +721,13 @@ type App struct {
 	// granted are the permissions GrantPermission turned on, which on a target the test answers from then on (target.syncAnswers); notificationPress is how PressNotification and ChooseNotificationAction reach the app there, set once the test showed a notification in the platform's place.
 	granted           map[core.Permission]bool
 	notificationPress func(driver.Event)
-	// menus are the application menus the surfaces set, by tree, nil under a target; menuBar is the surface that sent one last, menuTree the one Menu came from, dockTree the one that set DockMenu and popupTree the one that shows PopupMenu, where choosing their items goes.
+	// menus are the application menus the surfaces set, by tree, nil under a target; menuOrder the surfaces that sent one, the last sent last, menuTree the one Menu came from (shownMenu), dockTree the one that set DockMenu and popupTree the one that shows PopupMenu, where choosing their items goes.
 	menus map[*core.Tree][]driver.MenuEntry
 	// Menu entries keep the handler IDs used by steps and automation.
 	menu      []driver.MenuEntry
 	dockMenu  []driver.MenuEntry
 	popupMenu []driver.MenuEntry
-	menuBar   *core.Tree
+	menuOrder []*core.Tree
 	menuTree  *core.Tree
 	dockTree  *core.Tree
 	popupTree *core.Tree
@@ -689,12 +738,13 @@ type App struct {
 
 	// StatusBar is the status bar the app last set.
 	StatusBar StatusBarConfig
-	// LayoutAnimation is the layout animation the last batch to carry
-	// one asked the platform for.
+	// LayoutAnimation is how the last batch to animate its layout did: the transitions its first moving frame, appearing view and leaving view got.
 	LayoutAnimation *driver.LayoutAnimation
 
-	mu         sync.Mutex
-	posts      []queuedPost
+	mu    sync.Mutex
+	posts []queuedPost
+	// posted counts the posts Settle took, which a wait tells by that a result came while it lasted.
+	posted     int
 	tracePosts atomic.Bool
 	// frameWanted is set while the graph waits for a display frame.
 	frameWanted bool
@@ -722,6 +772,8 @@ type App struct {
 	interfaceOrientation *driver.Orientation
 	// locale is the Locale option's, applied over env.
 	locale *string
+	// removableStorage is the RemovableStorage option's, applied over env.
+	removableStorage *driver.RemovableStorage
 	// envGiven is set by the Environment option: env is then the test's whole, and a headless start keeps the defaults only of an env the other options made.
 	envGiven bool
 	// keyBindings is the keymap as the platform matches it, which Key reads.
@@ -729,6 +781,8 @@ type App struct {
 	keyMatcher  driver.KeyMatcher
 	// heldKeys is whether the keymap asked for every key going down and up (driver.MountItem.HeldKeys).
 	heldKeys bool
+	// typing is the field that takes typed text while nothing has the focus (driver.MountItem.Field).
+	typing driver.NodeID
 	// held are the keys KeyDown holds, by the name the platforms report (KeyEvent.Key).
 	held map[string]heldKey
 	// heldMouse is whether the keymap asked for every mouse button going down and up (driver.MountItem.HeldMouseButtons).
@@ -751,9 +805,9 @@ type App struct {
 	// voice is the per-app fake full-duplex voice backend for headless tests (voice.go).
 	voice *fakeVoice
 
-	// blocked is set while the touch responder keeps native drags from
-	// starting (ItemBlockNative).
-	blocked bool
+	// blockedBy is the node ID of the touch responder keeping native
+	// drags and enclosing pans from starting or continuing (ItemBlockNative).
+	blockedBy driver.NodeID
 	// nextFingerID numbers fingers put down by Touch, starting at 1.
 	nextFingerID int
 	// fingers holds the fingers Touch currently has down, in the order they went down.
@@ -770,6 +824,12 @@ type App struct {
 	target *target
 	// manualFrames keeps steps from waiting for animations.
 	manualFrames bool
+	// timeoutScale multiplies the real-time limits (realTime).
+	timeoutScale float64
+	// endless is set while style transitions that settleLimit did not see the end of wait for it, as an OnTransitionEnd that starts the next one leaves them: a step does not wait for them before it acts.
+	endless bool
+	// viewPacing keeps lazy rows and native view culling active in headless tests.
+	viewPacing bool
 	// displayRate and displayRateSet hold DisplayRate's configuration; displayFrame is the resolved frame interval (0 means driver.FrameInterval).
 	displayRate    float64
 	displayRateSet bool
@@ -786,6 +846,8 @@ type App struct {
 	pendingAlerts bool
 	// noCaretMoves keeps typing from reporting caret moves.
 	noCaretMoves bool
+	// inlineComposition keeps what an input method composes in the field's text (InlineComposition).
+	inlineComposition bool
 	// hotKeyStates are the headless platform's configured registration answers.
 	hotKeyStates map[string]core.HotKeyState
 	// hotKeys are the live global shortcuts from the latest ItemHotKeys, keyed by normalized key.
@@ -797,6 +859,8 @@ type App struct {
 	watchingPointer bool
 	// textEngine measures text; core.ApproxTextEngine when nil.
 	textEngine driver.TextEngine
+	// drawingRenderer answers Scope.RenderDrawing in a headless run instead of Render (DrawingRenderer).
+	drawingRenderer func(d *core.Drawing, size core.Size, scale float64) (*image.RGBA, error)
 	// lastPress, lastPressAt and lastPressPage are the view pressed last, when and where in the surface; clicks counts the presses of it in a row.
 	lastPress     driver.NodeID
 	lastPressAt   time.Time
@@ -804,12 +868,20 @@ type App struct {
 	clicks        uint32
 	// noGPU disables Env.SupportsGPU() in headless mode (NoGPU).
 	noGPU bool
-	// noGPUCompute disables compute shaders and storage buffers (NoGPUCompute).
+	// noCanvasShaders disables Env.SupportsCanvasShaders() in headless mode (NoCanvasShaders).
+	noCanvasShaders bool
+	// noGPUCompute has GPU views start from what WebGL 2 and OpenGL ES 3.0 have (NoGPUCompute), and gpuEdits change it (EditGPUFeatures).
 	noGPUCompute bool
-	gpuViews     map[driver.NodeID]*gpuViewState
-	gpuFrames    []GPUFrameRecord
+	gpuEdits     []func(*GPUFeatures)
+	// gpuFeatures and gpuLimits are the GPU views' (resolveGPU).
+	gpuFeatures driver.GPUFeatures
+	gpuLimits   driver.GPULimits
+	gpuViews    map[driver.NodeID]*gpuViewState
+	gpuFrames   []GPUFrameRecord
 	// presenting holds modals currently playing their entrance animation before EventModalShown is dispatched.
 	presenting map[driver.NodeID]*modalWait
+	// modalSeq counts the modals presented, ordering them for giveFocusBack.
+	modalSeq uint64
 }
 
 type hotKeyRecord struct {
@@ -847,14 +919,19 @@ func StartApp(t testing.TB, app func(app *core.Scope), opts ...Option) *App {
 // start starts a root view, view, or an app's function, fn.
 func start(t testing.TB, view func(cx *core.Scope) core.Node, fn func(app *core.Scope), opts []Option) *App {
 	t.Helper()
+	timeoutScale, err := readTimeoutScale()
+	if err != nil {
+		t.Fatal(err)
+	}
 	a := &App{
-		updater:  core.UpdaterState{Managed: core.UpdaterSelf, AutomaticChecks: true},
-		t:        t,
-		size:     driver.Size{Width: 390, Height: 844},
-		Clock:    core.NewManualClock(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)),
-		views:    map[driver.NodeID]*View{},
-		edits:    map[driver.NodeID]uint32{},
-		surfaces: map[uint32]bool{},
+		timeoutScale: timeoutScale,
+		updater:      core.UpdaterState{Managed: core.UpdaterSelf, AutomaticChecks: true},
+		t:            t,
+		size:         driver.Size{Width: 390, Height: 844},
+		Clock:        core.NewManualClock(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)),
+		views:        map[driver.NodeID]*View{},
+		edits:        map[driver.NodeID]uint32{},
+		surfaces:     map[uint32]bool{},
 
 		Permissions:       map[core.Permission]core.PermissionStatus{},
 		PermissionAnswers: map[core.Permission]core.PermissionStatus{},
@@ -879,6 +956,7 @@ func start(t testing.TB, view func(cx *core.Scope) core.Node, fn func(app *core.
 	for _, o := range opts {
 		o(a)
 	}
+	a.resolveGPU()
 	if a.Clock == nil {
 		t.Fatalf("nsgotest: the Clock option needs a clock, not nil")
 	}
@@ -895,6 +973,9 @@ func start(t testing.TB, view func(cx *core.Scope) core.Node, fn func(app *core.
 	if a.microphone != nil && !onTarget() {
 		a.microphone.connect(t)
 	}
+	if a.systemProxy != nil {
+		connectSystemProxy(t, a.systemProxy)
+	}
 	if a.widgets != nil {
 		a.widgets.connect(a)
 	}
@@ -906,6 +987,9 @@ func start(t testing.TB, view func(cx *core.Scope) core.Node, fn func(app *core.
 	}
 	if a.backgroundProcessing != nil {
 		a.backgroundProcessing.connect(a)
+	}
+	if a.push != nil {
+		a.push.connect(a)
 	}
 	if a.searchIndex != nil {
 		a.searchIndex.connect(a)
@@ -931,6 +1015,12 @@ func start(t testing.TB, view func(cx *core.Scope) core.Node, fn func(app *core.
 		}
 		if a.readAsset != nil {
 			t.Skip("nsgotest: AssetReader simulates bundled asset reads, which runs headless only")
+		}
+		if a.viewPacing {
+			t.Skip("nsgotest: ViewPacing exercises lazy rows and view culling, which runs headless only")
+		}
+		if len(a.launch.events()) > 0 {
+			t.Skip("nsgotest: LaunchedWith reports what the system starts the app for, which runs headless only")
 		}
 		a.startTarget(view, fn)
 		return a
@@ -965,6 +1055,15 @@ func start(t testing.TB, view func(cx *core.Scope) core.Node, fn func(app *core.
 			env = *a.env
 		}
 		env.Locale = *a.locale
+		a.env = &env
+	}
+	if a.removableStorage != nil {
+		env := driver.Environment{}
+		if a.env != nil {
+			env = *a.env
+		}
+		v := a.removableStorage.Normalize()
+		env.RemovableStorage = &v
 		a.env = &env
 	}
 	if a.idiom != nil {
@@ -1030,12 +1129,14 @@ func start(t testing.TB, view func(cx *core.Scope) core.Node, fn func(app *core.
 	}
 	readAsset := assetReader()
 	readAssetProgress := assetReaderProgress()
+	openAsset := assetOpener()
 	if a.readAsset != nil {
 		custom := a.readAsset
 		readAsset = func(ctx context.Context, path string) ([]byte, error) {
 			return custom(ctx, path, nil)
 		}
 		readAssetProgress = custom
+		openAsset = nil // core opens what custom reads
 	}
 	a.dataDir = data
 	a.root = core.NewRoot(core.RootOptions{
@@ -1059,6 +1160,7 @@ func start(t testing.TB, view func(cx *core.Scope) core.Node, fn func(app *core.
 		Storage:           a.store,
 		ReadAsset:         readAsset,
 		ReadAssetProgress: readAssetProgress,
+		OpenAsset:         openAsset,
 		DataDir:           data, CacheDir: cache, LogsDir: logs, ConfigDir: config,
 		UserDir:        userDirFn,
 		Secrets:        a.Secrets,
@@ -1067,6 +1169,7 @@ func start(t testing.TB, view func(cx *core.Scope) core.Node, fn func(app *core.
 		Attest:         a.attest,
 		Updater:        a.updater,
 		UpdaterMirrors: a.updaterMirrors,
+		UpdateDownload: a.updateDownload,
 		Host:           a.host,
 		HotKeys:        true,
 		Windows:        windows,
@@ -1078,7 +1181,7 @@ func start(t testing.TB, view func(cx *core.Scope) core.Node, fn func(app *core.
 	unbindCamera := driver.BindCamera(a.root, a.camera.host())
 	unbindVoice := driver.BindVoice(a.root, a.voice.host())
 	unbindMiniProgramPayment := driver.BindMiniProgramPayment(a.root, a.requestMiniProgramPayment)
-	t.Cleanup(func() {
+	atCleanup(t, func() {
 		// Keys KeyDown and buttons MouseDown still hold go with the app; on a target they come up through the platform (target.releaseHeld).
 		a.held = nil
 		a.heldButtons = nil
@@ -1102,8 +1205,8 @@ func start(t testing.TB, view func(cx *core.Scope) core.Node, fn func(app *core.
 	}
 	a.tree = core.NewTree(a.root, testAudioEngine{TextEngine: engine, app: a})
 	a.tree.SetGPUSubmitter(a.submitGPU)
-	// Steps reach every view, not only those in sight.
-	a.tree.SetViewPacing(false)
+	// Steps reach every view by default; ViewPacing opts into lazy rows and view culling.
+	a.tree.SetViewPacing(a.viewPacing)
 	a.tree.Resize(a.size, driver.Geometry{})
 	env := driver.Environment{}
 	if a.env != nil {
@@ -1128,11 +1231,16 @@ func start(t testing.TB, view func(cx *core.Scope) core.Node, fn func(app *core.
 	} else {
 		env.GPU = false
 	}
+	env.CanvasShaders = !a.noCanvasShaders
+	if a.drawingRenderer != nil {
+		env.CanRenderDrawings = true
+	}
 	a.env = &env
 	env.ClipboardItems = true
 	env.ClipboardFiles = true
 	env.ClipboardWriteResult = true
 	env.TreeOrder = true
+	env.FocusStart = true
 	a.tree.SetEnvironment(env)
 	if desktop {
 		// The app's own surface runs the app's function, as on a desktop; a root view is one showing it as the main view, as nsgo.Run makes it.
@@ -1146,6 +1254,9 @@ func start(t testing.TB, view func(cx *core.Scope) core.Node, fn func(app *core.
 		view = core.AppRoot(fn)
 	}
 	a.launchPurchases()
+	for _, ev := range a.launch.events() {
+		a.post(ev)
+	}
 	a.tree.Mount(view)
 	a.done()
 	return a
@@ -1191,6 +1302,7 @@ func (a *App) Settle() {
 		posts := a.posts
 		a.posts = nil
 		a.mu.Unlock()
+		a.posted += len(posts)
 		for _, post := range posts {
 			if post.pc != 0 {
 				if sites == nil {
@@ -1203,6 +1315,7 @@ func (a *App) Settle() {
 			}
 			post.run()
 		}
+		a.reportFocus()
 		began := time.Now()
 		var batches int
 		commit := func(t *core.Tree) {
@@ -1215,6 +1328,7 @@ func (a *App) Settle() {
 			a.responseTree = t
 			a.setTransparent(t, b)
 			a.placePanel(t, b)
+			a.followFocus(t, b)
 			if s := a.surfaceModels[t.ID()]; s != nil {
 				s.updateTitle(b)
 			}
@@ -1243,7 +1357,7 @@ func (a *App) Settle() {
 				}
 				if !a.surfaces[surface.ID()] {
 					a.surfaces[surface.ID()] = true
-					surface.SetViewPacing(false)
+					surface.SetViewPacing(a.viewPacing)
 					if a.env != nil {
 						surface.SetEnvironment(a.surfaceEnv(surface, *a.env))
 					}
@@ -1251,6 +1365,9 @@ func (a *App) Settle() {
 					if a.main == nil && surface.Window() != nil && surface.Window() == a.root.MainWindow() {
 						a.main, a.tree = surface, surface
 						a.showMenu()
+					}
+					if !a.surfaceConfig(surface.ID()).Hidden {
+						a.focusWindow(surface)
 					}
 				}
 				s := a.openSurface(a.surfaceConfig(surface.ID()), surface, surface == a.main)
@@ -1345,15 +1462,31 @@ const settleLimit = 2 * time.Second
 // without moving the app's clock or depending on how long a commit takes.
 const settlePassLimit = int((settleLimit + driver.FrameInterval - 1) / driver.FrameInterval)
 
-// step starts the step name: the alerts the last one left unanswered get
-// their default answer.
+// step starts the step name as nameStep does. What finished between steps, such as an App.Post, has had no step to take its frames: the style transitions it started that wait for their OnTransitionEnd end, so a closing dialog no longer takes the step's presses, and views that wait for a frame to enter do.
 func (a *App) step(format string, args ...any) {
+	a.t.Helper()
+	a.nameStep(format, args...)
+	if a.owner != nil {
+		a = a.owner
+	}
+	if a.target != nil {
+		a.target.endPending()
+		a.target.enter()
+		return
+	}
+	a.endPending()
+	a.enter()
+}
+
+// nameStep starts the step name without moving the clock: the alerts the last one left unanswered get their default answer.
+func (a *App) nameStep(format string, args ...any) {
 	a.t.Helper()
 	a.stepName = fmt.Sprintf(format, args...)
 	if a.owner != nil {
-		a.owner.step(format, args...)
+		a.owner.nameStep(format, args...)
 		return
 	}
+	a.checkRefused(a.stepName)
 	if a.target != nil {
 		a.target.syncAnswers()
 	}
@@ -1389,10 +1522,42 @@ func (a *App) done() {
 // alertAnswers is how many alerts OnAlert answers in one step before the step fails: an answer that brings its alert back each time would never end the step.
 const alertAnswers = 100
 
+// enter takes one display frame when a view waits for it to leave the zero opacity of its StartingStyle, as base.Toast or a popup does, unless ManualFrames was set: a transparent view takes no pointer input.
+func (a *App) enter() {
+	a.t.Helper()
+	if a.manualFrames || !a.wantsFrame() || !a.hasEnteringTransition() {
+		return
+	}
+	a.Clock.Advance(a.frameInterval())
+	a.runFrame()
+	a.Settle()
+}
+
 // takeFrames settles, then takes display frames while an animation that ends runs, a style transition waits for its OnTransitionEnd or lists bind the rows they pace, for at most settleLimit of the clock's time.
 func (a *App) takeFrames() {
 	a.t.Helper()
 	a.Settle()
+	a.enter()
+	a.finishWork()
+}
+
+// endPending settles what changed since the last step, then takes the frames of the style transitions that wait for their OnTransitionEnd as a step starts, unless ManualFrames was set or the last frames taken left some waiting: those never end.
+func (a *App) endPending() {
+	a.t.Helper()
+	if a.manualFrames {
+		return
+	}
+	if a.hasPendingPosts() || a.anyTree((*core.Tree).Changed) {
+		a.Settle()
+	}
+	if !a.endless && a.anyTree((*core.Tree).PendingTransitionEnds) {
+		a.finishWork()
+	}
+}
+
+// finishWork is takeFrames' frames, once it settled.
+func (a *App) finishWork() {
+	a.t.Helper()
 	frame := a.frameInterval()
 	limit := a.Clock.Now().Add(settleLimit)
 	for !a.manualFrames && a.surfaceWork() && a.Clock.Now().Before(limit) {
@@ -1436,6 +1601,7 @@ func (a *App) takeFrames() {
 		a.runFrame()
 		a.Settle()
 	}
+	a.endless = a.anyTree((*core.Tree).PendingTransitionEnds)
 }
 
 // answerAlerts has OnAlert answer the alerts shown, counting them in answered, and reports whether it answered any; the step fails once the step's answers pass alertAnswers.
@@ -1526,6 +1692,7 @@ func (a *App) PreferredFrameRate() core.FrameRateRange {
 func (a *App) Advance(d time.Duration) {
 	a.t.Helper()
 	if a.target != nil {
+		a.checkRefused(fmt.Sprintf("advance(%v)", d))
 		a.target.advance(d, true)
 		return
 	}
@@ -1739,6 +1906,7 @@ func (a *App) syncAllAnim() {
 func (a *App) FastForward(d time.Duration) {
 	a.t.Helper()
 	if a.target != nil {
+		a.checkRefused(fmt.Sprintf("fastForward(%v)", d))
 		a.target.advance(d, false)
 		return
 	}
@@ -1756,7 +1924,7 @@ func (a *App) FrameAt(at time.Time) {
 	if a.target != nil {
 		a.t.Skip("nsgotest: FrameAt drives the headless frame loop")
 	}
-	a.step("frameAt(%s)", at.Format(time.RFC3339Nano))
+	a.nameStep("frameAt(%s)", at.Format(time.RFC3339Nano))
 	a.mu.Lock()
 	wanted := a.frameWanted
 	a.frameWanted = false
@@ -1783,10 +1951,10 @@ func (a *App) WaitFor(selector string, timeout time.Duration) *View {
 	a.t.Helper()
 	if !a.waitUntil(timeout, func() bool { return len(a.Query(selector)) == 1 }) {
 		if n := len(a.Query(selector)); n > 1 {
-			a.failWithDumpf("nsgotest: %q still matches %d views after %v: WaitFor waits for one, so say which (%q), or look inside a view around it (\"id:list >> %s\")",
-				selector, n, timeout, selector+" >> nth=0", selector)
+			a.failWithDumpf("nsgotest: %q still matches %d views after %s: WaitFor waits for one, so say which (%q), or look inside a view around it (\"id:list >> %s\")",
+				selector, n, a.waited(timeout), selector+" >> nth=0", selector)
 		}
-		a.failWithDumpf("nsgotest: no view matches %q after %v", selector, timeout)
+		a.failWithDumpf("nsgotest: no view matches %q after %s", selector, a.waited(timeout))
 	}
 	return a.Find(selector)
 }
@@ -1798,12 +1966,13 @@ func (a *App) WaitForGone(selector string, timeout time.Duration) {
 	a.WaitUntil(timeout, func() bool { return len(a.Query(selector)) == 0 })
 }
 
-// WaitUntil settles until cond holds, failing the test after timeout. Headless it budgets up to timeout of virtual time independently of CPU speed (unless ManualFrames was set) and waits up to timeout of real time for work on other goroutines. Frames, posts, finite animations, audio, notifications and surface work advance immediately. When only future timers or endless animations remain, the clock follows real time so a background result can still start a timer or transition.
+// WaitUntil settles until cond holds, failing the test after timeout. Headless it budgets up to timeout of virtual time independently of CPU speed (unless ManualFrames was set) and waits up to timeout of real time for work on other goroutines. Posts, finite animations, audio, notifications and surface work advance immediately. When only display frames the app asked for, future timers or endless animations remain, the clock follows real time, so a frame loop such as a video's leaves time for the goroutines it waits for and a background result can still start a timer or transition, as it does once a result was posted and the budget is used up.
 // On a target it waits up to timeout of real time and takes a step's frames between checks, moving the clock only while a style transition waits for its OnTransitionEnd.
+// NSGO_TEST_TIMEOUT_SCALE multiplies the real time of every wait, not the virtual time.
 func (a *App) WaitUntil(timeout time.Duration, cond func() bool) {
 	a.t.Helper()
 	if !a.waitUntil(timeout, cond) {
-		a.failWithDumpf("nsgotest: the condition did not hold after %v", timeout)
+		a.failWithDumpf("nsgotest: the condition did not hold after %s", a.waited(timeout))
 	}
 }
 
@@ -1814,10 +1983,12 @@ func (a *App) waitUntil(timeout time.Duration, cond func() bool) bool {
 	if a.owner != nil {
 		clockApp = a.owner
 	}
+	posted := clockApp.posted
 	a.Settle()
 	if a.target != nil || clockApp.manualFrames {
-		deadline := time.Now().Add(timeout)
+		deadline := time.Now().Add(a.realTime(timeout))
 		for !cond() {
+			a.checkRefused("wait")
 			if time.Now().After(deadline) {
 				return false
 			}
@@ -1832,8 +2003,10 @@ func (a *App) waitUntil(timeout time.Duration, cond func() bool) bool {
 	}
 	frame := clockApp.frameInterval()
 	start := time.Now()
-	wallDeadline := start.Add(timeout)
+	wallDeadline := start.Add(a.realTime(timeout))
 	var virtualElapsed time.Duration
+	// late is the real time the clock has followed since the budget was used up.
+	var late time.Time
 	for !cond() {
 		if virtualElapsed < timeout {
 			if clockApp.hasImmediateVirtualWork() {
@@ -1859,8 +2032,20 @@ func (a *App) waitUntil(timeout time.Duration, cond func() bool) bool {
 			virtualElapsed += step
 			continue
 		}
-		if time.Now().After(wallDeadline) {
+		now := time.Now()
+		if now.After(wallDeadline) {
 			return false
+		}
+		// Frames an app asks for without end can use up the budget before another goroutine posts its result. The clock then follows real time from there, so what the result starts, such as the exit transition of a dialog, still ends.
+		if clockApp.posted != posted {
+			if late.IsZero() {
+				late = now
+			}
+			if now.Sub(late) >= frame {
+				late = late.Add(frame)
+				clockApp.elapse(frame)
+				continue
+			}
 		}
 		time.Sleep(time.Millisecond)
 		a.Settle()
@@ -1869,7 +2054,7 @@ func (a *App) waitUntil(timeout time.Duration, cond func() bool) bool {
 }
 
 func (a *App) hasImmediateVirtualWork() bool {
-	return a.wantsFrame() || a.hasPendingPosts() || a.hasPlayingAudio() || len(a.PendingNotifications) > 0 || a.surfaceWork()
+	return a.hasPendingPosts() || a.hasPlayingAudio() || len(a.PendingNotifications) > 0 || a.surfaceWork()
 }
 
 // surfaceEnv is the app's environment env as the platform reports it to surface: a window or a panel that is transparent reports it, as on a compositing desktop, and a window SetWindowEnvironment changed reports its own state. A native window handle and portal parent are each window's own, so the app's is not every window's: one only SetWindowEnvironment gives.
@@ -1878,6 +2063,7 @@ func (a *App) surfaceEnv(surface *core.Tree, env driver.Environment) driver.Envi
 	env.ClipboardFiles = true
 	env.ClipboardWriteResult = true
 	env.TreeOrder = true
+	env.FocusStart = true
 	env.WindowTransparent = a.clear[surface.ID()]
 	if a.maximized[surface.ID()] {
 		env.Maximized = true
@@ -2024,6 +2210,7 @@ func (a *App) setTransparent(t *core.Tree, b *driver.MountBatch) {
 func (a *App) SetEnvironment(env driver.Environment) {
 	a.t.Helper()
 	a.env = &env
+	a.removableStorage = nil
 	if a.target != nil {
 		a.verticalBarEdge, a.locale = nil, nil
 		a.target.setEnvironment()
@@ -2034,6 +2221,7 @@ func (a *App) SetEnvironment(env driver.Environment) {
 	env.ClipboardFiles = true
 	env.ClipboardWriteResult = true
 	env.TreeOrder = true
+	env.FocusStart = true
 	if a.cloud != nil {
 		a.cloud.setAvailable(env.CloudStorage)
 	}
@@ -2125,7 +2313,11 @@ func (a *App) SetWindowEnvironment(title string, change func(*driver.Environment
 	if a.env == nil || a.appTree == nil {
 		a.t.Fatalf("nsgotest: SetWindowEnvironment needs a desktop environment, where the app opens windows")
 	}
-	window := a.window(title)
+	a.changeEnvironment(a.window(title), change)
+}
+
+// changeEnvironment reports window's environment changed by change (SetWindowEnvironment).
+func (a *App) changeEnvironment(window *core.Tree, change func(*driver.Environment)) {
 	if a.own == nil {
 		a.own = map[uint32][]func(*driver.Environment){}
 	}
@@ -2197,6 +2389,7 @@ func (a *App) FindMounted(selector string) *View {
 // mounted, shown or not, in tree order.
 func (a *App) QueryMounted(selector string) []*View {
 	a.t.Helper()
+	a.checkRefused(fmt.Sprintf("query %q", selector))
 	sel, err := parseSelector(selector)
 	if err != nil {
 		a.t.Fatalf("nsgotest: %v", err)
@@ -2236,6 +2429,7 @@ func (a *App) Enabled(selector string) bool {
 // first, then the rest in tree order.
 func (a *App) Query(selector string) []*View {
 	a.t.Helper()
+	a.checkRefused(fmt.Sprintf("query %q", selector))
 	sel, err := parseSelector(selector)
 	if err != nil {
 		a.t.Fatalf("nsgotest: %v", err)

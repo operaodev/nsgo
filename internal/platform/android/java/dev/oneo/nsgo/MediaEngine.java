@@ -65,12 +65,12 @@ final class MediaEngine implements PlayerEngine {
 
     @Override
     public long duration() {
-        return Math.max(0, player.getDuration());
+        return Math.max(0, player.getDuration()) * 1000L;
     }
 
     @Override
     public long position() {
-        return Math.max(0, player.getCurrentPosition());
+        return Math.max(0, player.getCurrentPosition()) * 1000L;
     }
 
     @Override
@@ -90,7 +90,7 @@ final class MediaEngine implements PlayerEngine {
 
     @Override
     public void seekTo(long position) {
-        player.seekTo(position, MediaPlayer.SEEK_CLOSEST);
+        player.seekTo((position + 500) / 1000, MediaPlayer.SEEK_CLOSEST); // MediaPlayer takes nothing finer than milliseconds.
     }
 
     @Override

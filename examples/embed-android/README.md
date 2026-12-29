@@ -37,6 +37,7 @@ app.handle("time", (data, reply) -> reply.resolve(now()));     // cx.CallHost("t
 app.send("message", Map.of("text", "Hello"));      // cx.OnHostEvent("message", …)
 app.setOpenUrlHandler(url -> router.open(url));    // cx.OpenURL, before the system
 app.setErrorListener(message -> log(message));
+app.setStoppedListener(reason -> replace(app));    // it will not draw again
 app.registerComponent("host.badge", Badge::new);   // core.Native, an NsgoComponent
 ```
 

@@ -62,9 +62,22 @@ func (a Actions) Render(cx *core.Scope) core.Node {
 		})
 	}
 	blocked := func(allowed func() bool) func() bool {
-		return func() bool { return allowed != nil && !allowed() }
+		if allowed == nil {
+			return nil
+		}
+		return func() bool { return !allowed() }
 	}
-	var children []core.Node
+	capN := len(a.Children)
+	if a.Text != nil || a.OnCopy != nil {
+		capN++
+	}
+	if a.OnRetry != nil {
+		capN++
+	}
+	if a.OnEdit != nil {
+		capN++
+	}
+	children := make([]core.Node, 0, capN)
 	if a.Text != nil || a.OnCopy != nil {
 		// One button says the receipt, so focus stays on it.
 		children = append(children, IconAction{Active: copied.Get, Tint: func() core.Color { return core.ColorAccent }, OnPress: copies,

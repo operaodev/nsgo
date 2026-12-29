@@ -450,3 +450,34 @@ func TestInputReportsTheCaretDrag(t *testing.T) {
 		}
 	}
 }
+
+// TestInputKeyboardAppearance mounts single-line and multiline inputs that ask for each keyboard and reads what their UIKit editors were given.
+func TestInputKeyboardAppearance(t *testing.T) {
+	const wait = 5 * time.Second
+	const uiDefault, uiDark, uiLight = 0, 1, 2
+	inputs := []struct {
+		id         string
+		multiline  bool
+		appearance core.KeyboardAppearance
+		want       int
+	}{
+		{"default", false, core.KeyboardAppearanceDefault, uiDefault},
+		{"light", false, core.KeyboardAppearanceLight, uiLight},
+		{"dark", false, core.KeyboardAppearanceDark, uiDark},
+		{"dark-notes", true, core.KeyboardAppearanceDark, uiDark},
+	}
+	app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+		var fields []core.Node
+		for _, in := range inputs {
+			fields = append(fields, core.Input{TestID: in.id, Multiline: in.multiline, Style: core.Style{Height: core.Pt(44)},
+				IOS: core.IOSInputProps{KeyboardAppearance: in.appearance}})
+		}
+		return core.View{Children: fields}
+	})
+	for _, in := range inputs {
+		app.WaitFor("id:"+in.id, wait)
+		if got, ok := ios.InputKeyboardAppearanceForTest(in.id); !ok || got != in.want {
+			t.Errorf("%s: keyboardAppearance = %d (mounted %v), want %d", in.id, got, ok, in.want)
+		}
+	}
+}

@@ -2,6 +2,7 @@ package core_test
 
 import (
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -150,6 +151,45 @@ func TestDevToolsRecordTestSteps(t *testing.T) {
 		if steps[i] != want[i] {
 			t.Errorf("step %d = %+v, want %+v", i, steps[i], want[i])
 		}
+	}
+}
+
+// DevTools get bullets for a masked input's text, and its typing without what was typed.
+func TestDevToolsHideMaskedText(t *testing.T) {
+	devtools.Enabled = true
+	t.Cleanup(func() { devtools.Enabled = false })
+	app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+		return core.View{Children: []core.Node{core.Input{TestID: "secret", Masked: true}}}
+	})
+	s := devtools.Surfaces()[len(devtools.Surfaces())-1]
+	t.Cleanup(func() { devtools.Unregister(s) })
+	var steps []devtools.Step
+	var field devtools.Node
+	app.Post(func() { s.Record(true, func(st devtools.Step) { steps = append(steps, st) }) })
+	app.Settle()
+	app.Type("id:secret", "ab")
+	app.KeyPress("id:secret", "Backspace")
+	app.Post(func() {
+		s.Record(false, nil)
+		var walk func(n devtools.Node)
+		walk = func(n devtools.Node) {
+			if n.TestID == "secret" {
+				field = n
+			}
+			for _, c := range n.Children {
+				walk(c)
+			}
+		}
+		walk(s.Elements())
+	})
+	app.Settle()
+	if field.Text != "••••••••" || !field.Masked || field.Clipped {
+		t.Errorf("the element shows %q, masked %t, clipped %t", field.Text, field.Masked, field.Clipped)
+	}
+	typed := devtools.Step{Action: "Type", Selector: "id:secret", Masked: true}
+	want := []devtools.Step{typed, typed, {Action: "Clear", Selector: "id:secret"}, typed}
+	if !slices.Equal(steps, want) {
+		t.Errorf("steps = %+v, want %+v", steps, want)
 	}
 }
 

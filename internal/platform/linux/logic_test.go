@@ -37,11 +37,37 @@ func TestKeyNamesMatchOnKeys(t *testing.T) {
 		{gdkPageUp, false, "pageup"}, {gdkDown, false, "down"}, {gdkPrint, false, "printscreen"},
 		{'?', true, "/"}, {'+', true, "="}, {'_', true, "-"},
 		{0, false, ""},
-		// Modifiers, Caps Lock and Menu: keyvals that are no characters.
-		{0xffe1, false, ""}, {0xffe5, false, ""}, {0xff67, false, ""},
+		// Modifiers and Caps Lock: keyvals that are no characters.
+		{0xffe1, false, ""}, {0xffe5, false, ""}, {gdkMenuKey, false, "contextmenu"},
+		// Unicode's keyvals, such as Georgian's, and the keypad's.
+		{gdkUnicode | 0x10d0, false, "ა"},
+		{0xff96, false, "left"}, {0xff95, false, "home"}, {0xff9e, false, "insert"}, {0xff9f, false, "delete"},
+		{gdkKPAdd, false, "+"}, {0xffad, false, "-"}, {0xffaa, false, "*"}, {0xffaf, false, "/"}, {0xffae, false, "."},
 	} {
 		if got := keyName(c.keyval, c.shift); got != c.want {
 			t.Errorf("keyName(0x%X, %v) = %q, want %q", c.keyval, c.shift, got, c.want)
+		}
+	}
+}
+
+// TestShiftedKeyNamesFollowTheLayout checks that a key pressed with Shift is named by what the active layout types there without it, and as on a US keyboard only when the layout does not say.
+func TestShiftedKeyNamesFollowTheLayout(t *testing.T) {
+	old := unshiftedKeyval
+	t.Cleanup(func() { unshiftedKeyval = old })
+	german := map[uint32]uint32{16: '7', 61: '-', 35: '+'} // by hardware keycode
+	unshiftedKeyval = func(_ *window, keycode, _, _ uint32) (uint32, bool) {
+		plain, ok := german[keycode]
+		return plain, ok
+	}
+	for _, c := range []struct {
+		keycode, keyval, state uint32
+		want                   string
+	}{
+		{16, '/', gdkShift, "7"}, {61, '_', gdkShift, "-"}, {35, '*', gdkShift, "+"},
+		{35, '+', 0, "+"}, {61, '?', gdkShift, "-"}, {99, '?', gdkShift, "/"}, {23, 0xff09, gdkShift, "tab"},
+	} {
+		if got := new(window).pressName(c.keycode, c.keyval, c.state); got != c.want {
+			t.Errorf("keycode %d typing %#x with state %d is named %q, want %q", c.keycode, c.keyval, c.state, got, c.want)
 		}
 	}
 }
@@ -184,6 +210,82 @@ func TestPanActivation(t *testing.T) {
 	}
 }
 
+func TestPanConsumesPressOnChildAfterDragEnd(t *testing.T) {
+	origGetSource := gdkDeviceGetSource
+	origQueueDraw := gtkWidgetQueueDraw
+	origGetSurface := gtkNativeGetSurface
+	gdkDeviceGetSource = func(uintptr) int32 { return gdkSourceTouchscreen }
+	gtkWidgetQueueDraw = func(uintptr) {}
+	gtkNativeGetSurface = func(uintptr) uintptr { return 0 }
+	t.Cleanup(func() {
+		gdkDeviceGetSource = origGetSource
+		gtkWidgetQueueDraw = origQueueDraw
+		gtkNativeGetSurface = origGetSurface
+	})
+
+	var events []driver.Event
+	eng := engine.Start(noopPlatform{}, func(*core.Scope) core.Node { return core.View{} }, engine.Options{
+		Event: func(_ uint32, ev driver.Event) { events = append(events, ev) },
+	})
+	t.Cleanup(eng.Close)
+
+	visible := driver.ViewStyle{Opacity: 1}
+	row := &view{
+		id:     1,
+		kind:   driver.KindView,
+		style:  new(visible),
+		frame:  driver.Bounds{Size: driver.Size{Width: 400, Height: 200}},
+		events: 1 << driver.EventPan,
+		props:  &driver.ViewProps{PanActivation: driver.PanActivation{ActiveOffsetX: 10, FailOffsetY: 12}},
+	}
+	media := &view{
+		id:     2,
+		kind:   driver.KindView,
+		parent: row,
+		style:  new(visible),
+		frame:  driver.Bounds{Origin: driver.Point{X: 20, Y: 20}, Size: driver.Size{Width: 300, Height: 160}},
+		events: 1<<driver.EventPress | 1<<driver.EventPressDown | 1<<driver.EventPressUp,
+	}
+	row.children = []*view{media}
+
+	w := &window{
+		win:      1,
+		surface:  2,
+		kind:     driver.SurfaceWindow,
+		engine:   eng,
+		root:     row.id,
+		views:    []*view{nil, row, media},
+		animator: driver.NewAnimator(func(driver.Event) {}),
+		ticking:  true,
+	}
+	handle := registerWindow(w)
+	w.handle = handle
+	t.Cleanup(func() { windowHandles.Delete(handle) })
+
+	// Finger goes down on the wide media child, drags left past PanActivation,
+	// lifts while still over the media child (GTK delivers drag-end before click released).
+	start := driver.Point{X: 200, Y: 100}
+	w.pointerDown(start, 1, 1, 0, 1)
+	dragUpdateCallback(0, -30, 0, handle)
+	dragEndCallback(0, -60, 0, handle)
+	w.pointerUp(driver.Point{X: 140, Y: 100})
+
+	for _, ev := range events {
+		if ev.Kind == driver.EventPress {
+			t.Fatalf("unexpected EventPress after active pan ended: %+v", ev)
+		}
+	}
+	var sawPanEnded bool
+	for _, ev := range events {
+		if ev.Kind == driver.EventPan && ev.Phase == driver.GestureEnded {
+			sawPanEnded = true
+		}
+	}
+	if !sawPanEnded {
+		t.Fatalf("expected EventPan GestureEnded, got events: %+v", events)
+	}
+}
+
 func TestMixMovesOnlyThePropertiesAsked(t *testing.T) {
 	from := driver.ViewStyle{Opacity: 0, Background: driver.RGB(0xff0000), BorderWidth: 0,
 		Transform: driver.Transform{TranslateX: 0}, ShadowRadius: 0}
@@ -281,13 +383,19 @@ func TestImageFadesIn(t *testing.T) {
 }
 
 func TestHitFindsTheTopmostMatchAndSkipsHiddenViews(t *testing.T) {
-	below := &view{id: 2, kind: driver.KindView, frame: driver.Bounds{Size: driver.Size{Width: 50, Height: 50}}}
-	above := &view{id: 3, kind: driver.KindView, frame: driver.Bounds{Origin: driver.Point{X: 20}, Size: driver.Size{Width: 50, Height: 50}}}
-	root := &view{id: 1, kind: driver.KindView, frame: driver.Bounds{Size: driver.Size{Width: 100, Height: 100}}, children: []*view{below, above}}
+	visible := driver.ViewStyle{Opacity: 1}
+	below := &view{id: 2, kind: driver.KindView, style: new(visible), frame: driver.Bounds{Size: driver.Size{Width: 50, Height: 50}}}
+	above := &view{id: 3, kind: driver.KindView, style: new(visible), frame: driver.Bounds{Origin: driver.Point{X: 20}, Size: driver.Size{Width: 50, Height: 50}}}
+	root := &view{id: 1, kind: driver.KindView, style: new(visible), frame: driver.Bounds{Size: driver.Size{Width: 100, Height: 100}}, children: []*view{below, above}}
 	all := func(*view) bool { return true }
 	if got := hit(root, driver.Point{X: 30, Y: 30}, all); got != above {
 		t.Fatalf("hit = %p, want the later child %p", got, above)
 	}
+	above.ownStyle().Opacity = 0
+	if got := hit(root, driver.Point{X: 30, Y: 30}, all); got != below {
+		t.Fatalf("zero-opacity child = %p, want %p", got, below)
+	}
+	above.ownStyle().Opacity = 1
 	above.ownStyle().Hidden = true
 	if got := hit(root, driver.Point{X: 30, Y: 30}, all); got != below {
 		t.Fatalf("hidden child = %p, want %p", got, below)
@@ -295,9 +403,9 @@ func TestHitFindsTheTopmostMatchAndSkipsHiddenViews(t *testing.T) {
 	if got := hit(root, driver.Point{X: 300, Y: 300}, all); got != nil {
 		t.Fatalf("outside = %+v", got)
 	}
-	scroll := &view{id: 4, kind: driver.KindScroll, frame: driver.Bounds{Size: driver.Size{Width: 100, Height: 100}},
+	scroll := &view{id: 4, kind: driver.KindScroll, style: new(visible), frame: driver.Bounds{Size: driver.Size{Width: 100, Height: 100}},
 		offset: driver.Point{Y: 40}, children: []*view{{
-			id: 5, kind: driver.KindView, frame: driver.Bounds{Origin: driver.Point{Y: 60}, Size: driver.Size{Width: 20, Height: 20}},
+			id: 5, kind: driver.KindView, style: new(visible), frame: driver.Bounds{Origin: driver.Point{Y: 60}, Size: driver.Size{Width: 20, Height: 20}},
 		}}}
 	if got := hit(scroll, driver.Point{X: 10, Y: 30}, all); got == nil || got.id != 5 {
 		t.Fatalf("scrolled hit = %+v", got)
@@ -485,7 +593,7 @@ func TestEntryStyleCarriesTheTextStyle(t *testing.T) {
 		Color: driver.RGB(0x123456), Align: driver.TextAlignEnd, LetterSpacing: 2.5,
 	}, PlaceholderColor: driver.RGB(0xff0000), SelectionColor: driver.RGB(0x00ff00)}}
 	css := entryStyle(v)
-	for _, want := range []string{"transparent", "#nsgo-input-4 *", "placeholder", "rgba(255,0,0,1.000)", "selection { background-color: rgba(0,255,0,0.302)", "caret-color: rgba(0,255,0", `font-family: "Noto Sans"`, "font-size: 15.000px", "font-weight: 700",
+	for _, want := range []string{"transparent", "#nsgo-input-4 > *:not(popover):not(selection):not(placeholder)", "#nsgo-input-4 > text > *:not(popover):not(selection):not(placeholder)", "placeholder", "rgba(255,0,0,1.000)", "selection { background-color: rgba(0,255,0,0.302)", "caret-color: rgba(0,255,0", `font-family: "Noto Sans"`, "font-size: 15.000px", "font-weight: 700",
 		"font-style: italic", "#nsgo-input-4-hint { letter-spacing: 2.500px", "rgba(18,52,86"} {
 		if !strings.Contains(css, want) {
 			t.Errorf("CSS lacks %q:\n%s", want, css)
@@ -521,6 +629,30 @@ func TestMultilineEditorBounds(t *testing.T) {
 	in.Multiline = false
 	if got := editorBounds(&in); got != content {
 		t.Errorf("single-line editorBounds = %+v, want content box %+v", got, content)
+	}
+}
+
+// TestTextViewBoxLeavesTheCaretItsPixel checks that a multiline input's text wraps at the content's width: GtkTextView takes a pixel beside its margins for the caret, from the right padding or, without one, past the box (#5943).
+func TestTextViewBoxLeavesTheCaretItsPixel(t *testing.T) {
+	for _, c := range []struct {
+		pad                driver.Edges
+		content            driver.Points
+		width              driver.Points
+		left, right, wraps int32
+	}{
+		{driver.Edges{}, 114, 115, 0, 0, 114},
+		{driver.All(12), 114, 138, 12, 11, 114},
+		{driver.Edges{Left: 0.5, Right: 0.5}, 80, 82, 1, 0, 80},
+		{driver.All(6), 80.5, 93, 6, 5, 81},
+	} {
+		in := driver.InputConfig{Multiline: true, Padding: c.pad, Content: driver.Bounds{Size: driver.Size{Width: c.content, Height: 20}}}
+		box, left, right := textViewBox(&in)
+		if box.Size.Width != c.width || left != c.left || right != c.right {
+			t.Errorf("padding %v around %v: %v wide with margins %d and %d, want %v, %d and %d", c.pad, c.content, box.Size.Width, left, right, c.width, c.left, c.right)
+		}
+		if got := int32(box.Size.Width) - left - right - cursorSpace; got != c.wraps {
+			t.Errorf("padding %v around %v: the text wraps at %d, want %d", c.pad, c.content, got, c.wraps)
+		}
 	}
 }
 
@@ -903,7 +1035,12 @@ func TestWindowResizeInputPrecedence(t *testing.T) {
 	}
 
 	// 1. Mouse button 1 on the east edge starts WM resize before scrollbar, focus, pressOutside, or fingers.
+	gtkNativeGetSurfaceTransform = func(_ uintptr, sx, sy *float64) { *sx, *sy = 14, 12 }
 	w.pointerDown(east, 1, mouseDev, 0, 1)
+	gtkNativeGetSurfaceTransform = func(_ uintptr, sx, sy *float64) { *sx, *sy = 0, 0 }
+	if len(resizes) == 1 && (resizes[0].x != 812 || resizes[0].y != 312) {
+		t.Errorf("resize from (%v, %v), want the GDK surface's (812, 312), whose shadow is 14 by 12", resizes[0].x, resizes[0].y)
+	}
 	if len(resizes) != 1 || resizes[0].edge != gdkSurfaceEdgeEast || resizes[0].button != 1 || resizes[0].device != mouseDev {
 		t.Fatalf("resizes = %+v, want 1 east mouse resize", resizes)
 	}
@@ -1074,59 +1211,181 @@ func TestResizeEdgeCursorPrecedence(t *testing.T) {
 	w.setCursor(child)
 	w.setCursor(text)
 
+	// Views' widgets never carry a cursor: the surface shows the one under
+	// the pointer, as GTK's picking stops at the surface.
+	viewCursors := func() bool {
+		for _, v := range []*view{root, child, text} {
+			if _, ok := cursors[v.widget]; ok {
+				return true
+			}
+		}
+		return false
+	}
+
 	// 1. Inside child: shows child's cursor.
 	w.lastPointer = driver.Point{X: 600, Y: 150}
 	w.updatePointerCursor()
-	if cursors[w.surface] != "pointer" || cursors[child.widget] != "pointer" || w.cursorEdge != nil {
-		t.Fatalf("inside child: surface=%q child=%q cursorEdge=%v", cursors[w.surface], cursors[child.widget], w.cursorEdge)
+	if cursors[w.surface] != "pointer" {
+		t.Fatalf("inside child: surface=%q", cursors[w.surface])
 	}
 
-	// 2. East edge over child: both surface and child widget get the resize cursor.
+	// 2. East edge over child: the surface shows the resize cursor.
 	w.lastPointer = driver.Point{X: 798, Y: 150}
 	w.updatePointerCursor()
-	if cursors[w.surface] != "e-resize" || cursors[child.widget] != "e-resize" || w.cursorEdge != child {
-		t.Fatalf("east edge over child: surface=%q child=%q cursorEdge=%v", cursors[w.surface], cursors[child.widget], w.cursorEdge)
+	if cursors[w.surface] != "e-resize" {
+		t.Fatalf("east edge over child: surface=%q", cursors[w.surface])
 	}
 
-	// 3. setCursor on the overridden child does not clobber the active resize cursor.
+	// 3. A view's cursor changing does not clobber the active resize cursor.
 	w.setCursor(child)
-	if cursors[child.widget] != "e-resize" {
-		t.Fatalf("setCursor clobbered resize cursor: got %q, want e-resize", cursors[child.widget])
+	w.updatePointerCursor()
+	if cursors[w.surface] != "e-resize" {
+		t.Fatalf("setCursor clobbered resize cursor: got %q, want e-resize", cursors[w.surface])
 	}
 
-	// 4. Move off edge onto text span: child widget restored, text shows span cursor.
+	// 4. Move off edge onto text span: the span cursor wins over the text's style.
 	w.lastPointer = driver.Point{X: 600, Y: 450}
 	w.updatePointerCursor()
-	if w.cursorEdge != nil || cursors[child.widget] != "pointer" {
-		t.Fatalf("after leaving child edge: child=%q cursorEdge=%v", cursors[child.widget], w.cursorEdge)
-	}
-	if w.cursorText != text || cursors[text.widget] != "grab" || cursors[w.surface] != "help" {
-		t.Fatalf("on text span: surface=%q text=%q cursorText=%v", cursors[w.surface], cursors[text.widget], w.cursorText)
+	if w.cursorText != text || cursors[w.surface] != "grab" {
+		t.Fatalf("on text span: surface=%q cursorText=%v", cursors[w.surface], w.cursorText)
 	}
 
 	// 5. Move onto east edge over text span: resize cursor wins and span cursor is suppressed.
 	w.lastPointer = driver.Point{X: 798, Y: 450}
 	w.updatePointerCursor()
-	if w.cursorText != nil || w.cursorEdge != text || cursors[w.surface] != "e-resize" || cursors[text.widget] != "e-resize" {
-		t.Fatalf("east edge over text span: surface=%q text=%q cursorText=%v cursorEdge=%v", cursors[w.surface], cursors[text.widget], w.cursorText, w.cursorEdge)
+	if w.cursorText != nil || cursors[w.surface] != "e-resize" {
+		t.Fatalf("east edge over text span: surface=%q cursorText=%v", cursors[w.surface], w.cursorText)
 	}
 
-	// 6. Maximizing while resting on the edge restores the view and span cursors.
+	// 6. Maximizing while resting on the edge restores the span cursor.
 	maximized = 1
 	w.updatePointerCursor()
-	if w.cursorEdge != nil || w.cursorText != text || cursors[w.surface] != "help" || cursors[text.widget] != "grab" {
-		t.Fatalf("maximized on edge: surface=%q text=%q cursorText=%v cursorEdge=%v", cursors[w.surface], cursors[text.widget], w.cursorText, w.cursorEdge)
+	if w.cursorText != text || cursors[w.surface] != "grab" {
+		t.Fatalf("maximized on edge: surface=%q cursorText=%v", cursors[w.surface], w.cursorText)
 	}
 
-	// 7. Unmaximize back to resize cursor, then leave the window: text widget restores its style cursor.
+	// 7. Unmaximize back to resize cursor, then leave the window.
 	maximized = 0
 	w.updatePointerCursor()
-	if cursors[text.widget] != "e-resize" || w.cursorEdge != text {
-		t.Fatalf("unmaximized on edge: text=%q cursorEdge=%v", cursors[text.widget], w.cursorEdge)
+	if cursors[w.surface] != "e-resize" {
+		t.Fatalf("unmaximized on edge: surface=%q", cursors[w.surface])
 	}
 	leaveCallback(0, h)
-	if w.cursorEdge != nil || w.cursorText != nil || cursors[text.widget] != "help" {
-		t.Fatalf("after leave: text=%q cursorEdge=%v cursorText=%v", cursors[text.widget], w.cursorEdge, w.cursorText)
+	if w.cursorText != nil {
+		t.Fatalf("after leave: cursorText=%v", w.cursorText)
+	}
+	if viewCursors() {
+		t.Fatalf("a view's widget got a cursor: %v", cursors)
+	}
+}
+
+func TestUpdatePointerCursorMirrorsGrabbedDescendant(t *testing.T) {
+	prevMax := gtkWindowIsMaximized
+	prevFull := gtkWindowIsFullscreen
+	prevW := gtkWidgetGetWidth
+	prevH := gtkWidgetGetHeight
+	prevSetName := gtkWidgetSetCursorFromName
+	prevSetCur := gtkWidgetSetCursor
+	prevGetCur := gtkWidgetGetCursor
+	t.Cleanup(func() {
+		gtkWindowIsMaximized = prevMax
+		gtkWindowIsFullscreen = prevFull
+		gtkWidgetGetWidth = prevW
+		gtkWidgetGetHeight = prevH
+		gtkWidgetSetCursorFromName = prevSetName
+		gtkWidgetSetCursor = prevSetCur
+		gtkWidgetGetCursor = prevGetCur
+	})
+
+	cstrString := func(p *byte) string {
+		if p == nil {
+			return ""
+		}
+		var b []byte
+		for i := 0; ; i++ {
+			c := *(*byte)(unsafe.Add(unsafe.Pointer(p), i))
+			if c == 0 {
+				return string(b)
+			}
+			b = append(b, c)
+		}
+	}
+
+	gtkWindowIsMaximized = func(uintptr) int32 { return 0 }
+	gtkWindowIsFullscreen = func(uintptr) int32 { return 0 }
+	gtkWidgetGetWidth = func(uintptr) int32 { return 800 }
+	gtkWidgetGetHeight = func(uintptr) int32 { return 600 }
+
+	widgetNames := map[uintptr]string{}
+	widgetHandles := map[uintptr]uintptr{}
+	nextHandle := uintptr(900)
+	gtkWidgetSetCursorFromName = func(widget uintptr, name *byte) {
+		s := cstrString(name)
+		widgetNames[widget] = s
+		if s == "" {
+			widgetHandles[widget] = 0
+		} else {
+			nextHandle++
+			widgetHandles[widget] = nextHandle
+		}
+	}
+	gtkWidgetGetCursor = func(widget uintptr) uintptr {
+		return widgetHandles[widget]
+	}
+	gtkWidgetSetCursor = func(widget, cur uintptr) {
+		widgetHandles[widget] = cur
+		if cur == 0 {
+			widgetNames[widget] = ""
+		}
+	}
+
+	root := &view{
+		id:     1,
+		widget: 101,
+		kind:   driver.KindView,
+		style:  &driver.ViewStyle{Opacity: 1, Cursor: driver.CursorGrab},
+		frame:  driver.Bounds{Size: driver.Size{Width: 800, Height: 600}},
+	}
+	w := &window{
+		win:         1,
+		surface:     100,
+		kind:        driver.SurfaceWindow,
+		root:        root.id,
+		views:       []*view{nil, root},
+		pointerIn:   true,
+		lastPointer: driver.Point{X: 400, Y: 300},
+	}
+
+	// Normal hover: only w.surface gets the cursor.
+	w.updatePointerCursor()
+	if widgetNames[w.surface] != "grab" || widgetHandles[root.widget] != 0 {
+		t.Fatalf("hover: surface=%q rootHandle=%d", widgetNames[w.surface], widgetHandles[root.widget])
+	}
+
+	// Button press on a targetable non-native descendant mirrors w.surface's cursor onto it.
+	w.setGrabCursorWidget(root.widget)
+	if widgetHandles[root.widget] == 0 || widgetHandles[root.widget] != widgetHandles[w.surface] {
+		t.Fatalf("press mirror: rootHandle=%d surfaceHandle=%d", widgetHandles[root.widget], widgetHandles[w.surface])
+	}
+
+	// Drag transitions CursorGrab -> CursorGrabbing on both w.surface and the grabbed descendant.
+	root.ownStyle().Cursor = driver.CursorGrabbing
+	w.updatePointerCursor()
+	if widgetNames[w.surface] != "grabbing" || widgetNames[root.widget] != "grabbing" {
+		t.Fatalf("drag: surface=%q root=%q, want both grabbing", widgetNames[w.surface], widgetNames[root.widget])
+	}
+
+	// Button release clears the descendant's cursor so it inherits from w.surface again.
+	w.clearGrabCursorWidget()
+	if w.grabCursorWidget != 0 || widgetHandles[root.widget] != 0 {
+		t.Fatalf("release: grab=%d rootHandle=%d, want 0", w.grabCursorWidget, widgetHandles[root.widget])
+	}
+
+	// Closing overlay returns w.surface to CursorAuto (nil) without leaving any cursor behind.
+	root.ownStyle().Cursor = driver.CursorAuto
+	w.updatePointerCursor()
+	if widgetNames[w.surface] != "" || widgetHandles[w.surface] != 0 || widgetHandles[root.widget] != 0 {
+		t.Fatalf("after auto: surface=%q/%d root=%d", widgetNames[w.surface], widgetHandles[w.surface], widgetHandles[root.widget])
 	}
 }
 
@@ -1251,29 +1510,29 @@ func TestSelectableTextCursorFollowsGlyphs(t *testing.T) {
 	// 1. Over plain glyphs of selectable text: shows I-beam.
 	w.lastPointer = driver.Point{X: 45, Y: 25}
 	w.updatePointerCursor()
-	if cursors[text.widget] != "text" || w.cursorText != text {
-		t.Fatalf("over plain glyphs: text=%q cursorText=%v, want text", cursors[text.widget], w.cursorText)
+	if cursors[w.surface] != "text" || w.cursorText != text {
+		t.Fatalf("over plain glyphs: surface=%q cursorText=%v, want text", cursors[w.surface], w.cursorText)
 	}
 
 	// 2. Over trailing blank space inside the same text box: restores default arrow.
 	w.lastPointer = driver.Point{X: 200, Y: 25}
 	w.updatePointerCursor()
-	if cursors[text.widget] != "" || w.cursorText != nil {
-		t.Fatalf("over trailing blank space: text=%q cursorText=%v, want empty", cursors[text.widget], w.cursorText)
+	if cursors[w.surface] != "" || w.cursorText != nil {
+		t.Fatalf("over trailing blank space: surface=%q cursorText=%v, want empty", cursors[w.surface], w.cursorText)
 	}
 
 	// 3. Over link span glyphs: span cursor wins over I-beam.
 	w.lastPointer = driver.Point{X: 80, Y: 25}
 	w.updatePointerCursor()
-	if cursors[text.widget] != "pointer" || w.cursorText != text {
-		t.Fatalf("over link glyphs: text=%q cursorText=%v, want pointer", cursors[text.widget], w.cursorText)
+	if cursors[w.surface] != "pointer" || w.cursorText != text {
+		t.Fatalf("over link glyphs: surface=%q cursorText=%v, want pointer", cursors[w.surface], w.cursorText)
 	}
 
 	// 4. Over inline attachment child inside text: does not leak I-beam.
 	w.lastPointer = driver.Point{X: 25, Y: 20}
 	w.updatePointerCursor()
-	if cursors[text.widget] != "" || w.cursorText != nil {
-		t.Fatalf("over inline attachment: text=%q cursorText=%v, want empty", cursors[text.widget], w.cursorText)
+	if cursors[w.surface] != "" || w.cursorText != nil {
+		t.Fatalf("over inline attachment: surface=%q cursorText=%v, want empty", cursors[w.surface], w.cursorText)
 	}
 
 	// 5. Explicit Cursor on the text itself wins over automatic I-beam.
@@ -1281,8 +1540,8 @@ func TestSelectableTextCursorFollowsGlyphs(t *testing.T) {
 	w.setCursor(text)
 	w.lastPointer = driver.Point{X: 45, Y: 25}
 	w.updatePointerCursor()
-	if cursors[text.widget] != "help" || w.cursorText != nil {
-		t.Fatalf("explicit text cursor: text=%q cursorText=%v, want help", cursors[text.widget], w.cursorText)
+	if cursors[w.surface] != "help" || w.cursorText != nil {
+		t.Fatalf("explicit text cursor: surface=%q cursorText=%v, want help", cursors[w.surface], w.cursorText)
 	}
 	text.ownStyle().Cursor = driver.CursorAuto
 	w.setCursor(text)
@@ -1290,16 +1549,26 @@ func TestSelectableTextCursorFollowsGlyphs(t *testing.T) {
 	// 6. Text inside a pressable button stays default arrow even with SelectableOn.
 	w.lastPointer = driver.Point{X: 30, Y: 75}
 	w.updatePointerCursor()
-	if cursors[btnText.widget] != "" || w.cursorText != nil {
-		t.Fatalf("text in pressable button: btnText=%q cursorText=%v, want empty", cursors[btnText.widget], w.cursorText)
+	if cursors[w.surface] != "" || w.cursorText != nil {
+		t.Fatalf("text in pressable button: surface=%q cursorText=%v, want empty", cursors[w.surface], w.cursorText)
 	}
 
 	// 7. SelectableOff text inside SelectionArea stays default arrow.
 	w.lastPointer = driver.Point{X: 30, Y: 115}
 	w.updatePointerCursor()
-	if cursors[nonSel.widget] != "" || w.cursorText != nil {
-		t.Fatalf("SelectableOff text: nonSel=%q cursorText=%v, want empty", cursors[nonSel.widget], w.cursorText)
+	if cursors[w.surface] != "" || w.cursorText != nil {
+		t.Fatalf("SelectableOff text: surface=%q cursorText=%v, want empty", cursors[w.surface], w.cursorText)
 	}
+
+	// 7b. Text that is fully transparent, as a list waiting to show, is
+	// not under the pointer: no I-beam over its glyphs.
+	text.ownStyle().Opacity = 0
+	w.lastPointer = driver.Point{X: 45, Y: 25}
+	w.updatePointerCursor()
+	if cursors[w.surface] != "" || w.cursorText != nil {
+		t.Fatalf("transparent text: surface=%q cursorText=%v, want empty", cursors[w.surface], w.cursorText)
+	}
+	text.ownStyle().Opacity = 1
 
 	// 8. areaAt marks onLink only over link glyphs, not plain text, trailing space, or attachments.
 	if gotArea, onLink := w.areaAt(driver.Point{X: 45, Y: 25}); gotArea != area || onLink {
@@ -1323,6 +1592,8 @@ func TestTextPressUsesDrawnGlyphs(t *testing.T) {
 		pangoLayoutXyToIndex = prevXY
 		gIdleAdd = prevIdle
 	})
+	// This window has no handle, as those of other tests: what they left queued is not its own.
+	loopWork.start(cbRun, 0)
 	idle := make(chan struct{}, 1)
 	gIdleAdd = func(uintptr, uintptr) uint32 {
 		select {
@@ -1422,19 +1693,35 @@ func TestTextPressUsesDrawnGlyphs(t *testing.T) {
 		name string
 		x    driver.Points
 		want int
+		hits bool
 	}{
-		{"left of leading link", 5, -1},
-		{"inside leading link", 30, 0},
-		{"inside plain text", 70, 5},
-		{"inside trailing link", 120, 9},
-		{"right of trailing link", 160, -1},
+		{"left of leading link", 5, -1, false},
+		{"inside leading link", 30, 0, true},
+		{"inside plain text", 70, 5, false},
+		{"inside trailing link", 120, 9, true},
+		{"right of trailing link", 160, -1, false},
 	} {
 		at := driver.Point{X: tc.x, Y: 10}
-		if got := pressIndex(at); got != tc.want {
-			t.Errorf("press %s at x=%v: Index = %d, want %d", tc.name, tc.x, got, tc.want)
+		l := text.text.(*textLayout)
+		if got := l.glyphAt(at.X-text.content.Origin.X, at.Y-text.content.Origin.Y); got != tc.want {
+			t.Errorf("glyphAt %s at x=%v = %d, want %d", tc.name, tc.x, got, tc.want)
 		}
-		if got := longPressIndex(at); got != tc.want {
-			t.Errorf("long press %s at x=%v: Index = %d, want %d", tc.name, tc.x, got, tc.want)
+		if tc.hits {
+			if got := pressIndex(at); got != tc.want {
+				t.Errorf("press %s at x=%v: Index = %d, want %d", tc.name, tc.x, got, tc.want)
+			}
+			if got := longPressIndex(at); got != tc.want {
+				t.Errorf("long press %s at x=%v: Index = %d, want %d", tc.name, tc.x, got, tc.want)
+			}
+		} else {
+			events = nil
+			w.press(at)
+			if len(events) != 0 {
+				t.Errorf("press %s at x=%v outside link spans dispatched %+v, want pass-through", tc.name, tc.x, events)
+			}
+			if got := w.hitEvent(at, driver.EventLongPress); got != nil {
+				t.Errorf("hitEvent(EventLongPress) %s at x=%v = %v, want nil", tc.name, tc.x, got)
+			}
 		}
 	}
 	if driver.PressesAt(spans, -1) {
@@ -1772,6 +2059,22 @@ func TestTouchBrakingClaimsGlideAndSnap(t *testing.T) {
 		t.Errorf("tap at rest events = %+v; want 1 PressDown, 1 PressUp, 1 Press", events)
 	}
 
+	// A touch that starts a scroll ends the press it began.
+	events = nil
+	w.pointerDown(at, 1, touchDevice, 0, 1)
+	if !w.touchMove(driver.Point{X: 100, Y: 150}) {
+		t.Fatal("a move past the slop did not scroll")
+	}
+	if count(driver.EventPressDown) != 1 || count(driver.EventPressUp) != 1 {
+		t.Errorf("a touch taken by the scroll view: %+v; want its press down and up", events)
+	}
+	w.touchUp()
+	w.pointerUp(driver.Point{X: 100, Y: 150})
+	if count(driver.EventPressUp) != 1 || count(driver.EventPress) != 0 {
+		t.Errorf("a touch that scrolled: %+v; want no second up and no press", events)
+	}
+	scroll.glide, scroll.offset = nil, driver.Point{Y: 100}
+
 	// 6. NoScroll leaves touches alone.
 	scroll.ownScroll().Behavior.NoScroll = true
 	scroll.glide = &m
@@ -2026,6 +2329,99 @@ func TestShieldedTouchpadScrollOnWheelAndCleanup(t *testing.T) {
 	}
 }
 
+// TestWheelActivationFilter checks that a view's OnWheel is asked only for
+// scrolls its WheelActivation matches, latches declined vertical touchpad
+// gestures against mid-scroll horizontal wobble, and keeps a gesture it took.
+func TestWheelActivationFilter(t *testing.T) {
+	var events []driver.Event
+	eng, wheelID := startWheelEngine(t, engine.Options{
+		Event: func(_ uint32, ev driver.Event) { events = append(events, ev) },
+	})
+
+	visible := driver.ViewStyle{Opacity: 1}
+	root := &view{id: wheelID + 1, kind: driver.KindView, style: new(visible), frame: driver.Bounds{Size: driver.Size{Width: 300, Height: 400}}}
+	taker := &view{
+		id:     wheelID,
+		style:  new(visible),
+		kind:   driver.KindView,
+		parent: root,
+		frame:  driver.Bounds{Size: driver.Size{Width: 300, Height: 400}},
+		events: 1 << driver.EventWheel,
+		props: &driver.ViewProps{
+			WheelActivation: driver.WheelActivation{
+				Source:             driver.WheelTouchpad,
+				MinHorizontalRatio: 2.5,
+			},
+		},
+	}
+	root.children = []*view{taker}
+	w := &window{
+		engine:   eng,
+		root:     root.id,
+		views:    placeViews(root, taker),
+		animator: driver.NewAnimator(func(driver.Event) {}),
+		ticking:  true,
+	}
+
+	at := driver.Point{X: 50, Y: 60}
+	// Discrete mouse wheel passes through when Source is WheelTouchpad.
+	if w.wheelTaken(0, at, 30, 0, false) {
+		t.Fatal("discrete mouse wheel should not be taken when Source is WheelTouchpad")
+	}
+
+	// A touchpad gesture starting vertically or steeply passes through AND latches
+	// wheelDeclined so a mid-gesture horizontal wobble cannot hijack it.
+	w.wheelBegin()
+	if w.wheelTaken(0, at, 0, 0, true) || w.wheelDeclined {
+		t.Fatal("zero-delta start should stay undecided without latching declined")
+	}
+	if w.wheelTaken(0, at, 4, 10, true) {
+		t.Fatal("steep touchpad scroll should pass through to enclosing scroll view")
+	}
+	if !w.wheelDeclined {
+		t.Fatal("non-zero non-matching touchpad delta did not latch wheelDeclined")
+	}
+	if w.wheelTaken(0, at, 15, 2, true) {
+		t.Fatal("horizontal finger wobble mid-scroll hijacked an already-declined touchpad gesture")
+	}
+	w.wheelEnd()
+
+	// A fresh touchpad gesture starting with zero delta then a shallow horizontal swipe is claimed and latched.
+	w.wheelBegin()
+	if w.wheelTaken(0, at, 0, 0, true) {
+		t.Fatal("zero-delta start should not be taken before direction is known")
+	}
+	if !w.wheelTaken(0, at, 15, 2, true) {
+		t.Fatal("horizontal touchpad swipe should be taken")
+	}
+	if len(events) != 1 || events[0].Phase != driver.GestureBegan || !events[0].Precise {
+		t.Fatalf("expected GestureBegan precise event, got %+v", events)
+	}
+	// Once latched, subsequent deltas stay with the taker even if vertical.
+	if !w.wheelTaken(0, at, 3, 5, true) {
+		t.Fatal("latched touchpad gesture should keep going to taker")
+	}
+	if len(events) != 2 || events[1].Phase != driver.GestureChanged {
+		t.Fatalf("expected GestureChanged event, got %+v", events)
+	}
+	w.wheelEnd()
+
+	// Source: WheelNotches takes discrete wheel notches and ignores touchpad scrolls.
+	events = nil
+	taker.props.WheelActivation = driver.WheelActivation{Source: driver.WheelNotches}
+	w.wheelBegin()
+	if w.wheelTaken(0, at, 15, 0, true) {
+		t.Fatal("touchpad scroll should not be taken when Source is WheelNotches")
+	}
+	w.wheelEnd()
+	if !w.wheelTaken(0, at, 0, 99, false) {
+		t.Fatal("discrete mouse wheel should be taken when Source is WheelNotches")
+	}
+	if len(events) != 1 || events[0].Phase != driver.GestureChanged || events[0].Precise {
+		t.Fatalf("expected discrete GestureChanged event, got %+v", events)
+	}
+}
+
 func TestBackdropPath(t *testing.T) {
 	root := &view{id: 1, frame: driver.Bounds{Size: driver.Size{Width: 400, Height: 300}},
 		style: &driver.ViewStyle{Opacity: 1}}
@@ -2077,6 +2473,31 @@ func TestBackdropPath(t *testing.T) {
 	collapsed.layout = &layoutAnim{fade: &fadePhase, shownPart: 0}
 	if _, _, ok := backdropPath(root, collapsed); !ok {
 		t.Error("backdropPath through a collapsed layout scale failed")
+	}
+}
+
+func TestAccessibleNoWithoutRoleStaysGeneric(t *testing.T) {
+	hidden := &driver.ViewProps{Accessible: driver.AccessibleNo}
+	if got := roleNick(driver.KindView, hidden, true); got != "generic" {
+		t.Errorf("pressable AccessibleNo view roleNick = %q, want generic", got)
+	}
+	if got := roleNick(driver.KindImage, &driver.ViewProps{Accessible: driver.AccessibleNo, Label: "Logo"}, false); got != "generic" {
+		t.Errorf("labelled AccessibleNo image roleNick = %q, want generic", got)
+	}
+	if got := roleNick(driver.KindView, &driver.ViewProps{Accessible: driver.AccessibleNo, Role: driver.RoleButton}, true); got != "button" {
+		t.Errorf("AccessibleNo view with explicit role roleNick = %q, want button", got)
+	}
+	if got := accessLabel(&view{kind: driver.KindView, props: &driver.ViewProps{Accessible: driver.AccessibleNo, Label: "Panel"}}); got != "" {
+		t.Errorf("AccessibleNo view label = %q, want empty", got)
+	}
+	if got := accessLabel(&view{kind: driver.KindView, props: &driver.ViewProps{Accessible: driver.AccessibleNo, Role: driver.RoleButton, Label: "Save"}}); got != "Save" {
+		t.Errorf("AccessibleNo view with explicit role label = %q, want Save", got)
+	}
+	if got := roleNick(driver.KindText, &driver.ViewProps{}, false); got != "label" {
+		t.Errorf("child text roleNick = %q, want label", got)
+	}
+	if got := accessLabel(&view{kind: driver.KindText, plain: "Inside"}); got != "Inside" {
+		t.Errorf("child text label = %q, want Inside", got)
 	}
 }
 
@@ -2539,6 +2960,43 @@ func TestOverlayPopupBlocksClickThroughAndFindsPopupInput(t *testing.T) {
 	}
 }
 
+func TestImageWaitsForLayoutAcrossBatches(t *testing.T) {
+	picturesBefore := pictures
+	pictures = &pictureCache{entries: map[pictureKey]*pictureEntry{}}
+	defer func() { pictures = picturesBefore }()
+	v := &view{id: 1, kind: driver.KindImage}
+	w := &window{views: []*view{nil, v}}
+	w.animator = driver.NewAnimator(nil)
+	w.EnableImages()
+	src := driver.ImageSource{Data: []byte(t.Name())}
+	cfg := &driver.ImageConfig{Source: src}
+	w.apply(&driver.MountBatch{Items: []driver.MountItem{{Kind: driver.ItemImage, ID: 1, Payload: cfg}}})
+	defer v.source.reset(driver.ImageSource{})
+	if v.source.load != nil || v.source.pic != nil {
+		t.Fatal("started a full-size decode before layout")
+	}
+	size := driver.Size{Width: 32, Height: 32}
+	r := w.decodeRequest(v, &v.source)
+	r.view = size
+	key, ok := pictureCacheKey(src, r)
+	if !ok {
+		t.Fatal("uncacheable source")
+	}
+	pic := pictures.put(key, &picture{width: 32, height: 32})
+	w.apply(&driver.MountBatch{Items: []driver.MountItem{{Kind: driver.ItemFrame, ID: 1, Frame: driver.Bounds{Size: size}}}})
+	if v.source.pic == nil || v.source.pic.data != pic.data {
+		t.Fatal("first layout did not load the view-sized picture")
+	}
+}
+
+func TestImageLoadCanSupplyLayout(t *testing.T) {
+	v := &view{events: 1 << driver.EventLoad}
+	v.source.src = driver.ImageSource{URI: "asset:photo.png"}
+	if v.waitForImageLayout() {
+		t.Fatal("OnLoad cannot size the view if loading waits for layout")
+	}
+}
+
 func TestImageStillOptionReloadsAndDecodesFirstFrame(t *testing.T) {
 	pal := color.Palette{color.RGBA{R: 255, A: 255}, color.RGBA{G: 255, A: 255}}
 	g := &gif.GIF{}
@@ -2728,7 +3186,8 @@ func TestScrollbarDragSuppressesHoverAndMouseMove(t *testing.T) {
 	w.movePointer(driver.Point{X: 100, Y: 40}, 0)
 	events = nil
 
-	// Press the scrollbar on the right edge and drag across row2.
+	// Press the shown scrollbar on the right edge and drag across row2.
+	w.showBar(scroll)
 	barPt := driver.Point{X: 295, Y: 20}
 	if bar, _ := barAt(scroll, barPt); bar != scroll {
 		t.Fatalf("barAt(%+v) = %v, want scroll", barPt, bar)
@@ -3070,6 +3529,46 @@ func TestAccessibilityOrientation(t *testing.T) {
 	}
 }
 
+// TestBulkDetachReleasesNativeTargets checks that views holding native
+// widgets leave none counted on their old ancestors, which GTK's picking
+// would go on entering, however a batch takes them out.
+func TestBulkDetachReleasesNativeTargets(t *testing.T) {
+	w := &window{root: 1, animator: driver.NewAnimator(func(driver.Event) {})}
+	w.views = make([]*view, 7)
+	add := func(id driver.NodeID, parent *view) *view {
+		v := &view{win: w, id: id, kind: driver.KindView, style: &driver.DefaultViewStyle, props: &driver.ZeroViewProps, parent: parent}
+		if parent != nil {
+			parent.children = append(parent.children, v)
+		}
+		w.views[id] = v
+		return v
+	}
+	root := add(1, nil)
+	box := add(2, root)
+	plain, removed, deleted, kept := add(3, box), add(4, box), add(5, box), add(6, box)
+	for _, v := range []*view{removed, deleted, kept} {
+		w.setNativeTarget(v, true)
+	}
+	if root.pickNatives != 3 || box.pickNatives != 3 || plain.pickNatives != 0 {
+		t.Fatalf("natives counted: root=%d box=%d plain=%d, want 3, 3, 0", root.pickNatives, box.pickNatives, plain.pickNatives)
+	}
+	w.apply(&driver.MountBatch{Root: 1, Items: []driver.MountItem{
+		{Kind: driver.ItemRemove, ID: 3},
+		{Kind: driver.ItemRemove, ID: 4},
+		{Kind: driver.ItemDelete, ID: 5},
+	}})
+	if root.pickNatives != 1 || box.pickNatives != 1 || removed.pickNatives != 1 {
+		t.Fatalf("after taking two out: root=%d box=%d removed=%d, want 1 each", root.pickNatives, box.pickNatives, removed.pickNatives)
+	}
+	if !slices.Equal(box.children, []*view{kept}) {
+		t.Fatalf("box keeps %d children, want the one left", len(box.children))
+	}
+	w.apply(&driver.MountBatch{Root: 1, Items: []driver.MountItem{{Kind: driver.ItemInsert, ID: 4, Parent: 1}}})
+	if root.pickNatives != 2 || box.pickNatives != 1 {
+		t.Fatalf("after moving one to the root: root=%d box=%d, want 2, 1", root.pickNatives, box.pickNatives)
+	}
+}
+
 func TestBulkDetachPreservesOrderSplitAndBlending(t *testing.T) {
 	w := &window{
 		root:     1,
@@ -3248,6 +3747,9 @@ func TestCanReleasePressGuardsDisabledHiddenNonInteractiveAndDetached(t *testing
 	checkSuppressed("disabled ancestor", func() { parent.props.Disabled = true }, func() { parent.props.Disabled = false })
 	checkSuppressed("hidden self", func() { btn.style.Hidden = true }, func() { btn.style.Hidden = false })
 	checkSuppressed("hidden ancestor", func() { parent.style.Hidden = true }, func() { parent.style.Hidden = false })
+	checkSuppressed("animated zero-opacity ancestor",
+		func() { parent.animated = &driver.AnimatedValues{Set: 1 << driver.PropOpacity, Opacity: 0} },
+		func() { parent.animated = nil })
 	checkSuppressed("pointer-events none self", func() { btn.props.PointerEvents = driver.PointerEventsNone }, func() { btn.props.PointerEvents = driver.PointerEventsAuto })
 	checkSuppressed("pointer-events box-only ancestor", func() { parent.props.PointerEvents = driver.PointerEventsBoxOnly }, func() { parent.props.PointerEvents = driver.PointerEventsAuto })
 	checkSuppressed("detached", func() { btn.parent = nil; parent.children = nil }, func() { btn.parent = parent; parent.children = []*view{btn} })
@@ -3264,5 +3766,110 @@ func TestCanReleasePressGuardsDisabledHiddenNonInteractiveAndDetached(t *testing
 	}
 	if !w.canReleasePress(modalBtn) {
 		t.Fatal("view inside active modal was rejected")
+	}
+	modal.style.Opacity = 0
+	if !w.canReleasePress(modalBtn) {
+		t.Fatal("view inside fading-in zero-opacity modal was rejected")
+	}
+	modal.style.Opacity = 1
+}
+
+func TestBlockNativeCancelsOtherPanAndPreservesOwnPan(t *testing.T) {
+	var panPhases []driver.GesturePhase
+	p := portalTestPlatform{}
+	eng := engine.Start(p, func(*core.Scope) core.Node {
+		return core.View{
+			Style: core.Style{Width: core.Pt(200), Height: core.Pt(200)},
+			OnPan: func(e core.PanEvent) { panPhases = append(panPhases, e.Phase) },
+		}
+	}, engine.Options{})
+	t.Cleanup(eng.Close)
+	eng.Resize(driver.Size{Width: 200, Height: 200}, driver.Geometry{})
+
+	visible := &driver.ViewStyle{Opacity: 1}
+	root := &view{id: 1, kind: driver.KindView, style: visible, frame: driver.Bounds{Size: driver.Size{Width: 200, Height: 200}}}
+	outer := &view{id: 2, kind: driver.KindView, parent: root, style: visible, frame: driver.Bounds{Size: driver.Size{Width: 200, Height: 200}}, events: 1 << driver.EventPan}
+	root.children = []*view{outer}
+	w := &window{
+		engine:   eng,
+		root:     root.id,
+		views:    []*view{nil, root, outer},
+		animator: driver.NewAnimator(func(driver.Event) {}),
+	}
+	outer.win = w
+	root.win = w
+
+	// 1. Pending pan on outer is cleared silently when another node (3) blocks native.
+	w.panDown(driver.Point{X: 20, Y: 20}, driver.PointerMouse)
+	if w.panning == nil || w.panning.v != outer {
+		t.Fatalf("panDown did not start pending pan on outer: %+v", w.panning)
+	}
+	w.setBlockNative(3)
+	if w.panning != nil {
+		t.Fatal("setBlockNative(3) did not clear pending pan on outer (id=2)")
+	}
+
+	// 2. While blockNative == 3, panDown does not start a new pan on outer (id=2).
+	w.panDown(driver.Point{X: 20, Y: 20}, driver.PointerMouse)
+	if w.panning != nil {
+		t.Fatal("panDown started pan on outer while another node held blockNative")
+	}
+
+	// 3. Clearing blockNative allows panDown again; own ID (2) preserves active pan, other ID (3) cancels it.
+	w.setBlockNative(0)
+	w.panDown(driver.Point{X: 20, Y: 20}, driver.PointerMouse)
+	if w.panning == nil {
+		t.Fatal("panDown failed after setBlockNative(0)")
+	}
+	w.panning.active = true
+	w.panning.lastPage = driver.Point{X: 40, Y: 20}
+	w.setBlockNative(outer.id)
+	if w.panning == nil || !w.panning.active {
+		t.Fatal("setBlockNative(outer.id) cancelled outer's own pan")
+	}
+	w.setBlockNative(3)
+	if w.panning != nil {
+		t.Fatal("setBlockNative(3) did not cancel active pan on outer")
+	}
+}
+
+// TestATakenReleaseEndsTheMirroredCursor ends the cursor shown on the grabbed widget when a drag keeps the button's release from the window.
+func TestATakenReleaseEndsTheMirroredCursor(t *testing.T) {
+	prev := gtkWidgetSetCursor
+	t.Cleanup(func() { gtkWidgetSetCursor = prev })
+	cursors := map[uintptr]uintptr{101: 7}
+	gtkWidgetSetCursor = func(widget, cursor uintptr) { cursors[widget] = cursor }
+	w := &window{surface: 100, grabCursorWidget: 101, pointerState: gdkButton1}
+	w.releaseTaken(driver.Point{})
+	if w.grabCursorWidget != 0 || cursors[101] != 0 || w.pointerState != 0 {
+		t.Errorf("after the release: widget %d, cursor %d, state %d; want none", w.grabCursorWidget, cursors[101], w.pointerState)
+	}
+}
+
+func TestAccessDescriptionIncludesCurrentState(t *testing.T) {
+	for _, tc := range []struct {
+		lang string
+		p    driver.ViewProps
+		want string
+	}{
+		{"en", driver.ViewProps{}, ""},
+		{"en", driver.ViewProps{Hint: "Opens page"}, "Opens page"},
+		{"en", driver.ViewProps{Current: driver.AccessibilityCurrentTrue}, "current"},
+		{"en", driver.ViewProps{Current: driver.AccessibilityCurrentPage}, "current page"},
+		{"en", driver.ViewProps{Current: driver.AccessibilityCurrentStep}, "current step"},
+		{"en", driver.ViewProps{Current: driver.AccessibilityCurrentLocation}, "current location"},
+		{"en", driver.ViewProps{Current: driver.AccessibilityCurrentDate}, "current date"},
+		{"en", driver.ViewProps{Current: driver.AccessibilityCurrentTime}, "current time"},
+		{"en", driver.ViewProps{Current: driver.AccessibilityCurrentPage, Hint: "Opens page"}, "current page, Opens page"},
+		{"zh-Hans", driver.ViewProps{Current: driver.AccessibilityCurrentPage, Description: "第 2 页"}, "当前页面，第 2 页"},
+		{"zh-Hant", driver.ViewProps{Current: driver.AccessibilityCurrentStep}, "目前步驟"},
+		{"ja", driver.ViewProps{Current: driver.AccessibilityCurrentDate, Hint: "今日"}, "現在の日付、今日"},
+	} {
+		if got := accessDescription(&tc.p, tc.lang); got != tc.want {
+			t.Errorf("accessDescription(%+v, %q) = %q, want %q", tc.p, tc.lang, got, tc.want)
+		}
+	}
+	if got := roleNick(driver.KindView, &driver.ViewProps{Current: driver.AccessibilityCurrentStep}, false); got != "group" {
+		t.Errorf("roleNick for bare current view = %q, want group", got)
 	}
 }

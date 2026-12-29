@@ -31,6 +31,7 @@ func ProbeCompositorCapabilities(appID string) CompositorCapabilities {
 		DesktopSession:    os.Getenv("DESKTOP_SESSION"),
 		SwaySock:          os.Getenv("SWAYSOCK"),
 		HyprlandSignature: os.Getenv("HYPRLAND_INSTANCE_SIGNATURE"),
+		GDKWaylandDisable: os.Getenv("GDK_WAYLAND_DISABLE"),
 	}
 	if gtkGetMinorVersion != nil {
 		probe.GTKMinorVersion = gtkGetMinorVersion()
@@ -44,11 +45,16 @@ func ProbeCompositorCapabilities(appID string) CompositorCapabilities {
 	switch probe.GDKBackend {
 	case "wayland":
 		probe.WaylandGlobals = probeWaylandGlobals()
+		if probe.WaylandGlobals[ProtoExtBackgroundEffect] >= MinVersionExtBackgroundEffect &&
+			!waylandProtocolDisabled(probe.GDKWaylandDisable, ProtoExtBackgroundEffect) {
+			probe.ExtBackgroundEffectNoBlur = !waylandExtBackgroundEffectHasBlur()
+		}
 		loaded := loadLayerShell()
 		probe.LayerShellLoaded = loaded.api != nil && loaded.api.supported() != 0
 	case "x11":
 		probe.X11NetActiveWindow = x11SupportsNetWMHint(gdk, "_NET_ACTIVE_WINDOW")
 		probe.X11NetWMDesktop = x11SupportsNetWMHint(gdk, "_NET_WM_DESKTOP")
+		probe.X11KDEBlurBehindRegion = x11SupportsNetWMHint(gdk, x11AtomNameKDEBlurBehindRegion)
 		probe.X11FrameControl = bindX11Frames()
 		probe.X11SkipTaskbarHint = skipTaskbarHint()
 		probe.X11ScreenSaverExt = x11HasScreenSaver()

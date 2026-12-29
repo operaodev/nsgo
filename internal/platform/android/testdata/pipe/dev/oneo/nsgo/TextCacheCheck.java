@@ -30,6 +30,7 @@ public final class TextCacheCheck {
         check(first != null && first.value.fontSize == 16 && first.value.text.equals("main"), "first surface");
         check(overlay != null && overlay.value.fontSize == 40 && overlay.value.text.equals("甲😀"), "overlay density");
         check(overlay.clip == 2 && overlay.shadow != null && overlay.shadow.x == 5, "layout decoration handoff");
+        check(first.linkRanges == null && Arrays.equals(overlay.linkRanges, new int[]{3, 7}), "layout link ranges handoff");
         check(cache.show(OVERLAY, 31) == overlay, "repeated mount lost the shown layout");
 
         cache.setDensity(OVERLAY, 3);
@@ -59,6 +60,26 @@ public final class TextCacheCheck {
         check(lineWidth(cache, 31, 0) == 20, "closing the overlay disposed first-surface text");
 
         verifyBatch(cache, firstPrepare);
+        verifyWordBreak(cache);
+    }
+
+    private static void verifyWordBreak(TextCache cache) throws IOException {
+        ByteArrayOutputStream req = new ByteArrayOutputStream();
+        DataOutputStream out = new DataOutputStream(req);
+        out.writeLong(88);
+        out.writeByte(Protocol.TEXT_WORD_BREAK);
+        Protocol.writeString(out, "hello world");
+        DataInputStream in = reply(cache.request(req.toByteArray()), 88, Protocol.TEXT_WORD_BREAK);
+        int count = in.readInt();
+        check(count >= 4, "word break boundary count");
+        int prev = -1;
+        for (int i = 0; i < count; i++) {
+            int b = in.readInt();
+            check(i == 0 ? b == 0 : b > prev, "strictly increasing word boundaries");
+            prev = b;
+        }
+        check(prev == "hello world".length(), "word break ends at UTF-16 length");
+        check(in.read() == -1, "trailing word break bytes");
     }
 
     private static void verifyBatch(TextCache cache, byte[] firstPrepare) throws IOException {

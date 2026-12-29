@@ -2,6 +2,7 @@ package driver
 
 import (
 	"slices"
+	"strings"
 	"unicode/utf16"
 )
 
@@ -214,6 +215,12 @@ const (
 // the app's appearance.
 type KeyboardAppearance uint8
 
+const (
+	KeyboardAppearanceDefault KeyboardAppearance = iota
+	KeyboardAppearanceLight
+	KeyboardAppearanceDark
+)
+
 // AutoComplete says what a field holds, for the system's autofill and
 // suggestions: React Native's autoComplete, which iOS maps to its
 // textContentType.
@@ -310,6 +317,22 @@ func UTF16Units(s string, bytes int) int {
 	return UTF16Len(s[:min(max(bytes, 0), len(s))])
 }
 
+// CaretAfter is where a field's caret goes, in UTF-16 units, when the app
+// replaces old, with the caret at caret, by text: it stays in front of
+// what follows it, as after an edit the app rejected or reformatted
+// before it, or else behind what precedes it. When neither is left it
+// keeps its offset, within text.
+func CaretAfter(old string, caret int, text string) int {
+	at := UTF16Offset(old, caret)
+	if rest := old[at:]; strings.HasSuffix(text, rest) {
+		return UTF16Units(text, len(text)-len(rest))
+	}
+	if before := old[:at]; strings.HasPrefix(text, before) {
+		return UTF16Units(text, at)
+	}
+	return UTF16Units(text, UTF16Offset(text, caret))
+}
+
 // LimitEdit is what a field with maxLength keeps of an edit replacing
 // replaced units of text with insert: insert cut to the room left, as
 // the platforms' own limits do. ok is false when nothing of a non-empty
@@ -324,6 +347,14 @@ func LimitEdit(text string, replaced int, insert string, maxLength int) (kept st
 		kept = ""
 	}
 	return kept, kept != "" || insert == ""
+}
+
+// LineFeeds makes every line break one line feed, as a multiline field holds them.
+func LineFeeds(s string) string {
+	if !strings.Contains(s, "\r") {
+		return s
+	}
+	return strings.ReplaceAll(strings.ReplaceAll(s, "\r\n", "\n"), "\r", "\n")
 }
 
 // SingleLine replaces line breaks with spaces, as a single-line field holds

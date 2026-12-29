@@ -3,6 +3,7 @@ package android
 import (
 	"errors"
 	"io/fs"
+	"math/bits"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -48,6 +49,7 @@ func TestJavaHandshakeConstantsMatchGo(t *testing.T) {
 	checkInt("ENGINE_HANDSHAKE", 48)
 	checkInt("EXT_ENGINE_HANDSHAKE", 21)
 	checkInt("TEXT_BATCH", uint32(textBatch))
+	checkInt("TEXT_WORD_BREAK", uint32(textWordBreak))
 
 	checkBit := func(name string, want uint64) {
 		t.Helper()
@@ -77,8 +79,75 @@ func TestJavaHandshakeConstantsMatchGo(t *testing.T) {
 	checkBit("FEAT_EDIT_COMMAND", featEditCommand)
 	checkBit("FEAT_ASSET_PACKS", featAssetPacks)
 	checkBit("FEAT_COMMIT_COMPOSITION", featCommitComposition)
+	checkBit("FEAT_SELECTION_HIGHLIGHT", featSelectionHighlight)
+	checkBit("FEAT_KEYFRAME_FRAME_RATE", featKeyframeFrameRate)
+	checkBit("FEAT_WORD_BREAK", featWordBreak)
+	checkBit("FEAT_IMAGE_DECODE", featImageDecode)
+	checkBit("FEAT_DECODERS", featDecoders)
+	checkBit("FEAT_CLEAR_TEXT_SELECTION", featClearTextSelection)
+	checkBit("FEAT_WHEEL_ACTIVATION", featWheelActivation)
+	checkBit("FEAT_MASK_IMAGE", featMaskImage)
+	checkBit("FEAT_STYLE_SHADOW", featStyleShadow)
+	checkBit("FEAT_MODAL_BACK_PREVIEW", featModalBackPreview)
+	checkBit("FEAT_KEYFRAME_FILL", featKeyframeFill)
+	checkBit("FEAT_SOUND_REGION", featSoundRegion)
+	checkBit("FEAT_GPU_FRAME_DONE", featGPUFrameDone)
+	checkBit("FEAT_CLIP_PATH", featClipPath)
+	checkBit("FEAT_GPU_BIND_GROUP_SUBRESOURCE", featGPUBindGroupSubresource)
+	checkBit("FEAT_SYSTEM_PROXY", featSystemProxy)
+	checkBit("FEAT_AUDIO_MICROS", featAudioMicros)
+	checkBit("FEAT_TEXT_LOUPE", featTextLoupe)
+	checkBit("FEAT_COMPOSITION_DETAIL", featCompositionDetail)
+	checkBit("FEAT_POPUP_ANCHOR", featPopupAnchor)
+	checkBit("FEAT_LINE_BREAK", featLineBreak)
+	checkBit("FEAT_LAYOUT_CONTINUE", featLayoutContinue)
+	checkBit("FEAT_ITEM_MOTION", featItemMotion)
+	checkBit("FEAT_MENU_ICONS", featMenuIcons)
+	checkBit("FEAT_SELECTION_DETAIL", featSelectionDetail)
+	checkBit("FEAT_SELECTION_ACTIONS", featSelectionActions)
+	checkInt("EVENT_SELECTION_ACTION", uint32(driver.EventSelectionAction))
+	checkBit("FEAT_REMOVABLE_STORAGE", featRemovableStorage)
+	checkInt("REMOVABLE_STORAGE_STOP", removableStorageStop)
+	checkInt("REMOVABLE_STORAGE_WATCH", removableStorageWatch)
+	checkInt("LINE_BREAK_SPACES", uint32(driver.LineBreakSpaces))
+	checkInt("LINE_BREAK_ANYWHERE", uint32(driver.LineBreakAnywhere))
 	checkInt("ASSET_PACKS_WATCH", assetPacksWatch)
 	checkInt("ASSET_PACKS_FETCH", assetPacksFetch)
+}
+
+// TestFeatureBitsAreDistinct holds every feature of handshake.go and Protocol.java to a bit of its own, which the supported list holds: two features on one bit would have Go write fields the other end does not read.
+func TestFeatureBitsAreDistinct(t *testing.T) {
+	testhost.RequireSource(t)
+	for _, c := range []struct{ file, bit, supported string }{
+		{"handshake.go", `(?m)^\s*(feat\w+) +uint64 = 1 << (\d+)$`, `(?s)supportedProtocolFeatures uint64 = (.*?)\n\)`},
+		{filepath.Join("java", "dev", "oneo", "nsgo", "Protocol.java"), `(FEAT_\w+) = 1L << (\d+);`, `(?s)SUPPORTED_FEATURES = (.*?);`},
+	} {
+		src, err := os.ReadFile(c.file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		list := regexp.MustCompile(c.supported).FindSubmatch(src)
+		if list == nil {
+			t.Fatalf("%s has no list of supported features", c.file)
+		}
+		supported := map[string]bool{}
+		for _, name := range regexp.MustCompile(`\w+`).FindAllString(string(list[1]), -1) {
+			supported[name] = true
+		}
+		taken := map[string]string{}
+		for _, m := range regexp.MustCompile(c.bit).FindAllStringSubmatch(string(src), -1) {
+			if other := taken[m[2]]; other != "" {
+				t.Errorf("%s: %s and %s are both bit %s", c.file, other, m[1], m[2])
+			}
+			taken[m[2]] = m[1]
+			if !supported[m[1]] {
+				t.Errorf("%s: %s is not in the supported features", c.file, m[1])
+			}
+		}
+		if len(taken) != len(supported) || len(taken) != bits.OnesCount64(supportedProtocolFeatures) {
+			t.Errorf("%s: %d features, %d supported, of %d bits", c.file, len(taken), len(supported), bits.OnesCount64(supportedProtocolFeatures))
+		}
+	}
 }
 
 // TestHandshakeCompatibilityMatrix verifies protocol negotiation across matching peers,
@@ -315,6 +384,18 @@ func TestWebConfigCheckpointWireEncoding(t *testing.T) {
 	if v2Off.buf[len(v2Off.buf)-1] != 0 {
 		t.Fatalf("checkpoint opt-out flag byte = %d, want 0", v2Off.buf[len(v2Off.buf)-1])
 	}
+	cfg.Inspectable = true
+	var inspectable writer
+	writeWebConfigWith(&inspectable, cfg, true)
+	if got := inspectable.buf[len(inspectable.buf)-1]; got != 2 {
+		t.Fatalf("inspectable flag byte = %d, want 2", got)
+	}
+	cfg.Inspectable, cfg.DownloadStart = false, true
+	var downloadStart writer
+	writeWebConfigWith(&downloadStart, cfg, true)
+	if got := downloadStart.buf[len(downloadStart.buf)-1]; got != 4 {
+		t.Fatalf("download start flag byte = %d, want 4", got)
+	}
 }
 
 // TestAndroidHandshakeAndMultiSurfaceLifecycle compiles and runs the real
@@ -330,6 +411,7 @@ func TestAndroidHandshakeAndMultiSurfaceLifecycle(t *testing.T) {
 		"java/dev/oneo/nsgo/NsgoBillingBridge.java",
 		"java/dev/oneo/nsgo/NsgoEngine.java",
 		"java/dev/oneo/nsgo/TextCache.java",
+		"java/dev/oneo/nsgo/WordBreak.java",
 		"java/dev/oneo/nsgo/ViewAttachment.java",
 		"java/dev/oneo/nsgo/NativeStateStore.java",
 	}
@@ -364,12 +446,18 @@ func TestAndroidWebAndVideoCheckpointRestore(t *testing.T) {
 	})
 }
 
-// TestClipboardPayload pins extClipboard's layout, which NsgoView reads: the operation, the flags with sensitive as bit 0, and the text.
+// TestClipboardPayload pins extClipboard's layout, which NsgoView reads: the operation, the flags with sensitive as bit 0 and HTML as bit 1, the text, and the HTML.
 func TestClipboardPayload(t *testing.T) {
 	var w writer
-	writeClipboard(&w, clipboardSet, "s3cret", true)
+	writeClipboard(&w, clipboardSet, "s3cret", "", true)
 	r := reader{buf: w.buf}
 	if op, flags, text := r.byte(), r.byte(), r.str(); op != clipboardSet || flags != 1 || text != "s3cret" || len(r.buf) != 0 {
 		t.Errorf("payload = op %d flags %d text %q, %d bytes left", op, flags, text, len(r.buf))
+	}
+	w = writer{}
+	writeClipboard(&w, clipboardSet, "bold", "<b>bold</b>", false)
+	r = reader{buf: w.buf}
+	if op, flags, text, html := r.byte(), r.byte(), r.str(), r.str(); op != clipboardSet || flags != 2 || text != "bold" || html != "<b>bold</b>" || len(r.buf) != 0 {
+		t.Errorf("payload = op %d flags %d text %q html %q, %d bytes left", op, flags, text, html, len(r.buf))
 	}
 }

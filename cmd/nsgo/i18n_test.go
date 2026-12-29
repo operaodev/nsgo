@@ -10,9 +10,11 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
+	"github.com/nsgo-dev/nsgo/i18n"
 	"github.com/nsgo-dev/nsgo/internal/fullmatrix"
 	"github.com/nsgo-dev/nsgo/internal/icumsg"
 )
@@ -221,6 +223,54 @@ offsetMissing: "{days, plural, one {#} other {#}}"
 		if !strings.Contains(all, want) {
 			t.Errorf("no warning saying %q in\n%s", want, all)
 		}
+	}
+}
+
+// TestTextLine writes each text so that a raw string literal and a line of i18n.NewTextLines give it back.
+func TestTextLine(t *testing.T) {
+	for _, text := range []string{
+		"Plain", "", `a \n b "quoted" 100%`, `"starts with a quote`, "two\nlines", "a `b` \\` c", "ends with space ", "tab\t", "\tindented", "\r", "\ufeffmark", "世界",
+	} {
+		line := textLine(text)
+		literal, err := strconv.Unquote("`\n" + line + "\n`")
+		if err != nil {
+			t.Errorf("%q: %q does not stand in a raw string literal: %v", text, line, err)
+			continue
+		}
+		if got := i18n.NewTextLines(literal).At(0); got != text || strings.Count(literal, "\n") != 2 {
+			t.Errorf("%q reads as %q", text, got)
+		}
+	}
+}
+
+// TestNewMessageAddsLines checks that a message without arguments changes no line of the generated code of the others, so that version control can merge two branches that each add one.
+func TestNewMessageAddsLines(t *testing.T) {
+	generate := func(en, ja string) []string {
+		t.Helper()
+		dir := t.TempDir()
+		for name, text := range map[string]string{"en.yaml": en, "ja.yaml": ja} {
+			if err := os.WriteFile(filepath.Join(dir, name), []byte(text), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		c, ds := loadCatalog(dir, "en")
+		if err := ds.err(); err != nil {
+			t.Fatal(err)
+		}
+		code, err := c.generate()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.Split(string(code), "\n")
+	}
+	before := generate("one: One\ntwo: Two\nthree: Three\n", "one: 一\ntwo: 二\nthree: 三\n")
+	after := generate("one: One\nnew: A new one\ntwo: Two\nthree: Three\n", "one: 一\nnew: 新規\ntwo: 二\nthree: 三\n")
+	for _, line := range before {
+		i := slices.Index(after, line)
+		if i < 0 {
+			t.Fatalf("a new message changed or moved the line %q", line)
+		}
+		after = after[i+1:]
 	}
 }
 
@@ -899,12 +949,80 @@ func TestLacksModule(t *testing.T) {
 		{"missing go.sum entry for module providing package github.com/yuin/goldmark (imported by github.com/nsgo-dev/nsgo/base/textview); to add:", true},
 		{"no required module provides package example.com/x; to add it:", true},
 		{"go: updates to go.mod needed; to update it:\n\tgo mod tidy", true},
+		{"module example.com/dep provides package example.com/dep and is replaced but not required; to add it:", true},
 		{"cannot find package \"fmtx\" in GOROOT", false},
 		{"", false},
 	} {
 		if got := lacksModule(c.err); got != c.want {
 			t.Errorf("lacksModule(%q) = %v, want %v", c.err, got, c.want)
 		}
+	}
+}
+
+// TestCatalogFirstRun writes an app's catalogs when the app already
+// imports its catalogs package and a module its go.mod lacks, with no
+// proxy to fetch from.
+func TestCatalogFirstRun(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds a module")
+	}
+	root, err := filepath.Abs("../..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum, err := os.ReadFile(filepath.Join(root, "go.sum"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	writeFiles(t, dir, map[string]string{
+		"go.mod":          "module example.com/first\n\ngo 1.27.5\n\nrequire github.com/nsgo-dev/nsgo v0.0.0\n\nreplace github.com/nsgo-dev/nsgo => " + root + "\n\nreplace github.com/example/dep => ./dep\n",
+		"go.sum":          string(sum),
+		"app.go":          "package app\n\nimport (\n\t_ \"example.com/first/locales\"\n\t_ \"github.com/nsgo-dev/nsgo/i18n\"\n)\n",
+		"locales/en.yaml": "greeting: \"Hello, {name}!\"\n",
+		"locales/stub.go": "package locales\n",
+		"dep/go.mod":      "module github.com/example/dep\n\ngo 1.27.5\n",
+		"dep/dep.go":      "package dep\n\nfunc Hello() string { return \"hi\" }\n",
+	})
+	// Seed a tidy go.mod for the app's imports with the catalogs package a stub, as an app generated before its catalogs exist.
+	seed := exec.Command("go", "mod", "tidy")
+	seed.Dir = dir
+	seed.Env = append(os.Environ(), "GOWORK=off", "GOPROXY=off")
+	if out, err := seed.CombinedOutput(); err != nil {
+		t.Fatalf("seed go mod tidy: %v\n%s", err, out)
+	}
+	if err := os.Remove(filepath.Join(dir, "locales", "stub.go")); err != nil {
+		t.Fatal(err)
+	}
+	writeFiles(t, dir, map[string]string{
+		"app.go": "package app\n\nimport (\n\t_ \"example.com/first/locales\"\n\t_ \"github.com/example/dep\"\n\t_ \"github.com/nsgo-dev/nsgo/i18n\"\n)\n",
+	})
+	t.Setenv("GOWORK", "off")
+	t.Setenv("GOPROXY", "off")
+	p := &project{Dir: dir}
+	p.I18n.Dir, p.I18n.Source = filepath.Join(dir, "locales"), "en"
+	ctx := context.Background()
+	if err := p.prepareCatalogs(ctx, false, "."); err != nil {
+		t.Fatalf("first prepareCatalogs: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "locales", genFile)); err != nil {
+		t.Fatalf("catalog_gen.go not written: %v", err)
+	}
+	if err := p.prepareCatalogs(ctx, true, "."); err != nil {
+		t.Fatalf("check after writing: %v", err)
+	}
+	mod, err := os.ReadFile(filepath.Join(dir, "go.mod"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(mod), "github.com/example/dep") {
+		t.Errorf("go.mod lacks the third-party module:\n%s", mod)
+	}
+	// An unrelated in-module YAML directory is not the app's catalogs package
+	// and must not be treated as pendingCatalogs.
+	writeFiles(t, dir, map[string]string{"configs/prod.yaml": "port: 8080\n"})
+	if p.pendingCatalogs([]goPackage{{importPath: "example.com/first/configs", err: "no required module provides package example.com/first/configs; to add it:"}}) {
+		t.Error("pendingCatalogs matched a non-catalog YAML directory")
 	}
 }
 

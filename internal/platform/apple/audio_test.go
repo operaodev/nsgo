@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -601,6 +602,93 @@ func TestALoopingSoundRepeatsItsRegion(t *testing.T) {
 	})
 }
 
+// TestASoundStartsAtItsOffset renders offline playbacks of a sound with a 100 ms intro at one level, a 200 ms body at another and 100 ms of silence after it: one 150 ms in plays the 150 ms left of the body and stops, and one looping from 100 to 300 ms that starts 350 ms in, past its loop's end, starts inside the body and never plays the intro.
+func TestASoundStartsAtItsOffset(t *testing.T) {
+	const rate = 44100
+	data := wavOf(400*time.Millisecond, rate, 1)
+	for i := range (len(data) - 44) / 2 {
+		level := int16(0)
+		switch {
+		case i < rate/10:
+			level = 16384
+		case i < 3*rate/10:
+			level = 8192
+		}
+		binary.LittleEndian.PutUint16(data[44+i*2:], uint16(level))
+	}
+	// render plays r and returns what the engine rendered from the playback's first sound on, up to frames of it.
+	render := func(r driver.AudioRequest, frames int) []float32 {
+		ta := newTestAudio(t)
+		ta.send(1, driver.AudioRequest{Command: driver.AudioLoad, Source: driver.ImageSource{Data: data},
+			MaxBytes: driver.MaxSoundBytes, MaxDuration: driver.MaxSoundDuration})
+		ta.wait(1, driver.AudioLoaded, 5*time.Second, nil)
+		var out []float32
+		onMain(func() {
+			const block = 2048
+			engine := objc.ID(Class("AVAudioEngine")).Send(sel("alloc")).Send(sel("init"))
+			ta.audio.engine = engine
+			format := ta.audio.sounds[1].format
+			var nsErr objc.ID
+			if !objc.Send[bool](engine, sel("enableManualRenderingMode:format:maximumFrameCount:error:"), 0, format, uint32(block), unsafe.Pointer(&nsErr)) {
+				t.Error(describeError(nsErr, "could not start offline audio rendering"))
+				return
+			}
+			engine.Send(sel("mainMixerNode"))
+			r.Command, r.Volume, r.Rate = driver.AudioPlay, 1, 1
+			ta.audio.Handle(1, &r)
+			ta.audio.flush()
+			pcm := objc.ID(Class("AVAudioPCMBuffer")).Send(sel("alloc")).Send(sel("initWithPCMFormat:frameCapacity:"), format, uint32(block))
+			defer pcm.Send(sel("release"))
+			for rendered := 0; len(out) < frames && rendered < 4*rate; {
+				if status := objc.Send[int](engine, sel("renderOffline:toBuffer:error:"), uint32(block), pcm, unsafe.Pointer(&nsErr)); status != 0 {
+					t.Errorf("offline render returned %d: %s", status, describeError(nsErr, "render failed"))
+					return
+				}
+				count := int(objc.Send[uint32](pcm, sel("frameLength")))
+				channels := objc.Send[**float32](pcm, sel("floatChannelData"))
+				if count == 0 || channels == nil || *channels == nil {
+					t.Error("the engine rendered no PCM frames")
+					return
+				}
+				rendered += count
+				for _, value := range unsafe.Slice(*channels, count) {
+					if len(out) > 0 || math.Abs(float64(value)) >= 0.05 {
+						out = append(out, value)
+					}
+				}
+			}
+			ta.audio.Handle(1, &driver.AudioRequest{Command: driver.AudioStop})
+		})
+		return out[:min(len(out), frames)]
+	}
+	// The mixer plays a centered mono voice about 3 dB down, the intro near 0.35 and the body near 0.18.
+	intro := func(v float32) bool { return math.Abs(float64(v)) > 0.27 }
+
+	once := render(driver.AudioRequest{Position: 150 * time.Millisecond}, rate/2)
+	sounding := 0
+	for i, v := range once {
+		if intro(v) {
+			t.Fatalf("the playback 150 ms in played the intro %v after it started", time.Duration(i)*time.Second/rate)
+		}
+		if math.Abs(float64(v)) >= 0.05 {
+			sounding = i + 1
+		}
+	}
+	if played := time.Duration(sounding) * time.Second / rate; played < 140*time.Millisecond || played > 160*time.Millisecond {
+		t.Errorf("the playback 150 ms in sounded for %v, want the body's 150 ms left", played)
+	}
+
+	looped := render(driver.AudioRequest{Loop: true, LoopStart: 100 * time.Millisecond, LoopEnd: 300 * time.Millisecond, Position: 350 * time.Millisecond}, rate)
+	if len(looped) < rate {
+		t.Fatalf("the looping playback rendered %d frames, want %d", len(looped), rate)
+	}
+	for i, v := range looped {
+		if intro(v) {
+			t.Fatalf("the looping playback 350 ms in played the intro %v after it started", time.Duration(i)*time.Second/rate)
+		}
+	}
+}
+
 func TestRaisedSoundPlaybackLimitKeepsTheRestrictedCap(t *testing.T) {
 	ta := newTestAudio(t)
 	const limit = 48
@@ -1109,6 +1197,20 @@ func TestAudioFileURLRefusesWhatNoURLNames(t *testing.T) {
 	})
 }
 
+// TestPlayerSourceOnAnotherHost checks that a player opens no local file for a file: URL that names another host.
+func TestPlayerSourceOnAnotherHost(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "a.wav")
+	if err := os.WriteFile(path, wavOf(time.Millisecond, 8000, 1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for host, want := range map[string]string{"": "", "localhost": "", "server": driver.AudioNotSupported} {
+		got, _, code, message := resolvePlayerSource(driver.ImageSource{URI: "file://" + host + path})
+		if code != want || want == "" && got != path || want != "" && got != "" {
+			t.Errorf("host %q: played %q with code %q (%s), want code %q", host, got, code, message, want)
+		}
+	}
+}
+
 // toneWAV is length of a 440 Hz sine wave as 16-bit PCM WAV at rate with channels.
 func toneWAV(length time.Duration, rate, channels int) []byte {
 	b := wavOf(length, rate, channels)
@@ -1251,6 +1353,128 @@ func TestASoundPansStereo(t *testing.T) {
 			}
 			if lRight >= 0.01 || rRight <= 0.1 {
 				t.Errorf("%s pan=+1: got L=%.4f R=%.4f, want left silent and right audible", tc.name, lRight, rRight)
+			}
+		})
+	}
+}
+
+// TestASoundPlaysLouderAboveUnity renders a sound offline through AVAudioEngine at volume 1 and at 1.3, then after a live change to 1.3, and checks the louder ones' RMS is 1.3 times the first: the voice's mixer amplifies past 1, where AVAudioMixing's volume stops.
+func TestASoundPlaysLouderAboveUnity(t *testing.T) {
+	ta := newTestAudio(t)
+	ta.send(1, driver.AudioRequest{Command: driver.AudioLoad, Source: driver.ImageSource{Data: toneWAV(time.Second, 44100, 1)},
+		MaxBytes: driver.MaxSoundBytes, MaxDuration: driver.MaxSoundDuration})
+	ta.wait(1, driver.AudioLoaded, 5*time.Second, nil)
+	render := func(volume, set float32) (rms float64) {
+		onMain(func() {
+			if ta.audio.engine == 0 && !ta.enableOfflineRendering() {
+				return
+			}
+			ta.audio.play(1, &driver.AudioRequest{Command: driver.AudioPlay, Playback: 1, Volume: volume, Rate: 1})
+			if set != 0 {
+				ta.audio.Handle(1, &driver.AudioRequest{Command: driver.AudioPlaybackSet, Playback: 1, Volume: set, Rate: 1})
+			}
+			ta.audio.flush()
+			if len(ta.audio.voices) == 0 {
+				t.Error("no voice")
+				return
+			}
+			left, right := ta.renderPlayingRMS(ta.audio.voices[0].player)
+			rms = (left + right) / 2
+			ta.audio.stop(1)
+		})
+		return rms
+	}
+	unity, played, changed := render(1, 0), render(1.3, 0), render(0.5, 1.3)
+	t.Logf("RMS at volume 1 %.4f, at 1.3 %.4f, changed to 1.3 %.4f", unity, played, changed)
+	if unity < 0.1 {
+		t.Fatalf("a sound at volume 1 rendered RMS %.4f", unity)
+	}
+	for _, c := range []struct {
+		name string
+		rms  float64
+	}{{"played at 1.3", played}, {"changed to 1.3", changed}} {
+		if ratio := c.rms / unity; math.Abs(ratio-1.3) > 0.03 {
+			t.Errorf("a sound %s rendered %.3f times as loud as at 1, want 1.3", c.name, ratio)
+		}
+	}
+}
+
+// levelWAV is length of a constant level, a 16-bit sample, as mono WAV at rate.
+func levelWAV(length time.Duration, rate int, level int16) []byte {
+	b := wavOf(length, rate, 1)
+	for at := 44; at+2 <= len(b); at += 2 {
+		binary.LittleEndian.PutUint16(b[at:], uint16(level))
+	}
+	return b
+}
+
+// renderOnset renders the offline engine until it has the left channel's frames from the last silent frame before the first sample it plays, which is above -74 dBFS as the varispeed rings a little ahead of it, on the main thread, and returns them, nil when that sample does not come within a second.
+func (ta *testAudio) renderOnset(frames int) []float32 {
+	const block, maxFrames = 512, 44100
+	outFmt := ta.audio.engine.Send(sel("manualRenderingFormat"))
+	buf := objc.ID(Class("AVAudioPCMBuffer")).Send(sel("alloc")).Send(sel("initWithPCMFormat:frameCapacity:"), outFmt, uint32(block))
+	defer buf.Send(sel("release"))
+	var left []float32
+	onset := -1
+	for len(left) < maxFrames {
+		var nsErr objc.ID
+		if status := objc.Send[int](ta.audio.engine, sel("renderOffline:toBuffer:error:"), uint32(block), buf, unsafe.Pointer(&nsErr)); status != 0 {
+			ta.t.Errorf("renderOffline status %d: %s", status, describeError(nsErr, "failed"))
+			return nil
+		}
+		n := int(objc.Send[uint32](buf, sel("frameLength")))
+		channels := objc.Send[*[2]*float32](buf, sel("floatChannelData"))
+		left = append(left, unsafe.Slice(channels[0], n)...)
+		if onset < 0 {
+			onset = slices.IndexFunc(left, func(v float32) bool { return math.Abs(float64(v)) > 2e-4 })
+		}
+		if onset >= 0 && len(left) >= onset-1+frames {
+			return left[max(onset-1, 0) : onset-1+frames]
+		}
+	}
+	return nil
+}
+
+// TestASoundFadesInFromItsFirstSample renders a sound of one level offline, played with a 10 ms FadeIn, and checks that from its first sample the output rises linearly from silence to that level over 10 ms and then holds it, once, looping a sound shorter than the fade, and looping a region of a sound, whose fade ends before the region or inside it.
+func TestASoundFadesInFromItsFirstSample(t *testing.T) {
+	const rate, ramp = 44100, 441 // 10 ms
+	for _, tc := range []struct {
+		name               string
+		length             time.Duration
+		loop               bool
+		loopStart, loopEnd time.Duration
+	}{
+		{"once", time.Second, false, 0, 0},
+		{"looping a shorter sound", 4 * time.Millisecond, true, 0, 0},
+		// The fade ends inside the loop's first pass, before its region.
+		{"looping a region", time.Second, true, 100 * time.Millisecond, 300 * time.Millisecond},
+		// The fade runs through the intro and around the region, ending inside it.
+		{"looping a shorter region", 4 * time.Millisecond, true, time.Millisecond, 3 * time.Millisecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ta := newTestAudio(t)
+			ta.send(1, driver.AudioRequest{Command: driver.AudioLoad, Source: driver.ImageSource{Data: levelWAV(tc.length, rate, 16000)},
+				MaxBytes: driver.MaxSoundBytes, MaxDuration: driver.MaxSoundDuration})
+			ta.wait(1, driver.AudioLoaded, 5*time.Second, nil)
+			var out []float32
+			onMain(func() {
+				if !ta.enableOfflineRendering() {
+					return
+				}
+				ta.audio.play(1, &driver.AudioRequest{Command: driver.AudioPlay, Volume: 1, Rate: 1, Loop: tc.loop, LoopStart: tc.loopStart, LoopEnd: tc.loopEnd, FadeIn: 10 * time.Millisecond})
+				ta.audio.flush()
+				out = ta.renderOnset(3 * ramp)
+				ta.audio.stop(1)
+			})
+			if out == nil {
+				t.Fatal("the sound did not play")
+			}
+			level := float64(out[2*ramp])
+			for k, v := range out {
+				want := level * min(float64(k)/ramp, 1)
+				if math.Abs(float64(v)-want) > 0.01*level {
+					t.Fatalf("frame %d of the fade = %.4f, want %.4f (%.4f at full level); frames: %v", k, v, want, level, out[:min(len(out), k+8)])
+				}
 			}
 		})
 	}

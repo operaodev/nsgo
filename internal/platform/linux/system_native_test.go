@@ -19,20 +19,70 @@ import (
 
 	"github.com/nsgo-dev/nsgo/core"
 	"github.com/nsgo-dev/nsgo/internal/driver"
+	"github.com/nsgo-dev/nsgo/internal/exif/exiftest"
 )
 
 func TestSettingsToWatchIncludesColorScheme(t *testing.T) {
-	names := settingsToWatch(true)
+	names := settingsToWatch(true, true)
 	if !slices.Contains(names, "gtk-interface-color-scheme") {
 		t.Fatal("GTK 4.20 color scheme is not watched")
 	}
-	if slices.Contains(settingsToWatch(false), "gtk-interface-color-scheme") {
-		t.Fatal("pre-4.20 settings watch a color scheme that does not exist")
+	if old := settingsToWatch(false, false); slices.Contains(old, "gtk-interface-color-scheme") || slices.Contains(old, "gtk-interface-reduced-motion") {
+		t.Fatal("pre-4.20 settings watch settings that do not exist")
+	}
+	if !slices.Contains(names, "gtk-enable-primary-paste") {
+		t.Fatal("gtk-enable-primary-paste is not watched")
 	}
 }
 
+// TestReducedMotionFollowsEitherSetting turns off GTK's animations and, on GTK 4.22 and later, asks for reduced motion alone: the app hears of each as it changes.
+func TestReducedMotionFollowsEitherSetting(t *testing.T) {
+	if testing.Short() {
+		t.Skip("opens a window")
+	}
+	w := startTestWindow(t, func(*core.Scope) core.Node { return core.View{} }, Options{Title: "nsgo-reduced-motion", Width: 200, Height: 100})
+	var settings uintptr
+	set := func(name string, value int32) {
+		w.onLoop(t, func() { gObjectSetBool(settings, cstr(name), value, 0) })
+	}
+	reduced := func(want bool, when string) {
+		t.Helper()
+		waitFrameCondition(t, fmt.Sprintf("ReduceMotion is not %v %s", want, when), func() (ok bool) {
+			w.onLoop(t, func() { ok = w.env.ReduceMotion == want })
+			return
+		})
+	}
+	w.onLoop(t, func() { settings = gtkSettingsGetDefault() })
+	names := []string{"gtk-enable-animations"}
+	if reducedMotion() {
+		names = append(names, "gtk-interface-reduced-motion")
+	}
+	t.Cleanup(func() {
+		w.onLoop(t, func() {
+			for _, name := range names {
+				gtkSettingsResetProperty(settings, cstr(name))
+			}
+		})
+	})
+	set("gtk-enable-animations", 1)
+	if reducedMotion() {
+		set("gtk-interface-reduced-motion", 0)
+	}
+	reduced(false, "with animations on")
+	set("gtk-enable-animations", 0)
+	reduced(true, "with animations off")
+	set("gtk-enable-animations", 1)
+	reduced(false, "with animations on again")
+	if !reducedMotion() {
+		return
+	}
+	set("gtk-interface-reduced-motion", motionReduce)
+	reduced(true, "with reduced motion asked for")
+	set("gtk-interface-reduced-motion", 0)
+	reduced(false, "with it no longer asked for")
+}
+
 var (
-	gtkWindowGetToplevels   func() uintptr
 	gTypeNameFromInstance   func(instance uintptr) uintptr
 	gtkFileChooserSetFile   func(chooser, file, err uintptr) int32
 	gtkDialogResponse       func(dialog uintptr, response int32)
@@ -46,7 +96,6 @@ var (
 
 func init() {
 	if openLibs() == nil {
-		purego.RegisterLibFunc(&gtkWindowGetToplevels, gtkLib, "gtk_window_get_toplevels")
 		purego.RegisterLibFunc(&gTypeNameFromInstance, gobjectLib, "g_type_name_from_instance")
 		purego.RegisterLibFunc(&gtkFileChooserSetFile, gtkLib, "gtk_file_chooser_set_file")
 		purego.RegisterLibFunc(&gtkDialogResponse, gtkLib, "gtk_dialog_response")
@@ -165,12 +214,34 @@ func TestServicesReachGTK(t *testing.T) {
 	}); got != "true true {3 2} false" {
 		t.Errorf("image = %s", got)
 	}
+	cx.Post(func() { cx.SetClipboardImage(exiftest.Encode("jpeg", 6)) })
+	if got := ask(func(say func(string)) {
+		cx.ReadClipboardImage(func(img core.ClipboardImage, _ bool, _ error) {
+			m, err := png.Decode(bytes.NewReader(img.PNG))
+			if err != nil {
+				say(err.Error())
+				return
+			}
+			say(exiftest.Check(m))
+		})
+	}); got != "" {
+		t.Errorf("an image with an EXIF orientation: %s", got)
+	}
 	cx.Post(func() { cx.SetClipboard("linux text") })
 	if got := ask(func(say func(string)) {
 		cx.ReadClipboard(func(s string) { cx.HasClipboardImage(func(has bool) { say(fmt.Sprintf("%s %v", s, has)) }) })
 	}); got != "linux text false" {
 		t.Errorf("text = %s", got)
 	}
+
+	// HTML goes beside the text, which plain readers still get.
+	cx.Post(func() { cx.SetClipboard("bold", core.ClipboardOptions{HTML: "<b>bold</b>"}) })
+	if got := ask(func(say func(string)) { cx.ReadClipboard(say) }); got != "bold" {
+		t.Errorf("text beside HTML = %q", got)
+	}
+	wait("the HTML's format", func() bool {
+		return gdkContentFormatsContainMimeType(gdkClipboardGetFormats(displayClipboard()), cstr("text/html")) != 0
+	})
 
 	// Files written to the clipboard read back as their file: URLs, offered to file managers as text/uri-list and GNOME's copy.
 	file := filepath.Join(t.TempDir(), "clip probe #1.txt")

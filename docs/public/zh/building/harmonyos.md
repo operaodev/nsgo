@@ -17,6 +17,7 @@ nsgo build -target harmonyos -run
 
 - 要用应用自己的 `id` 作为包名，把 `hvigorw` 放到 `PATH` 上，并把 `OHOS_BASE_SDK_HOME` 设为 API 26 的 OpenHarmony SDK。没有 SDK 时，`build.harmonyos_bundles` 会填充 id。
 - `harmonyos.permissions` 列出应用请求的权限，比如 `MICROPHONE`。
+- `harmonyos.min_sdk`（20 到 26）提高 HAP 的最低 API 版本（`compatibleSdkVersion`），`harmonyos.orientation` 设置 `EntryAbility` 冷启动时的屏幕方向，比如 `landscape` 或 `auto_rotation_landscape`。
 - [架构说明](https://github.com/nsgo-dev/nsgo/blob/main/docs/architecture/harmonyos.md)列出 ArkUI 能绘制的内容。
 
 ## 签名的 HAP

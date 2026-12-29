@@ -8,6 +8,7 @@ import (
 	"maps"
 	"math/rand/v2"
 	"path/filepath"
+	goruntime "runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -18,7 +19,7 @@ import (
 	"github.com/nsgo-dev/nsgo/internal/logging"
 )
 
-// WebView shows a web page in the platform's web view, which fills the view and takes its own pointer, wheel and keyboard input. Pages reach the app with window.nsgo.postMessage(data), which OnMessage and OnMessageFrom receive from the pages MessageOrigins allows; Ref.PostMessage dispatches a MessageEvent on the page's window.
+// WebView shows a web page in the platform's web view, which fills the view and takes its own pointer, wheel and keyboard input. Pages reach the app with window.nsgo.postMessage(data), which OnMessage and OnMessageFrom receive from the pages MessageOrigins allows; Ref.PostMessage dispatches a MessageEvent on the page's window. A view under DisplayNone since it was mounted loads nothing until it first shows, unless Ref.Reload loads it before; one hidden later keeps running, as RunInBackground says.
 type WebView struct {
 	// Source loads about:blank when neither Src nor HTML is set, clearing the previous page and reporting the usual load and navigation events.
 	Source WebSource
@@ -39,7 +40,7 @@ type WebView struct {
 	Headers map[string]string
 	// Incognito keeps website data in memory for this view, apart from the app's other web views, on Apple platforms, Windows, Linux and HarmonyOS. Android has one cookie store and one set of website data per app, so there it only keeps the view from the HTTP cache, DOM storage and saved form data. It is read when the native view is first made; changing it afterwards has no effect.
 	Incognito bool
-	// DataStore names a persistent website data store (profile) kept apart from the app's default store and from every other name on macOS 14+, iOS 17+, Windows and Linux: cookies, localStorage, IndexedDB and caches survive restarts and are shared only by web views with the same DataStore. Empty uses the app's default shared store, and Incognito takes precedence over DataStore. Check Env.HasIsolatedWebDataStore (or Env.WebViewCapabilities().IsolatedDataStore) before relying on named profiles: on Android, HarmonyOS, the web and Apple platforms before macOS 14 / iOS 17, setting a non-empty DataStore without Incognito fails closed, refusing to load the page and reporting OnError wrapping ErrWebDataStoreUnsupported (errors.ErrUnsupported) rather than silently sharing the default store. It is read when the native view is first made; changing it afterwards has no effect.
+	// DataStore names a persistent website data store (profile) kept apart from the app's default store and from every other name on macOS 14+, iOS 17+, Windows and Linux: cookies, localStorage, IndexedDB and caches survive restarts and are shared only by web views with the same DataStore. On macOS and Linux, a frame of another origin than its page keeps localStorage and IndexedDB only until the app quits, in the default store too, as WebKit holds a third party's storage in memory; iOS shares the engine, and is untested. Windows keeps a frame's as the page's. Such a frame can hand what it must keep to the page with window.parent.postMessage. Empty uses the app's default shared store, and Incognito takes precedence over DataStore. Check Env.HasIsolatedWebDataStore (or Env.WebViewCapabilities().IsolatedDataStore) before relying on named profiles: on Android, HarmonyOS, the web and Apple platforms before macOS 14 / iOS 17, setting a non-empty DataStore without Incognito fails closed, refusing to load the page and reporting OnError wrapping ErrWebDataStoreUnsupported (errors.ErrUnsupported) rather than silently sharing the default store. It is read when the native view is first made; changing it afterwards has no effect.
 	DataStore string
 	// Proxy routes this web view's network traffic through an HTTP, HTTPS or SOCKS5 proxy (such as WebProxy{URL: "socks5://127.0.0.1:1080"}) on macOS 14+, iOS 17+, Windows and Linux. Because these platforms attach proxy settings to the data store or network session, a proxy set with a DataStore applies to every view sharing that store (pass the same Proxy on each, as Windows reads it when the store's environment first starts); a proxy set without DataStore or Incognito uses an ephemeral store of its own so views on the default store stay direct. Apple's Network.framework always connects directly to loopback IP literals (127.0.0.1, ::1), while Windows and Linux route loopback addresses through the proxy unless listed in Bypass. Android, HarmonyOS, the web and Apple platforms before macOS 14 / iOS 17 cannot route a single view through a proxy and report OnError (wrapping errors.ErrUnsupported) without loading the page, as does an invalid proxy URL on any platform. It is read when the native view is first made; changing it afterwards has no effect.
 	Proxy WebProxy
@@ -57,6 +58,10 @@ type WebView struct {
 	BackForwardGestures bool
 	// Mobile shows the page as a phone sees it on Windows, macOS and Linux, for sites such as YouTube's Shorts that give their swipe-driven layout only to phones: the page gets a phone's user agent unless UserAgent is set, sees a touch screen without hover (navigator.maxTouchPoints, ontouchstart, and matchMedia's pointer: coarse and hover: none), and a drag with the mouse's primary button reaches it as a finger's touches, as does a wheel or trackpad scroll that nothing under it would scroll. Windows emulates Android Chrome through WebView2's DevTools protocol, as Chrome's device mode does, so stylesheets and native scrolling follow too. macOS, presenting iPhone Safari, and Linux, presenting Android Chrome, run a script before each page's own that makes the touch events, which pages see as untrusted, and pans what a drag the page leaves alone is over; stylesheets' media queries keep the desktop's pointer there. Phones, the web and mini programs show pages as they are.
 	Mobile bool
+	// Inspectable lets a release build's pages be opened in the engine's developer tools, as every other build's can be: Safari's Develop menu on macOS 13.3 and iOS 16.4 or later, Inspect in the page's own menu on Windows and Linux, and chrome://inspect on Android, where one such view makes every web view of the app inspectable. Leave it unset in what you ship: whoever has the device can then read and run scripts in the pages.
+	Inspectable bool
+	// RunInBackground keeps the page running while the view is out of sight, such as in a hidden window or under DisplayNone, on macOS 14 and iOS 17 or later. WebKit otherwise suspends a page, its timers and scripts included, minutes after it last showed, or seconds after it loaded when it never has. The page's timers still slow down, as in a browser's background tab. Windows, Linux, Android and the web do not suspend a page for its view being out of sight and ignore the setting, and no platform keeps a page going past the system suspending the whole app, as iOS does in the background. It is read when the native view is first made.
+	RunInBackground bool
 	// Media is what the pages may capture through getUserMedia:
 	// WebMicrophone, WebCamera or both. The system still asks the user
 	// for each device once, and a page asking for one Media leaves out is
@@ -70,7 +75,7 @@ type WebView struct {
 	Media WebMedia
 	// Subresources, when set, are the only subresources the pages may load, refused by the platform as they start: scripts, stylesheets, images, fonts, media, fetch and XMLHttpRequest, WebSockets and frames, whatever page the view shows. The top-level page is not one; Access holds where it goes. An empty WebSubresources lets a page load nothing; nil keeps the platform's own behavior. It is read when the native view is first made, as Incognito is. Platforms differ in what they hold to it: Windows and Android always load data: and blob: URLs, which WebView2 and Android WebView raise no request for, and Android WebSockets (docs/architecture/native-views.md#subresources).
 	Subresources *WebSubresources
-	// AllowNavigation, when not nil, narrows for this view alone the hosts its pages may show and navigate to at the top level, the source and Ref.Load included, whose HTML loses a base URL it leaves out: patterns as Access.WebHosts writes them ("*", "*.example.com" or a host), which the platform holds the view to as it holds a scope's, intersected with what the scope's Access grants, never widening it. An empty list refuses every http and https page. Where Env.WebViewCapabilities().FilterNavigation is false, as on the web, a URL source of a view narrowed to anything but "*" fails closed with ErrWebRestrictionUnsupported. A pattern that does not read is dropped with a warning. Without an Access the view is held as a scope's would be with every page scheme allowed: about:, blob: and data: pages and the schemes the app serves load, and file: pages, which no host names, do not. It is read as the view is made.
+	// AllowNavigation, when not nil, narrows for this view alone the hosts its pages may show and navigate to at the top level, the source and Ref.Load included, whose HTML loses a base URL it leaves out: patterns as Access.WebHosts writes them ("*", "*.example.com" or a host), which the platform holds the view to as it holds a scope's, intersected with what the scope's Access grants, never widening it. An empty list refuses every http and https page. Where Env.WebViewCapabilities().FilterNavigation is false, as on the web, a URL source of a view narrowed to anything but "*" fails closed with ErrWebRestrictionUnsupported. A pattern that does not read is dropped with a warning. Without an Access the view is held as a scope's would be with every page scheme allowed: about:, blob: and data: pages and the schemes the app serves load, and file: pages, which no host names, do not. Frames within a page are not held to it, but to Subresources. On Linux the request of a navigation it refuses can reach the host, whose page never shows, unless Subresources leaves the host out too, and a frame's download from a host it leaves out is refused. It is read as the view is made.
 	AllowNavigation []string
 	// PreserveState opts into checkpointing and restoring non-sensitive navigation history across native view detach and reattach on Android (such as Activity recreation). Ignored when Incognito is true; form inputs and private page data are never persisted, and a failed restore falls back to loading Source. Defaults to false.
 	PreserveState bool
@@ -87,15 +92,32 @@ type WebView struct {
 	OnNavigationStateChange func(WebNavigation)
 	// OnOpenWindow receives a page's new-window request on macOS, iOS,
 	// Windows and Linux. It may load the URL in this view or open it
-	// elsewhere. The platform creates no window, even without a callback.
+	// elsewhere. The platform creates no window, even without a callback, so
+	// window.open returns null to the page whatever the app does.
 	OnOpenWindow func(WebWindowRequest)
-	// OnError receives a *WebError. A load cut short, by StopLoading, a new source, another navigation or a download it turned into, is no error. When the engine's process showing the page ends, as when the system reclaims its memory, on the platforms that report it ([web views](https://nsgo.dev/docs/web-views.md)), the error wraps ErrWebProcessGone, pending Evaluates end with it, and the view loads its page again, unless the process ended again before that page finished loading.
+	// OnFullScreenChange hears that a page put an element in full screen (Element.requestFullscreen, such as a video player's button), and that it left, by document.exitFullscreen, Escape or the system. The element covers the screen in a window of the engine's own on macOS and iOS. On Windows and Linux the app's window goes full screen while the element fills only the view, so make the view fill the window from true to false. On the web the browser shows it. On Android the element covers the activity's window with the system bars hidden, or the overlay the view is in, until the page, Back or Escape ends it, or the view hides, leaves or loses its process. HarmonyOS fills the view with the element and reports nothing.
+	OnFullScreenChange func(full bool)
+	// OnError receives a *WebError. A load cut short, by StopLoading, a new source, another navigation or a download it turned into, is no error. When the engine's process showing the page ends, as when the system reclaims its memory, on the platforms that report it ([web views](https://nsgo.dev/docs/web-views.md)), the error wraps ErrWebProcessGone, pending Evaluates end with it, and the view loads its page again, unless the process ended again before that page finished loading. Where the system lacks the engine, the error wraps ErrWebEngineMissing.
 	OnError func(err error)
 	// MessageOrigins are the origins whose pages reach OnMessage and OnMessageFrom, written as WebMessage.Origin is ("https://example.com"), or "*" for any. Without them only pages of the source's own origin do: Src's, or for HTML BaseURL's, and "null" for HTML without one. "null" is the origin of every page without one of its own, a data: URL a frame sent the view to as much as the source's HTML, so "null", by default or listed, lets in only the source's page; "*" lets in every page. Only the page posts, never a frame in it, on every platform; a frame reaches the app through the page, with window.parent.postMessage, whose event tells the page the frame's origin.
 	MessageOrigins []string
 	// OnMessage receives what the page posted, as a string, and OnMessageFrom with the origin of the page that posted it.
 	OnMessage     func(data string)
 	OnMessageFrom func(WebMessage)
+	// OnDownloadStart runs before a download's body is written, on Apple
+	// platforms (WKWebView), Windows (WebView2), Linux (WebKitGTK) and Android. Call
+	// decide with an absolute file path to write the download there (staged
+	// beside the destination and atomically renamed on completion), or "" to
+	// cancel it before writing the body. decide may be called asynchronously
+	// (such as from Scope.ChooseSaveDestination on Apple and Windows), at most
+	// once; later calls do nothing, and abandoning decide or unmounting the
+	// view cancels the download. On Linux, WebKitGTK's decide-destination
+	// signal is synchronous with a bounded wait, so decide programmatically or
+	// cancel and hand off to Scope.ChooseSaveDestination and Scope.Download.
+	// On Android decide may take as long as it likes, and names a file in the app's own storage, as ChooseSaveDestination answers none there.
+	// When OnDownloadStart is set, downloads never auto-save into the app's
+	// data directory; OnDownload still observes accepted transfers.
+	OnDownloadStart func(WebDownloadRequest, func(path string))
 	// OnDownload follows what the page downloads, which only a web view
 	// with one saves, to downloads/<id>/ in the app's data directory:
 	// files WebKit cannot show and links that ask for a download, on
@@ -139,8 +161,10 @@ type WebError struct {
 	// Domain and Code are the platform's: NSError's domain and code on Apple platforms, the GError domain's name and its code on Linux, COREWEBVIEW2_WEB_ERROR_STATUS and its value, or HRESULT and the HRESULT of a navigation WebView2 refused, on Windows, and android.webkit.WebViewClient and WebResourceError's error code on Android. Both are empty for a source or navigation Access refused or when the platform has no web view host.
 	Domain string
 	Code   int
-	// Err is the underlying error when one applies, such as ErrWebProcessGone when the renderer process ended, errors.ErrUnsupported on targets without a web view host, or ErrWebDataStoreUnsupported / ErrWebRestrictionUnsupported when a requested boundary is unavailable.
+	// Err is the underlying error when one applies, such as ErrWebProcessGone when the renderer process ended, ErrWebEngineMissing when the system has none, errors.ErrUnsupported on targets without a web view host, or ErrWebDataStoreUnsupported / ErrWebRestrictionUnsupported when a requested boundary is unavailable.
 	Err error
+	// Certificate is the server's certificate, in DER form, when the page failed to load because the platform does not trust it, as with a self-signed one on macOS, iOS, Linux and Windows. Show the user its fingerprint, and hand it to Ref.TrustCertificate to load the page all the same. It is empty for other failures and on other platforms.
+	Certificate []byte
 }
 
 func (e *WebError) Error() string { return e.Message }
@@ -153,9 +177,13 @@ type webNode struct {
 	loadStart, load, navigation func(WebNavigation)
 	loadError                   func(error)
 	openWindow                  func(WebWindowRequest)
+	fullScreen                  func(bool)
 	message                     func(string)
 	messageFrom                 func(WebMessage)
+	downloadStart               func(WebDownloadRequest, func(path string))
 	download                    func(WebDownload)
+	// pendingDownloads are undecided OnDownloadStart requests, keyed by download ID.
+	pendingDownloads map[string]*webPendingDownload
 	// origins are MessageOrigins, as WebOrigin writes them; dropped is whether a message they refused was logged.
 	origins []string
 	dropped bool
@@ -176,6 +204,8 @@ type webNode struct {
 	// navigated-away evaluations so late page replies are swallowed rather
 	// than leaked to OnMessage or OnMessageFrom.
 	retiredEvals []string
+	// finds are the Finds the web view has not answered yet, by request, oldest first.
+	finds []uint32
 	// held is the button Ref.SendInput's last WebDown pressed and no WebUp has released.
 	held MouseButton
 	// hosts are AllowNavigation's patterns, nil when it is not set.
@@ -191,7 +221,7 @@ func (wn *webNode) navigationHosts(a Access) string {
 	return strings.Join(hosts, " ")
 }
 
-// narrowedOut reports whether AllowNavigation keeps wn from starting the app's own load of rawURL under c, its config narrowed: one SourceNavigable refuses, which a URL that does not parse and a file: one are. Core asks it itself, as Android does not hold the app's own loads to the config.
+// narrowedOut reports whether AllowNavigation keeps wn from starting the app's own load of rawURL under c, its config narrowed: one SourceNavigable refuses, which a URL that does not parse and a file: one are. Core asks it itself, so the app hears AccessDenied; the backends ask again.
 func (wn *webNode) narrowedOut(c *driver.WebConfig, rawURL string) bool {
 	return wn.hosts != nil && rawURL != "" && !c.SourceNavigable(rawURL)
 }
@@ -254,6 +284,7 @@ func cloneWebHeaders(headers map[string]string) map[string]string {
 func (t *Tree) mountWebView(cx *Scope, parent *node, w WebView) {
 	t.enableWebView()
 	t.webDispatch = (*Tree).dispatchWeb
+	t.webClose = (*Tree).closeWeb
 	n := t.newNode(driver.KindWeb, parent, cx)
 	t.setClasses(n, w.Class)
 	t.bindStyle(cx, n, w.Style, w.StyleFunc)
@@ -269,10 +300,11 @@ func (t *Tree) mountWebView(cx *Scope, parent *node, w WebView) {
 			Headers: cloneWebHeaders(w.Headers), Incognito: w.Incognito, DataStore: w.DataStore, Proxy: w.Proxy.Clone(),
 			SchemeHandlers: webSchemesOf(cx),
 			NoScroll:       w.NoScroll, NoJavaScript: w.NoJavaScript, PinchZoom: w.PinchZoom, BackForwardGestures: w.BackForwardGestures,
-			Mobile: w.Mobile,
-			Media:  w.Media, Muted: w.Muted, Subresources: cloneSubresources(w.Subresources), PreserveState: w.PreserveState},
+			Mobile: w.Mobile, Inspectable: w.Inspectable || inspectWebViews, RunInBackground: w.RunInBackground,
+			Media: w.Media, Muted: w.Muted, Subresources: cloneSubresources(w.Subresources), PreserveState: w.PreserveState},
 		loadStart: w.OnLoadStart, load: w.OnLoad, navigation: w.OnNavigationStateChange,
-		loadError: w.OnError, openWindow: w.OnOpenWindow, message: w.OnMessage, messageFrom: w.OnMessageFrom, download: w.OnDownload,
+		loadError: w.OnError, openWindow: w.OnOpenWindow, fullScreen: w.OnFullScreenChange, message: w.OnMessage, messageFrom: w.OnMessageFrom,
+		downloadStart: w.OnDownloadStart, download: w.OnDownload,
 		origins: messageOrigins(w.MessageOrigins),
 	}
 	if w.AllowNavigation != nil {
@@ -280,7 +312,9 @@ func (t *Tree) mountWebView(cx *Scope, parent *node, w WebView) {
 		wn.hosts = allowNavigation(w.AllowNavigation)
 		wn.config.Restricted, wn.config.Hosts, wn.config.Schemes = true, strings.Join(wn.hosts, " "), strings.Join(driver.PageSchemes, " ")
 	}
-	if w.OnDownload != nil && cx.rt.dataDir != "" {
+	if w.OnDownloadStart != nil {
+		n.web.config.DownloadStart = true
+	} else if w.OnDownload != nil && cx.rt.dataDir != "" {
 		n.web.config.DownloadDir = filepath.Join(cx.rt.dataDir, "downloads")
 	}
 	if w.SourceFunc != nil {
@@ -365,7 +399,7 @@ func (t *Tree) restrictWeb(n *node, c *driver.WebConfig) {
 			c.Source.BaseURL = canon
 		}
 	}
-	c.Restricted, c.Hosts, c.Schemes, c.DownloadDir = true, wn.navigationHosts(a), strings.Join(webSchemes(a), " "), ""
+	c.Restricted, c.Hosts, c.Schemes, c.DownloadDir, c.DownloadStart = true, wn.navigationHosts(a), strings.Join(webSchemes(a), " "), "", false
 	for _, m := range webMediaNames {
 		if c.Media&m.media != 0 && !a.Allows(AccessRequest{Permission: AccessWebView, Resource: m.name, Method: AccessMedia}) {
 			c.Media &^= m.media
@@ -432,6 +466,10 @@ func (t *Tree) dispatchWeb(n *node, ev driver.Event) {
 		if r, ok := ev.Data.(WebWindowRequest); ok && wn.openWindow != nil {
 			t.within(n.owner, func() { wn.openWindow(r) })
 		}
+	case driver.EventWebFullScreen:
+		if wn.fullScreen != nil {
+			t.within(n.owner, func() { wn.fullScreen(ev.Finished) })
+		}
 	case driver.EventError:
 		failure := driver.WebFailure{}
 		switch f := ev.Data.(type) {
@@ -445,6 +483,7 @@ func (t *Tree) dispatchWeb(n *node, ev driver.Event) {
 		if errors.Is(failure.Err, driver.ErrWebProcessGone) {
 			// The page that would answer is gone.
 			t.endEvals(n, ErrWebProcessGone)
+			t.endFinds(n, ErrWebProcessGone)
 		}
 		if wn.loadError != nil {
 			errVal := failure.Err
@@ -452,13 +491,26 @@ func (t *Tree) dispatchWeb(n *node, ev driver.Event) {
 				errVal = ErrWebDataStoreUnsupported
 			}
 			t.within(n.owner, func() {
-				wn.loadError(&WebError{URL: nav.URL, Message: ev.Text, Domain: failure.Domain, Code: failure.Code, Err: errVal})
+				wn.loadError(&WebError{URL: nav.URL, Message: ev.Text, Domain: failure.Domain, Code: failure.Code, Err: errVal, Certificate: failure.Certificate})
 			})
 		}
 	case driver.EventDownload:
 		if d, ok := ev.Data.(*WebDownload); ok && wn.download != nil {
 			t.within(n.owner, func() { wn.download(*d) })
 		}
+	case driver.EventWebDownloadStart:
+		var req WebDownloadRequest
+		switch r := ev.Data.(type) {
+		case *WebDownloadRequest:
+			if r != nil {
+				req = *r
+			}
+		case WebDownloadRequest:
+			req = r
+		default:
+			return
+		}
+		t.startWebDownload(n, req)
 	case driver.EventMessage:
 		if t.answerEval(n, ev.Text) {
 			return
@@ -494,10 +546,11 @@ func (wn *webNode) events() driver.EventMask {
 	bit(driver.EventLoadStart, wn.loadStart != nil || len(wn.evals) > 0)
 	bit(driver.EventLoad, wn.load != nil)
 	bit(driver.EventNavigationStateChange, wn.navigation != nil)
-	bit(driver.EventError, wn.loadError != nil || len(wn.evals) > 0)
+	bit(driver.EventError, wn.loadError != nil || len(wn.evals) > 0 || len(wn.finds) > 0)
 	bit(driver.EventMessage, wn.message != nil || wn.messageFrom != nil || len(wn.evals) > 0)
 	bit(driver.EventDownload, wn.download != nil)
 	bit(driver.EventWebOpenWindow, wn.openWindow != nil)
+	bit(driver.EventWebFullScreen, wn.fullScreen != nil)
 	return m
 }
 
@@ -562,7 +615,19 @@ func (r *Ref) Load(src WebSource) {
 	r.t.changed = true
 }
 
-// Reload loads the web view's page again. On native targets, reloading the page of the app's own source is not held to AccessWebSchemes.
+// TrustCertificate has the web view accept certificate, the DER form WebError.Certificate has, from host, a host name or an IP address without a port, although the platform does not trust it. Any other certificate of that host, and that certificate from another host, stay refused. It loads nothing itself: call Reload or Load next. Nothing is kept on disk: the view accepts the certificate until it unmounts, and on Linux every view with the same DataStore does until the app quits. Platforms that leave WebError.Certificate empty ignore it.
+//
+// Accepting a certificate the platform refuses gives up what protects the page from a server in between, so ask the user first, naming the host and the certificate's fingerprint.
+func (r *Ref) TrustCertificate(host string, certificate []byte) {
+	if r.n == nil || r.n.deleted || r.n.web == nil || host == "" || len(certificate) == 0 {
+		return
+	}
+	r.t.commands = append(r.t.commands, driver.MountItem{Kind: driver.ItemWebCommand, ID: r.n.id, WebCommand: driver.WebTrustCertificate,
+		Payload: &driver.WebTrust{Host: driver.WebTrustHost(host), Certificate: slices.Clone(certificate)}})
+	r.t.changed = true
+}
+
+// Reload loads the web view's page again, or for the first time for a view that is not made yet, such as one hidden since it was mounted. On native targets, reloading the page of the app's own source is not held to AccessWebSchemes.
 func (r *Ref) Reload() { r.webCommand(driver.WebReload, "") }
 
 // GoBack goes back in the web view's history. On native targets, going back to the page of the app's own source is not held to AccessWebSchemes.
@@ -650,12 +715,12 @@ const WebEvaluateTimeout = 30 * time.Second
 var (
 	// ErrWebPageLeft ends a pending Ref.Evaluate when the web view navigates away
 	// before the script answers.
-	ErrWebPageLeft = errors.New("nsgo: the web view's page left before the script answered")
+	ErrWebPageLeft = errors.New("nsgo: the web view's page left before it answered")
 
-	// ErrWebViewClosed ends a pending Ref.Evaluate when the web view is unmounted
-	// or closed before the script answers, or when Evaluate is called on an
+	// ErrWebViewClosed ends a pending Ref.Evaluate or Ref.Find when the web view is unmounted
+	// or closed before it answers, or when either is called on an
 	// unmounted or closed ref.
-	ErrWebViewClosed = errors.New("nsgo: the web view closed before the script answered")
+	ErrWebViewClosed = errors.New("nsgo: the web view closed before it answered")
 
 	// ErrWebEvaluateTimeout ends a pending Ref.Evaluate when the script does not
 	// answer within WebEvaluateTimeout. It matches context.DeadlineExceeded via
@@ -684,6 +749,9 @@ var (
 
 	// ErrWebProcessGone is wrapped by the *WebError OnError receives when the engine's process showing the page ended: it crashed, or the system ended it to reclaim memory, as iOS does to background apps' web views. It also ends a pending Ref.Evaluate.
 	ErrWebProcessGone = driver.ErrWebProcessGone
+
+	// ErrWebEngineMissing is wrapped by the *WebError OnError receives, once as the view is made, when the system lacks the engine that shows pages, which the user can install or enable: the WebView2 Runtime on Windows, WebKitGTK 6.0 on Linux or the WebView provider on Android, where a view made anew after its process ended may report it too. The view shows a placeholder until the app starts again with the engine there.
+	ErrWebEngineMissing = driver.ErrWebEngineMissing
 
 	errWebNoJS = errors.New("nsgo: the web view runs no JavaScript")
 )
@@ -817,16 +885,9 @@ func (wn *webNode) consumeRetiredEval(marker string) bool {
 	return false
 }
 
-// Evaluate runs script in the web view's page, as an expression, and calls
-// done exactly once on the engine's goroutine with its result as JSON or an
-// error: a promise it returns is awaited, undefined is null, and what JSON
-// cannot hold (a function, a cycle) is an error. The answer comes through the
-// page's channel to the app, as OnMessage's, on every backend with web views.
-// Evaluate settles with an error if the target lacks web views
-// (errors.ErrUnsupported), if NoJavaScript is set, if the page navigates away
-// (ErrWebPageLeft), if the web view closes or unmounts (ErrWebViewClosed), or
-// if no answer arrives within WebEvaluateTimeout (ErrWebEvaluateTimeout).
-// Use EvaluateContext for explicit cancellation or a custom deadline.
+// Evaluate runs script in the web view's page, as an expression, and calls done exactly once on the engine's goroutine with its result as JSON or an error: a promise it returns is awaited, undefined is null, and what JSON cannot hold (a function, a cycle) is an error, as is what does not parse as an expression, such as statements, which go in a function: (() => { ... })(). The page's Content Security Policy does not hold the script back, except on the web, where a page that allows neither eval nor inline scripts refuses it. The answer comes through the page's channel to the app, as OnMessage's, on every backend with web views.
+//
+// Evaluate settles with an error if the target lacks web views (errors.ErrUnsupported), if NoJavaScript is set, if the page navigates away (ErrWebPageLeft), if the web view closes or unmounts (ErrWebViewClosed), or if no answer arrives within WebEvaluateTimeout (ErrWebEvaluateTimeout). Use EvaluateContext for explicit cancellation or a custom deadline.
 func (r *Ref) Evaluate(script string, done func(json string, err error)) {
 	r.EvaluateContext(context.Background(), script, done)
 }
@@ -907,11 +968,13 @@ func (r *Ref) EvaluateContext(ctx context.Context, script string, done func(json
 		ev.setStopTimer(stopTimer)
 	}
 
-	r.webCommand(driver.WebInjectJavaScript, driver.WebEvaluateScript(script, marker))
+	for _, script := range driver.WebEvaluateScripts(script, marker) {
+		r.webCommand(driver.WebInjectJavaScript, script)
+	}
 }
 
-// Snapshot renders the web view's page to a PNG at the surface's pixel scale, the whole document with opts.FullPage, else its viewport, and calls done on the engine's goroutine. The web view renders the page itself rather than the window's pixels, so it works while the view is covered or outside the window; a hidden or zero-sized view's support differs by target (docs/architecture/images.md). Targets that cannot render a page, the web, mini programs, HarmonyOS, watchOS and terminals among them, answer with CodeUnavailable. A web view held to Access or confined, as Scope.Capture's are, is refused.
-func (r *Ref) Snapshot(opts WebSnapshot, done func(png []byte, err error)) {
+// Snapshot renders the web view's page to a PNG at the surface's pixel scale, the whole document with opts.FullPage, else its viewport, or with opts.PDF to a PDF of the whole document on one page as large as it, and calls done on the engine's goroutine. The web view renders the page itself rather than the window's pixels, so it works while the view is covered or outside the window; a hidden or zero-sized view's support differs by target (docs/architecture/images.md). Targets that cannot render a page, the web, mini programs, HarmonyOS, watchOS and terminals among them, answer with CodeUnavailable, as Android does for a PDF. A web view held to Access or confined, as Scope.Capture's are, is refused.
+func (r *Ref) Snapshot(opts WebSnapshot, done func(data []byte, err error)) {
 	if done == nil {
 		return
 	}
@@ -932,7 +995,7 @@ func (r *Ref) Snapshot(opts WebSnapshot, done func(png []byte, err error)) {
 		case "":
 			data, _ := ev.Data.([]byte)
 			if len(data) == 0 {
-				done(nil, errors.New("nsgo: the web view rendered no pixels"))
+				done(nil, errors.New("nsgo: the web view rendered nothing"))
 				return
 			}
 			done(data, nil)
@@ -940,6 +1003,55 @@ func (r *Ref) Snapshot(opts WebSnapshot, done func(png []byte, err error)) {
 			done(nil, errors.New(ev.Text))
 		}
 	})
+}
+
+// Find selects a match of find.Text in the web view's page, scrolls it into sight and calls done, when it is not nil, on the engine's goroutine with what it found: the match after the page's selection, or the one before it with find.Backward, going on at the other end of the page past the last one. A search whose Text grows stays at its match while that still fits. A Find with no Text ends the search, taking away the marks the engine put on the page and leaving the match selected. Find moves no focus, so the field the user types the search into keeps it: focus the web view through its Ref to go on in the page.
+//
+// It answers once: with CodeUnavailable where the web view cannot find text (the web, Android, HarmonyOS, mini programs, tvOS, watchOS and terminals), and with ErrWebViewClosed or ErrWebProcessGone when the view closes or its process ends first.
+func (r *Ref) Find(find WebFind, done func(WebFindResult, error)) {
+	if done == nil {
+		done = func(WebFindResult, error) {}
+	}
+	if r.n == nil || r.n.deleted || r.n.web == nil {
+		done(WebFindResult{}, ErrWebViewClosed)
+		return
+	}
+	t, n := r.t, r.n
+	item := driver.MountItem{Kind: driver.ItemWebCommand, ID: n.id, WebCommand: driver.WebFindText, Payload: &find}
+	var id uint32
+	id = t.requestFor(n.owner, item, func(ev driver.Event) {
+		if wn := n.web; wn != nil {
+			if i := slices.Index(wn.finds, id); i >= 0 {
+				wn.finds = slices.Delete(wn.finds, i, i+1)
+				if len(wn.finds) == 0 && !n.deleted {
+					t.touch(n)
+				}
+			}
+		}
+		found, ok := ev.Data.(WebFindResult)
+		switch err, _ := ev.Data.(error); {
+		case ok:
+			done(found, nil)
+		case err != nil:
+			done(WebFindResult{}, err)
+		case ev.Text == driver.NoWebFind:
+			done(WebFindResult{}, Unavailable(ev.Text))
+		default:
+			done(WebFindResult{}, errors.New(ev.Text))
+		}
+	})
+	n.web.finds = append(n.web.finds, id)
+	t.touch(n)
+}
+
+// endFinds ends the Finds n's web view still owes an answer with err.
+func (t *Tree) endFinds(n *node, err error) {
+	if n.web == nil {
+		return
+	}
+	for _, id := range slices.Clone(n.web.finds) {
+		t.answer(driver.Event{Kind: driver.EventFiles, Count: id, Data: err})
+	}
 }
 
 // answerEval hands a page's answer to the Evaluate it is for, and
@@ -962,8 +1074,149 @@ func (t *Tree) answerEval(n *node, text string) bool {
 	return wn.consumeRetiredEval(marker)
 }
 
+type webPendingDownload struct {
+	t       *Tree
+	n       *node
+	id      string
+	settled atomic.Bool
+	cleanup goruntime.Cleanup
+}
+
+func cancelAbandonedWebDownload(p *webPendingDownload) {
+	if p.settled.CompareAndSwap(false, true) {
+		p.deliver("")
+	}
+}
+
+func (p *webPendingDownload) deliver(dest string) {
+	if rt := p.t.rt; rt != nil && rt.post != nil {
+		rt.post(func() { p.sendOnEngine(dest) })
+		return
+	}
+	p.sendOnEngine(dest)
+}
+
+func (p *webPendingDownload) sendOnEngine(dest string) {
+	if wn := p.n.web; wn != nil && wn.pendingDownloads != nil {
+		if cur, ok := wn.pendingDownloads[p.id]; ok && cur == p {
+			delete(wn.pendingDownloads, p.id)
+			if len(wn.pendingDownloads) == 0 {
+				wn.pendingDownloads = nil
+			}
+		}
+	}
+	p.t.sendWebDownloadDecision(p.n, p.id, dest)
+}
+
+func (t *Tree) sendWebDownloadDecision(n *node, id, dest string) {
+	if n == nil || n.deleted || n.web == nil {
+		return
+	}
+	t.commands = append(t.commands, driver.NewWebDownloadDecisionItem(n.id, &driver.WebDownloadDecision{ID: id, Path: dest}))
+	t.changed = true
+}
+
+func normalizeWebDownloadPath(path string) string {
+	if path == "" {
+		return ""
+	}
+	if strings.ContainsRune(path, 0) || !filepath.IsAbs(path) {
+		logging.Warnf("nsgo: WebView.OnDownloadStart: destination %q must be an absolute file path; cancelling download", path)
+		return ""
+	}
+	clean := filepath.Clean(path)
+	if clean == string(filepath.Separator) || clean == filepath.VolumeName(clean)+string(filepath.Separator) {
+		logging.Warnf("nsgo: WebView.OnDownloadStart: destination %q must name a file; cancelling download", path)
+		return ""
+	}
+	return clean
+}
+
+func (t *Tree) startWebDownload(n *node, req WebDownloadRequest) {
+	wn := n.web
+	if wn == nil || wn.downloadStart == nil || n.deleted || (n.owner != nil && n.owner.Disposed()) {
+		t.sendWebDownloadDecision(n, req.ID, "")
+		return
+	}
+	p := &webPendingDownload{t: t, n: n, id: req.ID}
+	if wn.pendingDownloads == nil {
+		wn.pendingDownloads = map[string]*webPendingDownload{}
+	}
+	wn.pendingDownloads[req.ID] = p
+
+	// Attach a cleanup to a sentinel reachable only through decide so that
+	// abandoning decide without calling it cancels the native download rather
+	// than leaking completion handlers or deferrals.
+	token := new(byte)
+	p.cleanup = goruntime.AddCleanup(token, cancelAbandonedWebDownload, p)
+
+	var (
+		mu       sync.Mutex
+		inSync   = true
+		syncDone bool
+		syncDest string
+	)
+	decide := func(path string) {
+		goruntime.KeepAlive(token)
+		if !p.settled.CompareAndSwap(false, true) {
+			return
+		}
+		p.cleanup.Stop()
+		dest := normalizeWebDownloadPath(path)
+		mu.Lock()
+		if inSync {
+			syncDone = true
+			syncDest = dest
+			mu.Unlock()
+			return
+		}
+		mu.Unlock()
+		p.deliver(dest)
+	}
+
+	cb := wn.downloadStart
+	returned := false
+	t.within(n.owner, func() {
+		cb(req, decide)
+		returned = true
+	})
+
+	mu.Lock()
+	inSync = false
+	decided := syncDone
+	dest := syncDest
+	mu.Unlock()
+	if decided {
+		p.sendOnEngine(dest)
+	} else if !returned && p.settled.CompareAndSwap(false, true) {
+		p.cleanup.Stop()
+		p.sendOnEngine("")
+	}
+}
+
+// endDownloads retires undecided download-start requests when n unmounts.
+func (t *Tree) endDownloads(n *node) {
+	wn := n.web
+	if wn == nil || len(wn.pendingDownloads) == 0 {
+		return
+	}
+	for _, p := range wn.pendingDownloads {
+		p.settled.Store(true)
+		p.cleanup.Stop()
+	}
+	wn.pendingDownloads = nil
+}
+
+func (t *Tree) closeWeb(n *node) {
+	t.endEvals(n, ErrWebViewClosed)
+	t.endFinds(n, ErrWebViewClosed)
+}
+
 // endEvals ends the Evaluates n waits for with err, in call order.
 func (t *Tree) endEvals(n *node, err error) {
+	if err == ErrWebViewClosed {
+		t.endDownloads(n)
+	}
 	wn := n.web
 	if wn == nil || len(wn.evals) == 0 {
 		return

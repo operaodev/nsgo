@@ -112,7 +112,7 @@ nsgo test -target macos
 
 macOS’te test penceresi varsayılan olarak görünür. Tek bir yerel pencereyi gizli olarak sınamak için `nsgo test -target macos -offscreen` komutunu kullanın. Birincil düğmeyle tıklayabilir, sürükleyebilir, kaydırabilir ve görünümün görüntüsünü alabilirsiniz. AppKit görüntü almak için görünümü yeniden çizer. Odağı ve masaüstündeki son görüntüyü kontrol etmek için pencereyi görünür tutun.
 
-`-offscreen` için `nsgotest.Main` veya `nsgotest.MainFunc` gerekir. Bu seçenek `-activate` ya da `-fps` ile birlikte kullanılamaz. Metin alanları, tuş girişleri, paneller ve sistem iletişim kutuları testin başarısız olmasına yol açar. Seçenek yalnızca NSGo test ortamını denetler. Doğrudan sistem çağrıları masaüstünü etkileyebilir.
+`-offscreen` için `nsgotest.Main` veya `nsgotest.MainFunc` gerekir. Bu seçenek `-activate` ya da `-fps` ile birlikte kullanılamaz. Metin alanları, sabitlenmiş overlay'ler (`Anchor` verilmiş `core.Overlay`), tuş girişleri, paneller ve sistem iletişim kutuları testin başarısız olmasına yol açar. Bundan sonra pencere çizilmez; bu yüzden sonraki adım, sorgu veya ekran görüntüsü testi bitirir ve işlemi belirtir. Seçenek yalnızca NSGo test ortamını denetler. Doğrudan sistem çağrıları masaüstünü etkileyebilir.
 
 Hedefler: `macos`, `windows`, `linux`, `tui`, `web`, `ios`, `ios_simulator`, `tvos_simulator`, `watchos_simulator`, `android` veya `harmonyos`.
 

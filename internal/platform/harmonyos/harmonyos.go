@@ -15,6 +15,7 @@ package harmonyos
 import (
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"path/filepath"
 	"sync/atomic"
 	"syscall/js"
@@ -35,6 +36,8 @@ type Options struct {
 	Appearance driver.Appearance
 	// Perf shows the performance monitor over the app (--nsgo-fps).
 	Perf bool
+	// OnError hears the failures the app does not catch (nsgo.OnError).
+	OnError func(error)
 }
 
 // surface is the app's surface: the engine's platform.
@@ -69,8 +72,9 @@ type surface struct {
 func Run(app engine.App, opts Options) {
 	s := newSurface(opts)
 	engineOpts := engine.Options{
-		ReadAsset: readAsset, ReadAssetProgress: readAssetProgress, NetworkWatcher: networkWatcher{},
+		ReadAsset: readAsset, ReadAssetProgress: readAssetProgress, OpenAsset: openAsset, NetworkWatcher: networkWatcher{},
 		Size: s.size0, Environment: s.env, Appearance: opts.Appearance, Perf: s.perf,
+		Host: engine.HostOptions{OnError: opts.OnError},
 	}
 	configureStorage(&engineOpts, opts.ID, js.Global())
 	s.engine = engine.Start(s, app, engineOpts)
@@ -124,6 +128,7 @@ func newSurface(opts Options) *surface {
 	s.m.frame = func() { s.frame(time.Time{}) }
 	s.m.clock = s.clock.Elapsed
 	s.env = s.environment()
+	s.setLocale(s.env.Locale)
 	s.size0 = s.size()
 	s.m.packedAtlas = s.device().CanvasAtlas
 	if opts.Perf {
@@ -191,8 +196,7 @@ func (s *surface) touches(args []js.Value) {
 		ev.Touches = append(ev.Touches, driver.Touch{ID: f.ID, Position: p, PagePosition: p, Changed: f.Changed,
 			PointerState: s.devices.state(f, lifted)})
 	}
-	s.m.captureTouches(&ev)
-	s.dispatch(ev)
+	s.m.touch(ev)
 }
 
 // Prepare implements engine.Platform.
@@ -234,7 +238,11 @@ func (s *surface) MountCommit(_ uint64, b *driver.MountBatch) {
 
 // RequestFrame implements engine.Platform: the host keeps a display frame
 // clock running, which calls nsgoFrame until the animator stops.
-func (s *surface) RequestFrame() { s.bridge.Call("tick") }
+func (s *surface) RequestFrame() {
+	if s.hasBridge("tick") {
+		s.bridge.Call("tick")
+	}
+}
 func (s *surface) SubmitGPU(frame driver.GPUFrame) {
 	if frame.OnComplete != nil {
 		frame.OnComplete()
@@ -314,6 +322,17 @@ func (s *surface) environment() driver.Environment {
 	return buildEnvironment(s.env, s.device())
 }
 
+// setLocale tells the text engine and the mounter the locale ArkUI shapes text in.
+func (s *surface) setLocale(locale string) {
+	if s.text != nil && s.text.locale != locale {
+		s.text.locale = locale
+		s.text.cache = measureCache{}
+	}
+	if s.m != nil {
+		s.m.setLocale(locale)
+	}
+}
+
 // changed reads the environment and the size again, and sends what differs:
 // the system bars or the keyboard moved, or the window resized.
 func (s *surface) changed() {
@@ -323,6 +342,7 @@ func (s *surface) changed() {
 			s.m.key(0, 2, 0, "")
 		}
 		s.env = env
+		s.setLocale(env.Locale)
 		s.engine.SetEnvironment(env)
 		if s.m != nil {
 			s.m.reportScreenInsets()
@@ -438,19 +458,13 @@ func (s *surface) event(args []js.Value) {
 	pt := driver.Point{X: driver.Points(num(2)), Y: driver.Points(num(3))}
 	switch name {
 	case "tap":
-		s.m.press(id, driver.EventPress, pt, driver.Modifiers{})
-	case "longpress":
-		s.m.press(id, driver.EventLongPress, pt, driver.Modifiers{})
-	case "pressin":
-		s.m.press(id, driver.EventPressDown, pt, driver.Modifiers{})
-	case "pressout":
-		s.m.press(id, driver.EventPressUp, pt, driver.Modifiers{})
+		s.m.presses.clicked(id)
 	case "input":
 		s.m.edited(id, str(4))
 	case "paste":
 		s.m.pasted(id, str(4))
 	case "confirm":
-		s.dispatch(driver.Event{Kind: driver.EventSubmitEditing, ID: id, Text: str(4)})
+		s.m.submitted(id)
 	case "focus":
 		s.m.reportFocus(id)
 	case "blur":
@@ -468,15 +482,18 @@ func (s *surface) event(args []js.Value) {
 		s.dirty = true
 		s.m.zoomed(id, float32(num(2)), driver.Point{X: driver.Points(num(3)), Y: driver.Points(num(4))})
 	case "dragstart":
+		s.m.presses.dragged(id)
 		s.m.scrollPhase(id, driver.EventScrollDragStart)
 	case "dragend":
 		s.m.scrollPhase(id, driver.EventScrollDragEnd)
 	case "momentumstart":
+		s.m.presses.glides(id, true)
 		s.m.scrollPhase(id, driver.EventMomentumStart)
 	case "momentumend":
+		s.m.presses.glides(id, false)
 		s.m.scrollPhase(id, driver.EventMomentumEnd)
 	case "refresh":
-		s.m.refresh(id)
+		// The host picks the scroll view a pull is on without the views over it, so the touches tell the pull instead (touchInput).
 	case "scrollend":
 		s.m.scrollPhase(id, driver.EventScrollEnd)
 	case "back":
@@ -574,13 +591,23 @@ func (s *surface) event(args []js.Value) {
 		// button, or -1 for a cancelled one.
 		s.dispatch(driver.Event{Kind: driver.EventAlert, Count: uint32(id), Index: int(num(2))})
 	case "clip":
-		// A clipboard read answered: flag 0 carries its text, 1 whether it
-		// holds text at all.
+		// A clipboard read or write answered: flag 0 carries read text, 1 whether
+		// the pasteboard holds text at all, and 2 whether setData took a text write.
 		switch int(num(2)) {
 		case 0:
 			s.dispatch(driver.Event{Kind: driver.EventClipboard, Count: uint32(id), Text: str(4)})
 		case 1:
 			s.dispatch(driver.Event{Kind: driver.EventClipboard, Count: uint32(id), Finished: str(4) == "1"})
+		case 2:
+			var err error
+			if int(num(3)) != 1 {
+				msg := str(4)
+				if msg == "" {
+					msg = "the pasteboard refused the text"
+				}
+				err = errors.New(msg)
+			}
+			s.dispatch(driver.Event{Kind: driver.EventClipboard, Count: uint32(id), Data: driver.ClipboardResult{Err: err}})
 		}
 	case "openurl":
 		s.dispatch(driver.Event{Kind: driver.EventOpenURL, Count: uint32(id), Finished: num(2) == 1})

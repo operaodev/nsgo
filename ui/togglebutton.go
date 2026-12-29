@@ -17,59 +17,77 @@ type ToggleButton struct {
 	Icon      func() *core.SVG
 	Label     string
 	LabelFunc func() string
-	On        func() bool
-	OnChange  func(on bool)
-	Disabled  func() bool
-	TestID    string
+	// KeyShortcuts tells assistive technology which keys press it, as core.View's; it binds none.
+	KeyShortcuts     string
+	KeyShortcutsFunc func() string
+	On               func() bool
+	OnChange         func(on bool)
+	Disabled         func() bool
+	// OnFocusIn and OnFocusOut are base.Toggle's.
+	OnFocusIn, OnFocusOut func()
+	TestID                string
 }
+
+var (
+	toggleInkOnStyle  = core.Style{Color: core.ColorAccentText}
+	toggleInkOffStyle = core.Style{Color: core.ColorText}
+
+	toggleOnHover  = core.Style{Background: core.ColorAccentHover, BorderColor: core.ColorAccentHover}
+	toggleOnActive = core.Style{Background: core.ColorAccentPressed, BorderColor: core.ColorAccentPressed}
+	toggleOnGroup  = core.GroupStyle{Hover: &toggleOnHover, Active: &toggleOnActive}
+	toggleOffGroup = core.GroupStyle{Hover: &surfaceHoverStyle, Active: &surfacePressedStyle}
+	toggleOnFace   = core.Style{Background: core.ColorAccent, BorderColor: core.ColorAccent, GroupStyle: &toggleOnGroup}
+	toggleOffFace  = core.Style{Background: transparent, BorderColor: core.ColorBorder, GroupStyle: &toggleOffGroup}
+	toggleBaseFace = core.Style{
+		Height: core.Pt(ButtonHeight), Padding: core.Symmetric(0, 14),
+		Direction: core.Row, AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter, Gap: 6,
+		CornerRadius: RadiusControl, BorderCurve: core.BorderCurveContinuous, BorderWidth: 1, Transition: quick,
+	}
+	toggleIconOnlyFace = core.Style{
+		Width: core.Pt(ButtonHeight), Height: core.Pt(ButtonHeight),
+		Direction: core.Row, AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter, Gap: 6,
+		CornerRadius: RadiusControl, BorderCurve: core.BorderCurveContinuous, BorderWidth: 1, Transition: quick,
+	}
+)
 
 // Render implements core.Node.
 func (b ToggleButton) Render(_ *core.Scope) core.Node {
 	label, labelFunc := textBinding(b.Label, b.LabelFunc, b.Text, b.TextFunc)
 	inkStyle := func() core.Style {
 		if is(b.On) {
-			return core.Style{Color: core.ColorAccentText}
+			return toggleInkOnStyle
 		}
-		return core.Style{Color: core.ColorText}
+		return toggleInkOffStyle
 	}
-	var children []core.Node
+	hasText := b.Text != "" || b.TextFunc != nil
+	capN := 0
+	if b.Icon != nil {
+		capN++
+	}
+	if hasText || b.Icon == nil {
+		capN++
+	}
+	children := make([]core.Node, 0, capN)
 	if b.Icon != nil {
 		children = append(children, core.Icon{SVGFunc: b.Icon, Style: core.Style{Width: core.Pt(14), Height: core.Pt(14)}, StyleFunc: inkStyle})
 	}
-	hasText := b.Text != "" || b.TextFunc != nil
 	if hasText || b.Icon == nil {
 		t := textNode(b.Text, b.TextFunc, 13, Regular, 0)
 		t.MaxLines = 1
 		t.StyleFunc = inkStyle
 		children = append(children, t)
 	}
-	shape := core.Style{Height: core.Pt(ButtonHeight), Padding: core.Symmetric(0, 14)}
+	baseFace := toggleBaseFace
 	if !hasText && b.Icon != nil {
-		shape = core.Style{Width: core.Pt(ButtonHeight), Height: core.Pt(ButtonHeight)}
+		baseFace = toggleIconOnlyFace
 	}
-	baseFace := shape.Merge(core.Style{Direction: core.Row, AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter, Gap: 6,
-		CornerRadius: RadiusControl, BorderCurve: core.BorderCurveContinuous, BorderWidth: 1, Transition: quick})
 	face := func() core.Style {
 		if is(b.On) {
-			return core.Style{
-				Background:  core.ColorAccent,
-				BorderColor: core.ColorAccent,
-				GroupStyle: &core.GroupStyle{
-					Hover:  &core.Style{Background: core.ColorAccentHover, BorderColor: core.ColorAccentHover},
-					Active: &core.Style{Background: core.ColorAccentPressed, BorderColor: core.ColorAccentPressed},
-				},
-			}
+			return toggleOnFace
 		}
-		return core.Style{
-			Background:  transparent,
-			BorderColor: core.ColorBorder,
-			GroupStyle: &core.GroupStyle{
-				Hover:  &core.Style{Background: core.ColorSurfaceHover},
-				Active: &core.Style{Background: core.ColorSurfacePressed},
-			},
-		}
+		return toggleOffFace
 	}
-	return base.Toggle{Label: label, LabelFunc: labelFunc, TestID: b.TestID, Pressed: b.On, Disabled: b.Disabled, OnChange: b.OnChange,
+	return base.Toggle{Label: label, LabelFunc: labelFunc, KeyShortcuts: b.KeyShortcuts, KeyShortcutsFunc: b.KeyShortcutsFunc, TestID: b.TestID, OnFocusIn: b.OnFocusIn, OnFocusOut: b.OnFocusOut, Pressed: b.On, Disabled: b.Disabled, OnChange: b.OnChange,
 		Style:    core.Style{Group: "button", CornerRadius: RadiusControl, FocusVisible: FocusRing(2), Disabled: Dimmed()},
 		Children: []core.Node{core.View{Style: baseFace, StyleFunc: face, Children: children}}}
 }

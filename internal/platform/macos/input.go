@@ -3,9 +3,11 @@
 package macos
 
 import (
+	"math"
 	"runtime"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"unsafe"
 
 	"github.com/ebitengine/purego/objc"
@@ -13,6 +15,7 @@ import (
 	"github.com/nsgo-dev/nsgo/internal/driver"
 	"github.com/nsgo-dev/nsgo/internal/platform/apple"
 	"github.com/nsgo-dev/nsgo/internal/platform/field"
+	"github.com/nsgo-dev/nsgo/internal/platform/objcblock"
 	"github.com/nsgo-dev/nsgo/internal/platform/scrollbar"
 )
 
@@ -32,16 +35,15 @@ import (
 
 // input is an input view's editor and what it tracks.
 type input struct {
-	fs         field.State
-	field      objc.ID // the responder: an NSTextField or an NSTextView
-	host       objc.ID // what is placed: the field, or the text view's scroll view
-	label      objc.ID // a text view's placeholder
-	lift       float64 // placeholder's lift to match the baselines of core.Text
-	editorLift float64
-	multiline  bool
-	masked     bool
-	focused    bool
-	embedded   bool // in a host's view, whose app's accent is the host's
+	fs        field.State
+	field     objc.ID // the responder: an NSTextField or an NSTextView
+	host      objc.ID // what is placed: the field, or the text view's scroll view
+	label     objc.ID // a text view's placeholder, a text view too
+	lift      float64 // a text view's lines' lift to match the baselines of core.Text
+	multiline bool
+	masked    bool
+	focused   bool
+	embedded  bool // in a host's view, whose app's accent is the host's
 	// applying is a change made here, clipping an insertion cut to
 	// maxLength, editing an edit allowed and not reported yet, focusing a
 	// field taking the focus, caretAtEnd a programmatic focus placing the
@@ -49,12 +51,19 @@ type input struct {
 	applying, clipping, editing, focusing, caretAtEnd bool
 	keyMods                                           uint // of the key a text view handles
 	pendingSelection                                  *driver.TextRange
+	// markedClauses holds the clauses parsed from the latest
+	// setMarkedText:selectedRange:replacementRange: attributed string, keyed by
+	// markedClausesText so stale attributes are never reported.
+	markedClausesText string
+	markedClauses     []driver.CompositionClause
 	// Multiline scrolling: applied counts ItemScrollTo commands applied; lastScroll* deduplicate bounds-change notifications.
 	scrollApplied     uint32
 	lastScroll        driver.Point
 	lastScrollMax     driver.Points
 	lastScrollApplied uint32
 	scrollReported    bool
+	wheelState        inputWheelState
+	pendingBegan      objc.ID
 }
 
 var (
@@ -88,7 +97,9 @@ var (
 	selTextStorage         = sel("textStorage")
 	selAddAttribute        = sel("addAttribute:value:range:")
 
-	classField, classSecureField, classTextView, classSecureEditor, classSecureFieldCell, classPlaceholderLabel objc.Class
+	classField, classSecureField, classTextView, classSecureEditor, classSecureFieldCell, classPlaceholder, classTextFragment objc.Class
+
+	placeholderInputs = map[objc.ID]*input{}
 
 	selResetCursorRects = sel("resetCursorRects")
 	selInputDidScroll   = sel("nsgoInputDidScroll:")
@@ -148,6 +159,12 @@ func registerInput() {
 				}
 			})
 		}},
+		{Cmd: sel("acceptsFirstResponder"), Fn: func(self objc.ID, cmd objc.SEL) bool {
+			if v := views[self]; v != nil && v.surface != nil && v.surface.suppressImplicitFocus && self.Send(selWindow) == v.surface.window {
+				return false
+			}
+			return apple.SendSuper[bool](self, cmd)
+		}},
 		{Cmd: sel("becomeFirstResponder"), Fn: fieldFocused},
 		{Cmd: selControlCommand, Fn: func(self objc.ID, _ objc.SEL, _, tv objc.ID, cmd objc.SEL) bool {
 			return inputOf(self).command(tv, cmd)
@@ -162,13 +179,39 @@ func registerInput() {
 	delegate := []*objc.Protocol{objc.GetProtocol("NSTextFieldDelegate")}
 	classField = register("NsgoField", apple.Class("NSTextField"), delegate, fieldMethods)
 	classSecureField = register("NsgoSecureField", apple.Class("NSSecureTextField"), delegate, fieldMethods)
-	classPlaceholderLabel = register("NsgoPlaceholderLabel", apple.Class("NSTextField"), nil, []objc.MethodDef{
-		{Cmd: sel("didAddSubview:"), Fn: inheritLayoutDirection},
-	})
-	classSecureEditor = register("NsgoSecureEditor", apple.Class("NSSecureTextView"), nil, slices.Concat(editorCursor(), pasteEditorMethods()))
-	classSecureFieldCell = register("NsgoSecureFieldCell", apple.Class("NSSecureTextFieldCell"), nil, editorAccessMethods(true))
+	classSecureEditor = register("NsgoSecureEditor", apple.Class("NSSecureTextView"), nil, slices.Concat(editorCursor(), []objc.MethodDef{editorDrawMethod()}, pasteEditorMethods()))
+	classSecureFieldCell = register("NsgoSecureFieldCell", apple.Class("NSSecureTextFieldCell"), nil, append(editorAccessMethods(true), fieldCellDrawMethod(), fieldCellEditorMethod()))
+	if superFrag := apple.Class("NSTextLayoutFragment"); superFrag != 0 {
+		classTextFragment = register("NsgoInputTextFragment", superFrag, nil, []objc.MethodDef{
+			{Cmd: sel("drawAtPoint:inContext:"), Fn: func(self objc.ID, cmd objc.SEL, pt apple.CGPoint, ctx uintptr) {
+				apple.DrawWithFontSmoothing(ctx, textFragmentInput(self).antialiased(), func() {
+					apple.Super(self, cmd, pt, ctx)
+				})
+			}},
+		})
+	}
+	tvProtocols := []*objc.Protocol{objc.GetProtocol("NSTextViewDelegate")}
+	if p := objc.GetProtocol("NSTextLayoutManagerDelegate"); p != nil {
+		tvProtocols = append(tvProtocols, p)
+	}
+	// The placeholder is a text view as its editor is, so both lay the same words out alike: a label's cell insets them and rounds their lines otherwise.
+	classPlaceholder = register("NsgoPlaceholder", apple.Class("NSTextView"),
+		tvProtocols, slices.Concat(editorCursor(), []objc.MethodDef{
+			textFragmentMethod(),
+			// TextKit 2 adds the views that draw its text as it lays it out, after the surface gave the input's views its direction.
+			{Cmd: sel("textViewportLayoutControllerDidLayout:"), Fn: func(self objc.ID, cmd objc.SEL, controller objc.ID) {
+				apple.Super(self, cmd, controller)
+				if in := placeholderInputs[self]; in != nil {
+					if v := views[in.field]; v != nil && v.surface != nil {
+						v.surface.directTree(self)
+					}
+				}
+			}},
+			{Cmd: sel("textContainerOrigin"), Fn: func(self objc.ID, _ objc.SEL) apple.CGPoint { return placeholderInputs[self].textOrigin() }},
+		}))
 	classTextView = register("NsgoTextView", apple.Class("NSTextView"),
-		[]*objc.Protocol{objc.GetProtocol("NSTextViewDelegate")}, slices.Concat(editorCursor(), editorAccessMethods(false), []objc.MethodDef{
+		tvProtocols, slices.Concat(editorCursor(), editorAccessMethods(false), []objc.MethodDef{
+			textFragmentMethod(),
 			{Cmd: sel("textDidChange:"), Fn: func(self objc.ID, _ objc.SEL, _ objc.ID) { inputOf(self).changed() }},
 			{Cmd: selShouldChange, Fn: func(self objc.ID, _ objc.SEL, tv objc.ID, r apple.NSRange, repl objc.ID) bool {
 				return inputOf(self).shouldChange(tv, r, repl)
@@ -179,14 +222,7 @@ func registerInput() {
 			{Cmd: selDoCommand, Fn: func(self objc.ID, _ objc.SEL, tv objc.ID, cmd objc.SEL) bool {
 				return inputOf(self).command(tv, cmd)
 			}},
-			{Cmd: sel("textContainerOrigin"), Fn: func(self objc.ID, _ objc.SEL) apple.CGPoint {
-				in := inputOf(self)
-				if in == nil {
-					return apple.CGPoint{}
-				}
-				p := in.fs.Config.Padding
-				return apple.CGPoint{X: float64(p.Left), Y: float64(p.Top) - in.editorLift}
-			}},
+			{Cmd: sel("textContainerOrigin"), Fn: func(self objc.ID, _ objc.SEL) apple.CGPoint { return inputOf(self).textOrigin() }},
 			{Cmd: sel("keyDown:"), Fn: func(self objc.ID, cmd objc.SEL, event objc.ID) {
 				in := inputOf(self)
 				if in != nil {
@@ -199,6 +235,12 @@ func registerInput() {
 				if in != nil {
 					in.keyMods = 0
 				}
+			}},
+			{Cmd: sel("acceptsFirstResponder"), Fn: func(self objc.ID, cmd objc.SEL) bool {
+				if v := views[self]; v != nil && v.surface != nil && v.surface.suppressImplicitFocus && self.Send(selWindow) == v.surface.window {
+					return false
+				}
+				return apple.SendSuper[bool](self, cmd)
 			}},
 			{Cmd: sel("becomeFirstResponder"), Fn: func(self objc.ID, cmd objc.SEL) bool {
 				ok := apple.SendSuper[bool](self, cmd)
@@ -217,13 +259,14 @@ func registerInput() {
 				return ok
 			}},
 			{Cmd: sel("setMarkedText:selectedRange:replacementRange:"), Fn: func(self objc.ID, cmd objc.SEL, str objc.ID, selected, replacement apple.NSRange) {
-				if !objc.Send[bool](self, selHasMarkedText) {
-					commitScrollAncestors(self)
-				}
-				apple.Super(self, cmd, str, selected, replacement)
+				handleSetMarkedText(self, cmd, str, selected, replacement, true)
 			}},
 			{Cmd: sel("viewportBoundsForTextViewportLayoutController:"), Fn: textViewViewportBounds},
 			{Cmd: selUnmarkText, Fn: func(self objc.ID, cmd objc.SEL) {
+				if in := inputOf(self); in != nil {
+					in.markedClausesText = ""
+					in.markedClauses = nil
+				}
 				apple.Super(self, cmd)
 				inputOf(self).compositionChanged()
 			}},
@@ -240,8 +283,17 @@ func registerInput() {
 				}
 			}},
 			{Cmd: sel("validateUserInterfaceItem:"), Fn: validatePaste},
+			{Cmd: sel("scrollWheel:"), Fn: inputScrollWheel},
 			{Cmd: selInputDidScroll, Fn: func(self objc.ID, _ objc.SEL, _ objc.ID) { inputOf(self).didScroll() }},
 		}, contextMenuMethods(inputOf)))
+	// Overriding scrollWheel: on an NSView subclass disables AppKit's
+	// responsive scrolling on its enclosing NSScrollView unless the class
+	// opts back in via +isCompatibleWithResponsiveScrolling.
+	objc.ID(classTextView).Class().AddMethod(
+		sel("isCompatibleWithResponsiveScrolling"),
+		objc.NewIMP(func(objc.ID, objc.SEL) bool { return true }),
+		"B@:",
+	)
 }
 
 // editorCursor keeps a text view from setting the cursor, which is the
@@ -278,6 +330,131 @@ func (in *input) quietEditor() {
 	}
 }
 
+// currentCGContext returns the Core Graphics context AppKit is currently drawing into.
+func currentCGContext() uintptr {
+	gc := objc.ID(apple.Class("NSGraphicsContext")).Send(sel("currentContext"))
+	if gc == 0 {
+		return 0
+	}
+	return objc.Send[uintptr](gc, sel("CGContext"))
+}
+
+// antialiased reports whether the input draws glyphs without font smoothing.
+func (in *input) antialiased() bool {
+	return in != nil && in.fs.Config.Style.Antialiased
+}
+
+// fieldCellDrawMethod wraps NSCell's drawInteriorWithFrame:inView: so idle
+// single-line fields and placeholders (including masked ones) honor inherited
+// fontSmoothing.
+func fieldCellDrawMethod() objc.MethodDef {
+	return objc.MethodDef{
+		Cmd: sel("drawInteriorWithFrame:inView:"),
+		Fn: func(self objc.ID, cmd objc.SEL, frame apple.CGRect, view objc.ID) {
+			apple.DrawWithFontSmoothing(currentCGContext(), inputOf(view).antialiased(), func() {
+				apple.Super(self, cmd, frame, view)
+			})
+		},
+	}
+}
+
+// editorDrawMethod has a field editor, a secure field's too, draw the text being edited, and the placeholder while there is none, with its input's font smoothing.
+func editorDrawMethod() objc.MethodDef {
+	return objc.MethodDef{
+		Cmd: sel("drawRect:"),
+		Fn: func(self objc.ID, cmd objc.SEL, rect apple.CGRect) {
+			apple.DrawWithFontSmoothing(currentCGContext(), pasteInput(self).antialiased(), func() {
+				apple.Super(self, cmd, rect)
+			})
+		},
+	}
+}
+
+// fieldCellEditorMethod readies the field editor a cell is about to edit in to lay out its line as the cell draws it at rest, without the font's leading: counted in, a font that has some (Hiragino Sans, half its size) gets an editor taller than the field, which AppKit centers over it, and the text rises by half the leading as the field takes the focus.
+func fieldCellEditorMethod() objc.MethodDef {
+	return objc.MethodDef{
+		Cmd: sel("setUpFieldEditorAttributes:"),
+		Fn: func(self objc.ID, cmd objc.SEL, editor objc.ID) objc.ID {
+			e := apple.SendSuper[objc.ID](self, cmd, editor)
+			lm := textKit2(e)
+			if lm == 0 {
+				lm = e.Send(sel("layoutManager"))
+			}
+			lm.Send(sel("setUsesFontLeading:"), false)
+			return e
+		},
+	}
+}
+
+// textFragmentMethod has a text view lay out in fragments that draw with its input's font smoothing.
+func textFragmentMethod() objc.MethodDef {
+	return objc.MethodDef{Cmd: sel("textLayoutManager:textLayoutFragmentForLocation:inTextElement:"), Fn: func(_ objc.ID, _ objc.SEL, _, _, element objc.ID) objc.ID {
+		if classTextFragment == 0 || element == 0 {
+			return 0
+		}
+		rng := element.Send(sel("elementRange"))
+		frag := objc.ID(classTextFragment).Send(selAlloc).Send(sel("initWithTextElement:range:"), element, rng)
+		return frag.Send(sel("autorelease"))
+	}}
+}
+
+// textOrigin is where a text view's text starts: after the top and left padding, lifted to core.Text's baselines.
+func (in *input) textOrigin() apple.CGPoint {
+	if in == nil {
+		return apple.CGPoint{}
+	}
+	p := in.fs.Config.Padding
+	return apple.CGPoint{X: float64(p.Left), Y: float64(p.Top) - in.lift}
+}
+
+// textFragmentInput finds the input owning a TextKit 2 NSTextLayoutFragment, of its text or its placeholder.
+func textFragmentInput(frag objc.ID) *input {
+	if frag == 0 {
+		return nil
+	}
+	tlm := frag.Send(sel("textLayoutManager"))
+	if tlm == 0 {
+		return nil
+	}
+	tc := tlm.Send(sel("textContainer"))
+	if tc == 0 {
+		return nil
+	}
+	tv := tc.Send(sel("textView"))
+	if in := placeholderInputs[tv]; in != nil {
+		return in
+	}
+	return inputOf(tv)
+}
+
+// redrawGlyphs invalidates text and placeholder display after fontSmoothing changes.
+func (in *input) redrawGlyphs() {
+	if in == nil || in.field == 0 {
+		return
+	}
+	if in.multiline {
+		for _, tv := range []objc.ID{in.field, in.label} {
+			if tv == 0 {
+				continue
+			}
+			if tlm := textKit2(tv); tlm != 0 {
+				if tcm := tlm.Send(sel("textContentManager")); tcm != 0 {
+					if docRange := tcm.Send(sel("documentRange")); docRange != 0 {
+						tlm.Send(sel("invalidateRenderingAttributesForTextRange:"), docRange)
+					}
+				}
+			} else {
+				tv.Send(sel("setNeedsDisplay:"), true)
+			}
+		}
+		return
+	}
+	in.field.Send(sel("setNeedsDisplay:"), true)
+	if e := in.field.Send(selCurrentEditor); e != 0 {
+		e.Send(sel("setNeedsDisplay:"), true)
+	}
+}
+
 // inputOf returns the input of a field or text view, or nil.
 func inputOf(editor objc.ID) *input {
 	if v := views[editor]; v != nil {
@@ -301,7 +478,7 @@ func (v *view) isEditor(n objc.ID) bool { return v.input != nil && v.input.field
 
 // newInput makes an input view's editor.
 func (v *view) newInput() {
-	v.input = &input{fs: field.State{ID: v.id, Dispatch: v.surface.engine.Dispatch}, embedded: v.surface.embedded}
+	v.input = &input{fs: field.State{ID: v.id, Dispatch: v.surface.engine.Dispatch, Inline: true}, embedded: v.surface.embedded}
 	v.setEditor(false, false)
 }
 
@@ -312,11 +489,14 @@ func (v *view) setEditor(multiline, masked bool) {
 	text := ""
 	if in.field != 0 {
 		text = in.text()
+		in.resignFirstResponder()
 		in.stopObservingScroll()
+		in.clearPendingBegan()
 		in.host.Send(selRemoveFromSuperview)
 		delete(views, in.field)
 		delete(views, in.host)
 		if in.label != 0 {
+			delete(placeholderInputs, in.label)
 			in.label.Send(selRemoveFromSuperview)
 			in.label = 0
 		}
@@ -343,13 +523,10 @@ func (v *view) setEditor(multiline, masked bool) {
 	}
 	if multiline {
 		scroll, tv := newMultilineEditor()
-		label := objc.ID(classPlaceholderLabel).Send(sel("labelWithString:"), apple.NSString(""))
-		label.Send(selSetHidden, true)
-		// The placeholder is the text view's AXPlaceholderValue, so its drawn label is no element; the label's cell answers for it, so both stand down (accessibilityHidden leaves it in the tree VoiceOver walks).
-		label.Send(selSetAccessibilityElement, false)
-		label.Send(sel("cell")).Send(selSetAccessibilityElement, false)
-		label.Send(sel("cell")).Send(sel("setWraps:"), true)
+		label := newPlaceholder()
+		placeholderInputs[label] = in
 		addUnder(label)
+		label.Send(selRelease)
 		in.field, in.host, in.label = tv, scroll, label
 	} else {
 		class := classField
@@ -375,7 +552,7 @@ func (v *view) setEditor(multiline, masked bool) {
 		cell.Send(sel("setWraps:"), false)
 		// Not single-line mode: it replaces pasted line breaks in a second
 		// edit, which shouldChange does at once.
-		cell.Send(sel("setLineBreakMode:"), 2) // clipping
+		cell.Send(sel("setLineBreakMode:"), nsLineBreakByClipping)
 		in.field, in.host = f, f
 	}
 	in.multiline, in.masked = multiline, masked && !multiline
@@ -409,19 +586,43 @@ func newMultilineEditor() (scroll, tv objc.ID) {
 	tv.Send(sel("setVerticallyResizable:"), true)
 	tv.Send(sel("setHorizontallyResizable:"), false)
 	tv.Send(sel("setAutoresizingMask:"), uint(2)) // width sizable
-	tv.Send(sel("setDrawsBackground:"), false)
-	tv.Send(sel("setRichText:"), false)
-	tv.Send(sel("setImportsGraphics:"), false)
 	tv.Send(sel("setAllowsUndo:"), true)
-	tv.Send(sel("setTextContainerInset:"), apple.CGSize{})
-	container := tv.Send(sel("textContainer"))
-	container.Send(sel("setLineFragmentPadding:"), 0.0)
-	container.Send(sel("setWidthTracksTextView:"), true)
-	tv.Send(selSetDelegate, tv)
+	tv.Send(sel("textContainer")).Send(sel("setWidthTracksTextView:"), true)
+	plainTextView(tv)
 	scroll.Send(sel("setDocumentView:"), tv)
 	scroll.Send(sel("setDocumentCursor:"), objc.ID(0))
 	tv.Send(selRelease)
 	return scroll, tv
+}
+
+// newPlaceholder returns the text view of a multiline input's placeholder, hidden and out of reach of the pointer, the keyboard and VoiceOver, which reads the editor's AXPlaceholderValue. The caller releases it.
+func newPlaceholder() objc.ID {
+	tv := objc.ID(classPlaceholder).Send(selAlloc).Send(sel("initWithFrame:"), apple.CGRect{})
+	tv.Send(sel("setVerticallyResizable:"), false)
+	tv.Send(sel("setHorizontallyResizable:"), false)
+	tv.Send(selSetEditable, false)
+	tv.Send(sel("setSelectable:"), false)
+	tv.Send(selSetAccessibilityElement, false)
+	tv.Send(selSetHidden, true)
+	container := tv.Send(sel("textContainer"))
+	container.Send(sel("setWidthTracksTextView:"), true)
+	// The placeholder ends the last line it shows in an ellipsis.
+	container.Send(sel("setLineBreakMode:"), nsLineBreakByTruncatingTail)
+	plainTextView(tv)
+	return tv
+}
+
+// plainTextView has a text view draw plain text alone, with no margin of its own, in its input's font smoothing.
+func plainTextView(tv objc.ID) {
+	tv.Send(sel("setDrawsBackground:"), false)
+	tv.Send(sel("setRichText:"), false)
+	tv.Send(sel("setImportsGraphics:"), false)
+	tv.Send(sel("setTextContainerInset:"), apple.CGSize{})
+	tv.Send(sel("textContainer")).Send(sel("setLineFragmentPadding:"), 0.0)
+	tv.Send(selSetDelegate, tv)
+	if tlm := textKit2(tv); tlm != 0 && classTextFragment != 0 {
+		tlm.Send(selSetDelegate, tv)
+	}
 }
 
 // editor is the text view that edits now: the field editor while a
@@ -451,16 +652,157 @@ func (in *input) text() string {
 
 // markedText is what an input method composes in the editor, if it does.
 func (in *input) markedText() (string, bool) {
+	marked, _, _, ok := in.markedState()
+	return marked, ok
+}
+
+// markedState returns what an input method composes in the editor: the marked
+// text, the selection relative to the marked range in UTF-16 units, any
+// clauses reported by setMarkedText:selectedRange:replacementRange:, and
+// whether a composition is active.
+func (in *input) markedState() (string, *driver.TextRange, []driver.CompositionClause, bool) {
 	e := in.editor()
 	if e == 0 || !objc.Send[bool](e, selHasMarkedText) {
-		return "", false
+		return "", nil, nil, false
 	}
-	r := objc.Send[apple.NSRange](e, selMarkedRange)
+	mr := objc.Send[apple.NSRange](e, selMarkedRange)
 	s := e.Send(selString)
-	if r.Length == 0 || r.Location+r.Length > objc.Send[uint](s, selLength) {
-		return "", false
+	if mr.Location == nsNotFound || mr.Length == 0 || mr.Location+mr.Length > objc.Send[uint](s, selLength) {
+		return "", nil, nil, false
 	}
-	return apple.GoString(s.Send(sel("substringWithRange:"), r)), true
+	marked := apple.GoString(s.Send(sel("substringWithRange:"), mr))
+	var selRange *driver.TextRange
+	sr := objc.Send[apple.NSRange](e, selSelectedRange)
+	if sr.Location != nsNotFound {
+		r := relativeMarkedSelection(int(mr.Location), int(mr.Length), int(sr.Location), int(sr.Length))
+		selRange = &r
+	}
+	var clauses []driver.CompositionClause
+	if in.markedClausesText == marked {
+		clauses = in.markedClauses
+	}
+	return marked, selRange, clauses, true
+}
+
+// handleSetMarkedText captures AppKit's marked-text clause attributes from str
+// before forwarding to super, then reports any selection- or attribute-only
+// composition updates that AppKit did not surface via textDidChange:.
+func handleSetMarkedText(self objc.ID, cmd objc.SEL, str objc.ID, selected, replacement apple.NSRange, commitScroll bool) {
+	if commitScroll && !objc.Send[bool](self, selHasMarkedText) {
+		commitScrollAncestors(self)
+	}
+	in := pasteInput(self)
+	if in != nil {
+		text, clauses := extractMarkedClauses(str, self.Send(sel("effectiveAppearance")))
+		in.markedClausesText = text
+		in.markedClauses = clauses
+	}
+	apple.Super(self, cmd, str, selected, replacement)
+	if in != nil {
+		// AppKit's setMarkedText: may call shouldChangeTextInRange: (setting
+		// in.editing) and skip textDidChange: when only clause attributes or
+		// selection changed. Clear editing once super returns so
+		// compositionChanged reports attribute-only updates.
+		in.editing = false
+		if !objc.Send[bool](self, selHasMarkedText) {
+			in.markedClausesText = ""
+			in.markedClauses = nil
+		}
+		in.compositionChanged()
+	}
+}
+
+// extractMarkedClauses reads the plain string and clause attributes from str,
+// the NSString or NSAttributedString passed to
+// setMarkedText:selectedRange:replacementRange:.
+func extractMarkedClauses(str, appearance objc.ID) (string, []driver.CompositionClause) {
+	if str == 0 {
+		return "", nil
+	}
+	if !objc.Send[bool](str, sel("isKindOfClass:"), apple.Class("NSAttributedString")) {
+		return apple.GoString(str), nil
+	}
+	text := apple.GoString(str.Send(selString))
+	n := int(objc.Send[uint](str, selLength))
+	if n == 0 {
+		return "", nil
+	}
+	a := textAttrs()
+	var runs []markedClauseRun
+	for idx := uint(0); int(idx) < n; {
+		var eff apple.NSRange
+		attrs := str.Send(sel("attributesAtIndex:effectiveRange:"), idx, unsafe.Pointer(&eff))
+		if eff.Length == 0 {
+			break
+		}
+		run := markedClauseRun{start: int(eff.Location), end: int(eff.Location + eff.Length)}
+		if attrs != 0 {
+			if a.underlineStyle != 0 {
+				if v := attrs.Send(sel("objectForKey:"), a.underlineStyle); v != 0 {
+					run.underline = objc.Send[int](v, sel("integerValue"))
+					run.hasUnderline = true
+				}
+			}
+			if a.markedClauseSegment != 0 {
+				if v := attrs.Send(sel("objectForKey:"), a.markedClauseSegment); v != 0 {
+					run.segment = objc.Send[int](v, sel("integerValue"))
+					run.hasSegment = true
+				}
+			}
+			if a.color != 0 {
+				if v := attrs.Send(sel("objectForKey:"), a.color); v != 0 {
+					run.color = resolveNSColor(v, appearance)
+				}
+			}
+			if a.background != 0 {
+				if v := attrs.Send(sel("objectForKey:"), a.background); v != 0 {
+					run.background = resolveNSColor(v, appearance)
+				}
+			}
+			if a.underlineColor != 0 {
+				if v := attrs.Send(sel("objectForKey:"), a.underlineColor); v != 0 {
+					run.lineColor = resolveNSColor(v, appearance)
+				}
+			}
+		}
+		runs = append(runs, run)
+		next := eff.Location + eff.Length
+		if next <= idx {
+			break
+		}
+		idx = next
+	}
+	return text, buildMarkedClauses(runs, n)
+}
+
+// resolveNSColor converts an AppKit NSColor in appearance to sRGB RGBA,
+// returning 0 when color is nil, cannot convert to sRGB, or is transparent.
+func resolveNSColor(color, appearance objc.ID) driver.Color {
+	if color == 0 {
+		return 0
+	}
+	var out driver.Color
+	resolve := func() {
+		srgb := objc.ID(apple.Class("NSColorSpace")).Send(sel("sRGBColorSpace"))
+		c := color.Send(sel("colorUsingColorSpace:"), srgb)
+		if c == 0 {
+			return
+		}
+		out = packSRGBColor(
+			objc.Send[float64](c, sel("redComponent")),
+			objc.Send[float64](c, sel("greenComponent")),
+			objc.Send[float64](c, sel("blueComponent")),
+			objc.Send[float64](c, sel("alphaComponent")),
+		)
+	}
+	if appearance != 0 && objc.Send[bool](appearance, sel("respondsToSelector:"), sel("performAsCurrentDrawingAppearance:")) {
+		blk := objcblock.New(func(_ objc.Block) { resolve() })
+		appearance.Send(sel("performAsCurrentDrawingAppearance:"), blk)
+		blk.Release()
+	} else {
+		resolve()
+	}
+	return out
 }
 
 func (in *input) setText(text string) {
@@ -514,17 +856,15 @@ func (in *input) selectRange(r driver.TextRange) bool {
 // app's, not the user's: a selection the app sets with the text lands
 // after it, and reporting this one would undo it.
 func (in *input) replaceText(text string) {
-	old := driver.UTF16Len(in.text())
+	old := in.text()
 	caret, ok := in.selection()
 	in.applying = true
-	in.setText(text)
+	if !in.replaceRange(old, text) {
+		in.setText(text)
+	}
 	in.styleLines()
 	if ok {
-		n := driver.UTF16Len(text)
-		at := min(caret.End, n)
-		if caret.End >= old {
-			at = n
-		}
+		at := driver.CaretAfter(old, caret.End, text)
 		in.selectRange(driver.TextRange{Start: at, End: at})
 	}
 	in.applying = false
@@ -532,6 +872,26 @@ func (in *input) replaceText(text string) {
 	if r, ok := in.selection(); ok {
 		in.fs.SetSelection(r)
 	}
+}
+
+// replaceRange replaces the part of a focused text view's text that differs from text as an edit of its own, reporting whether the view took it, so undo takes it back and then what was typed before. AppKit's undo goes by ranges, which a new string would leave wrong.
+func (in *input) replaceRange(old, text string) bool {
+	e := in.editor()
+	if !in.multiline || !in.focused || e == 0 {
+		return false
+	}
+	start, end, insert := field.Replaced(old, text)
+	r, ns := apple.NSRange{Location: uint(start), Length: uint(end - start)}, apple.NSString(insert)
+	in.clipping = true
+	defer func() { in.clipping = false }()
+	e.Send(sel("breakUndoCoalescing"))
+	if !objc.Send[bool](e, sel("shouldChangeTextInRange:replacementString:"), r, ns) {
+		return false
+	}
+	e.Send(sel("replaceCharactersInRange:withString:"), r, ns)
+	e.Send(sel("didChangeText"))
+	e.Send(sel("breakUndoCoalescing"))
+	return in.text() == text
 }
 
 // styleLines styles a text view's lines after its text is replaced.
@@ -542,7 +902,7 @@ func (in *input) styleLines() {
 	c := &in.fs.Config
 	font := apple.Font(c.Style.Font)
 	defer apple.Release(font)
-	in.setLineStyle(objc.ID(font), nsColor(c.Style.Color), c.Style.LineHeight, nsTextAlignment(c.Style.Align, c.Style.RTL), c.Style.Font.Language, c.Style.LetterSpacing, c.Style.RTL)
+	in.setLineStyle(in.field, objc.ID(font), nsColor(c.Style.Color), c.Style.LineHeight, nsTextAlignment(c.Style.Align, c.Style.RTL), c.Style.Font.Language, c.Style.LetterSpacing, c.Style.RTL)
 }
 
 // restyleField applies deferred alignment and writing direction and gives a field's text its language and letter spacing again once editing ends, as the field takes the field editor's text without them.
@@ -594,13 +954,13 @@ func (in *input) changed() {
 	if in.applying {
 		return
 	}
-	marked, composing := in.markedText()
+	marked, sel, clauses, composing := in.markedState()
 	if composing {
-		in.compose(true, marked)
+		in.compose(true, marked, sel, clauses)
 	}
 	in.fs.Edited(in.text())
 	if !composing {
-		in.compositionChanged()
+		in.compose(false, "", nil, nil)
 	}
 	in.selectionChanged()
 	in.caretMoved()
@@ -626,14 +986,33 @@ func (in *input) compositionChanged() {
 	if in == nil || in.applying || in.editing || in.fs.Known() != in.text() {
 		return
 	}
-	marked, composing := in.markedText()
-	in.compose(composing, marked)
+	marked, sel, clauses, composing := in.markedState()
+	in.compose(composing, marked, sel, clauses)
 }
 
-func (in *input) compose(composing bool, marked string) {
-	if value, apply := in.fs.Compose(composing, marked, nil, in.text()); apply {
+func (in *input) compose(composing bool, marked string, sel *driver.TextRange, clauses []driver.CompositionClause) {
+	if !composing {
+		in.markedClausesText = ""
+		in.markedClauses = nil
+		sel, clauses = nil, nil
+	}
+	cancelled := in.fs.Known() != in.text()
+	if value, apply := in.fs.Compose(composing, marked, sel, clauses, in.text()); apply && cancelled {
+		in.replaceLater(value)
+	} else if apply {
 		in.replaceText(value)
 	}
+}
+
+// replaceLater puts the app's text in the field once AppKit is done with the edit that cancelled a composition: it goes on to change the text by the ranges it had before. An edit or a value that comes first wins.
+func (in *input) replaceLater(text string) {
+	count := in.fs.Count
+	apple.OnMain(func() {
+		if v := views[in.field]; v == nil || v.input != in || in.fs.Composing() || in.fs.Count != count || in.fs.Known() != text {
+			return
+		}
+		in.replaceText(text)
+	})
 }
 
 // commitMarked commits any marked text the editor still composes, ends the input method's session so it does not linger or drop the text on focus loss, and reports the committed text before ending the composition.
@@ -643,6 +1022,8 @@ func (in *input) commitMarked(e objc.ID) {
 	}
 	r := objc.Send[apple.NSRange](e, selMarkedRange)
 	in.applying = true
+	in.markedClausesText = ""
+	in.markedClauses = nil
 	e.Send(selUnmarkText)
 	if ic := e.Send(selInputContext); ic != 0 {
 		ic.Send(selDiscardMarkedText)
@@ -657,7 +1038,7 @@ func (in *input) commitMarked(e objc.ID) {
 	in.editing = false
 	text := apple.GoString(e.Send(selString))
 	in.fs.Edited(text)
-	in.compose(false, "")
+	in.compose(false, "", nil, nil)
 }
 
 // commitComposition is ItemCommitComposition: the marked text stays in the text, which the engine already knows, and the input method's session ends, so the end applies a value the app set during the composition.
@@ -843,6 +1224,40 @@ func sameVisibleWindow(v, parentView *view, parent objc.ID) bool {
 	return true
 }
 
+// resignFirstResponder clears the window's focus when the field or its
+// editor still holds it.
+func (in *input) resignFirstResponder() {
+	if in == nil || in.field == 0 {
+		return
+	}
+	w := in.field.Send(selWindow)
+	if w == 0 {
+		return
+	}
+	first := w.Send(selFirstResponder)
+	if first == 0 {
+		return
+	}
+	if first == in.field || (!in.multiline && first == in.field.Send(selCurrentEditor)) {
+		w.Send(selMakeFirstResponer, objc.ID(0))
+		if in.focused && !in.stillEditing() {
+			in.focusChanged(false)
+		}
+	}
+}
+
+// unfocusInputs unfocuses every input of the surface before its native view
+// leaves the window.
+func (s *surface) unfocusInputs() {
+	for v := range s.inputs {
+		if v == nil || v.input == nil {
+			continue
+		}
+		v.input.unfocus()
+		v.input.resignFirstResponder()
+	}
+}
+
 // unfocusLeavingInputs unfocuses any inputs in v's subtree (including v
 // itself) before v leaves its window or moves into a hidden parent, so AppKit
 // commits any active IME marked text and reports OnChange, OnCompositionChange
@@ -954,7 +1369,7 @@ func (in *input) focusChanged(focused bool) {
 		in.commitMarked(in.editor())
 		in.editing = false
 		in.fs.Edited(in.text())
-		in.compose(false, "")
+		in.compose(false, "", nil, nil)
 	}
 	if in.focused == focused {
 		return
@@ -1142,8 +1557,10 @@ func (in *input) command(tv objc.ID, cmd objc.SEL) bool {
 		return true
 	case selCancelOperation:
 		// Escape nothing took before the field goes back, as a window's Escape does, and leaves the field: one Escape closes the dialog the field is in. The field still has the focus as the engine routes the back.
-		in.fs.Key("Escape")
-		in.fs.Dispatch(driver.Event{Kind: driver.EventBack})
+		if v := views[in.field]; v != nil && v.surface != nil && v.surface.keyRepeats {
+			return true // one press closes one layer
+		}
+		in.fs.Dispatch(driver.Event{Kind: driver.EventBack, Text: "escape"})
 		in.unfocus()
 		return true
 	case selInsertTabIgnore:
@@ -1300,9 +1717,24 @@ func (in *input) setSelection(r driver.TextRange) {
 	in.fs.SetSelection(r)
 	in.applying = true
 	done := in.selectRange(r)
+	in.revealCaret()
 	in.applying = false
 	if !done {
 		in.pendingSelection = &r
+	}
+}
+
+// revealCaret scrolls to the end (location + length) of a focused editor's selection,
+// leaving an unfocused field's viewport where the app or user put it.
+func (in *input) revealCaret() {
+	if !in.focused {
+		return
+	}
+	if e := in.editor(); e != 0 {
+		r := objc.Send[apple.NSRange](e, selSelectedRange)
+		if r.Location != nsNotFound {
+			e.Send(sel("scrollRangeToVisible:"), apple.NSRange{Location: r.Location + r.Length})
+		}
 	}
 }
 
@@ -1340,12 +1772,14 @@ func (in *input) insertText(text string) {
 			e.Send(sel("replaceCharactersInRange:withString:"), nsRange, ns)
 			e.Send(selSetSelRange, apple.NSRange{Location: uint(edit.Caret)})
 			e.Send(sel("didChangeText"))
+			in.revealCaret()
 			done = true
 		}
 		in.clipping = false
 		in.applying = false
 		if done {
 			e.Send(sel("breakUndoCoalescing"))
+			postUndoBoundary(e)
 			in.changed()
 			if !in.focused {
 				in.fs.SetSelection(driver.TextRange{Start: edit.Caret, End: edit.Caret})
@@ -1371,6 +1805,34 @@ func (in *input) insertText(text string) {
 	in.pendingSelection = &caret
 	in.fs.SetSelection(caret)
 	in.fs.Edited(edit.Value)
+}
+
+var pendingUndoBoundary atomic.Bool
+
+// postUndoBoundary posts an application-defined event when responder r opened
+// an event-grouped NSUndoManager group outside an NSEvent turn (such as an
+// ItemInsertText mount batch), so [NSApplication run] closes the group instead
+// of merging it with the next edit.
+func postUndoBoundary(r objc.ID) {
+	if r == 0 || !objc.Send[bool](r, sel("respondsToSelector:"), selUndoManager) {
+		return
+	}
+	um := r.Send(selUndoManager)
+	if um == 0 || !objc.Send[bool](um, sel("groupsByEvent")) || objc.Send[int](um, sel("groupingLevel")) <= 0 {
+		return
+	}
+	pendingUndoBoundary.Store(true)
+	app := nsApp()
+	if !objc.Send[bool](app, sel("isRunning")) {
+		return
+	}
+	const applicationDefined = 15
+	ev := objc.ID(apple.Class("NSEvent")).Send(
+		sel("otherEventWithType:location:modifierFlags:timestamp:windowNumber:context:subtype:data1:data2:"),
+		uint(applicationDefined), apple.CGPoint{}, uint(0), float64(0), 0, objc.ID(0), int16(0), 0, 0)
+	if ev != 0 {
+		app.Send(sel("postEvent:atStart:"), ev, false)
+	}
 }
 
 // value is ItemInputValue.
@@ -1406,7 +1868,12 @@ func (in *input) styleEditor() {
 		e.Send(sel("setSelectedTextAttributes:"), attrs)
 	}
 	e.Send(sel("setContinuousSpellCheckingEnabled:"), continuousSpellCheckingEnabled(*c))
-	e.Send(sel("setAutomaticSpellingCorrectionEnabled:"), !c.NoAutoCorrect)
+	// Set each one either way, since single-line fields share one editor.
+	checker := objc.ID(apple.Class("NSSpellChecker"))
+	for _, s := range substitutions {
+		user := objc.Send[bool](checker, sel("isAutomatic"+s+"Enabled"))
+		e.Send(sel("setAutomatic"+s+"Enabled:"), substitutionEnabled(*c, s, user))
+	}
 	if !in.multiline && !in.masked {
 		in.styleFieldEditor(e)
 	}
@@ -1442,6 +1909,12 @@ func (in *input) followAccent(editor objc.ID) {
 
 // AppKit's text alignments, which Apple silicon numbers as iOS does.
 const nsAlignLeft = 0
+
+// AppKit's line break modes.
+const (
+	nsLineBreakByClipping       = 2
+	nsLineBreakByTruncatingTail = 4
+)
 
 var nsAlignRight, nsAlignCenter = func() (int, int) {
 	if runtime.GOARCH == "arm64" {
@@ -1480,6 +1953,7 @@ func nsTextAlignment(a driver.TextAlign, rtl bool) int {
 // configure is ItemInput.
 func (v *view) configure(c *driver.InputConfig) {
 	in := v.input
+	smoothingChanged := in.fs.Config.Style.Antialiased != c.Style.Antialiased
 	if c.Multiline != in.multiline || !c.Multiline && c.Masked != in.masked {
 		focused := in.focused
 		if focused {
@@ -1513,13 +1987,21 @@ func (v *view) configure(c *driver.InputConfig) {
 		// The inset's halves sum each axis's padding; textContainerOrigin
 		// puts the text after the top and left padding.
 		p := c.Padding
-		in.field.Send(sel("setTextContainerInset:"), apple.CGSize{Width: float64(p.Left+p.Right) / 2, Height: float64(p.Top+p.Bottom) / 2})
+		inset := apple.CGSize{Width: float64(p.Left+p.Right) / 2, Height: float64(p.Top+p.Bottom) / 2}
+		in.field.Send(sel("setTextContainerInset:"), inset)
+		// The placeholder wraps over the lines the box shows and ends the last in an ellipsis, rather than showing the top of a line cut by the box.
+		lineH := float64(c.Style.LineHeight)
+		if lineH <= 0 {
+			lineH = objc.Send[float64](objc.ID(font), sel("ascender")) - objc.Send[float64](objc.ID(font), sel("descender")) + objc.Send[float64](objc.ID(font), sel("leading"))
+		}
+		in.label.Send(sel("setTextContainerInset:"), inset)
+		in.label.Send(sel("textContainer")).Send(sel("setMaximumNumberOfLines:"), placeholderLines(float64(c.Content.Size.Height), lineH))
+		in.label.Send(sel("setString:"), apple.NSString(c.Placeholder))
 		in.label.Send(selSetFont, objc.ID(font))
 		in.label.Send(selSetTextColor, nsColor(placeholderColor(c)))
 		in.label.Send(selSetAlignment, align)
-		in.label.Send(sel("cell")).Send(selSetWritingDirection, writing)
-		setPlaceholderLabel(in.label, c.Placeholder, objc.ID(font), placeholderColor(c), align, c.Style.LineHeight, lang, c.Style.LetterSpacing, c.Style.RTL)
-		in.setLineStyle(objc.ID(font), nsColor(c.Style.Color), c.Style.LineHeight, align, lang, c.Style.LetterSpacing, c.Style.RTL)
+		in.setLineStyle(in.label, objc.ID(font), nsColor(placeholderColor(c)), c.Style.LineHeight, align, lang, c.Style.LetterSpacing, c.Style.RTL)
+		in.setLineStyle(in.field, objc.ID(font), nsColor(c.Style.Color), c.Style.LineHeight, align, lang, c.Style.LetterSpacing, c.Style.RTL)
 	} else {
 		// NSControl/NSCell's setAlignment: and setBaseWritingDirection: abort
 		// an active field editor when they change, silently dropping first
@@ -1556,6 +2038,9 @@ func (v *view) configure(c *driver.InputConfig) {
 		setContentType(in.field, c.AutoComplete, in.masked)
 	}
 	apple.Release(font)
+	if smoothingChanged {
+		in.redrawGlyphs()
+	}
 	if in.focused {
 		in.styleEditor()
 	}
@@ -1582,18 +2067,21 @@ const nsLineBreakStrategyHangulWordPriority uint = 1 << 1
 // textAttrs are AppKit's attribute names, read on first use.
 var (
 	textAttrsOnce sync.Once
-	textAttrsVal  struct{ font, color, background, paragraph, language objc.ID }
+	textAttrsVal  struct{ font, color, background, paragraph, language, underlineStyle, underlineColor, markedClauseSegment objc.ID }
 )
 
-func textAttrs() struct{ font, color, background, paragraph, language objc.ID } {
+func textAttrs() struct{ font, color, background, paragraph, language, underlineStyle, underlineColor, markedClauseSegment objc.ID } {
 	textAttrsOnce.Do(func() {
-		textAttrsVal = func() (a struct{ font, color, background, paragraph, language objc.ID }) {
+		textAttrsVal = func() (a struct{ font, color, background, paragraph, language, underlineStyle, underlineColor, markedClauseSegment objc.ID }) {
 			const appKit = "/System/Library/Frameworks/AppKit.framework/AppKit"
 			a.font = apple.Global(appKit, "NSFontAttributeName")
 			a.color = apple.Global(appKit, "NSForegroundColorAttributeName")
 			a.background = apple.Global(appKit, "NSBackgroundColorAttributeName")
 			a.paragraph = apple.Global(appKit, "NSParagraphStyleAttributeName")
 			a.language = apple.LanguageAttr()
+			a.underlineStyle = apple.Global(appKit, "NSUnderlineStyleAttributeName")
+			a.underlineColor = apple.Global(appKit, "NSUnderlineColorAttributeName")
+			a.markedClauseSegment = apple.Global(appKit, "NSMarkedClauseSegmentAttributeName")
 			return a
 		}()
 	})
@@ -1687,24 +2175,22 @@ func setFieldText(f objc.ID, text string, font, color objc.ID, align int, langua
 	str.Send(selRelease)
 }
 
-// setLineStyle gives the text view's current and future text the input's alignment, line height, language and letter spacing.
-func (in *input) setLineStyle(font, color objc.ID, lineHeight driver.Points, align int, language string, kern driver.Points, rtl bool) {
-	tv := in.field
+// setLineStyle gives a text view's current and future text, the editor's or the placeholder's, the input's alignment, line height, language and letter spacing.
+func (in *input) setLineStyle(tv, font, color objc.ID, lineHeight driver.Points, align int, language string, kern driver.Points, rtl bool) {
 	a := textAttrs()
 	if tv == 0 || font == 0 || color == 0 || a.font == 0 || a.color == 0 || a.paragraph == 0 {
 		return
 	}
-	in.lift, in.editorLift = 0, 0
+	in.lift = 0
 	height := lineHeight
 	if lineHeight > 0 {
 		natural := objc.Send[float64](font, sel("ascender")) - objc.Send[float64](font, sel("descender"))
 		in.lift = (float64(lineHeight) - natural) / 2
-		in.editorLift = in.lift
 		// TextKit 2 uses the line box for editing geometry. Put surplus
 		// height below that box and move the origin to keep the baselines.
 		if in.lift > 0 && textKit2(tv) != 0 {
 			height = driver.Points(natural)
-			in.editorLift = -in.lift
+			in.lift = -in.lift
 		}
 	}
 	para := newParagraph(height, align, language, rtl)
@@ -1748,27 +2234,6 @@ func setPlaceholder(f objc.ID, text string, font objc.ID, color driver.Color, al
 		sel("initWithString:attributes:"), apple.NSString(text), attrs)
 	f.Send(sel("setPlaceholderAttributedString:"), str)
 	str.Send(selRelease)
-}
-
-// setPlaceholderLabel sets a text view's placeholder label, its lines as tall as the text view's, in its language and letter spacing.
-func setPlaceholderLabel(label objc.ID, text string, font objc.ID, color driver.Color, align int, lineHeight driver.Points, language string, kern driver.Points, rtl bool) {
-	a := textAttrs()
-	if (lineHeight <= 0 && language == "" && kern == 0) || a.font == 0 || a.color == 0 || a.paragraph == 0 {
-		label.Send(selSetString, apple.NSString(text))
-		return
-	}
-	para := newParagraph(lineHeight, align, language, rtl)
-	attrs := objc.ID(apple.Class("NSMutableDictionary")).Send(sel("dictionary"))
-	attrs.Send(sel("setObject:forKey:"), font, a.font)
-	attrs.Send(sel("setObject:forKey:"), nsColor(color), a.color)
-	attrs.Send(sel("setObject:forKey:"), para, a.paragraph)
-	setLanguageAttr(attrs, language)
-	apple.SetKern(attrs, kern)
-	str := objc.ID(apple.Class("NSAttributedString")).Send(selAlloc).Send(
-		sel("initWithString:attributes:"), apple.NSString(text), attrs)
-	label.Send(sel("setAttributedStringValue:"), str)
-	str.Send(selRelease)
-	para.Send(selRelease)
 }
 
 // setContentType gives a field the content type AppKit's autofill knows
@@ -1815,9 +2280,9 @@ func inputLayout(self objc.ID, cmd objc.SEL) {
 	x, w := float64(box.Origin.X), float64(box.Size.Width)
 	if in.multiline {
 		p := in.fs.Config.Padding
-		in.host.Send(selSetFrame, apple.Rect(x-float64(p.Left), float64(box.Origin.Y-p.Top), w+float64(p.Left+p.Right), float64(box.Size.Height+p.Top+p.Bottom)))
-		h := objc.Send[apple.CGSize](in.label, selIntrinsicContentSize).Height
-		in.label.Send(selSetFrame, apple.Rect(x, float64(box.Origin.Y)-in.lift, w, max(h, float64(box.Size.Height)+in.lift)))
+		frame := apple.Rect(x-float64(p.Left), float64(box.Origin.Y-p.Top), w+float64(p.Left+p.Right), float64(box.Size.Height+p.Top+p.Bottom))
+		in.host.Send(selSetFrame, frame)
+		in.label.Send(selSetFrame, frame)
 		if v.surface != nil {
 			v.surface.directTree(v.native)
 		}
@@ -1825,6 +2290,11 @@ func inputLayout(self objc.ID, cmd objc.SEL) {
 	}
 	h := objc.Send[apple.CGSize](in.field, selIntrinsicContentSize).Height
 	y := float64(box.Origin.Y) + (float64(box.Size.Height)-h)/2
+	if window := in.field.Send(selWindow); window != 0 {
+		// On a whole pixel: AppKit stretches the editor of a field between two to whole pixels and, once the process edited another field, centers it over the field, which raises the text by up to two pixels as the field takes the focus. The cell draws at the same place either way.
+		scale := objc.Send[float64](window, sel("backingScaleFactor"))
+		y = math.Round(y*scale) / scale
+	}
 	want := apple.Rect(x, y, w, h)
 	if objc.Send[apple.CGRect](in.field, selFrame) != want {
 		// Resizing an active single-line NSTextField can make AppKit restart

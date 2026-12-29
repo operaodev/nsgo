@@ -1,9 +1,11 @@
 package driver
 
 import (
+	"cmp"
 	"maps"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -14,6 +16,8 @@ type Environment struct {
 	CanSetPageHead bool
 	// Network is connectivity when a platform or test supplies it with its environment.
 	Network *Network
+	// RemovableStorage is the attached removable storage / USB mass-storage snapshot when a platform or test supplies it with its environment.
+	RemovableStorage *RemovableStorage
 	// DeviceName is the name the user gave the device, empty where the platform keeps it private (core.Env.DeviceName).
 	DeviceName string
 	// DeviceModel is the device's hardware model, empty where it names none (core.Env.DeviceModel).
@@ -78,6 +82,8 @@ type Environment struct {
 	// UISF_HIDEFOCUS), and KeyboardCuesUnspecified (zero) keeps the default
 	// where initial focus before any input shows.
 	KeyboardCues uint8
+	// DoubleClickInterval is the time within which the platform takes two presses at one place for a double click; 0 where it tells none, which means DefaultDoubleClickInterval.
+	DoubleClickInterval time.Duration
 	// Captions says the user enabled closed captions or subtitles system-wide.
 	Captions bool
 	// MonoAudio says the user asked to combine stereo audio channels into mono.
@@ -112,6 +118,10 @@ type Environment struct {
 	ClipboardFiles bool
 	// ClipboardWriteResult says an ItemSetClipboard with a nonzero Count is answered by an EventClipboard carrying a ClipboardResult, whose Err says whether the system took the text.
 	ClipboardWriteResult bool
+	// PrimarySelection reports whether SetPrimarySelection and ReadPrimarySelection reach the X11/Wayland primary selection (Linux GTK; false on other targets unless enabled in a test environment).
+	PrimarySelection bool
+	// PrimaryPaste reports whether the desktop's middle-click primary-paste preference is enabled: on Linux it follows GtkSettings' gtk-enable-primary-paste live (disabled by default on GNOME). False where PrimarySelection is false.
+	PrimaryPaste bool
 	// NowPlaying reports ItemNowPlaying support on this platform.
 	NowPlaying bool
 	// Camera says ItemTakePhoto shows a camera here.
@@ -134,7 +144,7 @@ type Environment struct {
 	CanQuickLook bool
 	// CanDockPanels says the backend can attach panels to a display's usable edge.
 	CanDockPanels bool
-	// PopupMaterials says a view with a backdrop blur and a BackdropMaterial in a popup shown past its window draws the system's material of what is behind the popup: macOS, and Windows 11 or later.
+	// PopupMaterials says a view with a backdrop blur and a BackdropMaterial in a popup shown past its window draws the system's material of what is behind the popup: macOS, Windows 11 or later, and Linux compositors that blur behind popups.
 	PopupMaterials bool
 	// WindowCapabilities describes what desktop windows and panels the app opens can do on this platform and session, known from startup even in the app's own hidden surface or a tray icon's.
 	WindowCapabilities WindowCapabilities
@@ -185,9 +195,10 @@ type Environment struct {
 	CanSkipTaskbar            bool
 	// CanSetAppIcon says ItemAppIcon changes the running app's icon: the Dock's on macOS, and every window's, its taskbar button's and Alt+Tab's on Windows; false in an embedded view, whose icon is its host's, and elsewhere (see desktop.CanSetAppIcon).
 	CanSetAppIcon bool
-	// TreeOrder says the platform takes ItemTreeOrder, as its Tab or its
-	// screen reader walks the native children, which a ZIndex reorders.
+	// TreeOrder says the platform takes ItemTreeOrder, as its Tab or its screen reader walks the native children, which a ZIndex or a list's reuse of its cells has in another order.
 	TreeOrder bool
+	// FocusStart says the platform takes ItemFocusStart, as it moves the focus on Tab itself and knows no place of a view that is gone.
+	FocusStart bool
 	// CanExcludeFromCapture says SurfaceConfig.ExcludeFromCapture and WindowSetExcludedFromCapture keep the surface's window or panel out of screenshots, screen recordings and screen sharing: on macOS, and on Windows 10 version 2004 and later; false without a desktop window or panel of the surface's own (an embedded view, the app's own hidden surface, a tray icon), on Windows before 2004, Linux, phones and the web (see desktop.CanExcludeWindowsFromCapture).
 	CanExcludeFromCapture bool
 	// VerticalBarEdge is the edge the system chose for a vertical bar where it may place one, as iOS 27.1 does; Unspecified elsewhere. It is not geometry: Tree.Resize reports that.
@@ -262,6 +273,8 @@ type Environment struct {
 	CanRenderDrawings bool
 	// CanvasBackend is the 2D graphics API the platform plays canvases into (core.Env.CanvasBackend), empty where none plays them.
 	CanvasBackend CanvasBackend
+	// CanvasShaders says canvas ops that shade with a program (Drawing.SetShader, Drawing.DrawShader) run here (core.Env.SupportsCanvasShaders): false where the platform has no GPU path for canvases or the device lacks the GPU API it needs, which draws shaded images plain and DrawShader nothing.
+	CanvasShaders bool
 	// WideColor says the surface can show colors outside sRGB (such as Display P3).
 	// False on Linux (Cairo is sRGB-only) and on sRGB-only displays or contexts.
 	WideColor bool
@@ -292,6 +305,7 @@ const (
 	EnvLazyBattery                           // Battery
 	EnvLazyDevice                            // DeviceName, DeviceModel, HardwareConcurrency, DeviceMemoryGB
 	EnvLazyFrontmost                         // FrontmostApp
+	EnvLazyCanvasShaders                     // CanvasShaders
 )
 
 // EnvProbe resolves deferred environment groups (EnvLazy) on first read.
@@ -365,6 +379,9 @@ func (e *Environment) MergeLazy(group EnvLazy, src Environment) {
 	}
 	if group&EnvLazyFrontmost != 0 {
 		e.FrontmostApp = src.FrontmostApp
+	}
+	if group&EnvLazyCanvasShaders != 0 {
+		e.CanvasShaders = src.CanvasShaders
 	}
 	e.Lazy &^= group
 }
@@ -451,6 +468,164 @@ type NetworkWatcher interface {
 	WatchNetwork(changed func(Network)) (initial Network, stop func())
 }
 
+// RemovableStorageVolume describes one attached removable storage volume or
+// USB mass-storage device reported by the platform.
+type RemovableStorageVolume struct {
+	// ID identifies this volume or device for the session (such as a volume UUID,
+	// mount path, drive letter root, or Android volume/USB key).
+	ID string
+	// Name is the user-facing display label when the platform reports one
+	// (such as a volume name or USB product name).
+	Name string
+	// Path is the mounted filesystem path or drive root when the platform
+	// exposes one (for example "/Volumes/USB", "/media/user/USB", or "E:\\");
+	// empty when the platform exposes presence without a direct mount path.
+	Path string
+	// ReadOnly reports whether the mounted volume is read-only.
+	ReadOnly bool
+}
+
+// Key returns the volume's stable identity key used for deduplication and diffing.
+func (v RemovableStorageVolume) Key() string {
+	if id := strings.TrimSpace(v.ID); id != "" {
+		return id
+	}
+	if p := strings.TrimSpace(v.Path); p != "" {
+		return p
+	}
+	return strings.TrimSpace(v.Name)
+}
+
+// RemovableStorage describes the system's currently attached removable storage
+// volumes and USB mass-storage devices.
+type RemovableStorage struct {
+	// Supported reports whether this platform monitors removable storage
+	// attachment and detachment. When false, Volumes is empty and no attach
+	// or detach updates arrive.
+	Supported bool
+	// Volumes lists the currently attached removable storage volumes or
+	// USB mass-storage devices in deterministic sorted order.
+	Volumes []RemovableStorageVolume
+}
+
+// Present reports whether at least one removable storage volume or USB
+// mass-storage device is currently attached.
+func (r RemovableStorage) Present() bool { return len(r.Volumes) > 0 }
+
+// Equal reports whether r and other represent the same removable storage state.
+func (r RemovableStorage) Equal(other RemovableStorage) bool {
+	return r.Supported == other.Supported && slices.Equal(r.Volumes, other.Volumes)
+}
+
+// Clone returns a deep copy of r whose Volumes slice callers may mutate safely.
+func (r RemovableStorage) Clone() RemovableStorage {
+	return RemovableStorage{
+		Supported: r.Supported,
+		Volumes:   slices.Clone(r.Volumes),
+	}
+}
+
+// Normalize returns a cloned, deduplicated, deterministically sorted snapshot.
+func (r RemovableStorage) Normalize() RemovableStorage {
+	if !r.Supported || len(r.Volumes) == 0 {
+		return RemovableStorage{Supported: r.Supported}
+	}
+	out := make([]RemovableStorageVolume, 0, len(r.Volumes))
+	index := make(map[string]int, len(r.Volumes))
+	for _, v := range r.Volumes {
+		v.ID = strings.TrimSpace(v.ID)
+		v.Name = strings.TrimSpace(v.Name)
+		v.Path = strings.TrimSpace(v.Path)
+		if v.ID == "" {
+			v.ID = v.Key()
+		}
+		if v.ID == "" {
+			continue
+		}
+		if pos, exists := index[v.ID]; exists {
+			// Prefer the entry that carries a mount path or display name.
+			prev := out[pos]
+			if (prev.Path == "" && v.Path != "") || (prev.Name == "" && v.Name != "") {
+				out[pos] = v
+			}
+			continue
+		}
+		index[v.ID] = len(out)
+		out = append(out, v)
+	}
+	slices.SortFunc(out, func(a, b RemovableStorageVolume) int {
+		if c := cmp.Compare(a.ID, b.ID); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.Path, b.Path); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.Name, b.Name)
+	})
+	if len(out) == 0 {
+		out = nil
+	}
+	return RemovableStorage{Supported: true, Volumes: out}
+}
+
+// RemovableStorageChange describes an attach, detach, or volume-metadata update
+// delivered to core.Scope.OnRemovableStorageChange.
+type RemovableStorageChange struct {
+	// Storage is the full current removable storage snapshot after the change.
+	Storage RemovableStorage
+	// Attached lists volumes newly present compared to the previous snapshot.
+	Attached []RemovableStorageVolume
+	// Detached lists volumes no longer present compared to the previous snapshot.
+	Detached []RemovableStorageVolume
+}
+
+// DiffRemovableStorage computes the attached and detached volumes between prev and next.
+func DiffRemovableStorage(prev, next RemovableStorage) RemovableStorageChange {
+	prevByKey := make(map[string]RemovableStorageVolume, len(prev.Volumes))
+	for _, v := range prev.Volumes {
+		if k := v.Key(); k != "" {
+			prevByKey[k] = v
+		}
+	}
+	nextByKey := make(map[string]RemovableStorageVolume, len(next.Volumes))
+	var attached []RemovableStorageVolume
+	for _, v := range next.Volumes {
+		k := v.Key()
+		if k == "" {
+			continue
+		}
+		nextByKey[k] = v
+		if _, existed := prevByKey[k]; !existed {
+			attached = append(attached, v)
+		}
+	}
+	var detached []RemovableStorageVolume
+	for _, v := range prev.Volumes {
+		k := v.Key()
+		if k == "" {
+			continue
+		}
+		if _, stillPresent := nextByKey[k]; !stillPresent {
+			detached = append(detached, v)
+		}
+	}
+	return RemovableStorageChange{
+		Storage:  next.Clone(),
+		Attached: attached,
+		Detached: detached,
+	}
+}
+
+// RemovableStorageWatcher supplies removable storage presence and attach/detach
+// updates when an app reads or observes removable storage. Keeping its method
+// behind an interface lets apps that never read removable storage leave the
+// native watcher out of their binary.
+type RemovableStorageWatcher interface {
+	// WatchRemovableStorage returns the initial state and a stop function, or
+	// nil when unsupported. Changes can arrive on any goroutine.
+	WatchRemovableStorage(changed func(RemovableStorage)) (initial RemovableStorage, stop func())
+}
+
 // WebViewCapabilities describes what WebView storage, navigation, subresource,
 // custom-scheme and proxy boundaries the active platform host can enforce.
 // Zero where Environment.HasWebView is false.
@@ -527,6 +702,7 @@ type FrontmostAppInfo struct {
 func (e Environment) Equal(other Environment) bool {
 	return e.CanSetPageHead == other.CanSetPageHead &&
 		sameNetwork(e.Network, other.Network) &&
+		sameRemovableStorage(e.RemovableStorage, other.RemovableStorage) &&
 		e.DeviceName == other.DeviceName &&
 		e.DeviceModel == other.DeviceModel &&
 		e.HardwareConcurrency == other.HardwareConcurrency &&
@@ -554,7 +730,7 @@ func (e Environment) Equal(other Environment) bool {
 		e.ReduceMotion == other.ReduceMotion &&
 		e.IncreaseContrast == other.IncreaseContrast &&
 		e.ScreenReader == other.ScreenReader &&
-		e.KeyboardCues == other.KeyboardCues &&
+		e.KeyboardCues == other.KeyboardCues && e.DoubleClickInterval == other.DoubleClickInterval &&
 		e.Captions == other.Captions &&
 		e.MonoAudio == other.MonoAudio &&
 		e.DifferentiateWithoutColor == other.DifferentiateWithoutColor &&
@@ -574,6 +750,8 @@ func (e Environment) Equal(other Environment) bool {
 		e.ClipboardItems == other.ClipboardItems &&
 		e.ClipboardFiles == other.ClipboardFiles &&
 		e.ClipboardWriteResult == other.ClipboardWriteResult &&
+		e.PrimarySelection == other.PrimarySelection &&
+		e.PrimaryPaste == other.PrimaryPaste &&
 		e.NowPlaying == other.NowPlaying &&
 		e.Camera == other.Camera &&
 		e.ScanCode == other.ScanCode &&
@@ -612,6 +790,7 @@ func (e Environment) Equal(other Environment) bool {
 		e.CanSkipTaskbar == other.CanSkipTaskbar &&
 		e.CanSetAppIcon == other.CanSetAppIcon &&
 		e.TreeOrder == other.TreeOrder &&
+		e.FocusStart == other.FocusStart &&
 		e.CanExcludeFromCapture == other.CanExcludeFromCapture &&
 		e.VerticalBarEdge == other.VerticalBarEdge &&
 		e.InterfaceOrientation == other.InterfaceOrientation &&
@@ -649,6 +828,7 @@ func (e Environment) Equal(other Environment) bool {
 		e.AccessibilityDocuments == other.AccessibilityDocuments &&
 		e.CanRenderDrawings == other.CanRenderDrawings &&
 		e.CanvasBackend == other.CanvasBackend &&
+		e.CanvasShaders == other.CanvasShaders &&
 		e.WideColor == other.WideColor &&
 		e.WeakRandom == other.WeakRandom &&
 		e.Lazy == other.Lazy
@@ -672,6 +852,16 @@ func sameNetwork(a, b *Network) bool {
 		return false
 	}
 	return *a == *b
+}
+
+func sameRemovableStorage(a, b *RemovableStorage) bool {
+	if a == b {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return a.Equal(*b)
 }
 
 // KeyboardCues values for Environment.KeyboardCues.

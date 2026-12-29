@@ -65,6 +65,12 @@ final class Mouse {
         return Protocol.MOUSE_BUTTON_NONE;
     }
 
+    /** Whether e is of a mouse holding buttons but not its primary one. */
+    static boolean auxiliary(MotionEvent e) {
+        int held = e.getButtonState();
+        return e.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE && held != 0 && (held & MotionEvent.BUTTON_PRIMARY) == 0;
+    }
+
     /**
      * Whether a hover MotionEvent comes from a pointing device (mouse, touchpad
      * or hovering stylus) rather than TalkBack touch exploration on a touchscreen.
@@ -148,6 +154,16 @@ final class Mouse {
             default:
                 return false;
         }
+    }
+
+    /** Keeps the pointer over the views at (x, y) as a touchpad's scroll or pinch starts there: Android sends that as a touch, after saying the pointer left, but the pointer stays where it is. */
+    void stay(float x, float y, int metaState) {
+        lastX = x;
+        lastY = y;
+        lastMods = modifiers(metaState);
+        lastButton = Protocol.MOUSE_BUTTON_NONE;
+        inside = host.contains(lastX, lastY);
+        updateOver(lastX, lastY, lastMods, lastButton, false);
     }
 
     /**

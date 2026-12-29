@@ -41,8 +41,12 @@ func startOwn(app engine.App, opts Options) *surface {
 	if opts.Perf {
 		ownPerf = engine.NewPerfMonitor()
 	}
-	eopts := engine.Options{Updater: updaterStatus(), ReadAsset: imageload.ReadAsset, ReadAssetProgress: imageload.ReadAssetProgress, Environment: s.env, NetworkWatcher: apple.NetworkWatcher{}, EnvProbe: macEnvProbe{}, Perf: ownPerf, Thread: apple.RaiseThread,
-		Appearance: opts.Appearance, Host: opts.Host, Secrets: apple.Keychain{},
+	host := opts.Host
+	if opts.OnError != nil {
+		host.OnError = opts.OnError
+	}
+	eopts := engine.Options{Updater: updaterStatus(), ReadAsset: imageload.ReadAsset, ReadAssetProgress: imageload.ReadAssetProgress, OpenAsset: imageload.OpenAsset, Environment: s.env, NetworkWatcher: apple.NetworkWatcher{}, RemovableStorageWatcher: removableStorageWatcher{}, EnvProbe: macEnvProbe{}, Perf: ownPerf, Thread: apple.RaiseThread,
+		Appearance: opts.Appearance, Host: host, Secrets: apple.Keychain{},
 		Windows: &engine.WindowOptions{Title: opts.Title, Width: opts.Width, Height: opts.Height, Frame: opts.Frame,
 			Material: opts.Material, Constraints: opts.Constraints, Transparent: opts.Transparent, NoShadow: opts.NoShadow,
 			SkipTaskbar: opts.SkipTaskbar, ExcludeFromCapture: opts.ExcludeFromCapture, Hidden: opts.Hidden, Maximized: opts.Maximized,
@@ -66,6 +70,20 @@ func windowSurface(w objc.ID) *surface {
 	for s := range surfaces {
 		if s.window == w && !s.embedded {
 			return s
+		}
+	}
+	return nil
+}
+
+// keyWindowSurface returns the surface hosted in window w, whether w is an
+// app-owned NsgoWindow or hosts an embedded NewView.
+func keyWindowSurface(w objc.ID) *surface {
+	if s := windowSurface(w); s != nil {
+		return s
+	}
+	if w != 0 {
+		if v := views[w.Send(sel("contentView"))]; v != nil {
+			return v.surface
 		}
 	}
 	return nil
@@ -126,6 +144,7 @@ func (o *surface) openSurface(cfg driver.SurfaceConfig) {
 	window.Send(sel("setReleasedWhenClosed:"), false)
 	s := newSurface(opts, false)
 	s.id, s.kind, s.hideOnBlur, s.noActivate = cfg.ID, cfg.Kind, cfg.HideOnBlur, cfg.NoActivate
+	s.floating = cfg.Floating && cfg.Dock.Edge == driver.WindowPlaceDefault
 	s.nativeInactiveAppearance = cfg.NativeInactiveAppearance
 	// The engine pins the environment of every surface it attaches, so a window reads its reduced motion as the app does: a test's pin, not the machine's setting.
 	s.envPin = o.envPin
@@ -189,6 +208,8 @@ func (o *surface) openSurface(cfg driver.SurfaceConfig) {
 			s.setWindowFrame(s.openFrame)
 		} else if s.windowParent != nil {
 			s.centerOverParent()
+		} else if front := o.windowInFront(); front != nil && !cfg.Main {
+			s.cascadeFrom(front)
 		} else {
 			window.Send(sel("center"))
 		}
@@ -197,6 +218,8 @@ func (o *surface) openSurface(cfg driver.SurfaceConfig) {
 			s.setMaximized(true)
 		}
 	}
+	// Shown before its first batch, the window would show AppKit's title bar and no content until the app's title bar, frame and views come.
+	s.showFirst = !cfg.Hidden && (s.test == nil || s.test.offscreen == nil)
 	// Attach once the frame is set so the app's first layout sees the
 	// window's opening screen and content size.
 	s.attach(o.engine)
@@ -204,9 +227,39 @@ func (o *surface) openSurface(cfg driver.SurfaceConfig) {
 		s.test.main.Store(s)
 	}
 	s.devFrame.start(s)
-	// Shown before its first batch, the window would show AppKit's title
-	// bar and no content until the app's title bar, frame and views come.
-	s.showFirst = !cfg.Hidden && (s.test == nil || s.test.offscreen == nil)
+}
+
+// windowInFront returns the app's window in front, which the next one opens beside: the newest still waiting for its first batch, which shows in front of the others, else the frontmost shown. A window over its parent does not count, nor one in full screen, whose corner is the screen's.
+func (o *surface) windowInFront() *surface {
+	beside := func(s *surface) bool {
+		return s != nil && s.windowOwner == o && s.kind == driver.SurfaceWindow && s.windowParent == nil && !s.closed && !s.windowFullScreen
+	}
+	var front *surface
+	for s := range surfaces {
+		if beside(s) && s.showFirst && (front == nil || s.id > front.id) {
+			front = s
+		}
+	}
+	if front != nil {
+		return front
+	}
+	windows := nsApp().Send(sel("orderedWindows"))
+	for i := range objc.Send[int](windows, sel("count")) {
+		w := windows.Send(sel("objectAtIndex:"), i)
+		if s := windowSurface(w); beside(s) && objc.Send[bool](w, sel("isVisible")) {
+			return s
+		}
+	}
+	return nil
+}
+
+// cascadeFrom places the window a step down and to the right of front's, where AppKit cascades it, starting over where it would leave the screen.
+func (s *surface) cascadeFrom(front *surface) {
+	cascade := sel("cascadeTopLeftFromPoint:")
+	frame := objc.Send[apple.CGRect](front.window, sel("frame"))
+	// From front's own corner AppKit says where the next window goes, without moving front.
+	next := objc.Send[apple.CGPoint](s.window, cascade, apple.CGPoint{X: frame.Origin.X, Y: frame.Origin.Y + frame.Size.Height})
+	objc.Send[apple.CGPoint](s.window, cascade, next)
 }
 
 // newPanel returns a panel of cfg's size, above the windows of every space: titled for its rounded corners and shadow, with no title bar or controls; or, transparent, borderless, clear and without a shadow, so that only what the app draws shows, its own corners and shadow among it.
@@ -218,12 +271,14 @@ func newPanel(cfg driver.SurfaceConfig, backgroundTest bool) objc.ID {
 		classPanel = register("NsgoPanel", panelSuper, nil, []objc.MethodDef{
 			{Cmd: sel("canBecomeKeyWindow"), Fn: yes},
 			{Cmd: sel("sendEvent:"), Fn: panelSendEvent},
+			{Cmd: selAccessibilityChildrenInNavigationOrder, Fn: windowNavigationChildren},
 			{Cmd: sel("forwardInvocation:"), Fn: unconstrainedFrameForward},
 		})
 		installUnconstrainedFrame(classPanel, panelSuper)
 		classStillPanel = register("NsgoStillPanel", panelSuper, nil, []objc.MethodDef{
 			{Cmd: sel("canBecomeKeyWindow"), Fn: no},
 			{Cmd: sel("canBecomeMainWindow"), Fn: no},
+			{Cmd: selAccessibilityChildrenInNavigationOrder, Fn: windowNavigationChildren},
 			{Cmd: sel("forwardInvocation:"), Fn: unconstrainedFrameForward},
 		})
 		installUnconstrainedFrame(classStillPanel, panelSuper)
@@ -249,7 +304,7 @@ func newPanel(cfg driver.SurfaceConfig, backgroundTest bool) objc.ID {
 			setPanelTitlebar(p)
 		}
 	}
-	p.Send(sel("setMovable:"), false)
+	p.Send(sel("setMovable:"), cfg.Floating)
 	p.Send(sel("setFloatingPanel:"), true)
 	p.Send(sel("setHidesOnDeactivate:"), false)
 	p.Send(sel("setLevel:"), levelStatus)
@@ -419,9 +474,9 @@ func (s *surface) orderPanelFront() {
 	s.queuePanelRepick()
 }
 
-// watchOutsideClicks hides a HideOnBlur panel on a click into another app until it hides. Showing it leaves the app in front as it was, so a click back into that app, such as its window or Finder's desktop, changes no app in front and the panel never resigns key (#2946). A global monitor needs no Accessibility permission and never hears the app's own clicks, such as one on the tray icon that hides the panel itself.
+// watchOutsideClicks hides a HideOnBlur panel on a click into another app until it hides. Showing it leaves the app in front as it was, so a click back into that app, such as its window or Finder's desktop, changes no app in front and the panel never resigns key (#2946). A global monitor needs no Accessibility permission and never hears the app's own clicks, such as one on the tray icon that hides the panel itself. A test's panel stays: the clicks are the user's, and the test blurs it with BlurWindow.
 func (s *surface) watchOutsideClicks() {
-	if s.outsideClicks != 0 {
+	if s.outsideClicks != 0 || testInputFilter != nil {
 		return
 	}
 	const leftDown, rightDown, otherDown = 1 << 1, 1 << 3, 1 << 25
@@ -479,6 +534,7 @@ func (s *surface) hidePanel(blurred bool) {
 	s.panelMotion.Stop()
 	s.panelRepickAfter = 0
 	s.stopOutsideClicks()
+	s.window.Send(selMakeFirstResponer, objc.ID(0))
 	s.window.Send(sel("orderOut:"), objc.ID(0))
 	s.repickPanel()
 	tray := s.blurTray
@@ -503,11 +559,13 @@ func (s *surface) destroy() {
 	window := s.window
 	if s.embedded {
 		// The host's View holds the native view until its Close releases it, so an embedded surface whose engine ends on a fault only stops.
+		s.unfocusInputs()
 		s.native.Send(selRemoveFromSuperview)
 		s.close()
 		return
 	}
 	if window != 0 {
+		window.Send(selMakeFirstResponer, objc.ID(0))
 		s.clearWindowSearch()
 		s.closePopup()
 		// The window does not retain its delegate (setWindowDelegate).

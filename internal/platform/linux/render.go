@@ -71,7 +71,10 @@ func (p *canvasPlayer) offscreenSurface(off *driver.OffscreenCanvas) *offscreenE
 	if p.w == nil {
 		return nil
 	}
-	return p.w.offscreenSurface(p.v, off)
+	e := p.w.offscreenSurface(p.v, off)
+	// Whatever draws a drawing that still waits for an image waits for it too.
+	p.waited = p.waited || (e != nil && e.version != off.Version)
+	return e
 }
 
 // preloadDrawingPictures loads and decodes all external image sources referenced
@@ -218,6 +221,7 @@ func (r *drawingRenderer) renderSurface(d *driver.Drawing, size driver.Size, sca
 		textContext:      r.textCtx,
 		resolveImage:     r.image,
 		resolveOffscreen: r.offscreen,
+		fail:             r.fail,
 		st:               canvasState{fill: driver.RGB(0x000000), stroke: driver.RGB(0x000000), width: 1, miter: 10, alpha: 1},
 	}
 	cairoGetMatrix(cr, &p.base)
@@ -238,6 +242,12 @@ func (r *drawingRenderer) renderSurface(d *driver.Drawing, size driver.Size, sca
 		return 0, 0, 0, r.err
 	}
 	return surf, width, height, nil
+}
+
+func (r *drawingRenderer) fail(err error) {
+	if r.err == nil {
+		r.err = err
+	}
 }
 
 func (r *drawingRenderer) image(src driver.ImageSource) *imageSlot {

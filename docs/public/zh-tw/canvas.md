@@ -33,6 +33,28 @@ d.SetFillGradient(core.CanvasLinear(0, 0, float32(size.Width), 0,
 - `FillFromView` 和 `StrokeFromView` 從主題取色。
 - `Em` 以字型的 em 為單位設定畫布尺寸，讓它隨文字縮放。
 
+### 柔和的陰影和漸層
+
+螢幕顏色每個色版只有 256 級，因此又寬又淡的陰影或漸層可能露出色階。`SetDither(true)` 用不到一級的固定圖案把它們藏起來：
+
+```go
+d.Save().SetDither(true).SetShadow(core.RGBA(0x1e1b4b, 0.1), 0, 20, 60).
+	SetFillColor(core.RGB(0xffffff)).FillRect(40, 40, 240, 140).Restore()
+```
+
+預設關閉。抖動哪些內容取決於平台，其餘部分照常繪製：
+
+| 平台 | 陰影 | 漸層 | 著色器填充 |
+| --- | --- | --- | --- |
+| Linux | 是 | 是 | 是 |
+| Apple 平台 | 是 | 系統已自行抖動 | 是 |
+| Windows | 否 | 否 | 是 |
+| Web | 否 | 由瀏覽器決定 | 是 |
+| Android、鴻蒙、小程式 | 否 | 否 | 否 |
+
+- 純色保持精確。漸層或著色器中保持不變的半透明顏色，可能在最接近的兩級之間交替。
+- 在 Apple 平台上，只有使用預設的合成操作 source-over 時才會抖動陰影。
+
 ## 文字與圖片
 
 - `FillTextBox` 在指定寬度內換行；`MeasureText` 用應用程式的字型測量文字。
@@ -57,16 +79,17 @@ d.DrawSVGIn(badge, 12, 12, 180, 60)
 
 ```go
 d.Node(core.CanvasNode{
-	ID:        "volume",
-	Bounds:    core.Bounds{Origin: core.Point{X: x, Y: y}, Size: core.Size{Width: w, Height: h}},
-	Role:      core.RoleAdjustable,
-	Label:     "音量",
-	Hint:      "上下滑動調整音量",
-	Value:     level,
-	Min:       0,
-	Max:       100,
-	Step:      10,
-	ValueText: fmt.Sprintf("%.0f%%", level),
+	ID:          "volume",
+	Bounds:      core.Bounds{Origin: core.Point{X: x, Y: y}, Size: core.Size{Width: w, Height: h}},
+	Role:        core.RoleAdjustable,
+	Label:       "音量",
+	Hint:        "上下滑動調整音量",
+	Value:       level,
+	Min:         0,
+	Max:         100,
+	Step:        10,
+	ValueText:   fmt.Sprintf("%.0f%%", level),
+	Orientation: core.AccessibilityVertical,
 })
 ```
 
@@ -140,6 +163,7 @@ core.Shader{
 ```
 
 - `RenderScale` 以視圖每邊像素的一定比例（大於 0、至多 1）繪製影格，再拉伸鋪滿盒子：漸層、雲這類柔和的背景，用一半的像素看起來一樣，GPU 的工作只有四分之一。
+- `FrameRate` 限制 WGSL 程式的 `nsh.time` 每秒前進的次數，讓緩慢變化的背景少重繪幾次：動畫速度不變，尺寸、uniform 或圖片的變化仍會立即繪製。時間按螢幕影格前進，因此在 60 Hz 螢幕上設為 24 時每秒繪製 20 次。
 - 畫布也能使用著色器：`d.DrawShader` 給矩形著色，`d.SetShader` 給之後繪製的圖片著色，比如來自距離場圖集的字形：
 
 ```go
@@ -166,4 +190,14 @@ d.ClearShader()
 
 ## 匯出繪製
 
-`cx.RenderDrawing(d, size, scale, done)` 不需要視窗就把繪製轉成 `image.Image`，可以儲存為 PNG。`cx.Env().CanRenderDrawings()` 說明平台是否支援。
+`cx.RenderDrawing(d, size, scale, done)` 不需要視窗就把繪製轉成 `image.Image`，可以儲存為 PNG。`cx.Env().CanRenderDrawings()` 說明平台是否支援。用 `cx.NewDrawing()` 記錄這個繪製，它像畫布一樣用平台的字型測量文字，置中和換行的文字會落在螢幕上相同的位置。
+
+```go
+d := cx.NewDrawing()
+d.SetTextAlign(core.TextAlignCenter).FillText("Score 1200", 300, 50, core.Font{Size: 32})
+cx.RenderDrawing(d, core.Size{Width: 600, Height: 100}, 2, func(img image.Image, err error) {
+	if err == nil {
+		saveCard(img)
+	}
+})
+```

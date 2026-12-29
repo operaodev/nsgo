@@ -4,12 +4,14 @@ package windows
 
 import (
 	"errors"
+	"fmt"
 	"unsafe"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
+	"github.com/nsgo-dev/nsgo/internal/platform/cuda"
 )
 
-// Importing textures other Direct3D 11 devices share (gpu.ExternalD3D11Shared, #2296).
+// Importing textures other Direct3D 11 devices share (gpu.ExternalD3D11Shared, #2296), and copying CUDA planes into textures of the device's own (gpu.ExternalCUDA).
 
 var (
 	iidD3D11Device1   = parseGUID("a04bfb29-08ef-43d6-a49c-a9bdbdcbe686")
@@ -73,11 +75,18 @@ func (n *d3d11NativeOps) openShared(d3d *comObject, handle uintptr) (*d3d11Share
 	return s, 0, nil
 }
 
-// ImportTexture opens the shared NT handle and makes a view of the plane ext names.
+// ImportTexture opens the shared NT handle and makes a view of the plane ext names, or copies ext's CUDA plane into a new texture.
 func (n *d3d11NativeOps) ImportTexture(ext driver.GPUExternalTextureDesc) (d3dReleaser, d3d11Texture2DDesc, uint32, error) {
 	g, err := n.devices()
 	if err != nil {
 		return nil, d3d11Texture2DDesc{}, 0, err
+	}
+	switch ext.Kind {
+	case driver.GPUExternalD3D11Shared:
+	case driver.GPUExternalCUDA:
+		return n.importCUDA(g, ext)
+	default:
+		return nil, d3d11Texture2DDesc{}, 0, fmt.Errorf("d3d11: external textures of kind %d cannot be imported", ext.Kind)
 	}
 	s, hr, err := n.openShared(g.d3d, ext.Handle)
 	if err != nil {
@@ -107,6 +116,70 @@ func (n *d3d11NativeOps) ImportTexture(ext driver.GPUExternalTextureDesc) (d3dRe
 		s.mutex.addRef()
 		h.mutex = s.mutex
 	}
+	return h, td, 0, nil
+}
+
+// SupportsCUDAImport reports whether libcuda loads and a CUDA device drives the device n draws with, keeping the driver for importCUDA. The device is new after a loss, so the textures registered on the old one go first.
+func (n *d3d11NativeOps) SupportsCUDAImport() bool {
+	n.ReleaseCUDAPool()
+	n.cuda, n.cudaPool = nil, nil
+	if g, err := n.devices(); err == nil {
+		n.cuda = cuda.ForD3D11(g.d3d.ptr())
+	}
+	if n.cuda != nil {
+		drv := n.cuda
+		n.cudaPool = cuda.NewPool(func(h *d3d11TextureHandle, reg *cuda.Registration) {
+			_ = drv.Unregister(reg)
+			h.cudaReg = nil
+			h.Release()
+		})
+	}
+	return n.cuda != nil
+}
+
+// ReleaseCUDAPool unregisters and releases the registered textures closed CUDA imports left, as the device closes or is lost.
+func (n *d3d11NativeOps) ReleaseCUDAPool() {
+	if n.cudaPool != nil {
+		n.cudaPool.Clear()
+	}
+}
+
+// importCUDA copies ext's CUDA plane on the GPU into a registered texture of its size and format: a free one from the pool, or a new one.
+func (n *d3d11NativeOps) importCUDA(g *gfx, ext driver.GPUExternalTextureDesc) (d3dReleaser, d3d11Texture2DDesc, uint32, error) {
+	if n.cuda == nil {
+		return nil, d3d11Texture2DDesc{}, 0, errors.New("d3d11: no CUDA device drives this Direct3D 11 device")
+	}
+	format := d3dPlaneFormat(ext.Format)
+	if format == dxgiFmtUnknown {
+		return nil, d3d11Texture2DDesc{}, 0, fmt.Errorf("d3d11: CUDA planes cannot be imported as %s", ext.Format)
+	}
+	td := d3d11Texture2DDesc{width: ext.Width, height: ext.Height, mipLevels: 1, arraySize: 1, format: format, sampleCount: 1, usage: d3d11UsageDefault, bindFlags: d3d11BindShaderResource}
+	key := cuda.Key{Context: ext.CUDAContext, Format: uint32(ext.Format), Width: ext.Width, Height: ext.Height}
+	h, reg, ok := n.cudaPool.Take(key)
+	if !ok {
+		h = &d3d11TextureHandle{}
+		if hr := g.d3d.call(d3dCreateTexture2D, uintptr(unsafe.Pointer(&td)), 0, uintptr(unsafe.Pointer(&h.tex))); failed(hr) {
+			return nil, td, uint32(hr), hresultError("d3d11: CreateTexture2D for a CUDA plane", hr)
+		}
+		// Texture2D SRV: MostDetailedMip 0, MipLevels 1.
+		srv := d3d11SRVDesc{format: format, viewDimension: d3d11SRVDimTexture2D, u0: 0, u1: 1}
+		if hr := g.d3d.call(d3dCreateShaderResourceView, h.tex.ptr(), uintptr(unsafe.Pointer(&srv)), uintptr(unsafe.Pointer(&h.srv))); failed(hr) {
+			h.Release()
+			return nil, td, uint32(hr), hresultError("d3d11: CreateShaderResourceView of a CUDA plane", hr)
+		}
+		var err error
+		if reg, err = n.cuda.RegisterD3D11Texture(ext.CUDAContext, h.tex.ptr()); err != nil {
+			h.Release()
+			return nil, td, 0, err
+		}
+	}
+	src := cuda.Plane{Context: ext.CUDAContext, DevicePtr: ext.DevicePtr, Pitch: ext.Pitch, WidthInBytes: ext.Width * ext.Format.BytesPerPixel(), Height: ext.Height}
+	if err := n.cuda.Copy(reg, src); err != nil {
+		_ = n.cuda.Unregister(reg)
+		h.Release()
+		return nil, td, 0, err
+	}
+	h.cudaReg, h.cudaKey, h.cudaPool = reg, key, n.cudaPool
 	return h, td, 0, nil
 }
 

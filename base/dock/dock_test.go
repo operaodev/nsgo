@@ -1,6 +1,7 @@
 package dock_test
 
 import (
+	"fmt"
 	"slices"
 	"testing"
 	"time"
@@ -1176,5 +1177,348 @@ func TestDockControlledLayoutKeepsContainerIDsAndRefillsEmptyCenter(t *testing.T
 	app.Type("id:input-b", "typed")
 	if got := app.Find("id:input-b").Text; got != "typed" {
 		t.Errorf("input-b text = %q, want typed", got)
+	}
+}
+
+func TestDockTabDragCancelsPendingPress(t *testing.T) {
+	ref := new(dock.AreaRef)
+	outerPresses := 0
+	var activeChanges []string
+	app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+		return core.View{
+			TestID:  "host",
+			Style:   core.Style{Width: core.Pt(600), Height: core.Pt(400)},
+			OnPress: func(core.PressEvent) { outerPresses++ },
+			Children: []core.Node{
+				dock.Area{
+					TestID: "dock",
+					Ref:    ref,
+					Style:  core.Style{FlexGrow: 1},
+					DefaultLayout: dock.Layout{
+						Center: dock.Tabs("a", "b"),
+					},
+					RenderPanel: func(_ *core.Scope, key string) core.Node {
+						return core.View{TestID: "panel-" + key, Style: core.Style{FlexGrow: 1}}
+					},
+					OnPanelActiveChange: func(key string, on bool) {
+						if on {
+							activeChanges = append(activeChanges, key)
+						}
+					},
+				},
+			},
+		}
+	}, nsgotest.Size(600, 400), nsgotest.Environment(core.Environment{OS: core.OSMacOS, Idiom: core.IdiomDesktop}))
+
+	activePanel := func() string {
+		g := ref.Layout().Center
+		for len(g.Panels) == 0 && len(g.Children) > 0 {
+			g = g.Children[0]
+		}
+		return g.Panels[g.Active]
+	}
+
+	// Dragging inactive tab "b" past drag slop, cancelling with Escape, and lifting back over tab "b"
+	// must not fire tab "b"'s OnPress or the enclosing host's OnPress.
+	tabB := app.Find("label:b")
+	mid := core.Point{X: tabB.Frame.Size.Width / 2, Y: tabB.Frame.Size.Height / 2}
+	f := app.Touch("label:b", mid)
+	f.Move(core.Point{X: mid.X + 25, Y: mid.Y})
+	app.Key("escape")
+	f.Move(mid)
+	f.Lift()
+	if got := activePanel(); got != "a" {
+		t.Fatalf("cancelled drag of tab b activated %q via OnPress, want \"a\"", got)
+	}
+	if outerPresses != 0 || len(activeChanges) != 0 {
+		t.Fatalf("cancelled drag leaked events: outerPresses=%d activeChanges=%v, want 0/[]", outerPresses, activeChanges)
+	}
+
+	// Plain click on tab "b" still activates it normally.
+	app.Press("label:b")
+	if got := activePanel(); got != "b" {
+		t.Fatalf("plain click on tab b: active panel = %q, want \"b\"", got)
+	}
+}
+
+func TestDockAreaHandleStateFeedbackAcrossSplitAndDockDividers(t *testing.T) {
+	idleLine := core.RGB(0x444444)
+	hoverLine := core.RGB(0x888888)
+	pressLine := core.RGB(0x2266cc)
+	dragLine := core.RGB(0x0088ff)
+
+	idleThumb := core.RGB(0x555555)
+	hoverThumb := core.RGB(0x999999)
+	pressThumb := core.RGB(0x3377dd)
+	dragThumb := core.RGB(0x11aaff)
+
+	var states []dock.Handle
+	var rendered []dock.Handle
+	var drags []dock.DividerDrag
+	var layouts []dock.Layout
+	ref := new(dock.AreaRef)
+
+	app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+		center := dock.Split(base.Horizontal, dock.Tabs("editor"), dock.Tabs("preview"), dock.Tabs("outline"))
+		center.Sizes = []core.Points{250, 250, 200}
+		return dock.Area{
+			Ref:         ref,
+			TestID:      "dock",
+			Style:       core.Style{Width: core.Pt(900), Height: core.Pt(600)},
+			HandleLabel: "Resize",
+			DefaultLayout: dock.Layout{
+				Center: center,
+				Left:   &dock.Region{Root: dock.Tabs("files"), Size: 200},
+				Bottom: &dock.Region{Root: dock.Tabs("terminal"), Size: 150},
+			},
+			HandleStyle: core.Style{Background: idleLine},
+			HandleStyleOf: func(h dock.Handle) core.Style {
+				switch h.State {
+				case base.HandleHovered:
+					return core.Style{Background: hoverLine}
+				case base.HandlePressed:
+					return core.Style{Background: pressLine}
+				case base.HandleDragging:
+					return core.Style{Background: dragLine}
+				default:
+					return core.Style{}
+				}
+			},
+			HandleThumbStyleOf: func(h dock.Handle) core.Style {
+				c := idleThumb
+				switch h.State {
+				case base.HandleHovered:
+					c = hoverThumb
+				case base.HandlePressed:
+					c = pressThumb
+				case base.HandleDragging:
+					c = dragThumb
+				}
+				return core.Style{Width: core.Pt(3), Height: core.Pt(24), Background: c}
+			},
+			RenderHandle: func(_ *core.Scope, h dock.Handle) core.Node {
+				rendered = append(rendered, h)
+				return core.View{
+					TestID: fmt.Sprintf("grip-%s-%d-%d-%s", h.Region, h.ID, h.Index, h.State),
+					Style:  core.Style{Width: core.Pt(1), Height: core.Pt(6)},
+				}
+			},
+			OnHandleStateChange: func(h dock.Handle) {
+				states = append(states, h)
+			},
+			OnDividerDrag: func(d dock.DividerDrag) {
+				drags = append(drags, dock.DividerDrag{
+					Region: d.Region, ID: d.ID, Index: d.Index, Axis: d.Axis, Phase: d.Phase,
+					Sizes: slices.Clone(d.Sizes),
+				})
+			},
+			OnLayoutChange: func(l dock.Layout) {
+				layouts = append(layouts, l)
+			},
+			RenderPanel: func(_ *core.Scope, key string) core.Node {
+				return core.View{TestID: "panel-" + key, Style: core.Style{FlexGrow: 1}}
+			},
+		}
+	}, nsgotest.Size(900, 600), nsgotest.Environment(core.Environment{OS: core.OSLinux, Idiom: core.IdiomDesktop}))
+
+	splitID := ref.Layout().Center.ID
+	if splitID == 0 {
+		t.Fatal("center split ID is 0")
+	}
+
+	// Locate each handle by its rendered grip node inside the handle's 1pt line.
+	handleOf := func(region dock.Placement, id uint64, index int, state base.ResizeHandleState) *nsgotest.View {
+		t.Helper()
+		grip := app.Find(fmt.Sprintf("id:grip-%s-%d-%d-%s", region, id, index, state))
+		if grip.Parent == nil || grip.Parent.Parent == nil {
+			t.Fatalf("grip %s-%d-%d-%s is not nested inside handle line and band", region, id, index, state)
+		}
+		return grip.Parent.Parent
+	}
+	lineColor := func(band *nsgotest.View) core.Color { return band.Children[0].Style.Background }
+	thumbColor := func(band *nsgotest.View) core.Color {
+		if len(band.Children) < 2 || len(band.Children[1].Children) == 0 {
+			t.Fatalf("handle %+v missing thumb view", band.Props)
+		}
+		return band.Children[1].Children[0].Style.Background
+	}
+	dockOrigin := surface(app.Find("id:dock")).Origin
+	bandPoint := func(band *nsgotest.View) core.Point {
+		c := center(surface(band))
+		return core.Point{X: c.X - dockOrigin.X, Y: c.Y - dockOrigin.Y}
+	}
+	assertSiblingsIdle := func(skipRegion dock.Placement, skipID uint64, skipIdx int) {
+		t.Helper()
+		all := []struct {
+			r   dock.Placement
+			id  uint64
+			idx int
+		}{
+			{dock.Left, 0, 0},
+			{dock.Center, splitID, 0},
+			{dock.Center, splitID, 1},
+			{dock.Bottom, 0, 0},
+		}
+		for _, item := range all {
+			if item.r == skipRegion && item.id == skipID && item.idx == skipIdx {
+				continue
+			}
+			b := handleOf(item.r, item.id, item.idx, base.HandleIdle)
+			if got := lineColor(b); got != idleLine {
+				t.Fatalf("sibling handle (%s,%d,%d) line = %#x, want idle %#x", item.r, item.id, item.idx, got, idleLine)
+			}
+			if got := thumbColor(b); got != idleThumb {
+				t.Fatalf("sibling handle (%s,%d,%d) thumb = %#x, want idle %#x", item.r, item.id, item.idx, got, idleThumb)
+			}
+		}
+	}
+
+	// 1. Initial mount: all handles are Idle and OnHandleStateChange has not fired.
+	assertSiblingsIdle(dock.Right, 0, -1)
+	if len(states) != 0 {
+		t.Fatalf("initial OnHandleStateChange = %+v, want empty", states)
+	}
+
+	// 2. Center split divider 0: Idle -> Hovered -> Pressed -> Dragging (far outside 3pt band) -> Idle.
+	rendered, states, drags, layouts = nil, nil, nil, nil
+	split0 := handleOf(dock.Center, splitID, 0, base.HandleIdle)
+	pt0 := bandPoint(split0)
+
+	app.HoverAt("id:dock", pt0)
+	split0 = handleOf(dock.Center, splitID, 0, base.HandleHovered)
+	if lineColor(split0) != hoverLine || thumbColor(split0) != hoverThumb {
+		t.Fatalf("hovered split0 line=%#x thumb=%#x, want %#x / %#x", lineColor(split0), thumbColor(split0), hoverLine, hoverThumb)
+	}
+	assertSiblingsIdle(dock.Center, splitID, 0)
+
+	f := app.Touch("id:dock", pt0)
+	split0 = handleOf(dock.Center, splitID, 0, base.HandlePressed)
+	if lineColor(split0) != pressLine || thumbColor(split0) != pressThumb {
+		t.Fatalf("pressed split0 line=%#x thumb=%#x, want %#x / %#x", lineColor(split0), thumbColor(split0), pressLine, pressThumb)
+	}
+	assertSiblingsIdle(dock.Center, splitID, 0)
+
+	// First pan move (+40pt, well outside the 3pt band) enters Dragging.
+	f.Move(core.Point{X: pt0.X + 40, Y: pt0.Y})
+	split0 = handleOf(dock.Center, splitID, 0, base.HandleDragging)
+	if lineColor(split0) != dragLine || thumbColor(split0) != dragThumb {
+		t.Fatalf("dragging (+40pt) split0 line=%#x thumb=%#x, want %#x / %#x", lineColor(split0), thumbColor(split0), dragLine, dragThumb)
+	}
+	assertSiblingsIdle(dock.Center, splitID, 0)
+	rendersAfterBegin := len(rendered)
+
+	// Second pan move (+120pt, 120pt outside the original 3pt band!) keeps Dragging without re-running RenderHandle.
+	f.Move(core.Point{X: pt0.X + 120, Y: pt0.Y})
+	split0 = handleOf(dock.Center, splitID, 0, base.HandleDragging)
+	if lineColor(split0) != dragLine || thumbColor(split0) != dragThumb {
+		t.Fatalf("dragging (+120pt outside 3pt band) split0 line=%#x thumb=%#x, want %#x / %#x", lineColor(split0), thumbColor(split0), dragLine, dragThumb)
+	}
+	if len(rendered) != rendersAfterBegin {
+		t.Fatalf("RenderHandle ran on intermediate drag move (%d -> %d), want once per state change", rendersAfterBegin, len(rendered))
+	}
+	if len(layouts) != 0 {
+		t.Fatalf("OnLayoutChange fired mid-drag (%d times), want commit-only", len(layouts))
+	}
+	assertSiblingsIdle(dock.Center, splitID, 0)
+
+	f.Lift()
+	app.HoverOut()
+	split0 = handleOf(dock.Center, splitID, 0, base.HandleIdle)
+	if lineColor(split0) != idleLine || thumbColor(split0) != idleThumb {
+		t.Fatalf("released split0 line=%#x thumb=%#x, want idle %#x / %#x", lineColor(split0), thumbColor(split0), idleLine, idleThumb)
+	}
+	wantSplit0States := []dock.Handle{
+		{Region: dock.Center, ID: splitID, Index: 0, Axis: base.Horizontal, State: base.HandleHovered},
+		{Region: dock.Center, ID: splitID, Index: 0, Axis: base.Horizontal, State: base.HandlePressed},
+		{Region: dock.Center, ID: splitID, Index: 0, Axis: base.Horizontal, State: base.HandleDragging},
+		{Region: dock.Center, ID: splitID, Index: 0, Axis: base.Horizontal, State: base.HandleIdle},
+	}
+	if !slices.Equal(states, wantSplit0States) {
+		t.Fatalf("split0 OnHandleStateChange = %+v, want %+v", states, wantSplit0States)
+	}
+	if len(layouts) != 1 || !slices.Equal(layouts[0].Center.Sizes, []core.Points{370, 130, 200}) {
+		t.Fatalf("split0 OnLayoutChange = %+v, want one commit at [370 130 200]", layouts)
+	}
+	if len(drags) != 3 || drags[0].Phase != core.GestureBegan || drags[1].Phase != core.GestureChanged || drags[2].Phase != core.GestureEnded {
+		t.Fatalf("split0 OnDividerDrag = %+v, want began/changed/ended", drags)
+	}
+
+	// 3. Escape mid-drag on sibling split divider 1 immediately restores Idle and cancels without OnLayoutChange.
+	states, drags, layouts = nil, nil, nil
+	split1 := handleOf(dock.Center, splitID, 1, base.HandleIdle)
+	pt1 := bandPoint(split1)
+	f = app.Touch("id:dock", pt1)
+	f.Move(core.Point{X: pt1.X - 45, Y: pt1.Y})
+	split1 = handleOf(dock.Center, splitID, 1, base.HandleDragging)
+	if lineColor(split1) != dragLine {
+		t.Fatalf("split1 mid-drag line = %#x, want %#x", lineColor(split1), dragLine)
+	}
+	assertSiblingsIdle(dock.Center, splitID, 1)
+	app.Key("escape")
+	split1 = handleOf(dock.Center, splitID, 1, base.HandleIdle)
+	if lineColor(split1) != idleLine {
+		t.Fatalf("split1 after Escape while pointer held = %#x, want idle %#x", lineColor(split1), idleLine)
+	}
+	f.Move(core.Point{X: pt1.X - 80, Y: pt1.Y})
+	f.Lift()
+	if len(layouts) != 0 || len(drags) != 2 || drags[1].Phase != core.GestureCancelled {
+		t.Fatalf("split1 Escape layouts=%d drags=%+v, want 0 layouts and began/cancelled", len(layouts), drags)
+	}
+
+	// 4. Left dock-edge handle (ID=0, Index=0, Horizontal) and Bottom dock-edge handle (ID=0, Index=0, Vertical).
+	states, drags, layouts = nil, nil, nil
+	leftBand := handleOf(dock.Left, 0, 0, base.HandleIdle)
+	leftPt := bandPoint(leftBand)
+	app.HoverAt("id:dock", leftPt)
+	f = app.Touch("id:dock", leftPt)
+	f.Move(core.Point{X: leftPt.X + 35, Y: leftPt.Y})
+	f.Move(core.Point{X: leftPt.X + 75, Y: leftPt.Y})
+	leftBand = handleOf(dock.Left, 0, 0, base.HandleDragging)
+	if lineColor(leftBand) != dragLine || thumbColor(leftBand) != dragThumb {
+		t.Fatalf("left dock-edge dragging (+75pt outside band) line=%#x thumb=%#x, want %#x / %#x",
+			lineColor(leftBand), thumbColor(leftBand), dragLine, dragThumb)
+	}
+	assertSiblingsIdle(dock.Left, 0, 0)
+	f.Lift()
+	app.HoverOut()
+
+	wantLeftStates := []dock.Handle{
+		{Region: dock.Left, ID: 0, Index: 0, Axis: base.Horizontal, State: base.HandleHovered},
+		{Region: dock.Left, ID: 0, Index: 0, Axis: base.Horizontal, State: base.HandlePressed},
+		{Region: dock.Left, ID: 0, Index: 0, Axis: base.Horizontal, State: base.HandleDragging},
+		{Region: dock.Left, ID: 0, Index: 0, Axis: base.Horizontal, State: base.HandleIdle},
+	}
+	if !slices.Equal(states, wantLeftStates) {
+		t.Fatalf("left dock-edge OnHandleStateChange = %+v, want %+v", states, wantLeftStates)
+	}
+	if len(layouts) != 1 || layouts[0].Left.Size != 275 || len(drags) != 3 || drags[2].Phase != core.GestureEnded {
+		t.Fatalf("left dock-edge layouts=%+v drags=%+v, want size 275 and began/changed/ended", layouts, drags)
+	}
+
+	states, drags, layouts = nil, nil, nil
+	bottomBand := handleOf(dock.Bottom, 0, 0, base.HandleIdle)
+	bottomPt := bandPoint(bottomBand)
+	app.HoverAt("id:dock", bottomPt)
+	f = app.Touch("id:dock", bottomPt)
+	f.Move(core.Point{X: bottomPt.X, Y: bottomPt.Y - 40})
+	bottomBand = handleOf(dock.Bottom, 0, 0, base.HandleDragging)
+	if lineColor(bottomBand) != dragLine {
+		t.Fatalf("bottom dock-edge dragging (-40pt outside band) line = %#x, want %#x", lineColor(bottomBand), dragLine)
+	}
+	assertSiblingsIdle(dock.Bottom, 0, 0)
+	f.Lift()
+	app.HoverOut()
+
+	wantBottomStates := []dock.Handle{
+		{Region: dock.Bottom, ID: 0, Index: 0, Axis: base.Vertical, State: base.HandleHovered},
+		{Region: dock.Bottom, ID: 0, Index: 0, Axis: base.Vertical, State: base.HandlePressed},
+		{Region: dock.Bottom, ID: 0, Index: 0, Axis: base.Vertical, State: base.HandleDragging},
+		{Region: dock.Bottom, ID: 0, Index: 0, Axis: base.Vertical, State: base.HandleIdle},
+	}
+	if !slices.Equal(states, wantBottomStates) {
+		t.Fatalf("bottom dock-edge OnHandleStateChange = %+v, want %+v", states, wantBottomStates)
+	}
+	if len(layouts) != 1 || layouts[0].Bottom.Size != 190 || len(drags) != 2 || drags[1].Phase != core.GestureEnded {
+		t.Fatalf("bottom dock-edge layouts=%+v drags=%+v, want size 190 and began/ended", layouts, drags)
 	}
 }

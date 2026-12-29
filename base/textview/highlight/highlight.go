@@ -64,13 +64,45 @@ const budget = 2 * time.Millisecond
 // speeds are each language's lexing speed as measured, in time per byte.
 var speeds sync.Map
 
+// coalescedLexers caches chroma.Coalesce(lexers.Get(lang)) per lowercased
+// language name (storing nil for unknown languages) to avoid repeated lookup
+// and wrapper allocations on every lex.
+var coalescedLexers sync.Map
+
+func lowerASCII(s string) string {
+	for i := range len(s) {
+		if s[i] >= 'A' && s[i] <= 'Z' {
+			return strings.ToLower(s)
+		}
+	}
+	return s
+}
+
+func coalescedLexer(language string) chroma.Lexer {
+	key := lowerASCII(language)
+	if v, ok := coalescedLexers.Load(key); ok {
+		if v == nil {
+			return nil
+		}
+		return v.(chroma.Lexer)
+	}
+	lexer := lexers.Get(language)
+	if lexer == nil {
+		coalescedLexers.Store(key, nil)
+		return nil
+	}
+	co := chroma.Coalesce(lexer)
+	coalescedLexers.Store(key, co)
+	return co
+}
+
 // cheap reports whether size bytes of language lex within budget, as the
 // language lexed before; one not measured yet never is.
 func cheap(language string, size int) bool {
 	if language == "" || size == 0 {
 		return true
 	}
-	v, ok := speeds.Load(strings.ToLower(language))
+	v, ok := speeds.Load(lowerASCII(language))
 	return ok && time.Duration(float64(v.(time.Duration))*float64(size)) < budget
 }
 
@@ -167,7 +199,7 @@ func tokensEntry(language, code string) *cacheEntry {
 	key := [2]string{language, code}
 	start := time.Now()
 	toks := lex(language, code)
-	speeds.Store(strings.ToLower(language), time.Since(start)/time.Duration(max(len(code), 1)))
+	speeds.Store(lowerASCII(language), time.Since(start)/time.Duration(max(len(code), 1)))
 	entry := &cacheEntry{toks: toks}
 	cache.Lock()
 	defer cache.Unlock()
@@ -186,15 +218,15 @@ func tokensEntry(language, code string) *cacheEntry {
 }
 
 func lex(language, code string) []token {
-	lexer := lexers.Get(language)
+	lexer := coalescedLexer(language)
 	if lexer == nil {
 		return nil
 	}
-	it, err := chroma.Coalesce(lexer).Tokenise(&chroma.TokeniseOptions{State: "root"}, code)
+	it, err := lexer.Tokenise(&chroma.TokeniseOptions{State: "root"}, code)
 	if err != nil {
 		return nil
 	}
-	var out []token
+	out := make([]token, 0, max(len(code)/16, 8))
 	at := 0
 	for t := it(); t != chroma.EOF; t = it() {
 		end := at + len(t.Value)
@@ -206,6 +238,9 @@ func lex(language, code string) []token {
 			}
 		}
 		at = end
+	}
+	if len(out) == 0 {
+		return nil
 	}
 	return out
 }

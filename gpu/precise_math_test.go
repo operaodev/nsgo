@@ -189,7 +189,7 @@ func TestComputePreciseMathPipelineCacheIsolation(t *testing.T) {
 
 	runOnFreshHardware := func(t *testing.T, cache *gpu.PipelineCache) (fastKey, preciseKey string, preciseOut []uint32) {
 		t.Helper()
-		ct, ok := hardwareTarget(t, 1, 1)
+		ct, ok := computeRendererTarget(t)
 		if !ok {
 			t.Skip("no hardware GPU that runs compute")
 		}
@@ -304,6 +304,7 @@ func TestPipelineCacheKeyDistinguishesPreciseMath(t *testing.T) {
 	sr := gpu.NewSoftwareRenderer(8, 8, gpu.FormatUndefined)
 	t.Cleanup(sr.Close)
 	dev := sr.Device()
+	gpu.TranslateLikeHardware(dev)
 	dev.SetPipelineCache(cache)
 
 	// Render pipeline keys and cache entries must distinguish PreciseMath.

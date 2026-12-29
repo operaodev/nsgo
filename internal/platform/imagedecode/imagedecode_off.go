@@ -16,7 +16,7 @@ const (
 	MaxBytes           = 4 << 20
 	MaxSide            = 4096
 	MaxPixels          = 16 << 20
-	MaxBitmapPixels    = 1 << 26
+	MaxBitmapPixels    = 12032 * 9024
 	Oversample         = 2
 	MaxOversampledSide = 1600
 	MaxFrames          = 600
@@ -76,6 +76,8 @@ func LimitGIF([]byte, bool) ([]byte, error)                   { return nil, ErrF
 func FrameDelay(d time.Duration) time.Duration                { return d }
 func AnimationOutputSize(w, h, keep int) (int, int)           { return w, h }
 
+func MIMETypes() []string { return nil }
+
 func Sniff([]byte) Format                                            { return Unknown }
 func Plays([]byte) int                                               { return 0 }
 func PlaysFile(string) int                                           { return 0 }
@@ -112,6 +114,7 @@ func BuildGPUTextureUploadOps(driver.GPUID, driver.GPUTextureSourceDesc, GPUText
 }
 func FitPremultiplied([]byte, int, int, int, int) []byte { return nil }
 func TintPremultiplied([]byte, Layout, driver.Color)     {}
+func Upright(data []byte) []byte                         { return data }
 func EncodePNG([]byte, int, int, Layout) ([]byte, error) { return nil, ErrFormat }
 func NotificationRGBA(driver.ImageSource, func(driver.ImageSource) ([]byte, error), int) (int, int, []byte) {
 	return 0, 0, nil

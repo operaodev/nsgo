@@ -17,6 +17,7 @@ Bu, `dist/releases` içine bir `.hap` yazar ve `PATH`'te `hdc` varsa onu bağlı
 
 - Uygulamanın `id`'sini paket adı olarak kullanmak için `hvigorw`'u `PATH`'e koyun ve `OHOS_BASE_SDK_HOME`'u API 26'lı bir OpenHarmony SDK'sına yönlendirin. Olmazsa `build.harmonyos_bundles` kimliği SDK olmadan tamamlar.
 - `harmonyos.permissions`, uygulamanın istediklerini, örneğin `MICROPHONE`'u listeler.
+- `harmonyos.min_sdk` (20 ile 26 arası) HAP'in en düşük API sürümünü (`compatibleSdkVersion`) yükseltir; `harmonyos.orientation` ise `EntryAbility`'nin soğuk başlangıç yönünü, örneğin `landscape` veya `auto_rotation_landscape` olarak belirler.
 - [Mimari notları](https://github.com/nsgo-dev/nsgo/blob/main/docs/architecture/harmonyos.md) ArkUI'nin neleri çizdiğini listeler.
 
 ## İmzalı HAP'ler

@@ -5,7 +5,6 @@ import (
 	"errors"
 	"maps"
 	"slices"
-	"strconv"
 	"unicode/utf16"
 	"unicode/utf8"
 
@@ -19,7 +18,12 @@ func encodeStringMap(entries map[string]string) []byte {
 		return []byte("{}")
 	}
 	keys := slices.Sorted(maps.Keys(entries))
-	b := []byte{'{'}
+	est := 2
+	for _, k := range keys {
+		est += len(k) + len(entries[k]) + 6
+	}
+	b := make([]byte, 0, est)
+	b = append(b, '{')
 	for i, k := range keys {
 		if i > 0 {
 			b = append(b, ',')
@@ -90,6 +94,9 @@ func appendJSONString(b []byte, s string) []byte {
 // ["set", key, value], ["remove", key] or ["clear"], and a line feed, which
 // no JSON string holds raw.
 func appendChange(b []byte, c driver.StorageChange) []byte {
+	if b == nil {
+		b = make([]byte, 0, len(c.Key)+len(c.Value)+16)
+	}
 	switch c.Op {
 	case driver.StorageSet:
 		b = append(b, `["set",`...)
@@ -115,60 +122,115 @@ func decodeChange(line []byte) (driver.StorageChange, bool) {
 	if !p.consumeByte('[') {
 		return driver.StorageChange{}, false
 	}
-	var fields []string
-	for {
-		p.skipWS()
-		if len(fields) == 0 && p.consumeByte(']') {
-			break
+	p.skipWS()
+	if p.consumeByte(']') {
+		return driver.StorageChange{}, false
+	}
+	op, err := p.readStringBytes()
+	if err != nil {
+		return driver.StorageChange{}, false
+	}
+	p.skipWS()
+	switch string(op) {
+	case "clear":
+		if !p.consumeByte(']') {
+			return driver.StorageChange{}, false
 		}
-		field, err := p.readString()
+		p.skipWS()
+		if p.i != len(p.b) {
+			return driver.StorageChange{}, false
+		}
+		return driver.StorageChange{Op: driver.StorageClear}, true
+	case "remove":
+		if !p.consumeByte(',') {
+			return driver.StorageChange{}, false
+		}
+		p.skipWS()
+		key, err := p.readString()
 		if err != nil {
 			return driver.StorageChange{}, false
 		}
-		fields = append(fields, field)
 		p.skipWS()
-		if p.consumeByte(']') {
-			break
-		}
-		if !p.consumeByte(',') || len(fields) == 3 {
+		if !p.consumeByte(']') {
 			return driver.StorageChange{}, false
 		}
-	}
-	p.skipWS()
-	if p.i != len(p.b) || len(fields) == 0 {
+		p.skipWS()
+		if p.i != len(p.b) {
+			return driver.StorageChange{}, false
+		}
+		return driver.StorageChange{Op: driver.StorageRemove, Key: key}, true
+	case "set":
+		if !p.consumeByte(',') {
+			return driver.StorageChange{}, false
+		}
+		p.skipWS()
+		key, err := p.readString()
+		if err != nil {
+			return driver.StorageChange{}, false
+		}
+		p.skipWS()
+		if !p.consumeByte(',') {
+			return driver.StorageChange{}, false
+		}
+		p.skipWS()
+		val, err := p.readString()
+		if err != nil {
+			return driver.StorageChange{}, false
+		}
+		p.skipWS()
+		if !p.consumeByte(']') {
+			return driver.StorageChange{}, false
+		}
+		p.skipWS()
+		if p.i != len(p.b) {
+			return driver.StorageChange{}, false
+		}
+		return driver.StorageChange{Op: driver.StorageSet, Key: key, Value: val}, true
+	default:
 		return driver.StorageChange{}, false
 	}
-	switch {
-	case fields[0] == "set" && len(fields) == 3:
-		return driver.StorageChange{Op: driver.StorageSet, Key: fields[1], Value: fields[2]}, true
-	case fields[0] == "remove" && len(fields) == 2:
-		return driver.StorageChange{Op: driver.StorageRemove, Key: fields[1]}, true
-	case fields[0] == "clear" && len(fields) == 1:
-		return driver.StorageChange{Op: driver.StorageClear}, true
-	}
-	return driver.StorageChange{}, false
 }
 
-// replayLog applies the changes log holds to entries, when not nil, up to
-// its first line that is not a whole change, such as one a crash cut short,
-// and returns the bytes of those it applied.
-func replayLog(entries map[string]string, log []byte) int64 {
-	applied := 0
+// replayLog applies the whole changes log holds to entries, when not nil,
+// skipping a complete line that is not a whole change and stopping at a
+// final line without its line feed, a torn append. It returns the bytes of
+// the log through its last complete line and whether a complete line was
+// not a whole change.
+func replayLog(entries map[string]string, log []byte) (int64, bool) {
+	var end int64
+	damaged := false
 	for {
-		end := bytes.IndexByte(log[applied:], '\n')
-		if end < 0 {
+		i := bytes.IndexByte(log[end:], '\n')
+		if i < 0 {
 			break
 		}
-		c, ok := decodeChange(log[applied : applied+end])
+		next := end + int64(i) + 1
+		c, ok := decodeChange(log[end : end+int64(i)])
 		if !ok {
-			break
-		}
-		if entries != nil {
+			damaged = true
+		} else if entries != nil {
 			applyChange(entries, c)
 		}
-		applied += end + 1
+		end = next
 	}
-	return int64(applied)
+	return end, damaged
+}
+
+// wholeLogLines returns log's complete lines that are whole changes,
+// dropping any damaged line and a trailing torn line.
+func wholeLogLines(log []byte) []byte {
+	var valid []byte
+	for start := 0; ; {
+		i := bytes.IndexByte(log[start:], '\n')
+		if i < 0 {
+			return valid
+		}
+		end := start + i + 1
+		if _, ok := decodeChange(log[start : end-1]); ok {
+			valid = append(valid, log[start:end]...)
+		}
+		start = end
+	}
 }
 
 func applyChange(entries map[string]string, c driver.StorageChange) {
@@ -275,9 +337,9 @@ func (p *jsonParser) consumeLiteral(lit string) bool {
 	return true
 }
 
-func (p *jsonParser) readString() (string, error) {
+func (p *jsonParser) readStringBytes() ([]byte, error) {
 	if !p.consumeByte('"') {
-		return "", errInvalidStorageJSON
+		return nil, errInvalidStorageJSON
 	}
 	start := p.i
 	var buf []byte
@@ -285,22 +347,22 @@ func (p *jsonParser) readString() (string, error) {
 		c := p.b[p.i]
 		if c == '"' {
 			if buf == nil {
-				s := string(p.b[start:p.i])
+				raw := p.b[start:p.i]
 				p.i++
-				return s, nil
+				return raw, nil
 			}
 			buf = append(buf, p.b[start:p.i]...)
 			p.i++
-			return string(buf), nil
+			return buf, nil
 		}
 		if c < 0x20 {
-			return "", errInvalidStorageJSON
+			return nil, errInvalidStorageJSON
 		}
 		if c == '\\' {
 			buf = append(buf, p.b[start:p.i]...)
 			p.i++
 			if p.i >= len(p.b) {
-				return "", errInvalidStorageJSON
+				return nil, errInvalidStorageJSON
 			}
 			esc := p.b[p.i]
 			p.i++
@@ -320,7 +382,7 @@ func (p *jsonParser) readString() (string, error) {
 			case 'u':
 				r, err := p.readHex4()
 				if err != nil {
-					return "", err
+					return nil, err
 				}
 				if utf16.IsSurrogate(r) {
 					if p.i+6 <= len(p.b) && p.b[p.i] == '\\' && p.b[p.i+1] == 'u' {
@@ -339,24 +401,59 @@ func (p *jsonParser) readString() (string, error) {
 				}
 				buf = utf8.AppendRune(buf, r)
 			default:
-				return "", errInvalidStorageJSON
+				return nil, errInvalidStorageJSON
 			}
 			start = p.i
 			continue
 		}
 		p.i++
 	}
-	return "", errInvalidStorageJSON
+	return nil, errInvalidStorageJSON
+}
+
+func (p *jsonParser) readString() (string, error) {
+	raw, err := p.readStringBytes()
+	if err != nil {
+		return "", err
+	}
+	return string(raw), nil
+}
+
+func hexNibble(c byte) (uint32, bool) {
+	switch {
+	case c >= '0' && c <= '9':
+		return uint32(c - '0'), true
+	case c >= 'a' && c <= 'f':
+		return uint32(c - 'a' + 10), true
+	case c >= 'A' && c <= 'F':
+		return uint32(c - 'A' + 10), true
+	default:
+		return 0, false
+	}
+}
+
+func parseHex4Bytes(b []byte) (rune, bool) {
+	if len(b) < 4 {
+		return 0, false
+	}
+	d0, ok0 := hexNibble(b[0])
+	d1, ok1 := hexNibble(b[1])
+	d2, ok2 := hexNibble(b[2])
+	d3, ok3 := hexNibble(b[3])
+	if !(ok0 && ok1 && ok2 && ok3) {
+		return 0, false
+	}
+	return rune(d0<<12 | d1<<8 | d2<<4 | d3), true
 }
 
 func (p *jsonParser) readHex4() (rune, error) {
 	if p.i+4 > len(p.b) {
 		return 0, errInvalidStorageJSON
 	}
-	v, err := strconv.ParseUint(string(p.b[p.i:p.i+4]), 16, 16)
-	if err != nil {
+	r, ok := parseHex4Bytes(p.b[p.i : p.i+4])
+	if !ok {
 		return 0, errInvalidStorageJSON
 	}
 	p.i += 4
-	return rune(v), nil
+	return r, nil
 }

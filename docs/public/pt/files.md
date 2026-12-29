@@ -22,6 +22,7 @@ cx.PickImages(core.PickOptions{Limit: 1, MaxDimension: 2048}, func(files []core.
 - `cx.PickFiles` escolhe arquivos, `cx.PickDirectories` escolhe pastas, e `cx.SaveFile` mostra um diálogo de salvar. `SaveOptions.Accept` pode recusar um destino antes de escrever.
 - `PickDirectoriesOptions.Persist` mantém o acesso a uma pasta entre execuções: salve seu `Token` e depois reabra com `cx.OpenDirectory`.
 - `PickDirectoriesOptions.Write` permite que o app escreva na pasta com `Create`, `Mkdir`, `Rename` e `Remove` do `Directory`, inclusive no Android, onde a pasta não tem `Path`; lá, chame-os fora da goroutine do app e renomeie apenas dentro da mesma pasta. Sem `Write` eles falham com `fs.ErrPermission`, e a web não consegue escrever em uma pasta.
+- No Android, uma pasta pode conter arquivos cujo provedor não informa o tamanho, como alguns na nuvem: `Size()` do `fs.FileInfo` deles é -1, e 0 só para um arquivo vazio. Deixe um arquivo assim fora de um total ou mostre o progresso dele sem total.
 - `cx.PickScreenColor` escolhe uma cor de qualquer lugar da tela.
 
 Os testes respondem aos seletores no lugar da interface do sistema, com `app.PickImages`, `app.PickFiles` e afins.

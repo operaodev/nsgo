@@ -486,8 +486,16 @@ func (v *view) styleLayer(vs *driver.ViewStyle, bound uint16) {
 		v.native.Send(sel("setClipsToBounds:"), false)
 		drawn.Clip = false
 	}
-	if drawn.Animation.Active() && v.surface != nil && v.surface.motionReduced() {
-		drawn.Animation = driver.KeyframeAnimation{}
+	if v.menuOpen {
+		drawn = withoutDecor(&drawn)
+	}
+	if v.decorFades {
+		drawn.Transition = decorFade
+	}
+	reduced := v.surface != nil && v.surface.motionReduced()
+	drawn.Animation = v.keyframeGate.Pass(drawn.Animation, reduced)
+	if reduced {
+		drawn.Transition = driver.Transition{}
 	}
 	v.followScale(&drawn)
 	// A view created by an earlier batch shows the default style.
@@ -504,10 +512,8 @@ func (v *view) styleLayer(vs *driver.ViewStyle, bound uint16) {
 		apple.ClearBoundAnimations(layer, added)
 	}
 	v.bound = bound
-	if apple.RestyleLayerGeometry(layer, shown, &drawn, 0, bound, &v.layerGeom) {
-		// RestyleLayer may create per-side rings after setBackdrop ran; move them above the backdrop now that they exist.
-		apple.MoveBorders(layer, v.borderHost())
-	}
+	apple.RestyleLayerGeometry(layer, shown, &drawn, 0, bound, &v.layerGeom)
+	clipChanged := apple.TextBackgroundChanged(v.drawnStyle(), &drawn)
 	if drawn == *v.viewStyle() {
 		v.drawn = v.viewStyle()
 	} else {
@@ -515,6 +521,9 @@ func (v *view) styleLayer(vs *driver.ViewStyle, bound uint16) {
 		v.drawn = &cp
 	}
 	v.styled = true
+	if clipChanged {
+		v.redraw()
+	}
 	if drawn.Transform != (driver.Transform{}) || drawn.Animation.Active() {
 		v.transformed = true
 	}
@@ -528,7 +537,6 @@ func (s *surface) layoutHost() apple.LayoutHost[*view] {
 	if !s.layoutHostReady {
 		s.cachedLayoutHost = apple.LayoutHost[*view]{
 			Motions: s.motions, Ghosts: &s.ghosts,
-			ID:     func(v *view) driver.NodeID { return v.id },
 			Native: func(v *view) objc.ID { return v.native },
 			Framed: func(v *view) bool { return v.framed },
 			Frame:  func(v *view) driver.Bounds { return v.frame },
@@ -545,12 +553,9 @@ func (s *surface) layoutHost() apple.LayoutHost[*view] {
 	return s.cachedLayoutHost
 }
 
-// layoutBatch is what a batch with a layout animation tracks.
-type layoutBatch = apple.LayoutBatch
-
-// setFrame moves v to the item's frame, animating from where it shows now when the batch animates layout or the item carries a transition.
-func (s *surface) setFrame(v *view, it *driver.MountItem, lb *layoutBatch) {
-	s.layoutHost().SetFrame(v, it, lb)
+// setFrame moves v to the item's frame, animating from where it shows now when the item carries a transition.
+func (s *surface) setFrame(v *view, it *driver.MountItem) {
+	s.layoutHost().SetFrame(v, it)
 }
 
 // place sets v's frame and what follows it. Bounds and center, unlike
@@ -574,8 +579,11 @@ func (v *view) place(f driver.Bounds) {
 		b := objc.Send[apple.CGRect](v.native, selBounds)
 		b.Size = apple.CGSize{Width: float64(f.Size.Width), Height: float64(f.Size.Height)}
 		v.native.Send(sel("setBounds:"), b)
-		v.native.Send(sel("setCenter:"), apple.CGPoint{X: float64(f.Origin.X + v.shift.X + f.Size.Width/2),
-			Y: float64(f.Origin.Y + v.shift.Y + f.Size.Height/2)})
+		at := v.screenOrigin(driver.Point{X: f.Origin.X + v.shift.X, Y: f.Origin.Y + v.shift.Y})
+		v.native.Send(sel("setCenter:"), apple.CGPoint{X: float64(at.X + f.Size.Width/2), Y: float64(at.Y + f.Size.Height/2)})
+		if st := v.surface.stackOf(v); st != nil && st.shown == v {
+			st.fit(v)
+		}
 	}
 	if v.layer == 0 {
 		v.layer = objc.ID(apple.Msg(v.native, selLayer))
@@ -608,7 +616,6 @@ func (v *view) place(f driver.Bounds) {
 			// Each step of a layout animation, as the keyboard moves a composer.
 			v.placeEdges()
 		}
-		v.updateHandle()
 	}
 	if v.image != nil {
 		v.image.Layout(apple.CGSize{Width: float64(f.Size.Width), Height: float64(f.Size.Height)})
@@ -633,19 +640,19 @@ func (v *view) place(f driver.Bounds) {
 	}
 }
 
-// appear starts v appearing, as the batch that created it animates.
-func (s *surface) appear(v *view, lb *layoutBatch, parent driver.NodeID) {
-	s.layoutHost().Appear(v, lb, parent)
+// appear starts v, inserted, appearing on tr, unless nil.
+func (s *surface) appear(v *view, tr *driver.LayoutTransition) {
+	s.layoutHost().Appear(v, tr)
 }
 
-// match moves v, which the batch created, from where old, which it deletes, shows in v's parent, on the batch's Update rather than appearing, and hides old at once (driver.ItemMatch).
-func (s *surface) match(v, old *view, lb *layoutBatch) {
-	s.layoutHost().Match(v, old, lb)
+// match moves v, which the batch created, from where old, which it deletes, shows in v's parent, on tr rather than appearing, and hides old at once (driver.ItemMatch).
+func (s *surface) match(v, old *view, tr *driver.LayoutTransition) {
+	s.layoutHost().Match(v, old, tr)
 }
 
-// vanish keeps a deleted view's native in place, fading or shrinking it away, unless an ancestor the batch deleted already does. It reports whether it kept the view.
-func (s *surface) vanish(v *view, lb *layoutBatch) bool {
-	return s.layoutHost().Vanish(v, lb)
+// vanish keeps a deleted view's native in place, fading or shrinking it away on tr, unless nil. It reports whether it kept the view.
+func (s *surface) vanish(v *view, tr *driver.LayoutTransition) bool {
+	return s.layoutHost().Vanish(v, tr)
 }
 
 // inGhost reports whether native is inside a view going away, which keeps its subviews until it goes.

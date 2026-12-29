@@ -2,12 +2,15 @@ package backend
 
 import (
 	"bytes"
+	"encoding/base64"
+	"encoding/json"
 	"log"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/nsgo-dev/nsgo/core"
+	"github.com/nsgo-dev/nsgo/internal/driver"
 )
 
 func TestLaunchFlags(t *testing.T) {
@@ -116,6 +119,50 @@ func TestDockTaskLaunchFlag(t *testing.T) {
 	f.parse([]string{"app", "--nsgo-dock-menu="})
 	if f.dockTask != "" {
 		t.Errorf("an empty task = %+v", f)
+	}
+}
+
+func TestShortcutLaunchFlagAndStaticEncoding(t *testing.T) {
+	var f launchFlags
+	args := []string{
+		"app",
+		"--nsgo-shortcut=myapp://notes/new?mode=blank",
+		"-nsgo-shortcut=https://example.com/open",
+		"--nsgo-shortcut=javascript:alert(1)",
+		"--nsgo-shortcut=",
+		"doc.md",
+	}
+	got := f.parse(args)
+	if want := []string{"app", "doc.md"}; !slices.Equal(got, want) {
+		t.Fatalf("args = %q, want %q", got, want)
+	}
+	if want := []string{"myapp://notes/new?mode=blank", "https://example.com/open"}; !slices.Equal(f.shortcuts, want) {
+		t.Fatalf("shortcuts = %q, want %q", f.shortcuts, want)
+	}
+	if got, want := restartArgs(append(slices.Clone(args), "--nsgo-fps")), []string{"doc.md", "--nsgo-fps"}; !slices.Equal(got, want) {
+		t.Fatalf("restartArgs = %q, want %q", got, want)
+	}
+
+	payload, err := json.Marshal([]encodedShortcut{
+		{ID: "new", Title: `Bob's "New" Note`, Subtitle: "Quick entry", Icon: "square.and.pencil", Link: "myapp://notes/new"},
+		{ID: "bad", Title: "Bad", Link: "file:///etc/passwd"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded := decodeStaticShortcuts(base64.RawURLEncoding.EncodeToString(payload))
+	want := []driver.AppShortcut{{
+		ID:       "new",
+		Title:    `Bob's "New" Note`,
+		Subtitle: "Quick entry",
+		Icon:     "square.and.pencil",
+		Link:     "myapp://notes/new",
+	}}
+	if !slices.Equal(decoded, want) {
+		t.Fatalf("decodeStaticShortcuts = %+v, want %+v", decoded, want)
+	}
+	if decodeStaticShortcuts("!!!not-base64!!!") != nil {
+		t.Fatal("decodeStaticShortcuts accepted invalid base64")
 	}
 }
 

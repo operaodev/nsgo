@@ -46,6 +46,8 @@ type targetRunner struct {
 	fetch func(file string) ([]byte, error)
 	// parallel, when at least 1, reports that run isolates each test in a context of its own, such as a headless browser's BrowserContext, so tests may run concurrently, and is how many run at once unless -parallel says otherwise; 0 runs tests one at a time.
 	parallel int
+	// origin is that of the page a browser's tests run in, known before any loads.
+	origin string
 }
 
 // targetTestWorkers returns how many tests runTargetTests runs concurrently: an explicit -parallel, or else the runner's default, on a runner that isolates each test; -failfast, -fps and -trace always run serially.
@@ -116,7 +118,7 @@ func runTargetTests(ctx context.Context, p *project, opts testOptions) error {
 			return errors.New(offscreenHostHint)
 		}
 	}
-	p.testBinary = true
+	p.testBinary, p.testWebGPU = true, links.gputest
 	progress := begin("building the tests for %s", opts.target)
 	runner, err := targetFor(ctx, p, opts)
 	if err != nil {
@@ -141,18 +143,17 @@ func runTargetTests(ctx context.Context, p *project, opts testOptions) error {
 	savedPaths := map[string]bool{}
 	repeated := hosted && (flags.count > 1 || len(flags.cpus) > 1)
 	// A package that links no platform, as a library's, runs headless in the target's runtime, the web's engine say, but for the targets needsTestHost names, which refused it above.
-	env := slices.Clone(opts.env)
-	if hosted {
-		env = append(env, "NSGO_TEST_TARGET="+opts.target)
+	env := targetTestEnv(opts, hosted)
+	if runner.origin != "" {
+		env = append(env, testPageOriginEnv+"="+runner.origin)
 	}
-	if opts.activate {
-		env = append(env, "NSGO_TEST_ACTIVATE=1")
-	}
-	if opts.trace {
-		env = append(env, "NSGO_TEST_TRACE=1")
-	}
-	if opts.fps {
-		env = append(env, "NSGO_TEST_FPS=1")
+	if opts.server != "" {
+		server, err := startTestServer(ctx, opts.server, env)
+		if err != nil {
+			return err
+		}
+		defer server.stop()
+		env = append(env, testServerAddrEnv+"="+server.addr)
 	}
 	var events *targetJSON
 	if opts.jsonOutput {
@@ -179,6 +180,32 @@ func runTargetTests(ctx context.Context, p *project, opts testOptions) error {
 	}
 	return runTargetJobs(ctx, p, opts, flags, runner, jobs, repeated, shots, env, depth, r, savedPaths, events, finish)
 }
+
+// targetTestEnv is the environment the tool passes a target's tests, hosted when they link the platform.
+func targetTestEnv(opts testOptions, hosted bool) []string {
+	var env []string
+	// A browser, an emulator or a device does not see the shell's environment; -env's value comes after it and wins.
+	if scale := os.Getenv(testTimeoutScaleEnv); scale != "" {
+		env = append(env, testTimeoutScaleEnv+"="+scale)
+	}
+	env = append(env, opts.env...)
+	if hosted {
+		env = append(env, "NSGO_TEST_TARGET="+opts.target)
+	}
+	if opts.activate {
+		env = append(env, "NSGO_TEST_ACTIVATE=1")
+	}
+	if opts.trace {
+		env = append(env, "NSGO_TEST_TRACE=1")
+	}
+	if opts.fps {
+		env = append(env, "NSGO_TEST_FPS=1")
+	}
+	return env
+}
+
+// testTimeoutScaleEnv is nsgotest's: it multiplies the real-time limits of its waits.
+const testTimeoutScaleEnv = "NSGO_TEST_TIMEOUT_SCALE"
 
 type targetJob struct {
 	name      string
@@ -390,7 +417,8 @@ func linksPlatform(ctx context.Context, p *project, target string) (bool, error)
 	return links.platform, err
 }
 
-type hostLinks struct{ platform, nsgotest bool }
+// gputest reports that the tests link internal/platform/gputest, NSGo's own checks of a GPU backend, for which the web target's browser has a WebGPU adapter (webGPUArgs). No app can import it, so apps' tests keep the browser they have.
+type hostLinks struct{ platform, nsgotest, gputest bool }
 
 // A backend's own tests can link the platform and have a TestMain
 // without using nsgotest at all. They cannot opt into offscreen windows.
@@ -406,6 +434,9 @@ func testLinks(ctx context.Context, p *project, target string) (hostLinks, error
 		}
 		if dep == "github.com/nsgo-dev/nsgo/nsgotest" {
 			links.nsgotest = true
+		}
+		if dep == "github.com/nsgo-dev/nsgo/internal/platform/gputest" {
+			links.gputest = true
 		}
 	}
 	return links, nil
@@ -1099,7 +1130,7 @@ func testTargetList() string {
 func buildTargetRunner(ctx context.Context, p *project, dir string, opts testOptions) (targetRunner, error) {
 	local := func(bin string) targetRunner {
 		return targetRunner{run: func(ctx context.Context, args, env []string, out io.Writer) (int, error) {
-			return runLocal(ctx, bin, args, env, out)
+			return runLocal(ctx, bin, p.Dir, args, env, out)
 		}, close: func() {}}
 	}
 	switch opts.target {
@@ -1128,7 +1159,7 @@ func buildTargetRunner(ctx context.Context, p *project, dir string, opts testOpt
 		if err := buildWindows(ctx, p, dir, runtime.GOARCH); err != nil {
 			return targetRunner{}, err
 		}
-		return local(filepath.Join(dir, p.Name+".exe")), nil
+		return local(filepath.Join(dir, p.outputStem()+".exe")), nil
 	case "linux":
 		if runtime.GOOS != "linux" {
 			return targetRunner{}, fmt.Errorf("the linux target runs on Linux")
@@ -1136,7 +1167,7 @@ func buildTargetRunner(ctx context.Context, p *project, dir string, opts testOpt
 		if err := buildLinux(ctx, p, dir, runtime.GOARCH); err != nil {
 			return targetRunner{}, err
 		}
-		return local(filepath.Join(dir, p.Name)), nil
+		return local(filepath.Join(dir, p.outputStem())), nil
 	case "web":
 		return webTestRunner(ctx, p, dir)
 	case "ios":
@@ -1155,10 +1186,10 @@ func buildTargetRunner(ctx context.Context, p *project, dir string, opts testOpt
 	return targetRunner{}, fmt.Errorf("unknown test target %q; use %s", opts.target, testTargetList())
 }
 
-// runLocal runs bin on this machine.
-func runLocal(ctx context.Context, bin string, args, env []string, out io.Writer) (int, error) {
+// runLocal runs bin on this machine in dir, the directory of the package under test, as go test runs a test binary, so a test reads its testdata by relative paths (#5380).
+func runLocal(ctx context.Context, bin, dir string, args, env []string, out io.Writer) (int, error) {
 	_, err := execute(ctx, processCommand{
-		name: bin, args: args, dir: filepath.Dir(bin), env: append(os.Environ(), env...),
+		name: bin, args: args, dir: dir, env: append(os.Environ(), env...),
 		stdout: out, stderr: out, output: streamOutput,
 	})
 	if ctx.Err() != nil {

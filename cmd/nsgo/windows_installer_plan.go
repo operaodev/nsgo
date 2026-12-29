@@ -23,7 +23,10 @@ func windowsPortableName(p *project, arch string) string {
 
 // releaseWindowsPortable copies the app's executable from dir, its package, into the releases directory as windowsPortableName, for a copy run where the user put it to update itself from. The package must be the executable alone: a portable copy has nothing beside it. Its license notices are inside it (buildOverlayWith).
 func releaseWindowsPortable(p *project, dir, arch string) (string, error) {
-	exe := p.Name + ".exe"
+	exe := p.outputStem() + ".exe"
+	if err := validateWindowsFileName(exe); err != nil {
+		return "", err
+	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return "", err
@@ -38,6 +41,9 @@ func releaseWindowsPortable(p *project, dir, arch string) (string, error) {
 		return "", fmt.Errorf("windows.portable releases the app's executable alone, but its package holds %s beside it: leave out resources, libraries, commands and command_line, or portable", strings.Join(beside, ", "))
 	}
 	name := windowsPortableName(p, arch)
+	if err := validateWindowsFileName(name); err != nil {
+		return "", err
+	}
 	return filepath.Join(p.releaseDir(), name), p.releaseCopy(filepath.Join(dir, exe), name)
 }
 
@@ -71,13 +77,13 @@ func windowsInstallerPlan(_ context.Context, p *project, dir, arch string) (*win
 		return nil, err
 	}
 	d := &windowsInstallerData{
-		Name: name, Version: p.Version, Exe: p.Name + ".exe", Output: windowsSetupName(p, arch),
+		Name: name, Version: p.Version, Exe: p.outputStem() + ".exe", Output: windowsSetupName(p, arch),
 		UninstallKey: `Software\Microsoft\Windows\CurrentVersion\Uninstall\` + p.ID,
 		Publisher:    p.windowsPublisher(),
 		ARM64:        arch == "arm64",
 		Command:      p.windowsCommandLine() || p.windowsPath(),
 		// An earlier build's NSIS script and this app's setups stay out; the app's own programs named *-setup.exe go in.
-		Excludes: []string{p.Name + ".nsi", p.packageSlug() + "-*-windows-*-setup.exe"},
+		Excludes: []string{p.outputStem() + ".nsi", p.packageSlug() + "-*-windows-*-setup.exe"},
 	}
 	d.URLSchemes = p.URLSchemes
 	for _, f := range p.FileTypes {
@@ -104,6 +110,9 @@ func windowsInstallerPlan(_ context.Context, p *project, dir, arch string) (*win
 				}
 			}
 		}
+		if err := validateWindowsPath(filepath.ToSlash(rel)); err != nil {
+			return err
+		}
 		rel = strings.ReplaceAll(rel, "/", `\`)
 		if e.IsDir() {
 			d.Dirs = append(d.Dirs, rel)
@@ -112,7 +121,13 @@ func windowsInstallerPlan(_ context.Context, p *project, dir, arch string) (*win
 		}
 		return nil
 	})
+	if err != nil {
+		return nil, err
+	}
+	if err := validateWindowsFileName(d.Exe); err != nil {
+		return nil, err
+	}
 	// Deepest first, so each is empty when it is removed.
 	slices.Reverse(d.Dirs)
-	return d, err
+	return d, nil
 }

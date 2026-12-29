@@ -25,5 +25,6 @@ func (s SplitView) Render(cx *core.Scope) core.Node {
 	out.DetailStyle = core.Style{Background: core.ColorBackground}.Merge(s.DetailStyle)
 	out.HandleStyle = core.Style{Background: core.ColorBorder}.Merge(s.HandleStyle)
 	out.HandleThumbStyle = handleThumbStyled(cx).Merge(s.HandleThumbStyle)
+	out.HandleLabel, out.HandleLabelFunc = textPair(s.HandleLabel, s.HandleLabelFunc)
 	return out
 }

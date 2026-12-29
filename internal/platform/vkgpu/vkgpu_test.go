@@ -31,6 +31,11 @@ func TestVulkanABIStructLayouts(t *testing.T) {
 		{"vkPhysicalDeviceProperties.deviceName", unsafe.Offsetof(vkPhysicalDeviceProperties{}.deviceName), 20},
 		{"vkPhysicalDeviceProperties.limits", unsafe.Offsetof(vkPhysicalDeviceProperties{}.limits), 296},
 		{"vkPhysicalDeviceProperties.sparseProperties", unsafe.Offsetof(vkPhysicalDeviceProperties{}.sparseProperties), 800},
+		{"vkPhysicalDeviceFeatures.size", unsafe.Sizeof(vkPhysicalDeviceFeatures{}), 220},
+		{"vkPhysicalDeviceFeatures.textureCompressionBC", unsafe.Offsetof(vkPhysicalDeviceFeatures{}.flags) + 4*vkFeatureTextureCompressionBC, 88},
+		{"vkPhysicalDeviceFeatures2.size", unsafe.Sizeof(vkPhysicalDeviceFeatures2{}), 240},
+		{"vkPhysicalDeviceFloatControlsProps.size", unsafe.Sizeof(vkPhysicalDeviceFloatControlsProps{}), 88},
+		{"vkPhysicalDeviceFloatControlsProps.signedZeroInfNanPreserve", unsafe.Offsetof(vkPhysicalDeviceFloatControlsProps{}.signedZeroInfNanPreserve), 24},
 		{"vkPhysicalDeviceAccelPropsKHR.size", unsafe.Sizeof(vkPhysicalDeviceAccelPropsKHR{}), 64},
 		{"vkPhysicalDeviceAccelPropsKHR.minScratchAlign", unsafe.Offsetof(vkPhysicalDeviceAccelPropsKHR{}.minAccelerationStructureScratchOffsetAlignment), 56},
 		{"vkAccelGeometryTrianglesDataKHR.size", unsafe.Sizeof(vkAccelGeometryTrianglesDataKHR{}), 64},
@@ -80,7 +85,7 @@ func TestVulkanHeadlessDynamicUniformIndirectAndManyStorageBuffers(t *testing.T)
 	readbacks := map[uint64]*driver.GPUEvent{}
 	h, err := NewHeadless(driver.GPUViewConfig{
 		ColorFormat: driver.GPUFormatRGBA8Unorm,
-	}, 1, 1, func(ev *driver.GPUEvent) {
+	}, 1, 1, false, func(ev *driver.GPUEvent) {
 		switch ev.Kind {
 		case driver.GPUEventError:
 			errs = append(errs, ev)

@@ -5,6 +5,7 @@ package linux
 import (
 	_ "embed"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -13,8 +14,10 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"runtime/debug"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -74,6 +77,26 @@ var testWindowCalls = sync.OnceValue(func() chan func() {
 	return calls
 })
 
+// testWindowOpen is set while a test's window runs GTK's loop, and offThreadChange holds the stack of the first widget removed meanwhile on another thread, which closing the window reports.
+var (
+	testWindowOpen  atomic.Bool
+	offThreadChange atomic.Pointer[string]
+)
+
+// watchWidgetTree has the calls every teardown makes record one off the GTK thread. GTK itself does not check, and crashes only now and then (#6733).
+var watchWidgetTree = sync.OnceFunc(func() {
+	for _, call := range []*func(uintptr){&gtkWidgetUnparent, &gtkWindowDestroy} {
+		remove := *call
+		*call = func(widget uintptr) {
+			if testWindowOpen.Load() && !onGtkThread() {
+				stack := string(debug.Stack())
+				offThreadChange.CompareAndSwap(nil, &stack)
+			}
+			remove(widget)
+		}
+	}
+})
+
 // startTestWindow opens the window on the shared GTK thread and returns it once its engine runs. The test skips where no display can open one, and fails when the previous test's window still holds the thread.
 func startTestWindow(t testing.TB, app engine.App, opts Options) *window {
 	t.Helper()
@@ -96,10 +119,15 @@ func openTestWindow(t testing.TB, app engine.App, opts Options) (*window, func()
 	open := func() {
 		defer close(done)
 		w, err := start(app, opts)
+		if err == nil {
+			watchWidgetTree()
+			testWindowOpen.Store(true)
+		}
 		ready <- result{w, err}
 		if err != nil {
 			return
 		}
+		defer testWindowOpen.Store(false)
 		defer func() {
 			w.stop()
 			// Close the window for good: its close request only stops the loop, and a tiling window manager shares the screen between the windows left open.
@@ -140,6 +168,9 @@ func openTestWindow(t testing.TB, app engine.App, opts Options) (*window, func()
 			case <-time.After(10 * time.Second):
 				t.Error("the window did not close")
 			}
+			if stack := offThreadChange.Swap(nil); stack != nil {
+				t.Errorf("a widget was removed off the GTK thread, which frees CSS nodes its frame clock is walking (use onLoop):\n%s", *stack)
+			}
 		})
 	}
 	return r.w, closeWin
@@ -149,6 +180,7 @@ func openTestWindow(t testing.TB, app engine.App, opts Options) (*window, func()
 func (w *window) onLoop(t testing.TB, fn func()) {
 	t.Helper()
 	if !runOnThread(postLoopCall, 10*time.Second, "panic on the GTK thread", func() {
+		w.runTasks()
 		w.applyBatches()
 		fn()
 	}) {
@@ -903,7 +935,7 @@ func TestWebHistoryStepWithinThePageGrantsNothing(t *testing.T) {
 	w := startTestWindow(t, app, Options{ID: "nsgo-test-web-history-step", Title: title, Width: 150, Height: 100})
 	waitForTitle(t, w, fmt.Sprintf("%s|1", title))
 	root.Post(func() {
-		ref.Evaluate(`addEventListener('popstate', () => { location.href = 'about:blank' }); history.pushState(null, '', '#step'); 1`, func(_ string, err error) {
+		ref.Evaluate(`(() => { addEventListener('popstate', () => { location.href = 'about:blank' }); history.pushState(null, '', '#step') })()`, func(_ string, err error) {
 			if err != nil {
 				t.Errorf("pushState: %v", err)
 			}
@@ -1162,7 +1194,7 @@ func TestWebPageNavigationReportsDestinationAtStart(t *testing.T) {
 			root.Post(func() {
 				// A same-document update can be combined with the following load's state. This test checks the full-load events and failing URL.
 				steppingWithinPage = true
-				ref.Evaluate(fmt.Sprintf(`addEventListener('popstate', () => { location.href = %q }); history.pushState(null, '', '#step'); 1`, failed), func(_ string, err error) {
+				ref.Evaluate(fmt.Sprintf(`(() => { addEventListener('popstate', () => { location.href = %q }); history.pushState(null, '', '#step') })()`, failed), func(_ string, err error) {
 					if err != nil {
 						t.Errorf("pushState: %v", err)
 						return
@@ -1783,7 +1815,7 @@ func TestVideoShowsWhatIsBehindItsTransparentPixels(t *testing.T) {
 	}
 }
 
-// TestWebViewWithoutWebKitShowsAPlaceholder shows a web view where WebKitGTK 6.0 cannot be loaded, as NSH's Linux backend built without it does. It runs in a process of its own in which WebKit counts as missing, so it runs where WebKit is installed too and never loads it into the test process.
+// TestWebViewWithoutWebKitShowsAPlaceholder shows a web view where WebKitGTK 6.0 cannot be loaded, as NSH's Linux backend built without it does, and hears of it from OnError (#5701). It runs in a process of its own in which WebKit counts as missing, so it runs where WebKit is installed too and never loads it into the test process.
 func TestWebViewWithoutWebKitShowsAPlaceholder(t *testing.T) {
 	if testing.Short() {
 		t.Skip("opens a window")
@@ -1800,19 +1832,26 @@ func TestWebViewWithoutWebKitShowsAPlaceholder(t *testing.T) {
 		}
 		return
 	}
-	webkitOnce.Do(func() { webkitErr = fmt.Errorf("WebKitGTK 6.0 is hidden from %s", t.Name()) })
+	webkitOnce.Do(func() { webkitErr = driver.WebEngineMissing(fmt.Errorf("WebKitGTK 6.0 is hidden from %s", t.Name())) })
 	if openWebKit() == nil {
 		t.Fatal("WebKitGTK 6.0 loaded although the test hid it")
 	}
 	title := "nsgo-native-" + t.Name()
 	app := func(cx *core.Scope) core.Node {
-		cx.SetTitle(title)
+		missing := core.NewSignal(cx, "")
+		cx.Effect(func() { cx.SetTitle(title + "|" + missing.Get()) })
 		return core.View{Style: core.Style{Padding: driver.All(10)}, Children: []core.Node{
-			core.WebView{Source: core.WebSrc("https://example.com"), Style: core.Style{Width: driver.Pt(300), Height: driver.Pt(200)}},
+			core.WebView{Source: core.WebSrc("https://example.com"), Style: core.Style{Width: driver.Pt(300), Height: driver.Pt(200)},
+				OnError: func(err error) {
+					e, ok := err.(*core.WebError)
+					missing.Update(func(v string) string {
+						return v + fmt.Sprintf("%t %s;", ok && errors.Is(err, core.ErrWebEngineMissing) && e.URL == "https://example.com", err)
+					})
+				}},
 		}}
 	}
 	w := startTestWindow(t, app, Options{Title: title, Width: 360, Height: 240})
-	waitForTitle(t, w, title)
+	waitForTitle(t, w, title+"|true WebKitGTK 6.0 is hidden from "+t.Name()+";")
 	waitHosted(t, w, func(v *view) bool { return v.web != nil && v.web.widget == 0 },
 		driver.Bounds{Origin: driver.Point{X: 10, Y: 10}, Size: driver.Size{Width: 300, Height: 200}})
 }
@@ -2043,7 +2082,7 @@ func TestWheelSettlesOnPagesWithinInsets(t *testing.T) {
 		offset, rested := core.NewSignal(cx, driver.Points(0)), core.NewSignal(cx, 0)
 		cx.Effect(func() { cx.SetTitle(fmt.Sprintf("%s|%v|%d", title, offset.Get(), rested.Get())) })
 		return core.View{Style: core.Style{Width: driver.Pt(360), Height: driver.Pt(240), Background: driver.RGB(0xffffff)},
-			Children: []core.Node{core.Scroll{HideIndicator: true, ContentOffset: driver.Point{Y: -10},
+			Children: []core.Node{core.Scroll{TestID: "scroll", HideIndicator: true, ContentOffset: driver.Point{Y: -10},
 				Behavior:      driver.ScrollBehavior{Paging: true, ContentInset: driver.Edges{Top: 10}},
 				OnScroll:      func(e core.ScrollEvent) { offset.Set(e.Offset.Y) },
 				OnMomentumEnd: func(core.ScrollEvent) { rested.Update(func(n int) int { return n + 1 }) },
@@ -2052,8 +2091,11 @@ func TestWheelSettlesOnPagesWithinInsets(t *testing.T) {
 	}
 	w := startTestWindow(t, app, Options{Title: title, Width: 360, Height: 240})
 	waitForTitle(t, w, title+"|-10|0")
+	sv := waitScrollMounted(t, w, "scroll", 1, false)
 	w.onLoop(t, func() { w.wheel(driver.Point{X: 20, Y: 20}, 0, 30, false) })
-	waitForTitle(t, w, title+"|100|1")
+	// Paging lands on the laid-out viewport, which roundLayout snaps to device
+	// pixels: on a fractional scale 100 points may be 99.75 points.
+	waitForTitle(t, w, fmt.Sprintf("%s|%v|1", title, sv.frame.Size.Height))
 }
 
 // TestTouchAreasDecideWhatTakesAPress presses a menu outside its parent,

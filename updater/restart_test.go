@@ -32,6 +32,9 @@ func TestUpdateWaitsForQuitRequest(t *testing.T) {
 				app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
 					cx.OnQuitRequest(func(q *core.QuitRequest) {
 						requests++
+						if q.Restart() != !allowUserQuit {
+							t.Errorf("restart=%v, allowUserQuit=%v", q.Restart(), allowUserQuit)
+						}
 						if allowUserQuit {
 							return
 						}

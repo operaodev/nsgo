@@ -42,7 +42,15 @@ func TestFindPath(t *testing.T) {
 		t.Skip("paths require a local filesystem")
 	}
 	dir := t.TempDir()
-	for _, name := range []string{"file.go", "LICENSE", "a b.txt", "路径.txt", "last.", ".hidden"} {
+	// Windows creates last for last., so there the dot ends the link.
+	last, lastLine, lastCol := "last.", 12, 3
+	if runtime.GOOS == "windows" {
+		last, lastLine, lastCol = "last", 0, 0
+	}
+	if err := os.Mkdir(filepath.Join(dir, "sub"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"sub/in.go", "file.go", "LICENSE", "a b.txt", "路径.txt", "last.", ".hidden"} {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte("witness"), 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -57,8 +65,17 @@ func TestFindPath(t *testing.T) {
 		{"file.go:42", "file", "file.go", 42, 0},
 		{"file.go:42:", "file", "file.go", 42, 0},
 		{"'a b.txt:9:2'", "b.txt", "a b.txt", 9, 2},
-		{"last.:12:3", "last", "last.", 12, 3},
+		{"last.:12:3", "last", last, lastLine, lastCol},
 		{"file.go.:12:3", "file", "file.go", 0, 0},
+		{"see file.go.", "file", "file.go", 0, 0},
+		{"see file.go...", "file", "file.go", 0, 0},
+		{"file.go:12:3.", "file", "file.go", 12, 3},
+		{"'file.go '", "file", "", 0, 0},
+		{"see sub.", "sub", "sub", 0, 0},
+		{"sub/in.go", "in", "sub/in.go", 0, 0},
+		{"sub./in.go", "in", "", 0, 0},
+		{"...", ".", "..", 0, 0}, // the parent folder, before a full stop
+		{"NUL", "N", "", 0, 0},
 		{"file.go:0:3", "file", "file.go", 0, 0},
 		{"file.go:12:0", "file", "file.go", 12, 0},
 		{"file.go:99999999999999999999999:3", "file", "file.go", 0, 0},
@@ -66,7 +83,7 @@ func TestFindPath(t *testing.T) {
 		{"'a b.txt'", "b.txt", "a b.txt", 0, 0},
 		{"\"a b.txt\"", "a b", "a b.txt", 0, 0},
 		{"[路径.txt]", "路径", "路径.txt", 0, 0},
-		{"last.", "last", "last.", 0, 0},
+		{"last.", "last", last, 0, 0},
 		{".hidden", "hidden", ".hidden", 0, 0},
 		{filepath.Join(dir, "file.go"), "file.go", "file.go", 0, 0},
 		{directoryURL(filepath.Join(dir, "a b.txt")), "b.txt", "a b.txt", 0, 0},
@@ -96,7 +113,24 @@ func TestFindPath(t *testing.T) {
 	}
 }
 
+func TestWindowsNames(t *testing.T) {
+	for path, want := range map[string]bool{
+		`C:\src\file.go`: true, `C:\src\.hidden`: true, `C:\src\a b.txt`: true, `C:\`: true, `\\host\share\file.go`: true,
+		`C:\src\file.go.`: false, `C:\src\file.go `: false, `C:\src.\file.go`: false, `C:\src\...`: false,
+		`C:\src\NUL`: false, `C:\src\nul.txt`: false, `C:\src\con`: false, `C:\src\COM1:`: false, `C:\com¹\x`: false, `C:\src\CONIN$`: false,
+		`C:\src\console`: true, `C:\src\COM10`: true, `C:\src\com`: true, `C:\src\null.go`: true,
+		`\\.\NUL`: false, `\\.\pipe\name`: false, `\\?\C:\src\last.`: true, `\\?\pipe\name`: false, `\\?\`: false,
+	} {
+		if got := windowsNames(path); got != want {
+			t.Errorf("windowsNames(%q) = %v", path, got)
+		}
+	}
+}
+
 func TestPathUsesShellDirectory(t *testing.T) {
+	if runtime.GOOS == "js" {
+		t.Skip("paths require a local filesystem")
+	}
 	term := pathTerminal(t)
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "file.go"), nil, 0o600); err != nil {
@@ -205,6 +239,9 @@ func TestViewOpensPaths(t *testing.T) {
 }
 
 func TestWrappedPathAndFileHyperlink(t *testing.T) {
+	if runtime.GOOS == "js" {
+		t.Skip("paths require a local filesystem")
+	}
 	term := pathTerminal(t)
 	dir := t.TempDir()
 	name := strings.Repeat("x", 25) + ".txt"
@@ -228,6 +265,9 @@ func TestWrappedPathAndFileHyperlink(t *testing.T) {
 }
 
 func TestPathWideCells(t *testing.T) {
+	if runtime.GOOS == "js" {
+		t.Skip("paths require a local filesystem")
+	}
 	term := pathTerminal(t)
 	dir := t.TempDir()
 	file := filepath.Join(dir, "路径")
@@ -487,33 +527,40 @@ func TestViewOnOpenLink(t *testing.T) {
 	}
 }
 
-func TestViewLinkSchemeAllowlist(t *testing.T) {
-	env := core.Environment{OS: core.OSMacOS, Idiom: core.IdiomDesktop}
-	mods := core.Modifiers{Platform: true}
+// linkSchemeCases are the links linkSchemeApp shows, one to a row.
+var linkSchemeCases = []struct {
+	url   string
+	plain bool // plain detected URL instead of OSC 8 hyperlink
+	label string
+}{
+	{url: "https://nsgo.dev", label: "site"},
+	{url: "HTTPS://example.com/docs", label: "upper"},
+	{url: "mailto:ada@nsgo.dev", label: "mail"},
+	{url: "tel:+15550100", label: "phone"},
+	{url: "smb://attacker.example/share/x", label: "share"},
+	{url: `search-ms:query=invoice&crumb=location:\\attacker.example\share`, label: "invoice"},
+	{url: "ms-msdt:/id", label: "diag"},
+	{url: "ms-officecmd:foo", label: "office"},
+	{url: "javascript:alert(1)", label: "script"},
+	{url: "file:///nonexistent/secret.txt", label: "file"},
+	{url: "slack://channel", label: "chat"},
+	{url: "ftp://files.example/archive.tar.gz", plain: true},
+}
 
-	type rowCase struct {
-		url   string
-		plain bool // plain detected URL instead of OSC 8 hyperlink
-		label string
-	}
-	cases := []rowCase{
-		{url: "https://nsgo.dev", label: "site"},
-		{url: "HTTPS://example.com/docs", label: "upper"},
-		{url: "mailto:ada@nsgo.dev", label: "mail"},
-		{url: "tel:+15550100", label: "phone"},
-		{url: "smb://attacker.example/share/x", label: "share"},
-		{url: `search-ms:query=invoice&crumb=location:\\attacker.example\share`, label: "invoice"},
-		{url: "ms-msdt:/id", label: "diag"},
-		{url: "ms-officecmd:foo", label: "office"},
-		{url: "javascript:alert(1)", label: "script"},
-		{url: "file:///nonexistent/secret.txt", label: "file"},
-		{url: "slack://channel", label: "chat"},
-		{url: "ftp://files.example/archive.tar.gz", plain: true},
-	}
+// defaultSchemeLinks are those of linkSchemeCases a view opens by default.
+var defaultSchemeLinks = []string{
+	"https://nsgo.dev",
+	"HTTPS://example.com/docs",
+	"mailto:ada@nsgo.dev",
+	"tel:+15550100",
+}
 
+// linkSchemeApp shows linkSchemeCases, and returns the modifiers that open a link.
+func linkSchemeApp(t *testing.T, linkSchemes []string, onOpen func(Link) bool) (*nsgotest.App, *Ref, core.Modifiers) {
+	t.Helper()
 	var screen strings.Builder
 	screen.WriteString("\x1b[2J\x1b[H")
-	for i, c := range cases {
+	for i, c := range linkSchemeCases {
 		if i > 0 {
 			screen.WriteString("\r\n")
 		}
@@ -523,100 +570,91 @@ func TestViewLinkSchemeAllowlist(t *testing.T) {
 			screen.WriteString("\x1b]8;;" + c.url + "\x1b\\" + c.label + "\x1b]8;;\x1b\\")
 		}
 	}
-	feed := []byte(screen.String())
+	term := pathTerminal(t)
+	ref := &Ref{}
+	app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+		return View{
+			Terminal:    term,
+			Ref:         ref,
+			TestID:      "term",
+			LinkSchemes: linkSchemes,
+			OnOpenLink:  onOpen,
+			Style:       core.Style{Width: core.Pct(100), Height: core.Pct(100)},
+		}
+	}, nsgotest.Size(640, 360), nsgotest.Environment(core.Environment{OS: core.OSMacOS, Idiom: core.IdiomDesktop}))
+	app.WaitUntil(5*time.Second, func() bool { return ref.v != nil && ref.v.cols > 40 && ref.v.rows >= len(linkSchemeCases) })
+	term.Feed([]byte(screen.String()))
+	app.Settle()
+	if foreignKeys(app, ref) {
+		return app, ref, core.Modifiers{Control: true}
+	}
+	return app, ref, core.Modifiers{Platform: true}
+}
 
-	setup := func(t *testing.T, linkSchemes []string, onOpen func(Link) bool) (*nsgotest.App, *Ref) {
-		t.Helper()
-		term := pathTerminal(t)
-		ref := &Ref{}
-		app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
-			return View{
-				Terminal:    term,
-				Ref:         ref,
-				TestID:      "term",
-				LinkSchemes: linkSchemes,
-				OnOpenLink:  onOpen,
-				Style:       core.Style{Width: core.Pct(100), Height: core.Pct(100)},
-			}
-		}, nsgotest.Size(640, 360), nsgotest.Environment(env))
-		app.WaitUntil(5*time.Second, func() bool { return ref.v != nil && ref.v.cols > 40 && ref.v.rows >= len(cases) })
-		term.Feed(feed)
+func linkPoint(v *view, col, row int) core.Point {
+	return core.Point{
+		X: core.Points(v.padX + (float32(col)+0.5)*v.cellW),
+		Y: core.Points(float64(v.padY+(float32(row)+0.5)*v.cellH) + v.scrollY),
+	}
+}
+
+func TestViewLinkSchemeAllowlist(t *testing.T) {
+	app, ref, mods := linkSchemeApp(t, nil, nil)
+	v := ref.v
+
+	// Refused OSC 8 schemes do not highlight or arm when OnOpenLink is unset.
+	for _, row := range []int{4, 5, 8} {
+		app.Post(func() { v.mouseMove(core.MouseEvent{Position: linkPoint(v, 1, row), Modifiers: mods}) })
 		app.Settle()
-		return app, ref
-	}
-
-	at := func(v *view, col, row int) core.Point {
-		return core.Point{
-			X: core.Points(v.padX + (float32(col)+0.5)*v.cellW),
-			Y: core.Points(float64(v.padY+(float32(row)+0.5)*v.cellH) + v.scrollY),
+		if v.link.url != "" || v.linkOn.GetUntracked() {
+			t.Fatalf("row %d (%q) armed or highlighted by default: link=%+v armed=%v", row, linkSchemeCases[row].url, v.link, v.linkOn.GetUntracked())
 		}
 	}
 
-	wantDefault := []string{
-		"https://nsgo.dev",
-		"HTTPS://example.com/docs",
-		"mailto:ada@nsgo.dev",
-		"tel:+15550100",
+	for row := range linkSchemeCases {
+		app.PressAtWith("id:term-screen", linkPoint(v, 1, row), mods)
+		app.Settle()
 	}
+	if !slices.Equal(app.OpenedURLs, defaultSchemeLinks) {
+		t.Errorf("default OpenedURLs = %v, want %v", app.OpenedURLs, defaultSchemeLinks)
+	}
+}
 
-	t.Run("default", func(t *testing.T) {
-		app, ref := setup(t, nil, nil)
-		v := ref.v
-
-		// Refused OSC 8 schemes do not highlight or arm when OnOpenLink is unset.
-		for _, row := range []int{4, 5, 8} {
-			app.Post(func() { v.mouseMove(core.MouseEvent{Position: at(v, 1, row), Modifiers: mods}) })
-			app.Settle()
-			if v.link.url != "" || v.linkOn.GetUntracked() {
-				t.Fatalf("row %d (%q) armed or highlighted by default: link=%+v armed=%v", row, cases[row].url, v.link, v.linkOn.GetUntracked())
-			}
-		}
-
-		for row := range cases {
-			app.PressAtWith("id:term-screen", at(v, 1, row), mods)
-			app.Settle()
-		}
-		if !slices.Equal(app.OpenedURLs, wantDefault) {
-			t.Errorf("default OpenedURLs = %v, want %v", app.OpenedURLs, wantDefault)
-		}
+func TestOnOpenLinkSeesRefusedSchemesWithoutOpening(t *testing.T) {
+	var seen []string
+	app, ref, mods := linkSchemeApp(t, nil, func(l Link) bool {
+		seen = append(seen, l.URL)
+		return false
 	})
+	v := ref.v
+	for row := range linkSchemeCases {
+		app.PressAtWith("id:term-screen", linkPoint(v, 1, row), mods)
+		app.Settle()
+	}
+	var wantSeen []string
+	for _, c := range linkSchemeCases {
+		wantSeen = append(wantSeen, c.url)
+	}
+	if !slices.Equal(seen, wantSeen) {
+		t.Errorf("OnOpenLink URLs = %v, want %v", seen, wantSeen)
+	}
+	if !slices.Equal(app.OpenedURLs, defaultSchemeLinks) {
+		t.Errorf("fallback OpenedURLs = %v, want %v", app.OpenedURLs, defaultSchemeLinks)
+	}
+}
 
-	t.Run("onOpenLinkSeesRefusedWithoutOpening", func(t *testing.T) {
-		var seen []string
-		app, ref := setup(t, nil, func(l Link) bool {
-			seen = append(seen, l.URL)
-			return false
-		})
-		v := ref.v
-		for row := range cases {
-			app.PressAtWith("id:term-screen", at(v, 1, row), mods)
-			app.Settle()
-		}
-		var wantSeen []string
-		for _, c := range cases {
-			wantSeen = append(wantSeen, c.url)
-		}
-		if !slices.Equal(seen, wantSeen) {
-			t.Errorf("OnOpenLink URLs = %v, want %v", seen, wantSeen)
-		}
-		if !slices.Equal(app.OpenedURLs, wantDefault) {
-			t.Errorf("fallback OpenedURLs = %v, want %v", app.OpenedURLs, wantDefault)
-		}
-	})
-
-	t.Run("linkSchemesOptInCannotReenableRefused", func(t *testing.T) {
-		app, ref := setup(t, []string{"slack", "ftp", "javascript", "search-ms", "ms-msdt", "ms-officecmd", "file"}, nil)
-		v := ref.v
-		for row := range cases {
-			app.PressAtWith("id:term-screen", at(v, 1, row), mods)
-			app.Settle()
-		}
-		wantOptIn := append(slices.Clone(wantDefault),
-			"slack://channel",
-			"ftp://files.example/archive.tar.gz",
-		)
-		if !slices.Equal(app.OpenedURLs, wantOptIn) {
-			t.Errorf("LinkSchemes OpenedURLs = %v, want %v", app.OpenedURLs, wantOptIn)
-		}
-	})
+func TestLinkSchemesOptInCannotReenableRefused(t *testing.T) {
+	app, ref, mods := linkSchemeApp(t, []string{"slack", "ftp", "javascript", "search-ms", "ms-msdt", "ms-officecmd", "file"}, nil)
+	v := ref.v
+	for row := range linkSchemeCases {
+		app.PressAtWith("id:term-screen", linkPoint(v, 1, row), mods)
+		app.Settle()
+	}
+	wantOptIn := append(slices.Clone(defaultSchemeLinks),
+		"slack://channel",
+		"ftp://files.example/archive.tar.gz",
+	)
+	if !slices.Equal(app.OpenedURLs, wantOptIn) {
+		t.Errorf("LinkSchemes OpenedURLs = %v, want %v", app.OpenedURLs, wantOptIn)
+	}
 }

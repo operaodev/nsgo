@@ -234,6 +234,41 @@ func allMatches(s *textview.Search) []any {
 	return out
 }
 
+func TestSearchPacedDocument(t *testing.T) {
+	var s *textview.Search
+	var doc *core.Signal[string]
+	const gap = "Read on.\n\n"
+	app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+		s = textview.NewSearch(cx)
+		doc = core.NewSignal(cx, "First hit\n\n"+strings.Repeat(gap, 90)+"Last hit")
+		return core.Scroll{TestID: "doc", Style: core.Style{Height: core.Pt(240)}, Children: []core.Node{
+			textview.TextView{Search: s, Selectable: true, MarkdownFunc: doc.Get},
+		}}
+	}, nsgotest.Size(450, 240), nsgotest.ViewPacing())
+	s.Open()
+	app.Settle()
+	s.SetQuery("hit")
+	app.Settle()
+	if s.Count() != 2 || s.Selected() != 1 {
+		t.Fatalf("first match: %d of %d", s.Selected(), s.Count())
+	}
+	s.Next()
+	app.Settle()
+	if b, ok := s.SelectedBounds(); !ok || b.Origin.Y < 0 || b.Origin.Y >= 240 || app.Find("id:doc").Offset.Y == 0 {
+		t.Fatalf("last match is outside the viewport: %v, %v", b, ok)
+	}
+	s.Previous()
+	app.Settle()
+	if s.Selected() != 1 || app.Find("id:doc").Offset.Y != 0 {
+		t.Fatal("did not return to the first match")
+	}
+	doc.Set(strings.Repeat("- item\n", 75) + "- hit\n\n| Column |\n| --- |\n" + strings.Repeat("| row |\n", 70) + "| hit |\n\nLast hit")
+	app.Settle()
+	if s.Count() != 3 {
+		t.Errorf("after replacing the document with a list and a table: %d matches", s.Count())
+	}
+}
+
 // One search orders its views by the tree, wherever they register, and forgets those that go.
 func TestSearchAcrossViews(t *testing.T) {
 	var s *textview.Search
@@ -422,5 +457,77 @@ func TestTextViewSearchKeepsAttachments(t *testing.T) {
 	}
 	if got := ids(); got != before || app.Find("role:image") != image {
 		t.Errorf("the attachments' views %s, want %s", got, before)
+	}
+}
+
+func TestSearchClosedThenOpenedFindsStreamedViews(t *testing.T) {
+	var s *textview.Search
+	var tick *core.Signal[int]
+	var showSecond *core.Signal[bool]
+	app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+		s = textview.NewSearch(cx)
+		textview.ProvideSearch(cx, s)
+		tick = core.NewSignal(cx, 0)
+		showSecond = core.NewSignal(cx, false)
+		return core.View{Children: []core.Node{
+			textview.TextView{MarkdownFunc: func() string { return fmt.Sprintf("First needle %d", tick.Get()) }, Styles: searchStyles},
+			core.Show{When: showSecond.Get, Then: func(*core.Scope) core.Node {
+				return textview.TextView{Markdown: "Second needle here", Styles: searchStyles}
+			}},
+		}}
+	}, nsgotest.Size(400, 600))
+	app.Post(func() {
+		tick.Set(1)
+		showSecond.Set(true)
+	})
+	app.Settle()
+	if s.Count() != 0 || s.Selected() != 0 {
+		t.Fatalf("closed search count=%d selected=%d, want 0/0", s.Count(), s.Selected())
+	}
+	app.Post(func() {
+		s.SetQuery("needle")
+		s.Open()
+	})
+	app.Settle()
+	if s.Count() != 2 || s.Selected() != 1 {
+		t.Fatalf("opened search count=%d selected=%d, want 2/1", s.Count(), s.Selected())
+	}
+	app.Post(func() { s.Close() })
+	app.Settle()
+	if s.Count() != 0 || s.Selected() != 0 {
+		t.Fatalf("re-closed search count=%d selected=%d, want 0/0", s.Count(), s.Selected())
+	}
+}
+
+func BenchmarkSearchClosedStreaming(b *testing.B) {
+	var tick *core.Signal[int]
+	var showExtra *core.Signal[bool]
+	app := nsgotest.Start(b, func(cx *core.Scope) core.Node {
+		s := textview.NewSearch(cx)
+		textview.ProvideSearch(cx, s)
+		tick = core.NewSignal(cx, 0)
+		showExtra = core.NewSignal(cx, false)
+		children := make([]core.Node, 0, 42)
+		for i := range 40 {
+			children = append(children, textview.TextView{
+				Markdown: fmt.Sprintf("Message %d with **some** markdown text.", i),
+			})
+		}
+		children = append(children,
+			textview.TextView{MarkdownFunc: func() string { return fmt.Sprintf("Streaming token %d", tick.Get()) }},
+			core.Show{When: showExtra.Get, Then: func(*core.Scope) core.Node {
+				return textview.TextView{Markdown: "Extra mounted view"}
+			}},
+		)
+		return core.View{Children: children}
+	}, nsgotest.Size(600, 1200))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := range b.N {
+		app.Post(func() {
+			tick.Set(i + 1)
+			showExtra.Set(i%2 == 0)
+		})
+		app.Settle()
 	}
 }

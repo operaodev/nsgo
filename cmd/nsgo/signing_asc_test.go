@@ -1123,9 +1123,8 @@ func TestDecodeProfilePlistPureAndHelpers(t *testing.T) {
 			"application-identifier": "TEAM123456.dev.example.hello",
 		},
 	})
-	// Simulate CMS SignedData DER bytes wrapping the XML plist.
-	cmsWrapped := append([]byte{0x30, 0x82, 0x01, 0x00, 0x06, 0x09}, xmlPlist...)
-	cmsWrapped = append(cmsWrapped, []byte{0x01, 0x02, 0x03, 0x04}...)
+	// Wrap the XML plist in valid CMS SignedData DER bytes.
+	cmsWrapped := buildTestCMSDefinite(xmlPlist)
 
 	decoded, err := decodeProfilePlistPure(cmsWrapped)
 	if err != nil {
@@ -1193,6 +1192,21 @@ func TestAppleSigningSpecsAllExtensions(t *testing.T) {
 	tvSpecs := p.appleSigningSpecs([]string{"tvos"}, "/cache")
 	if len(tvSpecs) != 1 || tvSpecs[0].profileType != "TVOS_APP_STORE" {
 		t.Fatalf("tvOS specs = %+v", tvSpecs)
+	}
+}
+
+// An app that updates its Live Activities only itself needs no push capability.
+func TestAppleSigningLiveActivityPush(t *testing.T) {
+	yes, no := true, false
+	for _, tc := range []struct {
+		push *bool
+		want bool
+	}{{nil, true}, {&yes, true}, {&no, false}} {
+		p := &project{ID: "dev.example.app", LiveActivities: liveActivities{Enabled: true, Push: tc.push}}
+		app := p.appleSigningSpecs([]string{"ios"}, "/cache")[0]
+		if got := slices.ContainsFunc(app.capabilities, func(c ascCapabilitySpec) bool { return c.capabilityType == "PUSH_NOTIFICATIONS" }); got != tc.want || app.requirePush != tc.want {
+			t.Errorf("push %v: capability %v, profile needs it %v, want %v", tc.push, got, app.requirePush, tc.want)
+		}
 	}
 }
 

@@ -18,6 +18,7 @@ package shaderir
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 )
 
@@ -110,6 +111,8 @@ func (t Type) String() string {
 		return "texturemultisampled2d"
 	case TextureStorage2D:
 		return "texturestorage2d"
+	case TextureStorage3D:
+		return "texturestorage3d"
 	case Sampler:
 		return "sampler"
 	case SamplerComparison:
@@ -124,30 +127,64 @@ func (t Type) String() string {
 		return "ray_query"
 	case PtrFunction:
 		if len(t.Sub) > 0 {
-			return fmt.Sprintf("ptr<function,%s>", t.Sub[0].String())
+			return "ptr<function," + t.Sub[0].String() + ">"
 		}
 		return "ptr<function>"
 	case PtrPrivate:
 		if len(t.Sub) > 0 {
-			return fmt.Sprintf("ptr<private,%s>", t.Sub[0].String())
+			return "ptr<private," + t.Sub[0].String() + ">"
 		}
 		return "ptr<private>"
 	case Array:
 		if t.Length == 0 {
-			return fmt.Sprintf("[]%s", t.Sub[0].String())
+			return "[]" + t.Sub[0].String()
 		}
-		return fmt.Sprintf("[%d]%s", t.Length, t.Sub[0].String())
+		return "[" + strconv.Itoa(t.Length) + "]" + t.Sub[0].String()
 	case Struct:
-		str := "struct{"
-		sub := make([]string, 0, len(t.Sub))
-		for _, st := range t.Sub {
-			sub = append(sub, st.String())
-		}
-		str += strings.Join(sub, ",")
-		str += "}"
-		return str
+		var b strings.Builder
+		b.Grow(8 + len(t.Sub)*6)
+		t.writeString(&b)
+		return b.String()
 	default:
 		return fmt.Sprintf("?(unknown type: %d)", t.Main)
+	}
+}
+
+func (t Type) writeString(b *strings.Builder) {
+	switch t.Main {
+	case PtrFunction:
+		b.WriteString("ptr<function")
+		if len(t.Sub) > 0 {
+			b.WriteByte(',')
+			t.Sub[0].writeString(b)
+		}
+		b.WriteByte('>')
+	case PtrPrivate:
+		b.WriteString("ptr<private")
+		if len(t.Sub) > 0 {
+			b.WriteByte(',')
+			t.Sub[0].writeString(b)
+		}
+		b.WriteByte('>')
+	case Array:
+		b.WriteByte('[')
+		if t.Length != 0 {
+			var buf [20]byte
+			b.Write(strconv.AppendInt(buf[:0], int64(t.Length), 10))
+		}
+		b.WriteByte(']')
+		t.Sub[0].writeString(b)
+	case Struct:
+		b.WriteString("struct{")
+		for i := range t.Sub {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			t.Sub[i].writeString(b)
+		}
+		b.WriteByte('}')
+	default:
+		b.WriteString(t.String())
 	}
 }
 
@@ -389,7 +426,7 @@ func (t Type) MatrixSize() int {
 
 func (t Type) IsTexture() bool {
 	switch t.Main {
-	case Texture, Texture2D, Texture3D, TextureCube, Texture2DArray, TextureDepth2D, TextureMultisampled2D, TextureStorage2D:
+	case Texture, Texture2D, Texture3D, TextureCube, Texture2DArray, TextureDepth2D, TextureMultisampled2D, TextureStorage2D, TextureStorage3D:
 		return true
 	}
 	return false
@@ -531,6 +568,8 @@ const (
 	// (WGSL ray_query), which only a function's var holds.
 	AccelerationStructure
 	RayQuery
+	// TextureStorage3D is a texture_storage_3d binding, appended so encoded IR keeps the values above.
+	TextureStorage3D
 )
 
 func descendantLocalVars(block, target *Block) ([]Type, bool) {

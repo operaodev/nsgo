@@ -30,8 +30,13 @@ type WebConfig struct {
 	PinchZoom           bool
 	BackForwardGestures bool
 	Mobile              bool
-	// DownloadDir is where downloads go. An empty path disables saving them.
+	RunInBackground     bool
+	// DownloadDir is where downloads go. An empty path disables saving them
+	// unless DownloadStart is set.
 	DownloadDir string
+	// DownloadStart reports whether WebView.OnDownloadStart intercepts
+	// downloads before their body is written.
+	DownloadStart bool
 	// Restricted applies the navigation rules below.
 	Restricted bool
 	// Hosts and Schemes are the space-separated host patterns and page schemes
@@ -60,7 +65,9 @@ func webConfig(c driver.WebConfig) WebConfig {
 		PinchZoom:                       c.PinchZoom,
 		BackForwardGestures:             c.BackForwardGestures,
 		Mobile:                          c.Mobile,
+		RunInBackground:                 c.RunInBackground,
 		DownloadDir:                     c.DownloadDir,
+		DownloadStart:                   c.DownloadStart,
 		Restricted:                      c.Restricted,
 		Hosts:                           c.Hosts,
 		Schemes:                         c.Schemes,

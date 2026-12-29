@@ -27,7 +27,6 @@ const (
 	dragFree                   // nothing native will: the responder took it, or nothing could
 	dragPan                    // a view's pan
 	dragScroll                 // a scroll view
-	dragHandle                 // a phone scroll view's touch-draggable handle
 )
 
 // finger is the finger of a Drag.
@@ -43,12 +42,11 @@ type finger struct {
 	view            *View // the pan's or scroll view's
 	id              int   // its Touch.ID: 0 for Drag's, as a mouse's
 	pointer         driver.PointerKind
-	device          driver.PointerState     // what Touch reports, zero for a finger the core names
-	t0              time.Duration           // when it went down, which reports count from
-	downAt          time.Time               // when it went down, on the clock
-	from            driver.Point            // the scroll view's offset when it took the drag
-	grabbed         driver.Point            // where the finger was then
-	handleDrag      driver.ScrollHandleDrag // active phone scroll handle drag
+	device          driver.PointerState // what its touches say of it
+	t0              time.Duration       // when it went down, which reports count from
+	downAt          time.Time           // when it went down, on the clock
+	from            driver.Point        // the scroll view's offset when it took the drag
+	grabbed         driver.Point        // where the finger was then
 	moved           bool
 	longPressed     bool
 }
@@ -113,10 +111,7 @@ func (a *App) DragAt(selector string, at driver.Point, path ...driver.Point) {
 	a.t.Helper()
 	a.step("dragAt(%s, %v, %v)", selector, at, path)
 	v := a.pick(selector, "view", func(m *View) (*View, bool) { return m, true })
-	if a.target != nil {
-		a.target.reveal(v)
-	}
-	a.drag(v, v.pagePoint(at), path)
+	a.drag(v, a.pointIn(v, at), path)
 }
 
 // drag puts a finger on v at the surface point start and moves it
@@ -143,26 +138,25 @@ func (a *App) dragAfter(v *View, start driver.Point, path []driver.Point, hold t
 		return
 	}
 	a.inputBy(driver.ModalityPointer)
-	f := &finger{start: start, at: start, last: start, reporting: a.listensToTouches(), pointer: a.defaultPanPointer(), downAt: a.Clock.Now()}
+	pointer := a.defaultPanPointer()
+	f := &finger{start: start, at: start, last: start, reporting: a.listensToTouches(), pointer: pointer, device: pointerState(pointer, true), downAt: a.Clock.Now()}
 	for p := a.viewAt(start, func(*View) bool { return true }); p != nil; p = p.Parent {
 		f.chain = append(f.chain, p)
 	}
 	// A finger going down ends what a responder held before.
-	a.blocked = false
-	if !a.tryGrabScrollHandle(f, start) {
-		inScroll := false
-		for _, p := range f.chain {
-			if f.press == nil && (pressable(p) || p.Events.Has(driver.EventLongPress)) && !v.disabled(p) {
-				f.press = p
-			}
-			inScroll = inScroll || p != v && p.Kind == KindScroll && !p.Scroll.Behavior.NoScroll
+	a.blockedBy = 0
+	inScroll := false
+	for _, p := range f.chain {
+		if f.press == nil && (pressable(p) || p.Events.Has(driver.EventLongPress)) && !v.disabled(p) {
+			f.press = p
 		}
-		a.touchAt(driver.GestureBegan, start, 0)
-		a.pressOutside(v, start)
-		// Inside a scroll view a touch presses only once it rests.
-		if !inScroll {
-			a.pressIn(f)
-		}
+		inScroll = inScroll || p != v && p.Kind == KindScroll && !p.Scroll.Behavior.NoScroll
+	}
+	a.touchAt(driver.GestureBegan, start, 0)
+	a.pressOutside(v, start)
+	// Inside a scroll view a touch presses only once it rests.
+	if !inScroll {
+		a.pressIn(f)
 	}
 	for f.elapsed+a.frameInterval() <= hold {
 		a.frame(f)
@@ -194,16 +188,18 @@ type Finger struct {
 	matrix driver.Matrix3D
 }
 
-// ID returns the finger's Touch.ID.
+// ID returns the finger's Touch.ID. On a target it is the lowest number free, as the platform numbers its fingers.
 func (g *Finger) ID() int { return g.f.id }
 
 // Touch puts a finger down at at, in the coordinates of the view selector
 // names, and reports it there. Each finger receives a fresh incrementing ID,
 // reports pointer modality, and stays active alongside other held fingers
-// until lifted or cancelled.
+// until lifted or cancelled. It is a finger in every environment, a desktop's
+// included, where Press and Drag report the mouse. On Android it is a finger of
+// the platform's, which the app hears as a user's; the other targets skip there.
 func (a *App) Touch(selector string, at driver.Point) *Finger {
 	a.t.Helper()
-	return a.TouchWith(selector, at, core.PointerState{})
+	return a.TouchWith(selector, at, pointerState(driver.PointerTouch, true))
 }
 
 // TouchWith puts a finger down as Touch does, reported as device: a pen
@@ -213,7 +209,15 @@ func (a *App) TouchWith(selector string, at driver.Point, device core.PointerSta
 	a.t.Helper()
 	a.step("touch(%s, %v, %+v)", selector, at, device)
 	v := a.pick(selector, "view", func(m *View) (*View, bool) { return m, true })
-	start := v.pagePoint(at)
+	start := a.pointIn(v, at)
+	if a.target != nil {
+		if device != pointerState(driver.PointerTouch, true) {
+			a.t.Skipf("nsgotest: %s: a target's finger is a plain one: a pen or its pressure runs headless only", a.stepName)
+		}
+		f := &finger{start: start, at: start}
+		a.target.touchDown(f)
+		return &Finger{a: a, f: f, view: v, matrix: v.pageMatrix()}
+	}
 	a.inputBy(driver.ModalityPointer)
 	a.nextFingerID++
 	f := &finger{start: start, at: start, last: start, reporting: a.listensToTouches(), id: a.nextFingerID, pointer: driver.PointerTouch, downAt: a.Clock.Now(),
@@ -225,24 +229,20 @@ func (a *App) TouchWith(selector string, at driver.Point, device core.PointerSta
 		f.chain = append(f.chain, p)
 	}
 	if len(a.fingers) == 0 {
-		a.blocked = false
+		a.blockedBy = 0
 	}
-	if a.tryGrabScrollHandle(f, start) {
-		f.reporting = false
-	} else {
-		a.fingers = append(a.fingers, f)
-		for _, p := range f.chain {
-			if f.press == nil && (pressable(p) || p.Events.Has(driver.EventLongPress)) && !v.disabled(p) {
-				f.press = p
-			}
+	a.fingers = append(a.fingers, f)
+	for _, p := range f.chain {
+		if f.press == nil && (pressable(p) || p.Events.Has(driver.EventLongPress)) && !v.disabled(p) {
+			f.press = p
 		}
-		// It names the view it went down on, as a platform that knows.
-		if f.reporting {
-			a.touchFinger(f, driver.GestureBegan, v.ID)
-		}
-		a.pressOutside(v, start)
-		a.pressIn(f)
 	}
+	// It names the view it went down on, as a platform that knows.
+	if f.reporting {
+		a.touchFinger(f, driver.GestureBegan, v.ID)
+	}
+	a.pressOutside(v, start)
+	a.pressIn(f)
 	a.done()
 	return &Finger{a: a, f: f, view: v, matrix: v.pageMatrix()}
 }
@@ -250,6 +250,9 @@ func (a *App) TouchWith(selector string, at driver.Point, device core.PointerSta
 // SetDevice changes what the finger's next reports say of its device, as
 // a pen pressing harder, tilting or holding its barrel button does.
 func (g *Finger) SetDevice(device core.PointerState) {
+	if g.a.target != nil {
+		g.a.t.Skip("nsgotest: SetDevice: a target's finger is a plain one: a pen or its pressure runs headless only")
+	}
 	g.f.device = device
 }
 
@@ -259,6 +262,11 @@ func (g *Finger) Move(at driver.Point) {
 	g.a.t.Helper()
 	g.a.step("move(%v)", at)
 	g.a.frame(g.f)
+	if t := g.a.target; t != nil {
+		g.f.at = g.pagePoint(at)
+		t.touched(driver.GestureChanged, g.f)
+		return
+	}
 	g.a.fingerMoved(g.f, g.pagePoint(at))
 	g.a.done()
 }
@@ -268,6 +276,10 @@ func (g *Finger) Hold(d time.Duration) {
 	g.a.t.Helper()
 	g.a.step("hold(%v)", d)
 	f := g.f
+	if t := g.a.target; t != nil {
+		t.holdFinger(f, d)
+		return
+	}
 	g.a.elapse(d)
 	f.elapsed += d
 	if f.pressed && !f.cancelled && !f.moved && !f.longPressed {
@@ -286,6 +298,7 @@ func (g *Finger) Hold(d time.Duration) {
 			f.longPressed = true
 			ev := g.a.pressEvent(long, f.start)
 			ev.Kind = driver.EventLongPress
+			ev.Pointer = f.pointer
 			g.a.send(long, ev)
 		}
 	}
@@ -297,6 +310,10 @@ func (g *Finger) Lift() {
 	g.a.t.Helper()
 	g.a.step("lift")
 	g.a.frame(g.f)
+	if t := g.a.target; t != nil {
+		t.touched(driver.GestureEnded, g.f)
+		return
+	}
 	g.a.fingerLifted(g.f)
 	g.a.done()
 }
@@ -309,21 +326,21 @@ func (g *Finger) LiftAt(at driver.Point) {
 	g.a.frame(g.f)
 	f := g.f
 	f.last, f.at = f.at, g.pagePoint(at)
+	if t := g.a.target; t != nil {
+		t.touched(driver.GestureEnded, f)
+		return
+	}
 	g.a.fingerLifted(f)
 	g.a.done()
 }
 
-// Cancel ends the finger as the system does when it takes the touches:
-// no press.
+// Cancel ends the finger as the system does when it takes the touches (touchcancel, UITouchPhaseCancelled, ACTION_CANCEL): no press, a pan it drives hears GestureCancelled rather than GestureEnded, and a scroll view it drags ends the drag without refreshing.
 func (g *Finger) Cancel() {
 	g.a.t.Helper()
 	g.a.step("cancel")
 	f := g.f
-	if f.mode == dragHandle {
-		g.a.dropFinger(f)
-		g.a.scrollEvent(f.view, driver.EventScrollDragEnd)
-		g.a.scrollEvent(f.view, driver.EventScrollEnd)
-		g.a.done()
+	if t := g.a.target; t != nil {
+		t.touched(driver.GestureCancelled, f)
 		return
 	}
 	if f.reporting {
@@ -331,10 +348,26 @@ func (g *Finger) Cancel() {
 		f.reporting = false
 	}
 	g.a.dropFinger(f)
+	switch f.mode {
+	case dragPan:
+		g.a.pan(f, driver.GestureCancelled, driver.Point{X: f.at.X - f.start.X, Y: f.at.Y - f.start.Y})
+	case dragScroll:
+		v := f.view
+		g.a.scrollEvent(v, driver.EventScrollDragEnd)
+		if !v.Scroll.Horizontal && v.Offset.Y < -v.Scroll.Behavior.ContentInset.Top {
+			// Pulled past its top, it springs back.
+			g.a.scrollEvent(v, driver.EventMomentumStart)
+			g.a.scrollView(v, v.clamp(v.Offset))
+			g.a.scrollEvent(v, driver.EventMomentumEnd)
+		}
+		g.a.settle(v)
+	}
+	f.mode, f.view = dragFree, nil
 	if f.pressed && !f.cancelled {
 		f.cancelled = true
 		ev := g.a.pressEvent(f.press, f.start)
 		ev.Kind = driver.EventPressUp
+		ev.Pointer = f.pointer
 		g.a.send(f.press, ev)
 	}
 	g.a.done()
@@ -399,6 +432,7 @@ func (a *App) pressIn(f *finger) {
 		f.pressed = true
 		ev := a.pressEvent(f.press, f.start)
 		ev.Kind = driver.EventPressDown
+		ev.Pointer = f.pointer
 		a.send(f.press, ev)
 	}
 }
@@ -415,10 +449,15 @@ func (a *App) fingerMoved(f *finger, at driver.Point) {
 		f.cancelled = true
 		ev := a.pressEvent(f.press, f.start)
 		ev.Kind = driver.EventPressUp
+		ev.Pointer = f.pointer
 		a.send(f.press, ev)
 	}
 	// The touch responder heard the move above: a claim blocks native
-	// drags before one starts.
+	// drags before one starts and cancels an active enclosing pan.
+	if f.mode == dragPan && a.blockedBy != 0 && f.view != nil && f.view.ID != a.blockedBy {
+		a.pan(f, driver.GestureCancelled, t)
+		f.mode, f.view = dragFree, nil
+	}
 	if f.mode == dragIdle {
 		a.startDrag(f, t)
 	}
@@ -427,8 +466,6 @@ func (a *App) fingerMoved(f *finger, at driver.Point) {
 		a.pan(f, driver.GestureChanged, t)
 	case dragScroll:
 		a.dragScroll(f)
-	case dragHandle:
-		a.scrollView(f.view, f.handleDrag.Offset(f.view.localPoint(at)))
 	}
 }
 
@@ -436,7 +473,19 @@ func (a *App) fingerMoved(f *finger, at driver.Point) {
 // once it passes the slop: the innermost pan it activates, else the
 // innermost scroll view it runs along that can move that way.
 func (a *App) startDrag(f *finger, t driver.Point) {
-	if a.blocked {
+	if a.blockedBy != 0 {
+		for _, v := range f.chain {
+			if v.ID == a.blockedBy && v.Events.Has(driver.EventPan) {
+				switch v.Props.PanActivation.Decide(t) {
+				case 1:
+					f.mode, f.view = dragPan, v
+					a.pan(f, driver.GestureBegan, t)
+					return
+				case 0:
+					return
+				}
+			}
+		}
 		f.mode = dragFree
 		return
 	}
@@ -516,6 +565,12 @@ func (a *App) defaultPanPointer() driver.PointerKind {
 		}
 	}
 	return driver.PointerTouch
+}
+
+// pointerState is what the platforms say of a pointer that senses no
+// pressure, down or lifted.
+func pointerState(p driver.PointerKind, down bool) driver.PointerState {
+	return driver.PointerState{Pointer: p, Pressure: driver.DefaultPressure(down)}
 }
 
 func (a *App) pan(f *finger, phase driver.GesturePhase, t driver.Point) {
@@ -616,10 +671,6 @@ func (a *App) fingerLifted(f *finger) {
 			a.scrollEvent(v, driver.EventMomentumEnd)
 		}
 		a.settle(v)
-	case dragHandle:
-		v := f.view
-		a.scrollEvent(v, driver.EventScrollDragEnd)
-		a.settleHandle(v)
 	}
 	if f.pressed && !f.cancelled {
 		// Held past a long press's delay, it long-presses the view that
@@ -639,10 +690,12 @@ func (a *App) fingerLifted(f *finger) {
 			if !f.longPressed && long != nil {
 				ev := a.pressEvent(long, f.start)
 				ev.Kind = driver.EventLongPress
+				ev.Pointer = f.pointer
 				a.send(long, ev)
 			}
 			ev := a.pressEvent(f.press, f.start)
 			ev.Kind = driver.EventPressUp
+			ev.Pointer = f.pointer
 			a.send(f.press, ev)
 			return
 		}
@@ -650,7 +703,7 @@ func (a *App) fingerLifted(f *finger) {
 		// presses do.
 		a.countClick(f.press, f.start)
 		ev := a.pressEvent(f.press, f.start)
-		ev.Kind, ev.Count = driver.EventPressUp, a.clicks
+		ev.Kind, ev.Count, ev.Pointer = driver.EventPressUp, a.clicks, f.pointer
 		a.send(f.press, ev)
 		ev.Kind = driver.EventPress
 		a.send(f.press, ev)
@@ -688,7 +741,7 @@ func (a *App) hoverAt(selector string, local *driver.Point) {
 		return
 	}
 	var next []*View
-	for p := a.viewAt(at, func(*View) bool { return true }); p != nil; p = p.Parent {
+	for p := a.viewAtFrom(a.hitRoot(v), at, func(*View) bool { return true }); p != nil; p = p.Parent {
 		if p.Events.Has(driver.EventMouseEnter) || p.Events.Has(driver.EventMouseLeave) || p.Events.Has(driver.EventMouseMove) {
 			next = append(next, p)
 		}
@@ -699,7 +752,7 @@ func (a *App) hoverAt(selector string, local *driver.Point) {
 	btn := a.heldMouseButton()
 	for _, h := range next {
 		ev := a.pressEvent(h, at)
-		ev.Kind, ev.Count, ev.Button = driver.EventMouseMove, 0, btn
+		ev.Kind, ev.Count, ev.Button, ev.Pointer = driver.EventMouseMove, 0, btn, driver.PointerUnknown
 		a.send(h, ev)
 	}
 	a.done()
@@ -755,7 +808,7 @@ func (a *App) modifierMove() {
 			continue
 		}
 		ev := a.pressEvent(h, a.mouse)
-		ev.Kind, ev.Count, ev.Button, ev.Modifiers = driver.EventMouseMove, 0, btn, mods
+		ev.Kind, ev.Count, ev.Button, ev.Modifiers, ev.Pointer = driver.EventMouseMove, 0, btn, mods, driver.PointerUnknown
 		a.send(h, ev)
 	}
 }
@@ -860,6 +913,7 @@ func (a *App) mouseButton(selector string, local *driver.Point, button driver.Mo
 		}
 		a.keyMatcher.Reset()
 		a.pressAux(button, at)
+		a.pressOutside(a.viewAt(at, func(*View) bool { return true }), at)
 		target := a.viewAt(at, func(v *View) bool { return v.Events.Has(driver.EventMouseDown) })
 		var targetID driver.NodeID
 		if target != nil {
@@ -947,7 +1001,7 @@ func (a *App) countMouseClick(button driver.MouseButton, targetID driver.NodeID,
 	return st.count
 }
 
-// BlurWindow simulates the window losing focus (resign key / blur), releasing every held key and held mouse button just as desktop and web platforms do on focus loss.
+// BlurWindow simulates the window losing the focus to another app (resign key / blur), releasing every held key and held mouse button just as desktop and web platforms do on focus loss. Headless, the app's Lifecycle also turns from active to inactive in its own scope and every window, as the desktops and the web report it for the whole app, keeping the rest of the environment and a window in the background there, until FocusWindow gives the focus back, and no window has the keyboard (core.Window.Focused). On a target the test host only releases held input and hides a HideOnBlur panel, leaving Lifecycle to the platform.
 func (a *App) BlurWindow() {
 	a.t.Helper()
 	a.step("blurWindow()")
@@ -981,13 +1035,47 @@ func (a *App) BlurWindow() {
 			}
 		}
 	}
+	a.reportLifecycle(driver.LifecycleActive, driver.LifecycleInactive)
 	a.done()
+}
+
+// FocusWindow simulates the window taking the focus, from another of the app's or back after BlurWindow, as clicking its title bar does. Headless, it is the one with the keyboard then (core.Window.Focused), as it is after a press or key in it, and the app's Lifecycle turns from inactive to active again in its own scope and every window, keeping the rest of the environment and a window in the background there. On a target it does nothing, as BlurWindow leaves Lifecycle to the platform there.
+func (a *App) FocusWindow() {
+	a.t.Helper()
+	a.step("focusWindow()")
+	if a.target == nil {
+		a.reportLifecycle(driver.LifecycleInactive, driver.LifecycleActive)
+		a.takeKeyboard()
+	}
+	a.done()
+}
+
+// reportLifecycle reports the app's environment again with its Lifecycle from changed to to, as a platform does when the app loses or takes the focus: to the app's own surface and every window, through surfaceEnv, so each window keeps its own state, such as a minimized window's background, and the rest of the environment stays as it was. Every window reads the change, since the desktops report the focus for the whole app.
+func (a *App) reportLifecycle(from, to driver.Lifecycle) {
+	m := a
+	if a.owner != nil {
+		m = a.owner
+	}
+	if m.env == nil || m.env.Lifecycle != from {
+		return
+	}
+	m.env.Lifecycle = to
+	if m.appTree == nil {
+		m.tree.SetEnvironment(*m.env)
+		return
+	}
+	m.appTree.SetEnvironment(*m.env)
+	for _, surface := range m.appTree.Surfaces() {
+		if !surface.Closed() {
+			surface.SetEnvironment(m.surfaceEnv(surface, *m.env))
+		}
+	}
 }
 
 // revealViewport excludes an unrelated native view covering a viewport edge, such as a tab bar. Scroll gestures start in the remaining visible area; an outer scroll can reveal an entirely covered inner viewport.
 func (a *App) revealViewport(v, scroll *View, at driver.Point) (driver.Bounds, bool) {
 	b := scroll.zoomedFrame()
-	for p := scroll.Parent; p != nil; p = p.Parent {
+	for p := scroll.Parent; p != nil && p.Kind != KindModal; p = p.Parent {
 		if p.Kind != KindScroll && !p.Style.Clip {
 			continue
 		}
@@ -1036,7 +1124,7 @@ func (a *App) reveal(v *View) driver.Point {
 	for range 30 {
 		_, at := v.center()
 		moved := false
-		for p := v.Parent; p != nil; p = p.Parent {
+		for p := v.Parent; p != nil && p.Kind != KindModal; p = p.Parent {
 			if p.Kind != KindScroll || p.Scroll.Behavior.NoScroll {
 				continue
 			}
@@ -1303,7 +1391,7 @@ func (a *App) setHovered(next []*View, at driver.Point) {
 		if !containsView(next, h) && a.views[h.ID] == h {
 			h.Hovered = false
 			ev := a.pressEvent(h, a.mouse)
-			ev.Kind, ev.Count = driver.EventMouseLeave, 0
+			ev.Kind, ev.Count, ev.Pointer = driver.EventMouseLeave, 0, driver.PointerUnknown
 			a.send(h, ev)
 		}
 	}
@@ -1311,7 +1399,7 @@ func (a *App) setHovered(next []*View, at driver.Point) {
 		if !containsView(a.hovered, h) {
 			h.Hovered = true
 			ev := a.pressEvent(h, at)
-			ev.Kind, ev.Count = driver.EventMouseEnter, 0
+			ev.Kind, ev.Count, ev.Pointer = driver.EventMouseEnter, 0, driver.PointerUnknown
 			a.send(h, ev)
 		}
 	}
@@ -1442,20 +1530,21 @@ func (a *App) ScrollTo(selector string, offset driver.Point) {
 // selector matches until the match's frame is fully visible inside its visible
 // viewport (accounting for content insets), or as much of it as fits aligned
 // to the nearest edge. It does nothing when the match is already in view, and
-// fails when no scrollable scroll view encloses the match.
+// fails when the match is out of view and no scroll view around it can scroll,
+// or when no scroll view encloses it.
 func (a *App) ScrollIntoView(selector string) {
 	a.t.Helper()
 	a.step("scrollIntoView(%s)", selector)
 	match := a.pick(selector, "view", func(m *View) (*View, bool) { return m, true })
 	var scroll *View
-	var disabledScroll bool
+	var disabled []*View
 	for p := match.Parent; p != nil; p = p.Parent {
 		if p.Kind == KindModal {
 			break
 		}
 		if p.Kind == KindScroll {
 			if p.Scroll.Behavior.NoScroll {
-				disabledScroll = true
+				disabled = append(disabled, p)
 				continue
 			}
 			scroll = p
@@ -1463,13 +1552,19 @@ func (a *App) ScrollIntoView(selector string) {
 		}
 	}
 	if scroll == nil {
-		if disabledScroll {
-			a.failWithDumpf("nsgotest: scrollIntoView(%s): enclosing scroll view has scrolling disabled", selector)
+		if len(disabled) == 0 {
+			a.failWithDumpf("nsgotest: scrollIntoView(%s): no scroll view encloses %q", selector, selector)
 		}
-		a.failWithDumpf("nsgotest: scrollIntoView(%s): no scroll view encloses %q", selector, selector)
+		for _, p := range disabled {
+			if !negligible(viewportDelta(match, p)) {
+				a.failWithDumpf("nsgotest: scrollIntoView(%s): enclosing scroll view has scrolling disabled", selector)
+			}
+		}
+		a.done()
+		return
 	}
 	delta := scrollIntoViewDelta(match, scroll)
-	if math.Abs(float64(delta.X)) < 0.5 && math.Abs(float64(delta.Y)) < 0.5 {
+	if negligible(delta) {
 		a.done()
 		return
 	}
@@ -1496,9 +1591,16 @@ func (a *App) ScrollIntoView(selector string) {
 }
 
 // scrollIntoViewDelta returns the clamped offset delta needed to bring match's
-// frame into scroll's visible viewport (accounting for content insets) along
-// the axes scroll can scroll.
+// frame into scroll's visible viewport along the axes scroll can scroll.
 func scrollIntoViewDelta(match, scroll *View) driver.Point {
+	d := viewportDelta(match, scroll)
+	to := scroll.clamp(driver.Point{X: scroll.Offset.X + d.X, Y: scroll.Offset.Y + d.Y})
+	return driver.Point{X: to.X - scroll.Offset.X, Y: to.Y - scroll.Offset.Y}
+}
+
+// viewportDelta returns how far match's frame is from being in scroll's visible
+// viewport (accounting for content insets) along the axes scroll can scroll.
+func viewportDelta(match, scroll *View) driver.Point {
 	box := match.localBoundsIn(scroll)
 	in := scroll.Scroll.Behavior.ContentInset
 	vpLeft, vpRight := in.Left, scroll.Frame.Size.Width-in.Right
@@ -1509,15 +1611,19 @@ func scrollIntoViewDelta(match, scroll *View) driver.Point {
 	if vpBottom <= vpTop {
 		vpTop, vpBottom = 0, scroll.Frame.Size.Height
 	}
-	to := scroll.Offset
+	var d driver.Point
 	if scroll.Scroll.Horizontal || scroll.Scroll.Zooms() {
-		to.X += scrollAxisDelta(box.Origin.X, box.Origin.X+box.Size.Width, vpLeft, vpRight)
+		d.X = scrollAxisDelta(box.Origin.X, box.Origin.X+box.Size.Width, vpLeft, vpRight)
 	}
 	if !scroll.Scroll.Horizontal || scroll.Scroll.Zooms() {
-		to.Y += scrollAxisDelta(box.Origin.Y, box.Origin.Y+box.Size.Height, vpTop, vpBottom)
+		d.Y = scrollAxisDelta(box.Origin.Y, box.Origin.Y+box.Size.Height, vpTop, vpBottom)
 	}
-	to = scroll.clamp(to)
-	return driver.Point{X: to.X - scroll.Offset.X, Y: to.Y - scroll.Offset.Y}
+	return d
+}
+
+// negligible reports whether delta is too small to scroll by.
+func negligible(delta driver.Point) bool {
+	return math.Abs(float64(delta.X)) < 0.5 && math.Abs(float64(delta.Y)) < 0.5
 }
 
 // scrollAxisDelta returns the minimal offset change along one axis to bring

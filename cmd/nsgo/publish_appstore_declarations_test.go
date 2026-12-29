@@ -200,7 +200,7 @@ func (f *fakeASCDeclarationsServer) handle(w http.ResponseWriter, r *http.Reques
 			"data": map[string]any{"id": f.ageRatingID, "type": "ageRatingDeclarations"},
 		})
 
-	case r.Method == http.MethodGet && r.URL.Path == "/v1/apps/"+f.appID+"/appEncryptionDeclarations":
+	case r.Method == http.MethodGet && r.URL.Path == "/v1/appEncryptionDeclarations" && r.URL.Query().Get("filter[app]") == f.appID:
 		_ = json.NewEncoder(w).Encode(map[string]any{"data": f.encryptionDecls})
 
 	case r.Method == http.MethodPost && r.URL.Path == "/v1/appEncryptionDeclarations":
@@ -612,6 +612,15 @@ func TestAppStoreDeclarationsValidationFailsBeforeAnyRequest(t *testing.T) {
 			},
 		},
 		{
+			name: "third-party encryption outside the French store",
+			yaml: "version: 1\nencryption:\n  app_description: TLS and SSH\n  contains_proprietary_cryptography: false\n  contains_third_party_cryptography: true\n  available_on_french_store: false\n",
+			wantKeys: []string{
+				"declarations.yaml",
+				"encryption",
+				"uses_non_exempt_encryption",
+			},
+		},
+		{
 			name: "missing encryption document file",
 			yaml: "version: 1\nencryption:\n  app_description: Custom cipher\n  contains_proprietary_cryptography: true\n  contains_third_party_cryptography: false\n  available_on_french_store: false\n  document: missing.pdf\n",
 			wantKeys: []string{
@@ -698,7 +707,7 @@ func TestAppStoreDeclarationsOfflineDryRunNeedsNoCredentials(t *testing.T) {
 			t.Fatalf("offline dry-run with listings + declarations failed: %v", err)
 		}
 	})
-	if !strings.Contains(out, "validated App Store declarations") {
+	if !strings.Contains(out, "Validated App Store declarations") {
 		t.Errorf("expected declarations validation summary in output:\n%s", out)
 	}
 }

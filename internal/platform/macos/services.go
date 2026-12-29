@@ -293,11 +293,23 @@ func (s *surface) pickImages(r driver.PickRequest, id uint32) {
 	})
 }
 
+// pickMedia shows an open panel filtered to the requested media types,
+// answering with the chosen files' paths.
+func (s *surface) pickMedia(r driver.MediaRequest, id uint32) {
+	if s.test != nil && s.test.options.PickMedia != nil {
+		s.test.options.PickMedia(r, func(files []driver.File, err error) {
+			s.engine.Dispatch(driver.PickResult(id, files, err))
+		})
+		return
+	}
+	s.pickFiles(r.FilesRequest(), id)
+}
+
 // pickFiles shows an open panel for the files r offers and answers with their paths.
 func (s *surface) pickFiles(r driver.FilesRequest, id uint32) {
 	if s.test != nil && s.test.options.PickFiles != nil {
-		s.test.options.PickFiles(r, func(files []driver.File) {
-			s.engine.Dispatch(driver.Event{Kind: driver.EventFiles, Count: id, Data: files})
+		s.test.options.PickFiles(r, func(files []driver.File, err error) {
+			s.engine.Dispatch(driver.PickResult(id, files, err))
 		})
 		return
 	}
@@ -323,8 +335,8 @@ func (s *surface) pickFiles(r driver.FilesRequest, id uint32) {
 // pickDirectories shows an open panel for folders and answers with their paths.
 func (s *surface) pickDirectories(r driver.DirectoriesRequest, id uint32) {
 	if s.test != nil && s.test.options.PickDirectories != nil {
-		s.test.options.PickDirectories(r, func(dirs []driver.Directory) {
-			s.engine.Dispatch(driver.Event{Kind: driver.EventFiles, Count: id, Data: dirs})
+		s.test.options.PickDirectories(r, func(dirs []driver.Directory, err error) {
+			s.engine.Dispatch(driver.PickResult(id, dirs, err))
 		})
 		return
 	}
@@ -376,10 +388,8 @@ func savePanel(r driver.SaveRequest) objc.ID {
 	panel := objc.ID(apple.Class("NSSavePanel")).Send(sel("savePanel"))
 	panel.Send(sel("setNameFieldStringValue:"), apple.NSString(r.Name))
 	panel.Send(sel("setCanCreateDirectories:"), true)
-	configureFilePanel(panel, "", "", r.Start)
-	if t := apple.SaveType(r.Name); t != 0 {
-		types := objc.ID(apple.Class("NSMutableArray")).Send(sel("array"))
-		types.Send(sel("addObject:"), t)
+	configureFilePanel(panel, r.Title, r.Button, r.Start)
+	if types := apple.SaveTypes(r); types != 0 {
 		panel.Send(sel("setAllowedContentTypes:"), types)
 		panel.Send(sel("setAllowsOtherFileTypes:"), true)
 	}
@@ -435,30 +445,35 @@ func (s *surface) drainNextPopups() {
 	}
 }
 
-// popupMenu shows entries as a context menu at p in the root's points.
+// popupMenu shows entries as a context menu at p in the root's points, kept off the frame from when it has one.
 // AppKit tracks it in a loop of its own, so it opens from the main run loop
 // after the batch, which keeps applying batches and main-thread work meanwhile.
-func (s *surface) popupMenu(entries []driver.MenuEntry, p driver.Point, id uint32) {
+func (s *surface) popupMenu(entries []driver.MenuEntry, p driver.Point, from driver.Bounds, id uint32) {
 	s.ensureMenuTarget()
 	menu := s.submenu("", entries)
 	s.directMenu(menu)
 	// One menu at a time: the one tracking closes first.
 	s.closePopup()
 	s.popup = menu
-	schedulePopup(func() { s.showPopup(menu, p, id) })
+	schedulePopup(func() { s.showPopup(menu, p, from, id) })
+}
+
+// trackMenu shows a context menu at a point of view and returns once it closes. Tests replace it.
+var trackMenu = func(menu objc.ID, at apple.CGPoint, view objc.ID) {
+	menu.Send(sel("popUpMenuPositioningItem:atLocation:inView:"), objc.ID(0), at, view)
 }
 
 // showPopup tracks menu unless another replaced it, once the menu
 // tracking before it has returned, then reports it closed.
-func (s *surface) showPopup(menu objc.ID, p driver.Point, id uint32) {
+func (s *surface) showPopup(menu objc.ID, p driver.Point, from driver.Bounds, id uint32) {
 	if s.tracking {
-		s.nextPopups = append(s.nextPopups, func() { s.showPopup(menu, p, id) })
+		s.nextPopups = append(s.nextPopups, func() { s.showPopup(menu, p, from, id) })
 		return
 	}
 	if s.popup == menu && !finished {
+		s.aimPopup(menu)
 		s.tracking = true
-		menu.Send(sel("popUpMenuPositioningItem:atLocation:inView:"), objc.ID(0),
-			apple.CGPoint{X: float64(p.X), Y: float64(p.Y)}, s.native)
+		trackMenu(menu, s.popupAt(menu, p, from), s.native)
 		s.tracking = false
 	}
 	if s.popup == menu {
@@ -468,6 +483,34 @@ func (s *surface) showPopup(menu objc.ID, p driver.Point, id uint32) {
 	// The chosen item's action is sent before the menu returns.
 	s.engine.Dispatch(driver.Event{Kind: driver.EventMenuClosed, Count: id})
 	s.drainNextPopups()
+}
+
+// popupAt is where menu opens for a menu at p, the bottom left corner of from: from its leading edge, and above it where it does not fit below, as AppKit would open it upward from p, over what it opens from.
+func (s *surface) popupAt(menu objc.ID, p driver.Point, from driver.Bounds) apple.CGPoint {
+	at := apple.CGPoint{X: float64(p.X), Y: float64(p.Y)}
+	if from.Size.Height <= 0 {
+		return at
+	}
+	size := objc.Send[apple.CGSize](menu, sel("size"))
+	if s.rtl {
+		// From the frame's right edge leftward.
+		at.X += float64(from.Size.Width) - size.Width
+	}
+	window := s.native.Send(sel("window"))
+	if window == 0 {
+		return at
+	}
+	screen := window.Send(sel("screen"))
+	if screen == 0 {
+		return at
+	}
+	room := objc.Send[apple.CGRect](screen, sel("visibleFrame"))
+	frame := objc.Send[apple.CGRect](s.native, sel("convertRect:toView:"), apple.Rect(float64(from.Origin.X), float64(from.Origin.Y), float64(from.Size.Width), float64(from.Size.Height)), objc.ID(0))
+	frame = objc.Send[apple.CGRect](window, sel("convertRectToScreen:"), frame)
+	if frame.Origin.Y-size.Height < room.Origin.Y && frame.Origin.Y+frame.Size.Height+size.Height <= room.Origin.Y+room.Size.Height {
+		at.Y = float64(from.Origin.Y) - size.Height
+	}
+	return at
 }
 
 // closePopup closes the context menu that tracks, if any.
@@ -740,6 +783,9 @@ func (s *surface) setLevel(level driver.WindowLevel) {
 	}
 	s.level = level
 	s.applySpaces()
+	if len(overlayPanels) != 0 || s.overlayAreaSent {
+		s.tellOverlayArea(s.rootView())
+	}
 }
 
 // setWorkspaces puts the window on every space or on one (desktop.SetWindowWorkspaces).
@@ -788,25 +834,58 @@ func (s *surface) applySpaces() {
 
 // orderFront shows the window, restored when minimized or the app was
 // hidden, at the front of its level, and activates the app.
-func (s *surface) orderFront() {
+func (s *surface) orderFront() { s.orderFrontWindow(true) }
+
+// orderFrontWindow shows the window; when focus is false (initial launch show)
+// and Launch Services launched the app, activation is left to Launch Services
+// so `open -g` and background relaunches stay behind (#5496).
+func (s *surface) orderFrontWindow(focus bool) {
 	if !s.showChildWindow() {
 		return
 	}
 	defer s.syncChildWindows()
 	w := s.window
-	if objc.Send[bool](w, sel("isMiniaturized")) {
-		w.Send(sel("deminiaturize:"), objc.ID(0))
-	}
 	if s.test != nil {
+		if objc.Send[bool](w, sel("isMiniaturized")) {
+			w.Send(sel("deminiaturize:"), objc.ID(0))
+		}
 		// In front, as a user sees it, but without taking the keyboard from the app the user works in.
 		w.Send(sel("orderFrontRegardless"))
 		w.Send(sel("makeKeyWindow"))
 		s.refresh()
 		return
 	}
-	nsApp().Send(sel("unhide:"), objc.ID(0))
-	activateApp()
+	app := nsApp()
+	active := objc.Send[bool](app, sel("isActive"))
+	launching := !focus && launchLeftToSystem(active)
+	if !launching {
+		app.Send(sel("unhide:"), objc.ID(0))
+		activateApp()
+	}
+	endLaunch()
+	if objc.Send[bool](w, sel("isMiniaturized")) {
+		// Ordering the window front now would show it at once, without its animation out of the Dock, so restored does it as that ends.
+		s.restoring = true
+		w.Send(sel("deminiaturize:"), objc.ID(0))
+		return
+	}
 	w.Send(sel("makeKeyAndOrderFront:"), objc.ID(0))
+	if launching && !objc.Send[bool](app, sel("isActive")) {
+		w.Send(sel("orderFrontRegardless"))
+	}
+}
+
+// restored brings the window orderFront restored to the front once it is out of the Dock. An app in the background may not have become active before, as it had no window on screen.
+func (s *surface) restored() {
+	if !s.restoring {
+		return
+	}
+	s.restoring = false
+	if s.closed || !objc.Send[bool](s.window, sel("isVisible")) {
+		return
+	}
+	activateApp()
+	s.window.Send(sel("makeKeyAndOrderFront:"), objc.ID(0))
 }
 
 // osVersion returns macOS's version.
@@ -825,7 +904,8 @@ func (s *surface) pickScreenColor(id uint32) {
 		c := color.Send(sel("colorUsingColorSpace:"), srgb)
 		part := func(name string) uint32 {
 			v := objc.Send[float64](c, sel(name))
-			return uint32(max(min(v, 1), 0)*255 + 0.5)
+			// Rounded before the add, so arm64 cannot fuse the two and the channel matches amd64's (#6079).
+			return uint32(float64(max(min(v, 1), 0)*255) + 0.5)
 		}
 		packed := part("redComponent")<<24 | part("greenComponent")<<16 | part("blueComponent")<<8 | part("alphaComponent")
 		s.engine.Dispatch(driver.Event{Kind: driver.EventFiles, Count: id, Finished: true, Data: driver.Color(packed)})

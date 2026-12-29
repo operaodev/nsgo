@@ -1,3 +1,5 @@
+//go:build !nsgo_nowoff
+
 package driver
 
 import (
@@ -139,6 +141,9 @@ func decodeWOFF2(data []byte) ([]byte, error) {
 	src := s.take(int(compressed))
 	if !woff2Trailer(data, len(data)-len(s)) {
 		return nil, errors.New("woff2: invalid padding, metadata or private data bounds")
+	}
+	if !brotli.HasDictionary() {
+		return nil, errors.New("woff2: Brotli static dictionary not loaded")
 	}
 	// Read at most one extra byte without pre-allocating up to 64 MiB from
 	// an untrusted header. Require a real end of stream even when the last

@@ -28,6 +28,7 @@ app.handle("time") { data, reply in reply(now(), nil) }      // cx.CallHost("tim
 app.send("message", ["text": "Hello"])             // cx.OnHostEvent("message", …)
 app.onOpenURL = { url in router.open(url) }        // cx.OpenURL, before the system
 app.onError = { message in log(message) }
+app.onStopped = { reason in replace(app) }         // it will not draw again
 app.register(component: "host.badge") { context in Badge(context) }   // core.Native
 ```
 

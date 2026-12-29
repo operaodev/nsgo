@@ -9,6 +9,9 @@ import (
 	stdcolor "image/color"
 	"image/png"
 	"math"
+	"os"
+	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -158,27 +161,167 @@ func TestTerminalGraphicsPlaceholders(t *testing.T) {
 	term, ref, app := graphicsView(t, Options{}, nil)
 	// 0x01000009 exercises the high-byte diacritic; the second cell inherits its row, next column and high byte. Underline color names placement 3.
 	id := uint32(0x01000009)
-	text := kittyImage(id, ",U=1,p=3,c=2,r=1", redImage...) + "\x1b[38;2;0;0;9;58;2;0;0;3m" + string([]rune{kittyPlaceholder, kittyDiacritics[0], kittyDiacritics[0], kittyDiacritics[1], kittyPlaceholder}) + "\x1b[0m"
+	text := kittyImage(id, ",U=1,p=3,c=2,r=1", redImage...) + "\x1b[38;2;0;0;9;58;2;0;0;3m" + string([]rune{vt.ImagePlaceholder, vt.ImageDiacritics[0], vt.ImageDiacritics[0], vt.ImageDiacritics[1], vt.ImagePlaceholder}) + "\x1b[0m"
 	term.Feed([]byte(text))
 	app.Settle()
 	_, ops := imageOps(t, app)
-	if len(ops) != 2 {
-		t.Fatalf("virtual image ops %d, want 2", len(ops))
+	if len(ops) != 1 {
+		t.Fatalf("virtual image ops %d, want one for both cells", len(ops))
 	}
-	for _, op := range ops {
-		if op.W > ref.v.cellW || op.H > ref.v.cellH {
-			t.Fatalf("placeholder escaped its cell %+v", op)
-		}
+	// The square image is as high as its two cells or as wide, in their middle.
+	side := min(2*ref.v.cellW, ref.v.cellH)
+	if op := ops[0]; math.Abs(float64(op.W-side)) > 0.01 || math.Abs(float64(op.H-side)) > 0.01 {
+		t.Fatalf("the placeholders show %vx%v, want %v", op.W, op.H, side)
 	}
-	if ops[1].X <= ops[0].X {
-		t.Fatal("inherited placeholder did not advance")
-	}
-	for _, op := range canvasOps(t, app) {
-		if op.Kind == driver.DrawFillText && strings.ContainsRune(op.Text, kittyPlaceholder) {
+	cv := canvasView(t, app)
+	for i := range cv.Ops {
+		op := &cv.Ops[i]
+		if op.Kind == driver.DrawFillText && strings.ContainsRune(cv.Drawing.OpText(op), vt.ImagePlaceholder) {
 			t.Fatal("placeholder was drawn as text")
 		}
 	}
 	app.Screenshot("terminal-graphics-placeholder")
+}
+
+// Images relative to a virtual placement, one through another, are drawn where its placeholder cells are, move and are clipped with them, and go when it is deleted.
+func TestTerminalGraphicsRelativeToPlaceholders(t *testing.T) {
+	term, ref, app := graphicsView(t, Options{}, nil)
+	placeholders := func(row, col int) string {
+		return fmt.Sprintf("\x1b[%d;%dH\x1b[38;5;1m%c%c\x1b[0m", row+1, col+1, vt.ImagePlaceholder, vt.ImagePlaceholder)
+	}
+	// The virtual placement's own image is transparent, as programs that anchor others to it send it.
+	term.Feed([]byte(kittyImage(1, ",U=1,p=1,c=2,r=1", make([]byte, 16)...) +
+		kittyImage(2, ",p=1,P=1,Q=1,H=1,V=1,c=3,r=2,X=2,Y=3,x=1,w=1", redImage...) +
+		kittyImage(3, ",p=1,P=2,Q=1,H=2,V=-2,c=2,r=2,z=-1", greenImage...) +
+		placeholders(2, 4)))
+	red, green := stdcolor.RGBA{255, 0, 0, 255}, stdcolor.RGBA{0, 255, 0, 255}
+	// want checks where the images of a color are drawn, in cells, those below the text a row at a time.
+	want := func(what string, color stdcolor.RGBA, offX, offY float32, cells ...[4]float32) {
+		t.Helper()
+		app.Settle()
+		v := ref.v
+		var got []driver.DrawOp
+		d, ops := imageOps(t, app)
+		for _, op := range ops {
+			if d.Image(&op).Pixels.RGBAAt(0, 0) == color {
+				got = append(got, op)
+			}
+		}
+		if len(got) != len(cells) {
+			t.Fatalf("%s: %d drawings, want %d", what, len(got), len(cells))
+		}
+		near := func(a, b float32) bool { return math.Abs(float64(a-b)) < 0.01 }
+		for i, c := range cells {
+			op := got[i]
+			x, y, w, h := v.padX+c[0]*v.cellW+offX, v.padY+c[1]*v.cellH+offY, c[2]*v.cellW-offX, c[3]*v.cellH-offY
+			if !near(op.X, x) || !near(op.Y, y) || !near(op.W, w) || !near(op.H, h) {
+				t.Errorf("%s: drawn at %v,%v %vx%v, want %v,%v %vx%v", what, op.X, op.Y, op.W, op.H, x, y, w, h)
+			}
+		}
+	}
+	xoff, yoff := 2/ref.v.ratio, 3/ref.v.ratio
+	want("child", red, xoff, yoff, [4]float32{5, 3, 3, 2})
+	want("grandchild", green, 0, 0, [4]float32{7, 1, 2, 1}, [4]float32{7, 2, 2, 1})
+	if _, ops := imageOps(t, app); ops[len(ops)-1].X1 != 1 || ops[len(ops)-1].X2 != 1 {
+		t.Errorf("the child shows another part of its image: %+v", ops[len(ops)-1])
+	}
+	app.Screenshot("terminal-graphics-relative-placeholder")
+
+	term.Feed([]byte("\x1b[2J" + placeholders(0, 1)))
+	want("child moved", red, xoff, yoff, [4]float32{2, 1, 3, 2})
+	want("grandchild over the top edge", green, 0, 0, [4]float32{4, 0, 2, 1})
+
+	term.Feed([]byte("\x1b[2J" + placeholders(ref.v.rows-2, ref.v.cols-2)))
+	want("child cut at the right and the end", red, xoff, yoff, [4]float32{float32(ref.v.cols - 1), float32(ref.v.rows - 1), 1, 1})
+	want("grandchild past the right edge", green, 0, 0)
+
+	term.Feed([]byte("\x1b[2J" + placeholders(2, 4) + kittyImage(2, ",p=1,P=1,Q=1,V=1,c=1,r=1", greenImage...)))
+	want("image replaced", red, 0, 0)
+	want("its new placement", green, 0, 0, [4]float32{4, 3, 1, 1})
+
+	term.Feed([]byte("\x1b[2J"))
+	want("cells erased", green, 0, 0)
+	term.Feed([]byte(placeholders(3, 4)))
+	want("cells written again", green, 0, 0, [4]float32{4, 4, 1, 1})
+	term.Feed([]byte("\x1b_Ga=d,d=i,i=1,p=1,q=2\x1b\\"))
+	want("virtual placement deleted", green, 0, 0)
+}
+
+// The areas of a picture that text cuts out of are drawn apart, each with its part of the image.
+func TestTerminalPictureWrittenOver(t *testing.T) {
+	term, ref, app := graphicsView(t, Options{}, nil)
+	term.mu.Lock()
+	cw, ch := term.size.cellW, term.size.cellH
+	term.mu.Unlock()
+	term.Feed(fmt.Appendf(nil, "\x1bPq\"1;1;%d;%d#1;2;100;0;0#1!%d~\x1b\\\x1b[2;2Hx", 3*cw, 4*ch, 3*cw))
+	app.Settle()
+	_, ops := imageOps(t, app)
+	// Row 1 whole, the cells beside the x in row 2, rows 3 and 4 whole, in cells: x, y, width, height.
+	want := [][4]float32{{0, 0, 3, 1}, {0, 1, 1, 1}, {2, 1, 1, 1}, {0, 2, 3, 2}}
+	if len(ops) != len(want) {
+		t.Fatalf("image ops %d, want %d", len(ops), len(want))
+	}
+	v := ref.v
+	for _, w := range want {
+		if !slices.ContainsFunc(ops, func(op driver.DrawOp) bool {
+			near := func(a, b float32) bool { return math.Abs(float64(a-b)) < 0.01 }
+			return near(op.X, v.padX+w[0]*v.cellW) && near(op.Y, v.padY+w[1]*v.cellH) && near(op.W, w[2]*v.cellW) && near(op.H, w[3]*v.cellH)
+		}) {
+			t.Errorf("no drawing over cells %v in %+v", w, ops)
+		}
+	}
+}
+
+func TestCellPixelsAreTheClosest(t *testing.T) {
+	v := &view{cellW: 8.9, cellH: 17, ratio: 1}
+	if w, h := v.cellPixels(); w != 9 || h != 17 {
+		t.Errorf("a cell of 8.9x17 is %dx%d pixels", w, h)
+	}
+	v.ratio = 1.5
+	if w, h := v.cellPixels(); w != 13 || h != 26 {
+		t.Errorf("a cell of 13.35x25.5 is %dx%d pixels", w, h)
+	}
+}
+
+// A Sixel picture shows pixel for pixel, moves with the text and is no part of what is copied.
+func TestTerminalSixelPicture(t *testing.T) {
+	term, ref, app := graphicsView(t, Options{}, nil)
+	term.mu.Lock()
+	cw, ch := term.size.cellW, term.size.cellH
+	term.mu.Unlock()
+	term.Feed(fmt.Appendf(nil, "ab\x1bPq\"1;1;%d;%d#1;2;100;0;0#1!%d~\x1b\\\r\nend", 2*cw, 2*ch, 2*cw))
+	app.Settle()
+	d, ops := imageOps(t, app)
+	if len(ops) != 1 {
+		t.Fatalf("image ops %d, want one for all 4 cells", len(ops))
+	}
+	if op := ops[0]; math.Abs(float64(op.W-2*ref.v.cellW)) > 0.01 || math.Abs(float64(op.H-2*ref.v.cellH)) > 0.01 {
+		t.Fatalf("picture of %vx%v, want that of 2 by 2 cells", op.W, op.H)
+	}
+	pixels := d.Image(&ops[0]).Pixels
+	if got := pixels.Rect.Size(); got != image.Pt(2*cw, 2*ch) {
+		t.Fatalf("picture of %v, want %v", got, image.Pt(2*cw, 2*ch))
+	}
+	if pixels.RGBAAt(0, 5) != (stdcolor.RGBA{255, 0, 0, 255}) || pixels.RGBAAt(0, 6).A != 0 {
+		t.Fatal("the picture's first row of six pixels is not alone")
+	}
+	if got, want := ops[0].X, ref.v.padX+2*ref.v.cellW; math.Abs(float64(got-want)) > 0.01 {
+		t.Fatalf("picture at %v, want %v", got, want)
+	}
+	ref.SelectAll()
+	term.mu.Lock()
+	got, _ := term.term.SelectionText()
+	term.mu.Unlock()
+	if want := "ab\n\nend"; got != want {
+		t.Fatalf("copied %q, want %q", got, want)
+	}
+	// Pictures written over are not read again, however many are stored.
+	term.Feed([]byte("\x1b[H\x1b[2J" + strings.Repeat("\x1b[H\x1bPq#1~\x1b\\", 5)))
+	app.Settle()
+	if _, ops := imageOps(t, app); len(ops) != 1 || len(ref.v.imageCache) != 1 {
+		t.Fatalf("%d image ops, %d images read, want 1", len(ops), len(ref.v.imageCache))
+	}
+	app.Screenshot("terminal-graphics-sixel")
 }
 
 func TestTerminalSearchColorsAndUpdates(t *testing.T) {
@@ -200,17 +343,19 @@ func TestTerminalSearchColorsAndUpdates(t *testing.T) {
 	fill := core.Color(0)
 	highlights := 0
 	texts := 0
-	for _, op := range canvasOps(t, app) {
+	cv := canvasView(t, app)
+	for i := range cv.Ops {
+		op := &cv.Ops[i]
 		if op.Kind == driver.DrawFillColor {
 			fill = op.Color
 		}
 		if op.Kind == driver.DrawRect && (fill == th.Search || fill == th.SearchSelected) {
 			highlights++
 		}
-		if op.Kind == driver.DrawFillText && strings.Contains(strings.ToLower(op.Text), "foo") {
+		if op.Kind == driver.DrawFillText && strings.Contains(strings.ToLower(cv.Drawing.OpText(op)), "foo") {
 			texts++
 			if highlights == 0 || fill != th.SearchText && fill != th.SearchSelectedText {
-				t.Fatalf("search glyph %q color %x before %d highlights", op.Text, fill, highlights)
+				t.Fatalf("search glyph %q color %x before %d highlights", cv.Drawing.OpText(op), fill, highlights)
 			}
 		}
 	}
@@ -276,7 +421,7 @@ func TestTerminalGraphicsCropStackAndScroll(t *testing.T) {
 		if op.Kind == driver.DrawRect && fill == core.RGB(0x2472c8) {
 			bg = i
 		}
-		if op.Kind == driver.DrawFillText && strings.Contains(op.Text, "XX") {
+		if op.Kind == driver.DrawFillText && strings.Contains(d.OpText(&op), "XX") {
 			text = i
 		}
 	}
@@ -355,8 +500,10 @@ func TestSearchRevealsScrollbackInSameFrame(t *testing.T) {
 		t.Fatal("search did not bring its result into view")
 	}
 	found := false
-	for _, op := range canvasOps(t, app) {
-		if op.Kind == driver.DrawFillText && strings.Contains(op.Text, "anchor") {
+	cv := canvasView(t, app)
+	for i := range cv.Ops {
+		op := &cv.Ops[i]
+		if op.Kind == driver.DrawFillText && strings.Contains(cv.Drawing.OpText(op), "anchor") {
 			found = true
 		}
 	}
@@ -575,5 +722,88 @@ func TestTerminalConnKittyProbeDirectOnly(t *testing.T) {
 		if strings.Contains(got, ";OK\x1b\\") || !strings.Contains(got, "EINVAL") {
 			t.Errorf("local medium t=%s over Conn = %q, want EINVAL", medium, got)
 		}
+	}
+
+	// Feature queries over Conn report direct transmission, PNG and Unicode
+	// placeholders, while omitting local-only mediums.
+	clearPipe()
+	term.Feed([]byte("\x1b_Ga=q,i=33,e=T,t=d,f=100,U=1\x1b\\"))
+	if got := waitReply("i=33,e=T,f=100,t=d,U=1;OK\x1b\\"); !strings.Contains(got, "\x1b_Gi=33,e=T,f=100,t=d,U=1;OK\x1b\\") {
+		t.Fatalf("feature query over Conn = %q", got)
+	}
+	for _, medium := range []string{"f", "t", "s"} {
+		clearPipe()
+		term.Feed([]byte("\x1b_Ga=q,i=34,e=t,t=" + medium + "\x1b\\"))
+		if got := waitReply("i=34,e=t;OK\x1b\\"); !strings.Contains(got, "\x1b_Gi=34,e=t;OK\x1b\\") {
+			t.Errorf("feature query t=%s over Conn = %q, want t= omitted", medium, got)
+		}
+	}
+}
+
+func TestTerminalLocalAndDisabledFeatureQueries(t *testing.T) {
+	// Disabled graphics (ImageLimit < 0) ignores feature queries before DA1.
+	dp := newPipe()
+	disabled := protocolTerminal(t, Options{Conn: dp, ImageLimit: -1})
+	disabled.Feed([]byte("\x1b_Ga=q,i=31,e=T,U=1\x1b\\\x1b[c"))
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		dp.mu.Lock()
+		got := string(dp.sent)
+		dp.mu.Unlock()
+		if strings.Contains(got, "\x1b[?") {
+			if strings.Contains(got, "\x1b_G") {
+				t.Fatalf("disabled graphics answered feature query: %q", got)
+			}
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	if runtime.GOOS == "ios" || runtime.GOOS == "android" || runtime.GOOS == "js" {
+		return
+	}
+	// A local session enables local file and temp-file mediums (and shared
+	// memory on macOS and Linux) before its program even launches.
+	local, err := New(Options{Command: []string{os.Args[0]}})
+	if err != nil {
+		if !vt.Supported {
+			t.Skip(err)
+		}
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { local.Close() })
+	local.mu.Lock()
+	if local.timer != nil {
+		local.timer.Stop()
+	}
+	local.launch = nil
+	local.mu.Unlock()
+
+	local.Feed([]byte(
+		"\x1b_Ga=q,i=1,e=t,t=f\x1b\\" +
+			"\x1b_Ga=q,i=2,e=t,t=t\x1b\\" +
+			"\x1b_Ga=q,i=3,e=t,t=s\x1b\\"))
+	var queued bytes.Buffer
+	local.in.mu.Lock()
+	for i := range local.in.count {
+		c := local.in.buf[(local.in.head+i)%len(local.in.buf)]
+		queued.Write(c.data)
+	}
+	local.in.mu.Unlock()
+	got := queued.String()
+	for _, want := range []string{
+		"\x1b_Gi=1,e=t,t=f;OK\x1b\\",
+		"\x1b_Gi=2,e=t,t=t;OK\x1b\\",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("local session replies %q missing %q", got, want)
+		}
+	}
+	wantShm := "\x1b_Gi=3,e=t;OK\x1b\\"
+	if runtime.GOOS == "linux" || runtime.GOOS == "darwin" {
+		wantShm = "\x1b_Gi=3,e=t,t=s;OK\x1b\\"
+	}
+	if !strings.Contains(got, wantShm) {
+		t.Errorf("local session shm reply in %q, want %q", got, wantShm)
 	}
 }

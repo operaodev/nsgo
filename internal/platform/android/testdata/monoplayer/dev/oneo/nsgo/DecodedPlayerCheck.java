@@ -63,7 +63,7 @@ public final class DecodedPlayerCheck {
         p.prepareAsync();
         events.await("prepared");
         check(p.hasAudio(), "hasAudio");
-        long duration = (long) (pcm.length / channels) * 1000 / RATE;
+        long duration = (long) (pcm.length / channels) * 1000000 / RATE;
         check(p.duration() == duration, "duration " + p.duration() + ", want " + duration);
         if (seek > 0) {
             p.seekTo(seek);
@@ -110,9 +110,15 @@ public final class DecodedPlayerCheck {
         }
 
         // A seek to 300 ms, inside a packet, drops the frames before it.
-        float[] sought = played(source(frames, 2), 2, true, 300);
+        float[] sought = played(source(frames, 2), 2, true, 300000);
         int left = frames - RATE * 300 / 1000;
         check(sought.length == left * 2, "frames after the seek " + sought.length / 2 + ", want " + left);
+
+        // One between milliseconds starts at the nearest frame: a frame at 8 kHz is 125 us.
+        for (long[] c : new long[][] {{300437, 2403}, {300500, 2404}, {300999, 2408}}) {
+            sought = played(source(frames, 2), 2, true, c[0]);
+            check(sought.length == (frames - c[1]) * 2, "frames after a seek to " + c[0] + " us " + sought.length / 2 + ", want " + (frames - c[1]));
+        }
 
         float[] single = played(source(frames / 2, 1), 1, true, 0);
         check(lastTrack().format.getChannelCount() == 1, "a mono source plays on a mono track");

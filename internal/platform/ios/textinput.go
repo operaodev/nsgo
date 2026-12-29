@@ -445,12 +445,15 @@ func textInputMethods() []objc.MethodDef {
 func (v *view) updateOwnSelection() {
 	interaction := apple.Class("UITextInteraction") // none on tvOS
 	on := interaction != 0 && classTextPosition != 0 && v.kind == driver.KindText && v.selectable == driver.SelectableOn &&
-		v.native.Send(sel("window")) != 0 && !v.inArea()
+		v.native.Send(sel("window")) != 0 && !v.inArea() && !v.inTouchResponder()
 	switch {
 	case on && v.tsel == nil:
 		v.tsel = &textSelection{}
 		v.tsel.interaction = objc.ID(interaction).Send(sel("textInteractionForMode:"), 1) // non-editable
 		v.tsel.interaction.Send(sel("setTextInput:"), v.native)
+		if contextMenuDelegate != 0 {
+			v.tsel.interaction.Send(selSetDeleg, contextMenuDelegate)
+		}
 		v.native.Send(sel("addInteraction:"), v.tsel.interaction)
 	case !on && v.tsel != nil:
 		v.resignText()
@@ -476,6 +479,17 @@ func (v *view) updateOwnSelection() {
 func (v *view) inArea() bool {
 	for p := v.parent(); p != nil; p = p.parent() {
 		if p.area {
+			return true
+		}
+	}
+	return false
+}
+
+// inTouchResponder reports whether v is inside a view that claims touches
+// as the touch responder, which selects no text underneath it.
+func (v *view) inTouchResponder() bool {
+	for p := v.parent(); p != nil; p = p.parent() {
+		if p.viewProps().TouchResponder {
 			return true
 		}
 	}

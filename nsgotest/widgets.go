@@ -100,7 +100,7 @@ func (w *widgetServices) connect(a *App) {
 		a.t.Fatal("nsgotest: another app owns the widget services; run widget tests one at a time")
 		return
 	}
-	a.t.Cleanup(disconnect)
+	atCleanup(a.t, disconnect)
 }
 
 func (w *widgetServices) updateWidget(kind string, config map[string]string, entries []widget.Entry) error {

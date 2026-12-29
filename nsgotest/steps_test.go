@@ -14,6 +14,7 @@ import (
 	"github.com/nsgo-dev/nsgo/core"
 	"github.com/nsgo-dev/nsgo/desktop"
 	"github.com/nsgo-dev/nsgo/internal/driver"
+	"github.com/nsgo-dev/nsgo/mobile"
 )
 
 // TestFocusedViewReceivesKeyDownBeforeTheKeymap holds Key to give the focused view's OnKeyDown each key first, with its modifiers, a modifier alone included: a key it consumes reaches neither a binding nor the view's own Return, and one it leaves goes on to them (#287).
@@ -68,6 +69,32 @@ func TestFocusedViewReceivesKeyDownBeforeTheKeymap(t *testing.T) {
 				t.Fatalf("a key the view leaves: %d key events, %d bindings; want 1 and 1", len(got), bindings)
 			}
 		})
+	}
+}
+
+// TestArrowKeysTakeBothNames holds bindings, Key, KeyDown and KeyUp to read ArrowLeft, as the web names it, and left as the same key (#6461).
+func TestArrowKeysTakeBothNames(t *testing.T) {
+	var bound []string
+	names := []string{"ArrowLeft", "right", "Shift+ArrowUp", "shift+down"}
+	app := Start(t, func(cx *core.Scope) core.Node {
+		for _, name := range names {
+			cx.OnKey(name, func() { bound = append(bound, name) })
+		}
+		return core.Text{TestID: "held", ContentFunc: func() string { return strings.Join(core.KeysDown(cx), " ") }}
+	})
+	for _, key := range []string{"left", "ArrowRight", "shift+up", "Shift+ArrowDown"} {
+		app.Key(key)
+	}
+	if !slices.Equal(bound, names) {
+		t.Errorf("bindings %q ran, want %q", bound, names)
+	}
+	app.KeyDown("ArrowLeft")
+	if got := app.Find("id:held").Text; got != "left" {
+		t.Errorf("after KeyDown the keys down are %q, want left", got)
+	}
+	app.KeyUp("left")
+	if got := app.Find("id:held").Text; got != "" {
+		t.Errorf("after KeyUp the keys down are %q, want none", got)
 	}
 }
 
@@ -203,6 +230,35 @@ func TestBlurWindowReleasesNamedAndPhysicalKeys(t *testing.T) {
 	physical, named := core.KeyEvent{Key: "z", Code: "KeyW"}, core.KeyEvent{Key: "left"}
 	if len(ups) != 2 || !slices.Contains(ups, physical) || !slices.Contains(ups, named) {
 		t.Fatalf("blur key-ups %+v, want %+v and %+v", ups, physical, named)
+	}
+}
+
+// BlurWindow reports the app inactive headless, as the web and the desktops report a window that lost the focus, and FocusWindow active again, the rest of the environment kept (#5379).
+func TestBlurWindowReportsTheAppInactive(t *testing.T) {
+	if Target() != "" {
+		t.Skip("checks the headless model")
+	}
+	var env *core.Env
+	app := Start(t, func(cx *core.Scope) core.Node {
+		env = cx.Env()
+		return core.Text{ContentFunc: func() string { return env.Lifecycle().String() }, TestID: "lifecycle"}
+	}, Environment(core.Environment{OS: core.OSWeb, Idiom: core.IdiomDesktop, Dark: true}))
+	app.BlurWindow()
+	if got := app.Find("id:lifecycle").Text; env.Lifecycle() != core.LifecycleInactive || got != "inactive" || !env.Dark() || env.OS() != core.OSWeb {
+		t.Fatalf("after BlurWindow: lifecycle %v, shown %q, dark %v, OS %v; want inactive with the rest kept", env.Lifecycle(), got, env.Dark(), env.OS())
+	}
+	app.FocusWindow()
+	if got := app.Find("id:lifecycle").Text; env.Lifecycle() != core.LifecycleActive || got != "active" || !env.Dark() || env.OS() != core.OSWeb {
+		t.Fatalf("after FocusWindow: lifecycle %v, shown %q, dark %v, OS %v; want active with the rest kept", env.Lifecycle(), got, env.Dark(), env.OS())
+	}
+	app.SetEnvironment(core.Environment{OS: core.OSWeb, Idiom: core.IdiomDesktop, Lifecycle: core.LifecycleBackground})
+	app.BlurWindow()
+	if env.Lifecycle() != core.LifecycleBackground {
+		t.Fatalf("BlurWindow moved a hidden app to %v; want it kept in the background", env.Lifecycle())
+	}
+	app.FocusWindow()
+	if env.Lifecycle() != core.LifecycleBackground {
+		t.Fatalf("FocusWindow moved a hidden app to %v; want it kept in the background", env.Lifecycle())
 	}
 }
 
@@ -384,6 +440,27 @@ func TestStepsFailOnManyDisabledOrMissingViews(t *testing.T) {
 		t.Errorf("typing in a read-only field failed with %q", msg)
 	}
 	Start(t, root).Press("text:Go >> nth=1")
+}
+
+// Submit and KeyPress of Enter press Return in a read-only field, which takes no other step that types.
+func TestReturnStepsTakeAReadonlyField(t *testing.T) {
+	var log []string
+	root := func(*core.Scope) core.Node {
+		return core.Input{TestID: "ro", Readonly: true, DefaultValue: "text", OnSubmit: func(s string) { log = append(log, "submit "+s) },
+			OnKeyPress: func(k string) { log = append(log, "key "+k) }}
+	}
+	a := Start(t, root)
+	a.Submit("id:ro")
+	a.KeyPress("id:ro", "Enter")
+	if want := []string{"submit text", "submit text"}; !slices.Equal(log, want) {
+		t.Errorf("the steps ran %q, want %q", log, want)
+	}
+	if a.Find("id:ro").Focused {
+		t.Error("the field kept the focus")
+	}
+	if msg := fails(t, func(tb testing.TB) { Start(tb, root).KeyPress("id:ro", "x") }); !strings.Contains(msg, "disabled") {
+		t.Errorf("another key failed with %q", msg)
+	}
 }
 
 // WaitFor waits for exactly one view, and a timeout says whether none or several matched and how to narrow several.
@@ -1040,6 +1117,26 @@ func TestModifiedPressKeepsItsSpanModifiers(t *testing.T) {
 	}
 }
 
+func TestPressAtReachesTheSpanUnderThePoint(t *testing.T) {
+	link, text := 0, 0
+	app := Start(t, func(*core.Scope) core.Node {
+		return core.Text{TestID: "note", OnPress: func(core.PressEvent) { text++ }, Spans: []core.Span{
+			{Content: "link", OnPress: func(core.PressEvent) { link++ }}, {Content: " and more"},
+		}}
+	}, Size(300, 100))
+	v := app.Find("id:note")
+	in, _ := v.charPoint(1)
+	after, _ := v.charPoint(len("link and"))
+	app.PressAt("id:note", in)
+	if link != 1 || text != 0 {
+		t.Fatalf("a press on the link: link %d, text %d", link, text)
+	}
+	app.PressAt("id:note", after)
+	if link != 1 || text != 1 {
+		t.Fatalf("a press beside the link: link %d, text %d", link, text)
+	}
+}
+
 func TestTabMovesTheFocusBetweenPressablesAndFields(t *testing.T) {
 	var log []string
 	button := func(name string, noFocus bool) core.Node {
@@ -1527,6 +1624,48 @@ func TestPicksRecordTheirHints(t *testing.T) {
 	}
 }
 
+func TestPickMediaRecordsOptionsAndReturnsFiles(t *testing.T) {
+	if Target() != "" {
+		t.Skip("checks the headless model")
+	}
+	clip := filepath.Join(t.TempDir(), "clip.mp4")
+	if err := os.WriteFile(clip, []byte("ftypisom"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var got []core.File
+	var pickErr error
+	app := Start(t, func(cx *core.Scope) core.Node {
+		return core.View{TestID: "pick", Style: core.Style{Height: core.Pt(20)}, OnPress: func(core.PressEvent) {
+			cx.PickMedia(core.PickMediaOptions{
+				Kind:     core.MediaVideos,
+				Multiple: true,
+				Limit:    3,
+				Title:    "Choose videos",
+				Button:   "Import",
+				Start:    "/movies",
+			}, func(files []core.File, err error) {
+				got, pickErr = files, err
+			})
+		}}
+	})
+	app.PickMedia = func(r MediaPick) []core.File {
+		return []core.File{{Name: "clip.mp4", Path: clip, Temporary: true}}
+	}
+	app.Press("id:pick")
+	if pickErr != nil {
+		t.Fatalf("PickMedia error: %v", pickErr)
+	}
+	if len(app.MediaPicks) != 1 {
+		t.Fatalf("recorded %d media picks, want 1", len(app.MediaPicks))
+	}
+	if m := app.MediaPicks[0]; m.Kind != core.MediaVideos || m.Limit != 3 || m.Title != "Choose videos" || m.Button != "Import" || m.Start != "/movies" {
+		t.Errorf("media pick = %+v, want videos/3/Choose videos/Import//movies", m)
+	}
+	if len(got) != 1 || got[0].Name != "clip.mp4" || got[0].Path != clip || !got[0].Temporary {
+		t.Fatalf("picked files = %+v", got)
+	}
+}
+
 func TestPersistentDirectoryLifecycle(t *testing.T) {
 	if Target() != "" {
 		t.Skip("checks the headless model")
@@ -1666,19 +1805,21 @@ func TestFileSaveRecordsRequestBytes(t *testing.T) {
 	data := []byte("original")
 	app := Start(t, func(cx *core.Scope) core.Node {
 		return core.View{TestID: "save", Style: core.Style{Height: core.Pt(20)}, OnPress: func(core.PressEvent) {
-			cx.SaveFile(core.SaveOptions{Name: "report.txt", Data: data}, nil)
+			cx.SaveFile(core.SaveOptions{Name: "report.txt", Data: data, Types: []string{"txt", ".md"}, TypesName: "Notes", Title: "Export", Button: "Export it"}, nil)
 		}}
 	})
 	path := filepath.Join(t.TempDir(), "report.txt")
 	app.SaveFile = func(r FileSave) string {
-		if r.Name != "report.txt" || r.MIME != "text/plain" || string(r.Data) != "original" {
+		if r.Name != "report.txt" || r.MIME != "text/plain" || string(r.Data) != "original" ||
+			r.TypesName != "Notes" || r.Title != "Export" || r.Button != "Export it" || !slices.Equal(r.Types, []string{".txt", ".md"}) {
 			t.Fatalf("save request = %+v", r)
 		}
 		return path
 	}
 	app.Press("id:save")
 	copy(data, "modified")
-	if len(app.Saves) != 1 || string(app.Saves[0].Data) != "original" {
+	if len(app.Saves) != 1 || string(app.Saves[0].Data) != "original" ||
+		app.Saves[0].TypesName != "Notes" || !slices.Equal(app.Saves[0].Types, []string{".txt", ".md"}) {
 		t.Fatalf("recorded saves = %+v", app.Saves)
 	}
 	if got, err := os.ReadFile(path); err != nil || string(got) != "original" {
@@ -1874,6 +2015,33 @@ func TestMouseButtonsDownHearsButtonsWithoutViewHandlers(t *testing.T) {
 	app.MouseUp("id:bg", core.MouseButtonMiddle)
 	if held != "[] false" {
 		t.Fatalf("held=%q with middle up", held)
+	}
+}
+
+func TestHapticsRecordPlaybackInOrder(t *testing.T) {
+	if Target() != "" {
+		t.Skip("uses a synthetic OS")
+	}
+	for _, tc := range []struct {
+		os   core.OS
+		want []core.Haptic
+	}{
+		{core.OSIOS, []core.Haptic{core.HapticLight, core.HapticSuccess, core.HapticLight}},
+		{core.OSAndroid, []core.Haptic{core.HapticLight, core.HapticSuccess, core.HapticLight}},
+		{core.OSMacOS, nil},
+	} {
+		app := Start(t, func(cx *core.Scope) core.Node {
+			return core.View{Children: []core.Node{
+				core.Text{TestID: "light", Content: "Light", OnPress: func(core.PressEvent) { mobile.PlayHaptic(cx, mobile.HapticLight) }},
+				core.Text{TestID: "done", Content: "Done", OnPress: func(core.PressEvent) { mobile.PlayHaptic(cx, mobile.HapticSuccess) }},
+			}}
+		}, Environment(core.Environment{OS: tc.os}))
+		app.Press("id:light")
+		app.Press("id:done")
+		app.Press("id:light")
+		if !slices.Equal(app.Haptics, tc.want) {
+			t.Errorf("haptics on %v = %v, want %v", tc.os, app.Haptics, tc.want)
+		}
 	}
 }
 
@@ -2200,5 +2368,357 @@ func TestMultiStrokeShortcutsEndToEnd(t *testing.T) {
 	app.Key("ctrl+u")
 	if len(log) != 0 {
 		t.Fatalf("sequence survived modal open/close: %v", log)
+	}
+}
+
+func TestPressAtPassesThroughZeroOpacityView(t *testing.T) {
+	underPresses, overPresses := 0, 0
+	app := Start(t, func(*core.Scope) core.Node {
+		fill := core.Style{Position: core.Absolute, Left: core.Pt(0), Top: core.Pt(0), Right: core.Pt(0), Bottom: core.Pt(0)}
+		return core.View{
+			TestID: "stage",
+			Style:  core.Style{Width: core.Pt(100), Height: core.Pt(100)},
+			Children: []core.Node{
+				core.View{TestID: "under", Style: fill, OnPress: func(core.PressEvent) { underPresses++ }},
+				core.View{TestID: "over", Style: fill.Merge(core.Style{Opacity: core.Alpha(0)}), OnPress: func(core.PressEvent) { overPresses++ }},
+			},
+		}
+	}, Size(100, 100))
+	app.PressAt("id:stage", core.Point{X: 50, Y: 50})
+	if underPresses != 1 || overPresses != 0 {
+		t.Fatalf("under=%d over=%d, want 1/0", underPresses, overPresses)
+	}
+}
+
+func TestTakeFramesStepsZeroOpacityStartingTransition(t *testing.T) {
+	makeApp := func(opts ...Option) (*App, *int) {
+		actionPresses := 0
+		app := Start(t, func(cx *core.Scope) core.Node {
+			shown := core.NewSignal(cx, false)
+			return core.View{
+				TestID: "stage",
+				Style:  core.Style{Width: core.Pt(200), Height: core.Pt(100)},
+				Children: []core.Node{
+					core.View{
+						TestID:  "show",
+						Style:   core.Style{Width: core.Pt(80), Height: core.Pt(30)},
+						OnPress: func(core.PressEvent) { shown.Set(true) },
+					},
+					core.Show{When: shown.Get, Then: func(cx *core.Scope) core.Node {
+						entered := core.NewSignal(cx, false)
+						cx.RequestAnimationFrame(func(time.Time) { entered.Set(true) })
+						return core.View{
+							TestID: "toast",
+							StyleFunc: func() core.Style {
+								s := core.Style{
+									Width:      core.Pt(120),
+									Height:     core.Pt(40),
+									Transition: core.Transition{Duration: 200 * time.Millisecond},
+								}
+								if !entered.Get() {
+									s.Opacity = core.Alpha(0)
+								}
+								return s
+							},
+							Children: []core.Node{
+								core.View{
+									TestID:  "action",
+									Style:   core.Style{Width: core.Pt(60), Height: core.Pt(30)},
+									OnPress: func(core.PressEvent) { actionPresses++ },
+								},
+							},
+						}
+					}},
+				},
+			}
+		}, append([]Option{Size(200, 100)}, opts...)...)
+		return app, &actionPresses
+	}
+
+	// Default mode: Press("id:show") steps the first-frame enter RequestAnimationFrame
+	// so the toast leaves Opacity 0 and PressAt reaches its child button.
+	app, presses := makeApp()
+	app.Press("id:show")
+	if got := app.Find("id:toast").Style.Opacity; got != 1 {
+		t.Fatalf("toast opacity after Press = %v, want 1", got)
+	}
+	app.PressAt("id:action", core.Point{X: 30, Y: 15})
+	if *presses != 1 {
+		t.Fatalf("action presses = %d, want 1", *presses)
+	}
+
+	// ManualFrames mode keeps frame-0 StartingStyle at Opacity 0 until Advance.
+	manual, _ := makeApp(ManualFrames())
+	manual.Press("id:show")
+	if got := manual.Find("id:toast").Style.Opacity; got != 0 {
+		t.Fatalf("ManualFrames toast opacity after Press = %v, want 0", got)
+	}
+}
+
+// TestStepLetsAPostedViewEnter presses a button that App.Post showed: no step had taken the frame it enters in.
+func TestStepLetsAPostedViewEnter(t *testing.T) {
+	for _, manual := range []bool{false, true} {
+		var shown *core.Signal[bool]
+		presses := 0
+		opts := []Option{Size(200, 100)}
+		if manual {
+			opts = append(opts, ManualFrames())
+		}
+		app := Start(t, func(cx *core.Scope) core.Node {
+			shown = core.NewSignal(cx, false)
+			return core.Show{When: shown.Get, Then: func(cx *core.Scope) core.Node {
+				entered := core.NewSignal(cx, false)
+				cx.RequestAnimationFrame(func(time.Time) { entered.Set(true) })
+				return core.View{TestID: "action", OnPress: func(core.PressEvent) { presses++ }, StyleFunc: func() core.Style {
+					s := core.Style{Width: core.Pt(60), Height: core.Pt(30), Transition: core.Transition{Duration: 200 * time.Millisecond}}
+					if !entered.Get() {
+						s.Opacity = core.Alpha(0)
+					}
+					return s
+				}}
+			}}
+		}, opts...)
+		app.Post(func() { shown.Set(true) })
+		app.WaitFor("id:action", time.Second)
+		if got := app.Find("id:action").Style.Opacity; got != 0 {
+			t.Fatalf("waiting took the frame: opacity %v", got)
+		}
+		if manual {
+			app.Hover("id:action")
+			if got := app.Find("id:action").Style.Opacity; got != 0 {
+				t.Fatalf("with ManualFrames a step took the frame: opacity %v", got)
+			}
+			continue
+		}
+		app.PressAt("id:action", core.Point{X: 30, Y: 15})
+		if presses != 1 {
+			t.Fatalf("the button took %d presses, want 1", presses)
+		}
+	}
+}
+
+func TestResponderBlockNativeSuppressesEnclosingPan(t *testing.T) {
+	t.Run("blocking TouchStart responder prevents enclosing OnPan while LetNative allows it", func(t *testing.T) {
+		var panPhases []core.GesturePhase
+		var moves int
+		letNative := false
+		app := Start(t, func(*core.Scope) core.Node {
+			return core.View{
+				TestID:        "outer",
+				Style:         core.Style{Width: core.Pt(200), Height: core.Pt(100)},
+				PanActivation: core.PanActivation{ActiveOffsetX: 2, ActiveOffsetY: 2},
+				OnPan: func(e core.PanEvent) {
+					panPhases = append(panPhases, e.Phase)
+				},
+				Children: []core.Node{
+					core.View{
+						TestID: "control",
+						Style:  core.Style{Width: core.Pt(100), Height: core.Pt(50)},
+						Responder: &core.Responder{
+							Keep:        true,
+							Claims:      []core.TouchClaim{{}},
+							BlockNative: func(core.ResponderEvent) bool { return !letNative },
+							OnMove:      func(core.ResponderEvent) { moves++ },
+						},
+					},
+				},
+			}
+		}, Size(200, 100))
+
+		app.DragAt("id:control", core.Point{X: 10, Y: 10}, core.Point{X: 40, Y: 0})
+		if moves == 0 {
+			t.Fatal("blocking responder received no OnMove events")
+		}
+		if len(panPhases) != 0 {
+			t.Fatalf("enclosing OnPan fired despite blocking responder: %v", panPhases)
+		}
+
+		// With LetNative (BlockNative returning false), the enclosing OnPan still activates.
+		moves = 0
+		letNative = true
+		app.DragAt("id:control", core.Point{X: 10, Y: 10}, core.Point{X: 40, Y: 0})
+		if len(panPhases) == 0 || panPhases[0] != core.GestureBegan {
+			t.Fatalf("enclosing OnPan did not activate with LetNative: %v", panPhases)
+		}
+	})
+
+	t.Run("OnMove blocking responder cancels already-active enclosing OnPan", func(t *testing.T) {
+		var panPhases []core.GesturePhase
+		var granted bool
+		app := Start(t, func(*core.Scope) core.Node {
+			return core.View{
+				TestID:        "outer",
+				Style:         core.Style{Width: core.Pt(200), Height: core.Pt(100)},
+				PanActivation: core.PanActivation{ActiveOffsetX: 2},
+				OnPan: func(e core.PanEvent) {
+					panPhases = append(panPhases, e.Phase)
+				},
+				Children: []core.Node{
+					core.View{
+						TestID: "inner",
+						Style:  core.Style{Width: core.Pt(100), Height: core.Pt(50)},
+						Responder: &core.Responder{
+							Keep: true,
+							Claims: []core.TouchClaim{{OnMove: true, Ask: func(e core.ResponderEvent) bool {
+								return e.Gesture.Delta.X >= 15
+							}}},
+							OnGrant: func(core.ResponderEvent) { granted = true },
+						},
+					},
+				},
+			}
+		}, Size(200, 100))
+
+		app.DragAt("id:inner", core.Point{X: 10, Y: 10}, core.Point{X: 40, Y: 0})
+		if !granted {
+			t.Fatal("OnMove responder was not granted")
+		}
+		if len(panPhases) < 2 || panPhases[0] != core.GestureBegan || panPhases[len(panPhases)-1] != core.GestureCancelled {
+			t.Fatalf("enclosing OnPan phases = %v, want GestureBegan ... GestureCancelled", panPhases)
+		}
+	})
+
+	t.Run("OnPan-based TouchClaim keeps its own pan running while blocking native drags", func(t *testing.T) {
+		var panPhases []core.GesturePhase
+		var responderLog []string
+		app := Start(t, func(*core.Scope) core.Node {
+			return core.View{
+				TestID:        "swipe",
+				Style:         core.Style{Width: core.Pt(200), Height: core.Pt(100)},
+				PanActivation: core.PanActivation{ActiveOffsetX: 4},
+				OnPan: func(e core.PanEvent) {
+					panPhases = append(panPhases, e.Phase)
+				},
+				Responder: &core.Responder{
+					Keep:      true,
+					Claims:    []core.TouchClaim{{OnPan: true}},
+					OnGrant:   func(core.ResponderEvent) { responderLog = append(responderLog, "grant") },
+					OnRelease: func(core.ResponderEvent) { responderLog = append(responderLog, "release") },
+				},
+			}
+		}, Size(200, 100))
+
+		app.DragAt("id:swipe", core.Point{X: 10, Y: 10}, core.Point{X: 40, Y: 0})
+		if len(panPhases) < 2 || panPhases[0] != core.GestureBegan || panPhases[len(panPhases)-1] != core.GestureEnded {
+			t.Fatalf("OnPan-claim view pan phases = %v, want GestureBegan ... GestureEnded", panPhases)
+		}
+		if !slices.Equal(responderLog, []string{"grant", "release"}) {
+			t.Fatalf("OnPan-claim responder log = %v, want [grant release]", responderLog)
+		}
+	})
+
+	t.Run("TouchStart blocking responder keeps its own OnPan while suppressing enclosing OnPan", func(t *testing.T) {
+		var outerPan, innerPan []core.GesturePhase
+		app := Start(t, func(*core.Scope) core.Node {
+			return core.View{
+				TestID:        "outer",
+				Style:         core.Style{Width: core.Pt(200), Height: core.Pt(100)},
+				PanActivation: core.PanActivation{ActiveOffsetX: 2},
+				OnPan:         func(e core.PanEvent) { outerPan = append(outerPan, e.Phase) },
+				Children: []core.Node{
+					core.View{
+						TestID:        "inner",
+						Style:         core.Style{Width: core.Pt(100), Height: core.Pt(50)},
+						PanActivation: core.PanActivation{ActiveOffsetX: 4},
+						OnPan:         func(e core.PanEvent) { innerPan = append(innerPan, e.Phase) },
+						Responder: &core.Responder{
+							Keep:   true,
+							Claims: []core.TouchClaim{{}},
+						},
+					},
+				},
+			}
+		}, Size(200, 100))
+
+		app.DragAt("id:inner", core.Point{X: 10, Y: 10}, core.Point{X: 40, Y: 0})
+		if len(outerPan) != 0 {
+			t.Fatalf("enclosing OnPan fired: %v", outerPan)
+		}
+		if len(innerPan) < 2 || innerPan[0] != core.GestureBegan || innerPan[len(innerPan)-1] != core.GestureEnded {
+			t.Fatalf("responder's own OnPan phases = %v, want GestureBegan ... GestureEnded", innerPan)
+		}
+	})
+}
+
+func TestPressEventPointerAndMobileHoverDefaults(t *testing.T) {
+	var events []core.PressEvent
+	var hovered core.MouseEvent
+	build := func(*core.Scope) core.Node {
+		return core.View{
+			TestID:       "btn",
+			Focusable:    func() bool { return true },
+			Style:        core.Style{Width: core.Pt(100), Height: core.Pt(40)},
+			OnPressDown:  func(e core.PressEvent) { events = append(events, e) },
+			OnPressUp:    func(e core.PressEvent) { events = append(events, e) },
+			OnPress:      func(e core.PressEvent) { events = append(events, e) },
+			OnLongPress:  func(e core.PressEvent) { events = append(events, e) },
+			OnMouseEnter: func(e core.MouseEvent) { hovered = e },
+		}
+	}
+
+	// Desktop: Press reports PointerMouse; keyboard Return activation leaves Pointer unknown.
+	desktop := Start(t, build, Environment(core.Environment{Idiom: core.IdiomDesktop, OS: core.OSLinux}))
+	desktop.Press("id:btn")
+	if len(events) != 3 || events[0].Pointer != core.PointerMouse || events[1].Pointer != core.PointerMouse || events[2].Pointer != core.PointerMouse {
+		t.Fatalf("desktop Press events = %+v, want all PointerMouse", events)
+	}
+	events = nil
+	desktop.Key("tab")
+	desktop.Key("enter")
+	if len(events) != 3 || events[2].Pointer != core.PointerUnknown || !events[2].Keyboard {
+		t.Fatalf("keyboard activation events = %+v, want PointerUnknown and Keyboard=true", events)
+	}
+
+	// Phone/tablet: Press reports PointerTouch, TouchWith(PointerPen) reports PointerPen,
+	// and Hover still defaults MouseEvent.Pointer to PointerMouse.
+	events = nil
+	mobile := Start(t, build, Environment(core.Environment{Idiom: core.IdiomPhone, OS: core.OSAndroid}))
+	mobile.Press("id:btn")
+	if len(events) != 3 || events[2].Pointer != core.PointerTouch {
+		t.Fatalf("mobile Press events = %+v, want PointerTouch", events)
+	}
+	events = nil
+	pen := mobile.TouchWith("id:btn", core.Point{X: 20, Y: 20}, core.PointerState{Pointer: core.PointerPen, Pressure: 0.6})
+	pen.Hold(600 * time.Millisecond)
+	pen.LiftAt(core.Point{X: 20, Y: 20})
+	for i, ev := range events {
+		if ev.Pointer != core.PointerPen {
+			t.Fatalf("pen event[%d] Pointer = %v, want PointerPen", i, ev.Pointer)
+		}
+	}
+	mobile.Hover("id:btn")
+	if hovered.Pointer != core.PointerMouse {
+		t.Fatalf("mobile Hover MouseEvent.Pointer = %v, want PointerMouse", hovered.Pointer)
+	}
+}
+
+func TestEscapeSkipsIgnoreEscapeAndForwardRunsOnForwardPress(t *testing.T) {
+	var log []string
+	var field core.Ref
+	app := Start(t, func(cx *core.Scope) core.Node {
+		cx.OnBackPressWith(func() bool {
+			log = append(log, "back")
+			return true
+		}, core.BackOptions{IgnoreEscape: true})
+		cx.OnForwardPress(func() bool {
+			log = append(log, "forward")
+			return true
+		})
+		return core.Input{Ref: &field, TestID: "in", DefaultValue: "hi"}
+	})
+	app.Key("escape")
+	if len(log) != 0 {
+		t.Fatalf("Escape triggered IgnoreEscape handler: %v", log)
+	}
+	app.Post(field.Focus)
+	app.Settle()
+	app.Key("escape")
+	if len(log) != 0 {
+		t.Fatalf("Escape in focused input triggered IgnoreEscape handler: %v", log)
+	}
+	app.Back()
+	app.Forward()
+	if want := []string{"back", "forward"}; !slices.Equal(log, want) {
+		t.Fatalf("Back + Forward log = %v, want %v", log, want)
 	}
 }

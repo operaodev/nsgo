@@ -256,3 +256,245 @@ func TestBackgroundWindowDoesNotOrderOverlay(t *testing.T) {
 		}
 	})
 }
+
+// A secondary click opens its menu past the window without activating the
+// app. The panel must not be a child window, which would raise the window,
+// until the app becomes active, and what opens after the menu waits again.
+func TestInactiveSecondaryClickOrdersMenuPanel(t *testing.T) {
+	onMain(func() {
+		loadAppKit()
+		if objc.Send[bool](nsApp(), sel("isActive")) {
+			t.Skip("the test's app is active")
+		}
+		pool := objc.ID(apple.Class("NSAutoreleasePool")).Send(selNew)
+		defer pool.Send(sel("drain"))
+		window := newTestNSWindow()
+		defer window.Send(selRelease)
+		defer window.Send(sel("close"))
+		s := newSurface(Options{Width: 200, Height: 100}, false)
+		s.engine = engine.Start(actionEngine{}, func(*core.Scope) core.Node { return core.View{} }, engine.Options{})
+		s.window = window
+		window.Send(sel("setContentView:"), s.native)
+		defer func() {
+			s.close()
+			delete(views, s.native)
+			s.native.Send(selRelease)
+		}()
+		window.Send(sel("orderFrontRegardless"))
+		if !s.onScreen() {
+			t.Skip("no space shows the window")
+		}
+		s.env.Lifecycle = driver.LifecycleInactive
+		root := s.create(driver.KindView, 1)
+		menu, submenu := s.create(driver.KindView, 2), s.create(driver.KindView, 3)
+		s.views, s.root = []*view{nil, root, menu, submenu}, 1
+		defer s.delete(root, false)
+		defer s.delete(menu, false)
+		defer s.delete(submenu, false)
+		defer s.closeOverlayPanels()
+		s.native.Send(selAddSubview, root.native)
+		root.native.Send(selSetFrame, apple.Rect(0, 0, 200, 100))
+		root.frame, root.framed = driver.Bounds{Size: driver.Size{Width: 200, Height: 100}}, true
+		root.setEvents(1 << driver.EventContextMenu)
+		show := func(v *view, on bool) {
+			v.up = root
+			v.props = &driver.ViewProps{BeyondWindow: on}
+			if on {
+				s.beyondCount++
+			} else {
+				s.beyondCount--
+			}
+			if v.native.Send(selSuperview) == 0 {
+				root.childHost().Send(selAddSubview, v.native)
+			}
+			s.syncOverlayPanels()
+		}
+		click := func() {
+			const rightMouseDownType = 3
+			event := objc.ID(apple.Class("NSEvent")).Send(
+				sel("mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:"),
+				uint(rightMouseDownType), apple.CGPoint{X: 20, Y: 20}, uint(0), float64(0), objc.Send[int](window, sel("windowNumber")), objc.ID(0), 0, 1, float32(1))
+			s.pressOutside(event)
+			rightMouseDown(root.native, sel("rightMouseDown:"), event)
+		}
+
+		click()
+		show(menu, true)
+		show(submenu, true)
+		for _, v := range []*view{menu, submenu} {
+			p := overlayPanelOf(v)
+			if p == nil {
+				t.Fatal("the inactive app's menu stayed in its window")
+			}
+			if p.panel.Send(sel("parentWindow")) != 0 {
+				t.Error("the inactive app's menu is a child window, which raises its window")
+			}
+			if !objc.Send[bool](p.panel, sel("isVisible")) || objc.Send[int](p.panel, sel("level")) <= objc.Send[int](window, sel("level")) {
+				t.Error("the menu does not show over other windows")
+			}
+		}
+		if objc.Send[bool](nsApp(), sel("isActive")) {
+			t.Error("the menu activated the app")
+		}
+
+		// Active again, the panel is a child window at its window's level.
+		p := overlayPanelOf(menu)
+		p.attach()
+		if p.panel.Send(sel("parentWindow")) != window || objc.Send[int](p.panel, sel("level")) != objc.Send[int](window, sel("level")) {
+			t.Error("the attached panel did not join its window")
+		}
+
+		// The click allows its own menu only.
+		show(submenu, false)
+		show(menu, false)
+		show(menu, true)
+		if overlayPanelOf(menu) != nil {
+			t.Error("an overlay after the menu took a panel without a click")
+		}
+		show(menu, false)
+
+		// A window off screen takes its menu with it.
+		click()
+		show(menu, true)
+		if overlayPanelOf(menu) == nil {
+			t.Fatal("the second click's menu stayed in its window")
+		}
+		window.Send(sel("orderOut:"), objc.ID(0))
+		s.syncOverlayPanels()
+		if overlayPanelOf(menu) != nil {
+			t.Error("the menu outlived its window on screen")
+		}
+	})
+}
+
+// Deleting a view while a mouse button is held on it must not message the released NSView on mouse-up.
+func TestMouseUpAfterHeldViewDeleted(t *testing.T) {
+	onMain(func() {
+		loadAppKit()
+		pool := objc.ID(apple.Class("NSAutoreleasePool")).Send(selNew)
+		defer pool.Send(sel("drain"))
+		var heard []driver.Event
+		eng := engine.Start(actionEngine{}, func(*core.Scope) core.Node { return core.View{} }, engine.Options{Event: func(_ uint32, e driver.Event) {
+			if e.Kind == driver.EventMouseDown || e.Kind == driver.EventMouseUp {
+				heard = append(heard, e)
+			}
+		}})
+		defer eng.Close()
+		window := objc.ID(classWindow).Send(selAlloc).Send(sel("initWithContentRect:styleMask:backing:defer:"),
+			apple.Rect(0, 0, 300, 200), uint(0), uint(2), false)
+		window.Send(sel("setReleasedWhenClosed:"), false)
+		s := newSurface(Options{Width: 300, Height: 200}, false)
+		s.engine = eng
+		s.views = make([]*view, 2)
+		s.animator = driver.NewAnimator(func(driver.Event) {})
+		s.window = window
+		window.Send(sel("setContentView:"), s.native)
+		defer func() {
+			s.close()
+			delete(views, s.native)
+			s.native.Send(selRelease)
+			window.Send(sel("close"))
+			window.Send(selRelease)
+		}()
+
+		button := s.create(driver.KindView, 1)
+		s.views[1] = button
+		button.native.Send(selSetFrame, apple.Rect(0, 0, 120, 200))
+		button.frame, button.framed = driver.Bounds{Size: driver.Size{Width: 120, Height: 200}}, true
+		s.native.Send(selAddSubview, button.native)
+		button.setEvents(1 << driver.EventMouseDown)
+
+		on := objc.Send[apple.CGPoint](s.native, sel("convertPoint:toView:"), apple.CGPoint{X: 60, Y: 100}, objc.ID(0))
+		if !s.mouseButtonDownAt(driver.MouseButtonLeft, on, driver.Modifiers{}, 1) {
+			t.Fatal("mouseButtonDownAt did not report press on mounted view")
+		}
+		if s.mouseHeld[driver.MouseButtonLeft].v != button {
+			t.Fatal("mouseHeld did not record the pressed view")
+		}
+		s.delete(button, false)
+		if !button.deleted || s.mouseHeld[driver.MouseButtonLeft].v != nil {
+			t.Fatalf("delete left deleted=%v held=%+v", button.deleted, s.mouseHeld[driver.MouseButtonLeft])
+		}
+		s.mouseButtonUpAt(driver.MouseButtonLeft, on, driver.Modifiers{}, 1)
+		if len(heard) != 2 || heard[0].Kind != driver.EventMouseDown || heard[1].Kind != driver.EventMouseUp || heard[1].ID != button.id {
+			t.Fatalf("heard = %+v, want down + fallback up for node %d", heard, button.id)
+		}
+	})
+}
+
+func TestDeferredOverlayPressOutside(t *testing.T) {
+	onMain(func() {
+		loadAppKit()
+		pool := objc.ID(apple.Class("NSAutoreleasePool")).Send(selNew)
+		defer pool.Send(sel("drain"))
+		window := newTestNSWindow()
+		defer window.Send(selRelease)
+		defer window.Send(sel("close"))
+		s := newSurface(Options{Width: 200, Height: 100}, false)
+		defer func() {
+			s.close()
+			delete(views, s.native)
+			s.native.Send(selRelease)
+		}()
+		var heard []driver.NodeID
+		s.engine = engine.Start(actionEngine{}, func(*core.Scope) core.Node { return core.View{} }, engine.Options{Event: func(_ uint32, e driver.Event) {
+			if e.Kind == driver.EventPressOutside {
+				heard = append(heard, e.ID)
+			}
+		}})
+		s.window = window
+		window.Send(sel("setContentView:"), s.native)
+		s.env.Lifecycle = driver.LifecycleInactive
+		root := s.create(driver.KindView, 1)
+		first, second := s.create(driver.KindView, 2), s.create(driver.KindView, 3)
+		s.views, s.root = []*view{nil, root, first, second}, 1
+		s.native.Send(selAddSubview, root.native)
+		for _, v := range []*view{first, second} {
+			v.up = root
+			v.props = &driver.ViewProps{BeyondWindow: true}
+			s.beyondCount++
+			root.childHost().Send(selAddSubview, v.native)
+		}
+		s.syncOverlayPanels()
+		if len(overlayMonitors) != 0 {
+			t.Fatal("overlays without listeners started monitoring the pointer")
+		}
+		const outside = 1 << driver.EventPressOutside
+		first.setEvents(outside)
+		second.setEvents(outside)
+		s.syncOverlayPanels()
+		s.syncOverlayPanels()
+		if len(overlayMonitors) == 0 {
+			t.Error("no monitor for a press in another app")
+		}
+		pressedBeyond(window)
+		if len(heard) != 0 {
+			t.Fatalf("the surface's own press was reported as outside: %v", heard)
+		}
+		pressedBeyond(0)
+		if len(heard) != 2 || heard[0] != first.id || heard[1] != second.id {
+			t.Fatalf("another app's press reached %v, want each waiting overlay once", heard)
+		}
+		if overlayPanelOf(first) != nil || overlayPanelOf(second) != nil {
+			t.Fatal("a press promoted a waiting overlay")
+		}
+		first.setEvents(0)
+		s.syncOverlayPanels()
+		heard = nil
+		pressedBeyond(0)
+		if len(heard) != 1 || heard[0] != second.id {
+			t.Fatalf("next press reached %v, want only the remaining listener", heard)
+		}
+		s.delete(second, false)
+		s.syncOverlayPanels()
+		if len(overlayMonitors) != 0 {
+			t.Fatal("monitor survived the last listener")
+		}
+		first.setEvents(outside)
+		s.syncOverlayPanels()
+		s.close()
+		if len(overlayMonitors) != 0 {
+			t.Fatal("monitor survived the window")
+		}
+	})
+}

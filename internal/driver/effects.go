@@ -139,7 +139,8 @@ func (m ColorMatrix) Then(n ColorMatrix) ColorMatrix {
 		for c := range 5 {
 			var v float32
 			for k := range 4 {
-				v += n[r*5+k] * m[k*5+c]
+				// Rounded before the add, so arm64 cannot fuse the two and the matrix matches amd64's (#6079).
+				v += float32(n[r*5+k] * m[k*5+c])
 			}
 			if c == 4 {
 				v += n[r*5+4]
@@ -153,6 +154,7 @@ func (m ColorMatrix) Then(n ColorMatrix) ColorMatrix {
 // Matrix returns the color matrix of a color filter, as CSS's Filter
 // Effects define them, and false for a blur or a drop shadow.
 func (f Filter) Matrix() (ColorMatrix, bool) {
+	// The float32 conversions below round each product before the add, so arm64 fuses none into a multiply-add and the matrices match amd64's (#6079).
 	a := f.Amount
 	rgb := func(r, g, b [3]float32) ColorMatrix {
 		return ColorMatrix{r[0], r[1], r[2], 0, 0, g[0], g[1], g[2], 0, 0, b[0], b[1], b[2], 0, 0, 0, 0, 0, 1, 0}
@@ -165,27 +167,27 @@ func (f Filter) Matrix() (ColorMatrix, bool) {
 		return ColorMatrix{a, 0, 0, 0, t, 0, a, 0, 0, t, 0, 0, a, 0, t, 0, 0, 0, 1, 0}, true
 	case FilterGrayscale:
 		g := 1 - min(max(a, 0), 1)
-		return rgb([3]float32{0.2126 + 0.7874*g, 0.7152 - 0.7152*g, 0.0722 - 0.0722*g},
-			[3]float32{0.2126 - 0.2126*g, 0.7152 + 0.2848*g, 0.0722 - 0.0722*g},
-			[3]float32{0.2126 - 0.2126*g, 0.7152 - 0.7152*g, 0.0722 + 0.9278*g}), true
+		return rgb([3]float32{0.2126 + float32(0.7874*g), 0.7152 - float32(0.7152*g), 0.0722 - float32(0.0722*g)},
+			[3]float32{0.2126 - float32(0.2126*g), 0.7152 + float32(0.2848*g), 0.0722 - float32(0.0722*g)},
+			[3]float32{0.2126 - float32(0.2126*g), 0.7152 - float32(0.7152*g), 0.0722 + float32(0.9278*g)}), true
 	case FilterSepia:
 		s := 1 - min(max(a, 0), 1)
-		return rgb([3]float32{0.393 + 0.607*s, 0.769 - 0.769*s, 0.189 - 0.189*s},
-			[3]float32{0.349 - 0.349*s, 0.686 + 0.314*s, 0.168 - 0.168*s},
-			[3]float32{0.272 - 0.272*s, 0.534 - 0.534*s, 0.131 + 0.869*s}), true
+		return rgb([3]float32{0.393 + float32(0.607*s), 0.769 - float32(0.769*s), 0.189 - float32(0.189*s)},
+			[3]float32{0.349 - float32(0.349*s), 0.686 + float32(0.314*s), 0.168 - float32(0.168*s)},
+			[3]float32{0.272 - float32(0.272*s), 0.534 - float32(0.534*s), 0.131 + float32(0.869*s)}), true
 	case FilterSaturate:
-		return rgb([3]float32{0.213 + 0.787*a, 0.715 - 0.715*a, 0.072 - 0.072*a},
-			[3]float32{0.213 - 0.213*a, 0.715 + 0.285*a, 0.072 - 0.072*a},
-			[3]float32{0.213 - 0.213*a, 0.715 - 0.715*a, 0.072 + 0.928*a}), true
+		return rgb([3]float32{0.213 + float32(0.787*a), 0.715 - float32(0.715*a), 0.072 - float32(0.072*a)},
+			[3]float32{0.213 - float32(0.213*a), 0.715 + float32(0.285*a), 0.072 - float32(0.072*a)},
+			[3]float32{0.213 - float32(0.213*a), 0.715 - float32(0.715*a), 0.072 + float32(0.928*a)}), true
 	case FilterHueRotate:
 		s64, c64 := math.Sincos(float64(a) * math.Pi / 180)
 		s, c := float32(s64), float32(c64)
-		return rgb([3]float32{0.213 + c*0.787 - s*0.213, 0.715 - c*0.715 - s*0.715, 0.072 - c*0.072 + s*0.928},
-			[3]float32{0.213 - c*0.213 + s*0.143, 0.715 + c*0.285 + s*0.140, 0.072 - c*0.072 - s*0.283},
-			[3]float32{0.213 - c*0.213 - s*0.787, 0.715 - c*0.715 + s*0.715, 0.072 + c*0.928 + s*0.072}), true
+		return rgb([3]float32{0.213 + float32(c*0.787) - float32(s*0.213), 0.715 - float32(c*0.715) - float32(s*0.715), 0.072 - float32(c*0.072) + float32(s*0.928)},
+			[3]float32{0.213 - float32(c*0.213) + float32(s*0.143), 0.715 + float32(c*0.285) + float32(s*0.140), 0.072 - float32(c*0.072) - float32(s*0.283)},
+			[3]float32{0.213 - float32(c*0.213) - float32(s*0.787), 0.715 - float32(c*0.715) + float32(s*0.715), 0.072 + float32(c*0.928) + float32(s*0.072)}), true
 	case FilterInvert:
 		v := min(max(a, 0), 1)
-		k := 1 - 2*v
+		k := 1 - float32(2*v)
 		return ColorMatrix{k, 0, 0, 0, v, 0, k, 0, 0, v, 0, 0, k, 0, v, 0, 0, 0, 1, 0}, true
 	case FilterOpacity:
 		m := IdentityColorMatrix
@@ -283,6 +285,11 @@ type Effects struct {
 	// Gradients are drawn over the background, under the border, the
 	// first on top.
 	Gradients []GradientPaint
+	// BackgroundClipText draws the background color and gradients only
+	// inside the glyphs of a Text view's own text. On non-Text views, the
+	// background color and gradients draw nothing rather than clipping onto
+	// descendant text.
+	BackgroundClipText bool
 	// Filters change what the view and its children draw, in order.
 	Filters []Filter
 	// BackdropFilters change what is behind the view, under its
@@ -298,7 +305,7 @@ type Effects struct {
 
 // Empty reports whether e has nothing to draw.
 func (e *Effects) Empty() bool {
-	return e == nil || len(e.Shadows) == 0 && len(e.Gradients) == 0 && len(e.Filters) == 0 &&
+	return e == nil || len(e.Shadows) == 0 && len(e.Gradients) == 0 && !e.BackgroundClipText && len(e.Filters) == 0 &&
 		len(e.BackdropFilters) == 0 && e.Mask == nil && e.ClipPath == nil
 }
 
@@ -310,7 +317,7 @@ func (e *Effects) Equal(o *Effects) bool {
 	if e.Empty() || o.Empty() {
 		return e.Empty() && o.Empty()
 	}
-	return slices.EqualFunc(e.Shadows, o.Shadows, BoxShadow.Equal) &&
+	return e.BackgroundClipText == o.BackgroundClipText && slices.EqualFunc(e.Shadows, o.Shadows, BoxShadow.Equal) &&
 		slices.EqualFunc(e.Filters, o.Filters, Filter.Equal) &&
 		slices.EqualFunc(e.BackdropFilters, o.BackdropFilters, Filter.Equal) && e.Mask.Equal(o.Mask) &&
 		e.ClipPath.Equal(o.ClipPath) &&
@@ -526,17 +533,171 @@ func (k Keyframes) MovesBounds() bool {
 // KeyframeAnimation runs Keyframes over a view on the platform's frame
 // clock, with no work for the engine per frame. Its zero Duration and
 // Easing are the keyframes' own (Tailwind's, or 1s linear for custom sets);
-// a zero Iterations repeats forever.
+// a zero Iterations repeats forever. Fill says what the view shows during
+// Delay and after the last iteration: its own style when zero.
 type KeyframeAnimation struct {
 	Keyframes  Keyframes
 	Duration   time.Duration
 	Delay      time.Duration
 	Easing     Curve
 	Iterations int
+	// FrameRate is how many times a second the animation updates its view at
+	// most; 0 runs at the display's rate. Android, Windows and Linux hold it
+	// to that. On macOS, iOS and tvOS it is a preference, which Core Animation
+	// may ignore while anything uncapped moves beside it. It has no effect in
+	// browsers, in mini programs or on watchOS.
+	FrameRate float64
+	Fill      KeyframeFill
 }
+
+// KeyframeFill is what a keyframe animation's view shows outside its
+// iterations, as CSS's animation-fill-mode.
+type KeyframeFill uint8
+
+const (
+	// FillNone shows the view's own style during Delay and after the
+	// last iteration.
+	FillNone KeyframeFill = iota
+	// FillForwards keeps the last step after the last iteration.
+	FillForwards
+	// FillBackwards shows the first step during Delay.
+	FillBackwards
+	// FillBoth does both.
+	FillBoth
+)
+
+// Forwards reports whether f keeps the last step after the last
+// iteration.
+func (f KeyframeFill) Forwards() bool { return f == FillForwards || f == FillBoth }
+
+// Backwards reports whether f shows the first step during Delay.
+func (f KeyframeFill) Backwards() bool { return f == FillBackwards || f == FillBoth }
 
 // Active reports whether a runs a keyframe animation.
 func (a KeyframeAnimation) Active() bool { return a.Keyframes.Active() }
+
+// KeyframeRate returns a's positive finite frame-rate cap in Hz, or 0 when a
+// runs at the display's full rate.
+func KeyframeRate(a KeyframeAnimation) float64 {
+	if !(a.FrameRate > 0) || math.IsInf(a.FrameRate, 0) {
+		return 0
+	}
+	return a.FrameRate
+}
+
+// KeyframePacer paces style keyframe sampling and invalidation on drawn
+// backends to KeyframeAnimation.FrameRate, always showing the initial and
+// final settled frames of finite animations.
+type KeyframePacer struct {
+	elapsed   time.Duration
+	period    int64
+	sampled   bool
+	hasPeriod bool
+	settled   bool
+}
+
+// Reset prepares p for a newly started or restarted keyframe animation so
+// immediate paints before the first frame tick sample elapsed = 0 and the
+// first tick updates at the current clock time.
+func (p *KeyframePacer) Reset() {
+	*p = KeyframePacer{sampled: true}
+}
+
+// Wake updates p's sampled time when a parked or reduced-motion keyframe
+// resumes, leaving hasPeriod clear so the next tick updates too.
+func (p *KeyframePacer) Wake(elapsed time.Duration) {
+	*p = KeyframePacer{elapsed: max(elapsed, 0), sampled: true}
+}
+
+// Step advances p to elapsed since the keyframe animation started, reporting
+// whether the view must redraw at elapsed and whether the animation is still
+// running.
+func (p *KeyframePacer) Step(a KeyframeAnimation, elapsed time.Duration) (due, running bool) {
+	if elapsed < 0 {
+		elapsed = 0
+	}
+	_, running = a.At(elapsed)
+	rate := KeyframeRate(a)
+	if rate == 0 || rate >= 1e6 {
+		p.sampled = false
+		if !running {
+			if p.settled {
+				return false, false
+			}
+			p.settled = true
+			return true, false
+		}
+		p.settled = false
+		return true, true
+	}
+	if !running {
+		if p.settled {
+			return false, false
+		}
+		p.elapsed = elapsed
+		p.sampled = true
+		p.settled = true
+		return true, false
+	}
+	p.settled = false
+	var period int64
+	delay := max(a.Delay, 0)
+	if elapsed < delay {
+		period = -1
+	} else {
+		active := elapsed - delay
+		slack := min(0.0005*rate, 0.1)
+		period = int64(math.Floor(active.Seconds()*rate + slack))
+	}
+	if p.hasPeriod && period == p.period {
+		return false, true
+	}
+	p.period = period
+	p.hasPeriod = true
+	p.elapsed = elapsed
+	p.sampled = true
+	return true, true
+}
+
+// At samples a at p's last paced step when a is rate-capped and p has
+// sampled a frame, or at time.Since(start) otherwise.
+func (p *KeyframePacer) At(a KeyframeAnimation, start time.Time) (Keyframe, bool) {
+	rate := KeyframeRate(a)
+	if rate > 0 && rate < 1e6 && p.sampled {
+		return a.At(p.elapsed)
+	}
+	return a.At(time.Since(start))
+}
+
+// KeyframeGate stops a view's keyframes under reduced motion for backends whose animations the platform runs: when the setting turns off again an endless one resumes, and a finite one is over, at what its fill holds then, instead of playing late.
+type KeyframeGate struct {
+	// skipped are the keyframes held back, nil for none: every view has a gate, and few ever hold any.
+	skipped *KeyframeAnimation
+}
+
+// Pass returns the keyframes to run for a style's a, inactive when there are none now.
+func (g *KeyframeGate) Pass(a KeyframeAnimation, reduced bool) KeyframeAnimation {
+	switch {
+	case !a.Active():
+		g.skipped = nil
+	case reduced:
+		if g.skipped == nil || !a.Equal(*g.skipped) {
+			held := a // a copy, so that a itself stays off the heap
+			g.skipped = &held
+		}
+		return KeyframeAnimation{}
+	case a.Iterations > 0 && g.skipped != nil && a.Equal(*g.skipped):
+		if a.Fill.Forwards() {
+			// Begun so long ago that it has ended.
+			a.Delay = -a.TotalDuration()
+			return a
+		}
+		return KeyframeAnimation{}
+	default:
+		g.skipped = nil
+	}
+	return a
+}
 
 // TotalDuration returns the total duration of a finite keyframe animation
 // (delay plus iterations times cycle duration), or 0 when a is inactive or
@@ -574,7 +735,7 @@ func StyleSettleTime(s *ViewStyle) time.Duration {
 // Equal reports whether a and o describe the same keyframe animation.
 func (a KeyframeAnimation) Equal(o KeyframeAnimation) bool {
 	return a.Duration == o.Duration && a.Delay == o.Delay && a.Easing == o.Easing &&
-		a.Iterations == o.Iterations && a.Keyframes.Equal(o.Keyframes)
+		a.Iterations == o.Iterations && a.FrameRate == o.FrameRate && a.Fill == o.Fill && a.Keyframes.Equal(o.Keyframes)
 }
 
 // Keyframe is one step of a keyframe animation: at Offset of each cycle
@@ -658,20 +819,31 @@ func curveOr(c, or Curve) Curve {
 	return or
 }
 
+// restKeyframe is the step that leaves a view as its own style has it.
+var restKeyframe = Keyframe{Opacity: 1, Scale: 1}
+
 // At returns the step a's view is at t into its run (Delay included),
-// and false once it has finished.
+// and false once it has finished. During Delay and after the last
+// iteration the step is what Fill says: the first or the last, or one
+// that leaves the view as it is.
 func (a KeyframeAnimation) At(t time.Duration) (Keyframe, bool) {
 	d, frames := a.Cycle()
 	if d <= 0 || len(frames) == 0 {
-		return Keyframe{Opacity: 1, Scale: 1}, false
+		return restKeyframe, false
 	}
 	t -= a.Delay
 	if t < 0 {
-		return frames[0], true
+		if a.Fill.Backwards() {
+			return frames[0], true
+		}
+		return restKeyframe, true
 	}
 	cycle := int(t / d)
 	if a.Iterations > 0 && cycle >= a.Iterations {
-		return frames[len(frames)-1], false
+		if a.Fill.Forwards() {
+			return frames[len(frames)-1], false
+		}
+		return restKeyframe, false
 	}
 	x := float32(t%d) / float32(d)
 	for i := 1; i < len(frames); i++ {
@@ -683,7 +855,7 @@ func (a KeyframeAnimation) At(t time.Duration) (Keyframe, bool) {
 		if b.Offset > a.Offset {
 			f = float32(a.Easing.At(float64((x - a.Offset) / (b.Offset - a.Offset))))
 		}
-		lerp := func(p, q float32) float32 { return p + (q-p)*f }
+		lerp := func(p, q float32) float32 { return p + float32((q-p)*f) }
 		return Keyframe{Offset: x, Opacity: lerp(a.Opacity, b.Opacity), Scale: lerp(a.Scale, b.Scale),
 			Rotate: lerp(a.Rotate, b.Rotate), TranslateX: lerp(a.TranslateX, b.TranslateX),
 			TranslateY: lerp(a.TranslateY, b.TranslateY)}, true

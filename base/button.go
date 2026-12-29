@@ -28,6 +28,8 @@ type Button struct {
 	// Selected marks a toggled trigger or the current item: assistive
 	// technology says so, and Style.Selected applies.
 	Selected func() bool
+	// Pressed says a toggle button is on, and Checked that a RoleRadio or RoleCheckbox made of a button is checked, for assistive technology and Style.Pressed and Style.Checked, as a core.View's.
+	Pressed, Checked func() bool
 	// Expanded makes the button expandable, as a disclosure, and expanded
 	// while it returns true.
 	Expanded func() bool
@@ -43,10 +45,15 @@ type Button struct {
 	// Hint says what pressing the button does, for assistive technology.
 	Hint     string
 	HintFunc func() string
+	// KeyShortcuts tells assistive technology which keys press the button, as core.View's; it binds none.
+	KeyShortcuts     string
+	KeyShortcutsFunc func() string
 	// Tooltip shows above the button once the pointer rests over it on
 	// desktops, as core.View's.
 	Tooltip core.Node
 	TestID  string
+	// TestIDFunc replaces TestID and follows the signals it reads.
+	TestIDFunc func() string
 	// HitSlop is how far outside the button presses count.
 	HitSlop core.Edges
 	// NoFocus keeps it out of the Tab stops, for a button of a row the
@@ -59,6 +66,8 @@ type Button struct {
 	AccessibilityElementsHidden func() bool
 	// OnLayout is its view's, as a core.View's.
 	OnLayout func(core.Bounds)
+	// OnFocusIn and OnFocusOut are its view's, as a core.View's.
+	OnFocusIn, OnFocusOut func()
 	// Desktop holds the props only desktops have, as a core.View's.
 	Desktop  core.DesktopViewProps
 	Children []core.Node
@@ -72,7 +81,7 @@ func (b Button) Render(cx *core.Scope) core.Node {
 	// A button remains a press target and keyboard stop without an action; its look must not decide its behavior.
 	press := b.OnPress
 	if press == nil {
-		press = func(core.PressEvent) {}
+		press = noopPress
 	}
 	role := b.Role
 	if role == core.RoleNone {
@@ -96,6 +105,8 @@ func (b Button) Render(cx *core.Scope) core.Node {
 		Busy:                        b.Busy,
 		Invalid:                     b.Invalid,
 		Selected:                    b.Selected,
+		Pressed:                     b.Pressed,
+		Checked:                     b.Checked,
 		Expanded:                    b.Expanded,
 		Role:                        role,
 		Label:                       b.Label,
@@ -105,15 +116,18 @@ func (b Button) Render(cx *core.Scope) core.Node {
 		Tooltip:                     b.Tooltip,
 		Hint:                        b.Hint,
 		HintFunc:                    b.HintFunc,
+		KeyShortcuts:                b.KeyShortcuts,
+		KeyShortcutsFunc:            b.KeyShortcutsFunc,
 		HitSlop:                     b.HitSlop,
 		NoFocus:                     b.NoFocus,
 		AccessibilityElementsHidden: b.AccessibilityElementsHidden,
-		TestID:                      b.TestID, OnLayout: b.OnLayout,
+		TestID:                      b.TestID, TestIDFunc: b.TestIDFunc, OnLayout: b.OnLayout, OnFocusIn: b.OnFocusIn, OnFocusOut: b.OnFocusOut,
 		IOS: core.IOSViewProps{Menu: b.iosMenu},
 	}, nil)
 	if b.AutoFocus && !b.NoFocus && ref != nil {
+		disabled := view.Disabled
 		cx.Post(func() {
-			if view.Disabled == nil || !view.Disabled() {
+			if disabled == nil || !disabled() {
 				ref.Focus()
 			}
 		})

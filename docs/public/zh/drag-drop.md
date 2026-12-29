@@ -42,7 +42,9 @@ dragdrop.Area{Children: []core.Node{
 
 拖动只是捷径：请为同一操作提供菜单项或按钮。用 `app.DragTo("id:poster", "id:playlist")` 测试（[测试](testing.md)）。
 
-从其他应用拖入的文件通过 `OnFileDrop` 到达。
+从其他应用拖入的文件通过 `OnFileDrop` 到达。`core.FileFromURL` 把文件的 URL 打开为 `core.File`；在桌面上，`core.DirectoryFromURL` 把文件夹的 URL 打开为 `core.Directory`，读取方式与用户选取的文件夹相同。
+
+在 iOS 和 Android 上，应用以分屏方式共用屏幕，每个文件都是应用缓存中的一份副本：放下之后仍可读取，应用把要保留的移走，删除其余的。对方应用不允许读取的文件会被略去。
 
 ## 把文件拖出应用
 
@@ -61,7 +63,8 @@ core.View{
 
 - 对方应用复制文件；`DragFilesMove` 允许它移动文件。
 - `OnDragFilesEnd` 报告 `core.DragCopied`、`DragMoved`、`DragLinked` 或 `DragCancelled`。
-- 手机和 Web 忽略它。
+- 在 iOS 上，按住视图再移动时开始拖动，对方应用总是复制；`IOS.LoadDragFile` 在对方索取文件时才写入它。
+- Android 和 Web 忽略它。
 
 用 `app.DragFilesOut("id:recording", core.DragCopied)` 测试。
 

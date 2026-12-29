@@ -459,9 +459,74 @@ func TestHostWiresMeasureAndCoalescing(t *testing.T) {
 		"this.dispatcher().enqueueCoalesced('scroll:' + id,",
 		"this.dispatcher().enqueueCoalesced('zoom:' + id,",
 		"this.dispatcher().enqueue(js);",
+		"setClipboardWith(",
 	} {
 		if !strings.Contains(src, want) {
 			t.Errorf("Index.ets missing HostBridge wiring %q", want)
 		}
+	}
+}
+
+// TestHostSetClipboardWith runs the actual ArkTS setClipboardWith helper for
+// resolved promises, rejected pasteboard promises, synchronous createData
+// throws, fire-and-forget writes (id == 0), and duplicate settlement guards.
+func TestHostSetClipboardWith(t *testing.T) {
+	vm := loadHostBridge(t)
+	if _, err := vm.RunString(`
+	(function() {
+		globalThis.__clip = { errors: [], replies: [] };
+	})()
+	`); err != nil {
+		t.Fatal(err)
+	}
+	run := func(code string) string {
+		t.Helper()
+		v, err := vm.RunString(code)
+		if err != nil {
+			t.Fatalf("JS error in %s: %v", code, err)
+		}
+		return v.String()
+	}
+
+	// 1. Resolved Promise with id > 0 answers ok=true; with id == 0 emits no reply.
+	run(`
+		hostbridge.setClipboardWith('hello', 12,
+			function(v) { return v === 'hello' ? Promise.resolve() : Promise.reject(new Error('wrong')); },
+			function(e) { __clip.errors.push(e); },
+			function(id, ok, err) { __clip.replies.push([id, ok, err]); }
+		);
+		hostbridge.setClipboardWith('silent', 0,
+			function() { return Promise.resolve(); },
+			function(e) { __clip.errors.push(e); },
+			function(id, ok, err) { __clip.replies.push([id, ok, err]); }
+		);
+		'queued';
+	`)
+	// 2. Rejected Promise reports BusinessError message once.
+	run(`
+		hostbridge.setClipboardWith('denied', 13,
+			function() { return Promise.reject(new Error('pasteboard service denied')); },
+			function(e) { __clip.errors.push(e); },
+			function(id, ok, err) { __clip.replies.push([id, ok, err]); }
+		);
+		'queued';
+	`)
+	// 3. Synchronous throw in createData reports failure immediately.
+	run(`
+		hostbridge.setClipboardWith('too-big', 14,
+			function() { throw new Error('payload exceeds pasteboard limit'); },
+			function(e) { __clip.errors.push(e); },
+			function(id, ok, err) { __clip.replies.push([id, ok, err]); }
+		);
+		'queued';
+	`)
+
+	wantReplies := `[[12,true,""],[13,false,"pasteboard service denied"],[14,false,"payload exceeds pasteboard limit"]]`
+	if got := run(`JSON.stringify(__clip.replies)`); got != wantReplies {
+		t.Fatalf("replies = %s, want %s", got, wantReplies)
+	}
+	wantErrors := `["pasteboard service denied","payload exceeds pasteboard limit"]`
+	if got := run(`JSON.stringify(__clip.errors)`); got != wantErrors {
+		t.Fatalf("errors = %s, want %s", got, wantErrors)
 	}
 }

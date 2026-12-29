@@ -99,6 +99,10 @@ func (m *Motion) follow(open bool) {
 		if m.shown.GetUntracked() {
 			return
 		}
+		if core.Untracked(m.cx, m.cx.Env().KeyboardHeight) > 0 {
+			// Before the content is mounted: a field in it with AutoFocus asks for the focus after this, and keeps the keyboard up.
+			m.cx.DismissKeyboard()
+		}
 		m.fade.Set(0)
 		m.drag.Set(0)
 		m.shown.Set(true)
@@ -263,13 +267,16 @@ type Layer struct {
 	Swiped func()
 	Cancel func()
 	// Confirm, when set, is what Return does while the sheet is shown.
-	Confirm                      func()
+	Confirm func()
+	// Role is what screen readers announce the panel as, one that groups what is inside. None: they pass over the panel and its Label to its content.
 	Role                         core.Role
 	Label                        string
 	LabelFunc                    func() string
 	AccessibilityDescription     string
 	AccessibilityDescriptionFunc func() string
+	Busy                         func() bool
 	TestID                       string
+	TestIDFunc                   func() string
 	Content                      []core.Node
 	// Detents, when set on a bottom sheet, are the heights it rests at,
 	// in the app's order, in a viewport screen tall with room below the
@@ -337,10 +344,9 @@ func (l Layer) Node() core.Node {
 			opacity, translateY = d.opacity(values[1], values[2]), d.translateY(values[0])
 		}
 		var height core.Points = 1
-		backdrop := core.View{Class: l.Backdrop.Class,
+		backdrop := parts.Backdrop(core.View{Class: l.Backdrop.Class,
 			Style:     parts.Fill.Merge(l.Backdrop.Style).Merge(core.Style{Animated: &core.AnimatedStyle{Opacity: opacity}}),
-			StyleFunc: l.Backdrop.Fn, NoFocus: true,
-			OnPress: func(core.PressEvent) { l.BackdropPress() }}
+			StyleFunc: l.Backdrop.Fn}, l.BackdropPress)
 		if d != nil {
 			// It covers the layer the sheet is presented in: the detents'
 			// viewport.
@@ -420,7 +426,7 @@ func (l Layer) Node() core.Node {
 			Style: panelPlace(l.Side).Merge(l.Panel.Style).Merge(core.Style{Animated: &core.AnimatedStyle{
 				TranslateX: m.x, TranslateY: translateY}}),
 			StyleFunc: panelFn, Role: l.Role, Label: l.Label, LabelFunc: l.LabelFunc, AccessibilityDescription: l.AccessibilityDescription,
-			AccessibilityDescriptionFunc: l.AccessibilityDescriptionFunc, TestID: l.TestID, Children: content,
+			AccessibilityDescriptionFunc: l.AccessibilityDescriptionFunc, Busy: l.Busy, TestID: l.TestID, TestIDFunc: l.TestIDFunc, Children: content,
 			// Its blank space takes presses, which would reach the backdrop.
 			OnPress: func(core.PressEvent) {}, NoFocus: true,
 			OnLayout: func(b core.Bounds) {
@@ -434,6 +440,10 @@ func (l Layer) Node() core.Node {
 				}
 				m.laidOut(b.Size)
 			},
+		}
+		if l.Role == core.RoleNone {
+			// Its press is the pointer's alone. Left to its props, the press would make it an accessibility element, which hides what is inside from VoiceOver; a role makes it a container.
+			panel.ImportantForAccessibility = core.ImportantNo
 		}
 		if d != nil && (l.Swipe || len(slices.Compact(slices.Sorted(slices.Values(core.Untracked(cx, d.heights))))) >= 2) {
 			panel.PanValues = core.AnimatedXY{Y: m.drag}

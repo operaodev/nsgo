@@ -134,7 +134,7 @@ func (e *ed) measureInlay(line int, d *Decoration) (inlayKey, float32) {
 	tk.class = ""
 	w, ok := e.inlayText[tk]
 	if !ok {
-		w = e.cx.MeasureText(d.Inlay, font).Width
+		w = e.cx.MeasureText(d.Inlay, scaledFont(font, e.metrics.scale)).Width
 		if e.inlayText == nil || len(e.inlayText) >= 4096 {
 			e.inlayText = map[inlayKey]float32{}
 		}
@@ -190,7 +190,7 @@ func (e *ed) inlayMarks() []inlayMark {
 // widest line takes them.
 func (e *ed) inlaysChanged() {
 	e.inlayCache = nil
-	e.syncLayout(e.p.SoftWrap)
+	e.syncLayout(e.softWrap())
 	e.measure()
 	e.measureInlays()
 	e.textRev.Update(inc)
@@ -278,6 +278,7 @@ func (e *ed) inlayList() []inlayBox {
 	e.textRev.Get()
 	e.marksRev.Get()
 	e.geoRev.Get()
+	e.imeRev.Get()
 	if !e.hasInlays {
 		return nil
 	}
@@ -298,10 +299,12 @@ func (e *ed) inlayList() []inlayBox {
 		start := min(max(d.start, 0), rowEnd)
 		shapes := e.shapesIn(d.line)
 		cw := e.lineCharW(d.line)
-		ascii := rowIsRenderedASCII(l, start, rowEnd, shapes)
-		base := colOf(l, shapes, in, e.st.tab, start, edgeStart)
+		rc := e.rowCompOn(row, d, l)
+		ascii := rowIsRenderedASCIIComp(l, start, rowEnd, shapes, rc)
+		base := colOfComp(l, shapes, in, rc, 0, e.st.tab, start, edgeStart)
 		owns := e.ownsEnd(row)
 		at, col := -1, 0
+		passedComp := false
 		var curX float32
 		for _, x := range in {
 			if x.at < start || x.at > rowEnd || x.at == rowEnd && !owns {
@@ -310,7 +313,13 @@ func (e *ed) inlayList() []inlayBox {
 			w := float32(x.cols) * cw
 			if ascii {
 				if x.at != at {
-					at, col = x.at, colOf(l, shapes, in, e.st.tab, x.at, edgeStart)
+					at, col = x.at, colOfComp(l, shapes, in, rc, 0, e.st.tab, x.at, edgeStart)
+					passedComp = false
+				}
+				if rc.text != "" && x.at == rc.at && !x.before && !passedComp {
+					cCols, _, _ := compPrefixMetrics(rc.text, col, e.st.tab, 0, 0, math.MaxInt)
+					col += cCols
+					passedComp = true
 				}
 				out = append(out, inlayBox{deco: x.deco, row: row, line: d.line, x: pad + float32(col-base)*cw, w: w})
 				col += x.cols
@@ -318,7 +327,12 @@ func (e *ed) inlayList() []inlayBox {
 			}
 			if x.at != at {
 				at = x.at
+				passedComp = false
 				curX = e.rowXAt(row, d, l, shapes, in, x.at, edgeStart)
+			}
+			if rc.text != "" && x.at == rc.at && !x.before && !passedComp {
+				curX = e.compOffsetX(row, d, l, shapes, in, rc, utf16Len(rc.text))
+				passedComp = true
 			}
 			out = append(out, inlayBox{deco: x.deco, row: row, line: d.line, x: curX, w: w})
 			curX += w
@@ -357,7 +371,8 @@ func (e *ed) inlayLayer() core.Node {
 					core.Style{Direction: core.Row, AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter})
 			},
 			Children: []core.Node{core.Text{
-				MaxLines: 1,
+				ImportantForAccessibility: core.ImportantNo,
+				MaxLines:                  1,
 				ContentFunc: func() string {
 					b, _ := item(i())
 					if b.deco == nil {

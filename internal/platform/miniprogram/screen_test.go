@@ -321,3 +321,129 @@ func TestScreenDrawsCustomKeyframesAtStops(t *testing.T) {
 		t.Fatalf("custom keyframe translateX at 600ms not drawn:\n%s", strings.Join(r.log, "\n"))
 	}
 }
+
+// A one-shot keyframe animation's fill goes to the render layer with its
+// frames, and the screen keeps its last step after the end only when the
+// fill goes forwards.
+func TestScreenKeepsTheLastKeyframeWithForwardsFill(t *testing.T) {
+	for _, fill := range []driver.KeyframeFill{driver.FillNone, driver.FillForwards} {
+		m, h := mounted()
+		clock := time.Second
+		m.clock = func() time.Duration { return clock }
+		m.mount(&driver.MountBatch{Root: 1, Items: []driver.MountItem{
+			{Kind: driver.ItemCreate, ID: 1, View: driver.KindView},
+			frame(1, 0, 0, 200, 100),
+			{Kind: driver.ItemViewStyle, ID: 1, ViewStyle: &driver.ViewStyle{
+				Opacity: 1, Background: driver.RGB(0xff0000), Animation: driver.KeyframeAnimation{
+					Keyframes: driver.CustomKeyframes(
+						driver.KeyframeStep{Offset: 0},
+						driver.KeyframeStep{Offset: 1, TranslateY: 0.5},
+					),
+					Duration: 300 * time.Millisecond, Iterations: 1, Fill: fill,
+				},
+			}},
+		}})
+		ka := h.ops("ka")
+		if len(ka) != 1 || strings.Contains(ka[0], `"fill":1`) != (fill == driver.FillForwards) {
+			t.Fatalf("fill %d: ka op = %v", fill, ka)
+		}
+		m.tick(2 * time.Second)
+		_, r := painted(m)
+		if held := slices.Contains(r.log, "translate(0 50)"); held != (fill == driver.FillForwards) {
+			t.Errorf("fill %d: the last step held %v after the end:\n%s", fill, held, strings.Join(r.log, "\n"))
+		}
+	}
+}
+
+func TestScreenPaintsTextDecorationStyles(t *testing.T) {
+	e := NewTextEngine(&approx{})
+
+	t.Run("zigzag clipped polyline with sub-1pt thickness", func(t *testing.T) {
+		m, _ := mounted()
+		at := plain("hello") // recording.textWidth("hello") == 30; 30 is non-integer multiple of period 4 -> clipped at x1=30!
+		at.Style.Decoration = driver.TextDecorationUnderline | driver.TextDecorationLineThrough
+		at.Style.DecorationStyle = driver.DecorationZigzag
+		at.Style.DecorationColor = driver.RGB(0xe11d48)
+		at.Style.DecorationThickness = 0.75
+		at.Style.UnderlineOffset = driver.Pt(4)
+		l := e.Prepare(at).Layout(driver.Size{Width: 100, Height: 24})
+		m.mount(&driver.MountBatch{Items: []driver.MountItem{
+			{Kind: driver.ItemText, ID: 3, Text: &driver.TextContent{Text: at.Text, Style: at.Style, Layout: l}},
+		}})
+		_, r := painted(m)
+		// base = 9 (Font.Size=10, LineHeight=12 -> above=9); UnderlineOffset=4 -> top=13, mid=13.375; amp=1 -> 45° peaks at y=12.375 / 14.375, clipped cleanly at x=30 (y=13.375).
+		if !r.has(
+			"strokeStyle=rgba(225,29,72,1)",
+			"lineWidth=0.75",
+			"lineCap=butt",
+			"lineJoin=miter",
+			"beginPath()",
+			"moveTo(0 13.375)",
+			"lineTo(1 12.375)",
+			"lineTo(3 14.375)",
+			"lineTo(30 13.375)",
+			"stroke()",
+		) {
+			t.Fatalf("zigzag underline/strikethrough not drawn as clipped 45° polyline:\n%s", strings.Join(r.log, "\n"))
+		}
+		for _, line := range r.log {
+			var lx, ly float64
+			if n, _ := fmt.Sscanf(line, "lineTo(%g %g)", &lx, &ly); n == 2 && lx > 30.0001 {
+				t.Fatalf("zigzag overshot span end x=30: %s", line)
+			}
+		}
+	})
+
+	t.Run("double dotted dashed and wavy", func(t *testing.T) {
+		for _, tc := range []struct {
+			style driver.TextDecorationStyle
+			check func([]string) bool
+		}{
+			{driver.DecorationDouble, func(log []string) bool {
+				rects := 0
+				for _, s := range log {
+					if strings.HasPrefix(s, "fillRect(0 ") && strings.HasSuffix(s, " 30 2)") {
+						rects++
+					}
+				}
+				return rects == 2
+			}},
+			{driver.DecorationDotted, func(log []string) bool {
+				dots := 0
+				for _, s := range log {
+					if strings.HasSuffix(s, " 2 2)") && strings.HasPrefix(s, "fillRect(") {
+						dots++
+					}
+				}
+				return dots >= 7
+			}},
+			{driver.DecorationDashed, func(log []string) bool {
+				dashes := 0
+				for _, s := range log {
+					if strings.HasSuffix(s, " 6 2)") && strings.HasPrefix(s, "fillRect(") {
+						dashes++
+					}
+				}
+				return dashes >= 3
+			}},
+			{driver.DecorationWavy, func(log []string) bool {
+				return slices.ContainsFunc(log, func(s string) bool { return strings.HasPrefix(s, "quadraticCurveTo(") }) &&
+					slices.Contains(log, "lineWidth=2")
+			}},
+		} {
+			m, _ := mounted()
+			at := plain("hello")
+			at.Style.Decoration = driver.TextDecorationUnderline
+			at.Style.DecorationStyle = tc.style
+			at.Style.DecorationThickness = 2
+			l := e.Prepare(at).Layout(driver.Size{Width: 100, Height: 24})
+			m.mount(&driver.MountBatch{Items: []driver.MountItem{
+				{Kind: driver.ItemText, ID: 3, Text: &driver.TextContent{Text: at.Text, Style: at.Style, Layout: l}},
+			}})
+			_, r := painted(m)
+			if !tc.check(r.log) {
+				t.Errorf("style %v failed check:\n%s", tc.style, strings.Join(r.log, "\n"))
+			}
+		}
+	})
+}

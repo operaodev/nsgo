@@ -77,7 +77,7 @@ base.Slider{
 }
 ```
 
-`Axis` 讓它豎直，`Marks` 新增刻度，`OnChangeEnd` 在拖動結束時報告。
+`Axis` 讓它豎直，`Marks` 新增刻度，`OnChangeEnd` 在拖動結束或放開按住的按鍵時報告。
 
 ## Rating
 
@@ -176,3 +176,24 @@ base.EmojiPicker{
 ```
 
 `ui.EmojiPicker` 是帶主題的形式。`base.EmojiByShortcode` 可將精確的英文短代碼（如 `:wave:` 或 `:wave_tone3:`）解析為在地化的 `base.Emoji`。
+
+## 停靠工作區與可調整面板
+
+`dock.Area`（`base/dock`，帶主題形式為 `ui.DockArea`）組織分頁群組、分割區域以及可選的左、右、底停靠欄，`base.ResizablePanelGroup` 沿單軸調整面板尺寸：
+
+```go
+dock.Area{
+	Layout:         layout.Get,
+	OnLayoutChange: layout.Set,
+	HandleStyle:    core.Style{Background: core.ColorBorder},
+	HandleStyleOf: func(h dock.Handle) core.Style {
+		if h.State.Active() {
+			return core.Style{Background: core.ColorAccent}
+		}
+		return core.Style{}
+	},
+	RenderPanel: renderPanel,
+}
+```
+
+`HandleStyleOf`、`HandleThumbStyleOf`、`RenderHandle` 與 `OnHandleStateChange` 追蹤每條分隔線的 `base.ResizeHandleState`（`HandleIdle`、`HandleHovered`、`HandlePressed`、`HandleDragging`），在指標移出 3 pt 熱區後仍保持拖曳中分隔線的醒目顯示；`OnDividerDrag` 回報即時尺寸。

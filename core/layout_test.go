@@ -1,9 +1,13 @@
 package core
 
 import (
+	"bytes"
 	"fmt"
+	"log"
 	"math"
+	"math/rand"
 	goruntime "runtime"
+	"strings"
 	"testing"
 	"weak"
 
@@ -553,6 +557,47 @@ func TestFramesMovedByWholePixelsAreNotSentAgain(t *testing.T) {
 	}
 }
 
+// A parent moved by less than a 64th of a pixel must still re-round a
+// child whose own fractional offset lands on another pixel.
+func TestFractionalChildOffsetRoundsAgainWhenParentMoves(t *testing.T) {
+	var gap *Signal[Points]
+	h := newHost(t, Size{Width: 100, Height: 100}, func(cx *Scope) Node {
+		gap = NewSignal(cx, Points(0.001))
+		return View{Style: Style{Direction: Row, Width: Pt(100)}, Children: []Node{
+			View{StyleFunc: func() Style { return Style{Width: Pt(gap.Get())} }},
+			View{Children: []Node{
+				View{Style: Style{Margin: Edges{Left: 0.487}, Width: Pt(10), Height: Pt(10)}},
+			}},
+		}}
+	})
+	h.commit()
+	gap.Set(Points(0.007))
+	h.commit()
+}
+
+// Incremental rounding must match a full layout for fractional moves of
+// a parent and fractional offsets of its child.
+func TestIncrementalRoundingMatchesFullOverFractionalOffsets(t *testing.T) {
+	rng := rand.New(rand.NewSource(1))
+	for range 100 {
+		inset := 0.48 + rng.Float32()*0.03
+		var gap *Signal[Points]
+		h := newHost(t, Size{Width: 100, Height: 20}, func(cx *Scope) Node {
+			gap = NewSignal(cx, Points(0))
+			return View{Style: Style{Direction: Row, Width: Pt(100)}, Children: []Node{
+				View{StyleFunc: func() Style { return Style{Width: Pt(gap.Get())} }},
+				View{Children: []Node{
+					View{Style: Style{Margin: Edges{Left: Points(inset)}, Width: Pt(10), Height: Pt(10)}},
+				}},
+			}}
+		})
+		for range 10 {
+			gap.Set(Points(rng.Float32() * 0.007))
+			h.commit()
+		}
+	}
+}
+
 // TestFarEdgesRoundAgainWhenMovedByWholePixels is #809: a box 3,000,000 points tall, a DataTable's scroll extent, keeps its far edge on float32's quarter points, so moved by whole pixels from a half pixel at 3.5 pixels a point it rounds to another pixel count, and its frame must follow, as a full layout (CheckCommits) finds it.
 func TestFarEdgesRoundAgainWhenMovedByWholePixels(t *testing.T) {
 	const ratio = 3.5
@@ -591,6 +636,79 @@ func TestColumnFitsHeightAtItsItemsUsedWidth(t *testing.T) {
 	text, next := h.find("text").frame, h.find("next").frame
 	if bottom := text.Origin.Y + text.Size.Height; bottom > next.Origin.Y {
 		t.Fatalf("text ends at %v, next item starts at %v", bottom, next.Origin.Y)
+	}
+}
+
+// TestAspectRatioFollowsTheClampedSize checks that a container measures a child of a definite size, a minimum or maximum on it and a ratio as large as it lays the child out, in every kind of container (#5957).
+func TestAspectRatioFollowsTheClampedSize(t *testing.T) {
+	containers := []struct {
+		name  string
+		style Style
+	}{
+		{"column", Style{AlignItems: AlignStart}},
+		{"row", Style{Direction: Row, AlignItems: AlignStart}},
+		{"block", Style{Display: DisplayBlock}},
+		{"grid", Style{Display: DisplayGrid, AlignItems: AlignStart, JustifyItems: AlignStart}},
+	}
+	for _, c := range []struct {
+		name  string
+		outer FlexDirection
+		child Style
+		want  Size
+	}{
+		{"MaxWidth", Column, Style{Width: Pct(100), MaxWidth: Pt(420)}, Size{Width: 420, Height: 280}},
+		{"MinWidth", Column, Style{Width: Pt(100), MinWidth: Pt(300)}, Size{Width: 300, Height: 200}},
+		{"MaxHeight", Row, Style{Height: Pt(300), MaxHeight: Pt(90)}, Size{Width: 135, Height: 90}},
+		{"MinHeight", Row, Style{Height: Pt(60), MinHeight: Pt(120)}, Size{Width: 180, Height: 120}},
+	} {
+		for _, container := range containers {
+			t.Run(c.name+"/"+container.name, func(t *testing.T) {
+				c.child.AspectRatio = 1.5
+				h := newHost(t, Size{Width: 670, Height: 500}, func(*Scope) Node {
+					return View{Style: Style{Direction: c.outer, AlignItems: AlignStretch}, Children: []Node{
+						View{Style: container.style, Children: []Node{View{TestID: "child", Style: c.child}}},
+						View{TestID: "next", Style: Style{Width: Pt(10), Height: Pt(10)}},
+					}}
+				})
+				h.commit()
+				next := Bounds{Origin: Point{Y: c.want.Height}, Size: Size{Width: 10, Height: 10}}
+				if c.outer == Row {
+					next.Origin = Point{X: c.want.Width}
+				}
+				wantFrames(t, h, map[string]Bounds{"child": {Size: c.want}, "next": next})
+			})
+		}
+	}
+}
+
+// TestAspectRatioOnAFlexedItemTransfersMainToCrossSize checks that an item whose main size comes from flexing takes its auto cross size from its aspect ratio (#5827).
+func TestAspectRatioOnAFlexedItemTransfersMainToCrossSize(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		root  Style
+		board Style
+		want  Bounds
+	}{
+		{
+			"column",
+			Style{Width: Pt(500), Height: Pt(400), AlignItems: AlignCenter},
+			Style{FlexGrow: 1, FlexShrink: Shrink(1), MinHeight: Pt(0), MaxWidth: Pct(100), AspectRatio: 1},
+			Bounds{Origin: Point{X: 50}, Size: Size{Width: 400, Height: 400}},
+		},
+		{
+			"row",
+			Style{Width: Pt(500), Height: Pt(400), Direction: Row, AlignItems: AlignCenter},
+			Style{FlexGrow: 1, FlexShrink: Shrink(1), MinWidth: Pt(0), MaxHeight: Pct(100), AspectRatio: 1},
+			Bounds{Size: Size{Width: 500, Height: 400}},
+		},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h := newHost(t, Size{Width: 500, Height: 400}, func(*Scope) Node {
+				return View{Style: c.root, Children: []Node{View{TestID: "board", Style: c.board}}}
+			})
+			h.commit()
+			wantFrames(t, h, map[string]Bounds{"board": c.want})
+		})
 	}
 }
 
@@ -810,6 +928,91 @@ func TestNestedScrollAndListShrinkInsidePlainAndGrowingViews(t *testing.T) {
 		}
 	})
 
+	t.Run("FlexContent shares the container's room as its children would", func(t *testing.T) {
+		var grow, tall, empty *Signal[bool]
+		h := newHost(t, Size{Width: 200, Height: 200}, func(cx *Scope) Node {
+			grow, tall, empty = NewSignal(cx, false), NewSignal(cx, false), NewSignal(cx, false)
+			return View{Style: Style{Height: Pt(200)}, Children: []Node{
+				View{TestID: "head", Style: Style{Height: Pt(20)}},
+				Scroll{TestID: "scroll", FlexContent: true, Children: []Node{
+					View{TestID: "row", StyleFunc: func() Style {
+						if tall.Get() {
+							return Style{Height: Pt(300)}
+						}
+						return Style{Height: Pt(40)}
+					}},
+					Show{When: func() bool { return !empty.Get() }, Then: func(*Scope) Node {
+						return View{TestID: "last", StyleFunc: func() Style {
+							if grow.Get() {
+								return Style{Height: Pt(10), FlexGrow: 1}
+							}
+							return Style{Height: Pt(10)}
+						}}
+					}},
+				}},
+				View{TestID: "foot", Style: Style{Height: Pt(30)}},
+			}}
+		})
+		check := func(step string, scroll, content, foot Points) {
+			t.Helper()
+			h.commit()
+			if got := h.find("scroll"); got.frame.Size.Height != scroll || got.scroll.content.Height != content {
+				t.Fatalf("%s: scroll is %v tall with %v of content, want %v and %v", step, got.frame.Size.Height, got.scroll.content.Height, scroll, content)
+			}
+			if got := h.find("foot").frame; got.Origin.Y != foot || got.Size.Height != 30 {
+				t.Fatalf("%s: foot = %v, want it 30 tall at %v", step, got, foot)
+			}
+		}
+		check("content that fits", 50, 50, 70)
+		grow.Set(true)
+		check("a child grows", 150, 150, 170)
+		if got := h.find("last").frame.Size.Height; got != 110 {
+			t.Fatalf("the growing child is %v tall, want 110", got)
+		}
+		empty.Set(true)
+		check("the growing child is gone", 40, 40, 60)
+		empty.Set(false)
+		grow.Set(false)
+		check("nothing grows again", 50, 50, 70)
+		if got := h.find("scroll").scroll.sent.Behavior.NoScroll; !got {
+			t.Fatal("the user can scroll content that fits")
+		}
+		tall.Set(true)
+		check("content that does not fit", 150, 310, 170)
+		if got := h.find("scroll").scroll.sent.Behavior.NoScroll; got {
+			t.Fatal("the user cannot scroll content that does not fit")
+		}
+		grow.Set(true)
+		check("a growing child keeps its size there", 150, 310, 170)
+	})
+
+	t.Run("a Scroll in a FlexContent Scroll scrolls itself", func(t *testing.T) {
+		var scroll *Element
+		h := newHost(t, Size{Width: 200, Height: 200}, func(cx *Scope) Node {
+			scroll = NewElement(cx, Scroll{TestID: "outer", FlexContent: true})
+			scroll.Insert(NewElement(cx, View{Style: Style{Height: Pt(40)}}), nil)
+			inner := NewElement(cx, Scroll{TestID: "inner"})
+			inner.Insert(NewElement(cx, View{Style: Style{Height: Pt(500)}}), nil)
+			scroll.Insert(inner, nil)
+			return View{Style: Style{Height: Pt(200)}, Children: []Node{scroll}}
+		})
+		check := func(outer, wantInner Points) {
+			t.Helper()
+			h.commit()
+			if got := h.find("outer").scroll.content.Height; got != outer {
+				t.Fatalf("outer content = %v, want %v", got, outer)
+			}
+			if got := h.find("inner"); got.frame.Size.Height != wantInner || got.scroll.content.Height != 500 {
+				t.Fatalf("inner is %v tall with %v of content, want %v and 500", got.frame.Size.Height, got.scroll.content.Height, wantInner)
+			}
+		}
+		check(200, 160)
+		scroll.SetProps(PropFlexContent(false))
+		check(540, 500)
+		scroll.SetProps(PropFlexContent(true))
+		check(200, 160)
+	})
+
 	t.Run("FlexShrink merge and style NoShrink on Scroll", func(t *testing.T) {
 		if (FlexShrink{}).IsSet() || (FlexShrink{}).Value() != 0 || !NoShrink.IsSet() || NoShrink.Value() != 0 || Shrink(-2) != NoShrink || Shrink(2).Value() != 2 {
 			t.Fatalf("unexpected FlexShrink values")
@@ -867,4 +1070,209 @@ func TestNestedScrollAndListShrinkInsidePlainAndGrowingViews(t *testing.T) {
 			t.Fatalf("in View: held height = %v, want 100", got)
 		}
 	})
+}
+
+// TestFlexItemIntrinsicMinimum checks that a flex item's minimum of MaxContent or MinContent holds it at the size its text has there, the two wrapping onto lines of their own and following the text as it changes.
+func TestFlexItemIntrinsicMinimum(t *testing.T) {
+	var content *Signal[string]
+	item := func(id string, s Style, text Text) Node {
+		text.MaxLines, text.Style.FlexShrink = 1, Shrink(1)
+		return View{TestID: id, Style: s, Children: []Node{text}}
+	}
+	h := newHost(t, Size{Width: 390, Height: 844}, func(cx *Scope) Node {
+		content = NewSignal(cx, "WW WW WW")
+		words := Text{Content: "WW WW WW WW"}
+		grow := Style{FlexGrow: 1, FlexBasis: Pt(0), MinWidth: MaxContent}
+		narrow := Style{FlexGrow: 1, FlexBasis: Pt(0), MinWidth: MinContent, Overflow: Hidden}
+		fixed := Style{Width: Pt(20), Height: Pt(20), MinWidth: MaxContent}
+		return View{Children: []Node{
+			View{Style: Style{Direction: Row, Wrap: Wrap, Width: Pt(100)}, Children: []Node{item("a", grow, words), item("b", grow, words)}},
+			View{Style: Style{Direction: Row, Width: Pt(20)}, Children: []Node{item("c", narrow, words), item("d", narrow, words)}},
+			View{Style: Style{Direction: Row}, Children: []Node{item("e", fixed, Text{ContentFunc: content.Get}), View{TestID: "f", Style: Style{Width: Pt(5)}}}},
+		}}
+	})
+	h.commit()
+	frame := func(id string) Bounds { return h.find(id).frame }
+	if a, b := frame("a"), frame("b"); a.Size.Width != 100 || b.Size.Width != 100 || b.Origin.X != 0 || b.Origin.Y != a.Size.Height {
+		t.Errorf("max-content items = %v and %v, want each 100 wide on a line of its own", a, b)
+	}
+	// "WW" is two characters of 0.6 of 14 points, rounded up to a pixel.
+	if c, d := frame("c"), frame("d"); c.Size.Width != 17 || d.Size.Width != 17 || d.Origin.X != 17 {
+		t.Errorf("min-content items = %v and %v, want each 17 wide", c, d)
+	}
+	if e, f := frame("e"), frame("f"); e.Size.Width != 68 || f.Origin.X != 68 {
+		t.Errorf("item of a fixed width = %v before %v, want it 68 wide", e, f)
+	}
+	content.Set("WW WW WW WW")
+	h.commit()
+	if e, f := frame("e"), frame("f"); e.Size.Width != 93 || f.Origin.X != 93 {
+		t.Errorf("item of a fixed width = %v before %v after its text grew, want it 93 wide", e, f)
+	}
+}
+
+func TestIgnoredIntrinsicMinimumWarnsOnce(t *testing.T) {
+	var output bytes.Buffer
+	previous := log.Writer()
+	log.SetOutput(&output)
+	defer log.SetOutput(previous)
+
+	const warning = "MinWidth and MinHeight ignore MinContent"
+	minimum := Style{MinWidth: MaxContent}
+	newHost(t, Size{Width: 100, Height: 100}, func(*Scope) Node {
+		return View{Children: []Node{View{Style: minimum}}}
+	}).commit()
+	if strings.Contains(output.String(), warning) {
+		t.Errorf("a flex item's minimum warned:\n%s", output.String())
+	}
+	newHost(t, Size{Width: 100, Height: 100}, func(*Scope) Node {
+		return View{Style: Style{Display: DisplayGrid}, Children: []Node{View{Style: minimum}, View{Style: minimum}}}
+	}).commit()
+	if got := strings.Count(output.String(), warning); got != 1 {
+		t.Errorf("a grid's children warned %d times, want once:\n%s", got, output.String())
+	}
+}
+
+// TestIntrinsicMinimumSizesOnFlexItems is #6335: MinWidth and MinHeight
+// accept MinContent and MaxContent on flex items, measured on both axes.
+func TestIntrinsicMinimumSizesOnFlexItems(t *testing.T) {
+	t.Run("MaxContent wraps a row", func(t *testing.T) {
+		h := newHost(t, Size{Width: 100, Height: 200}, func(*Scope) Node {
+			item := func(id string) Node {
+				return View{TestID: id, Style: Style{FlexGrow: 1, FlexBasis: Pt(0), MinWidth: MaxContent},
+					Children: []Node{Text{Content: "WW WW WW WW", MaxLines: 1, Style: Style{FlexShrink: Shrink(1)}}}}
+			}
+			return View{Style: Style{Direction: Row, Width: Pt(100), Wrap: Wrap, AlignItems: AlignStart},
+				Children: []Node{item("first"), item("second")}}
+		})
+		h.commit()
+		first, second := h.find("first").frame, h.find("second").frame
+		if first.Size.Width < 93 || second.Size.Width < 93 {
+			t.Errorf("items = %v and %v, want at least 93 wide", first.Size.Width, second.Size.Width)
+		}
+		if second.Origin.Y <= first.Origin.Y {
+			t.Errorf("second item at y=%v, want below first at y=%v", second.Origin.Y, first.Origin.Y)
+		}
+	})
+	t.Run("MinContent with hidden overflow", func(t *testing.T) {
+		h := newHost(t, Size{Width: 100, Height: 100}, func(*Scope) Node {
+			return View{Style: Style{Direction: Row, Width: Pt(100), AlignItems: AlignStart}, Children: []Node{
+				View{TestID: "item", Style: Style{FlexBasis: Pt(0), MinWidth: MinContent, Overflow: Hidden},
+					Children: []Node{Text{Content: "aaaa bbbb"}}},
+			}}
+		})
+		h.commit()
+		if got := h.find("item").frame.Size.Width; got < 34 {
+			t.Errorf("item width = %v, want at least the longest word's 34", got)
+		}
+	})
+	t.Run("MaxContent height in a column", func(t *testing.T) {
+		h := newHost(t, Size{Width: 100, Height: 100}, func(*Scope) Node {
+			return View{Style: Style{Direction: Column, Width: Pt(100), Height: Pt(100)}, Children: []Node{
+				View{TestID: "item", Style: Style{FlexBasis: Pt(0), MinHeight: MaxContent, Overflow: Hidden, Width: Pt(100)},
+					Children: []Node{Text{Content: "WW WW WW WW", MaxLines: 1}}},
+			}}
+		})
+		h.commit()
+		if got := h.find("item").frame.Size.Height; got < 17 {
+			t.Errorf("item height = %v, want at least the text's 17", got)
+		}
+	})
+	t.Run("MaxContent width in a column", func(t *testing.T) {
+		h := newHost(t, Size{Width: 50, Height: 100}, func(*Scope) Node {
+			return View{Style: Style{Direction: Column, Width: Pt(50), Height: Pt(100)}, Children: []Node{
+				View{TestID: "item", Style: Style{MinWidth: MaxContent, Overflow: Hidden},
+					Children: []Node{Text{Content: "WW WW WW WW", MaxLines: 1}}},
+			}}
+		})
+		h.commit()
+		if got := h.find("item").frame.Size.Width; got < 93 {
+			t.Errorf("item width = %v, want at least 93", got)
+		}
+	})
+	t.Run("MaxContent height in a row", func(t *testing.T) {
+		h := newHost(t, Size{Width: 100, Height: 100}, func(*Scope) Node {
+			return View{Style: Style{Direction: Row, Width: Pt(100), Height: Pt(10)}, Children: []Node{
+				View{TestID: "item", Style: Style{MinHeight: MaxContent, Overflow: Hidden},
+					Children: []Node{Text{Content: "WW WW WW WW", MaxLines: 1}}},
+			}}
+		})
+		h.commit()
+		if got := h.find("item").frame.Size.Height; got < 17 {
+			t.Errorf("item height = %v, want at least 17", got)
+		}
+	})
+}
+
+// TestContentIsMeasuredAtTheWidthItsLimitsGive is #6752: a box sized by its content between a min and a max took its height from text wrapped in the space around it, not in the width the box ends up with.
+func TestContentIsMeasuredAtTheWidthItsLimitsGive(t *testing.T) {
+	const lineHeight = 18
+	text := strings.Repeat("字", 150)
+	limits := map[string]struct {
+		style Style
+		width Points
+	}{
+		"max":         {Style{MaxWidth: Pt(320)}, 320},
+		"max percent": {Style{MaxWidth: Pct(80)}, 320},
+		"min":         {Style{MinWidth: Pt(500)}, 500},
+		"min percent": {Style{MinWidth: Pct(125)}, 500},
+	}
+	insets := map[string]struct {
+		style Style
+		inset Points
+	}{
+		"bare":    {Style{}, 0},
+		"padding": {Style{Padding: All(12)}, 12},
+		"border":  {Style{BorderWidth: 12}, 12},
+	}
+	places := map[string]func(box Style, content Node) Node{
+		"overlay": func(box Style, content Node) Node {
+			return Overlay{TestID: "box", Style: box, Children: []Node{content}}
+		},
+		"absolute": func(box Style, content Node) Node {
+			box.Position = Absolute
+			return View{TestID: "box", Style: box, Children: []Node{content}}
+		},
+		"flex item": func(box Style, content Node) Node {
+			box.AlignSelf, box.FlexShrink = AlignStart, NoShrink
+			return View{TestID: "box", Style: box, Children: []Node{content}}
+		},
+		"grid item": func(box Style, content Node) Node {
+			return View{Style: Style{Display: DisplayGrid, JustifyItems: AlignStart}, Children: []Node{
+				View{TestID: "box", Style: box, Children: []Node{content}}}}
+		},
+	}
+	for place, build := range places {
+		for limit, l := range limits {
+			if place == "grid item" && limit == "min" {
+				continue // Its track takes the minimum, so its percentages and space are not the surface's.
+			}
+			for side, in := range insets {
+				t.Run(place+"/"+limit+"/"+side, func(t *testing.T) {
+					h := newHost(t, Size{Width: 400, Height: 800}, func(*Scope) Node {
+						return build(l.style.Merge(in.style), View{TestID: "card", Children: []Node{
+							Text{TestID: "text", Content: text, Style: Style{LineHeight: lineHeight}}}})
+					})
+					h.commit()
+					width := l.width - 2*in.inset
+					wrapped := h.find("text").text.size(width)
+					height := wrapped.Height
+					if height < 2*lineHeight {
+						t.Fatalf("the text takes %v at %v, want it to wrap", height, width)
+					}
+					if l.style.MinWidth.IsAuto() {
+						width = ceil(wrapped.Width, 1) // The box hugs the widest line.
+					}
+					if got, want := h.find("text").frame.Size, (Size{Width: width, Height: height}); got != want {
+						t.Errorf("text = %v, want %v", got, want)
+					}
+					if got, want := h.find("card").frame.Size, (Size{Width: width, Height: height}); got != want {
+						t.Errorf("card = %v, want %v", got, want)
+					}
+					if got, want := h.find("box").frame.Size, (Size{Width: width + 2*in.inset, Height: height + 2*in.inset}); got != want {
+						t.Errorf("box = %v, want %v", got, want)
+					}
+				})
+			}
+		}
+	}
 }

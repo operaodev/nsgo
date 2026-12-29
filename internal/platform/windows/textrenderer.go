@@ -30,18 +30,18 @@ func hiddenEffectQueryInterface(h *hiddenEffect, iid *guid, out *unsafe.Pointer)
 
 func hiddenEffectKeep(*hiddenEffect) uintptr { return 1 }
 
-// textRange is a UTF-16 range on an IDWriteTextLayout.
-type textRange struct{ start, length uint32 }
-
 // textDrawContext is passed as clientDrawingContext to IDWriteTextLayout::Draw.
 type textDrawContext struct {
 	shifts       map[*comObject]float32
 	dc           *comObject
 	defaultBrush *comObject
 	layerBrush   *comObject
-	scale        float32
-	colorFont    bool
-	shadow       bool
+	// fillBrush, when set, draws every glyph run in one brush: the
+	// backgroundClip: text fill.
+	fillBrush *comObject
+	scale     float32
+	colorFont bool
+	shadow    bool
 }
 
 // textRenderer is an immortal IDWriteTextRenderer used for layouts with hidden spans: it skips any glyph run carrying hiddenEffect and draws the rest (translating color glyph runs when colorFont is set).
@@ -57,6 +57,13 @@ var (
 			return nil
 		}
 		return f.query(&iidDWriteFactory2)
+	})
+	theDWriteFactory4 = sync.OnceValue(func() *comObject {
+		f := dwriteFactory()
+		if f == nil {
+			return nil
+		}
+		return f.query(&iidDWriteFactory4)
 	})
 )
 
@@ -124,13 +131,16 @@ func textDrawGlyphRunWords(r *textRenderer, ctx *textDrawContext, xBits, yBits, 
 	x, y := math.Float32frombits(uint32(xBits)), math.Float32frombits(uint32(yBits))
 	y -= ctx.shifts[effect]
 	brush := ctx.defaultBrush
-	if !ctx.shadow && effect != nil {
+	if ctx.fillBrush != nil {
+		brush = ctx.fillBrush
+	} else if !ctx.shadow && effect != nil {
 		brush = effect
 	}
 	if brush == nil {
 		return sOK
 	}
-	if ctx.colorFont && !ctx.shadow && drawColorGlyphRun(ctx.dc, x, y, measuringMode, glyphRunPtr, descPtr, brush, ctx.layerBrush) {
+	if ctx.colorFont && ctx.fillBrush == nil && !ctx.shadow &&
+		drawColorGlyphRun(ctx.dc, x, y, measuringMode, glyphRunPtr, descPtr, brush, ctx.layerBrush) {
 		return sOK
 	}
 	ctx.dc.callPoint(rtDrawGlyphRun, x, y, glyphRunPtr, brush.ptr(), measuringMode)

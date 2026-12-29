@@ -49,17 +49,42 @@ const (
 	scanRightShift = 0x36
 	vkLButton      = 0x01
 	wmContextMenu  = 0x007B
-	contextFromKey = ^uintptr(0) // lParam -1: Shift+F10 or the menu key
+	contextFromKey = ^uintptr(0) // lParam -1: the menu key
 )
 
-// setClipboard puts text on the clipboard and reports whether it did; it does not while another app holds the clipboard open.
+// Another app holds the clipboard only for the moment it reads or writes it, as clipboard managers, remote desktops and virtual machines do right after each change.
+const (
+	clipboardTries = 10
+	clipboardPause = 10 * time.Millisecond
+)
+
+// openClipboard opens the clipboard for the window, trying again for up to a tenth of a second while another app holds it, as .NET's and Chromium's do. closeClipboard closes it.
+func (w *window) openClipboard() error {
+	for try := 1; ; try++ {
+		ok, _, err := openClipboard.Call(w.hwnd)
+		if ok != 0 {
+			return nil
+		}
+		if try == clipboardTries {
+			return err
+		}
+		time.Sleep(clipboardPause)
+	}
+}
+
+// clipboardLines ends text's lines with CR LF, as CF_UNICODETEXT has them; Win32 edit controls show no break at a lone line feed.
+func clipboardLines(text string) string {
+	return strings.ReplaceAll(strings.ReplaceAll(text, "\r\n", "\n"), "\n", "\r\n")
+}
+
+// setClipboard puts text on the clipboard and reports whether it did; it does not while another app keeps the clipboard open.
 func (w *window) setClipboard(text string) (ok bool) {
-	if r, _, _ := openClipboard.Call(w.hwnd); r == 0 {
+	if w.openClipboard() != nil {
 		return false
 	}
 	defer closeClipboard.Call()
 	emptyClipboard.Call()
-	units := utf16.Encode([]rune(text + "\x00"))
+	units := utf16.Encode([]rune(clipboardLines(text) + "\x00"))
 	size := uintptr(len(units) * 2)
 	h, _, _ := globalAlloc.Call(gmemMoveable, size)
 	if h == 0 {
@@ -79,9 +104,9 @@ func (w *window) setClipboard(text string) (ok bool) {
 	return true
 }
 
-// clipboard returns the clipboard's text, "" when it holds none.
+// clipboard returns the clipboard's text, its lines ended by line feeds as NSGo's text has them, "" when it holds none.
 func (w *window) clipboard() string {
-	if r, _, _ := openClipboard.Call(w.hwnd); r == 0 {
+	if w.openClipboard() != nil {
 		return ""
 	}
 	defer closeClipboard.Call()
@@ -90,7 +115,8 @@ func (w *window) clipboard() string {
 	if len(data) < 2 {
 		return ""
 	}
-	return syscall.UTF16ToString(unsafe.Slice((*uint16)(unsafe.Pointer(&data[0])), len(data)/2))
+	text := syscall.UTF16ToString(unsafe.Slice((*uint16)(unsafe.Pointer(&data[0])), len(data)/2))
+	return strings.NewReplacer("\r\n", "\n", "\r", "\n").Replace(text)
 }
 
 // editing reports whether a text field or a page has the keyboard focus.
@@ -350,7 +376,7 @@ func (w *window) fullScreenKey(vk, lParam uintptr) bool {
 	if vk != vkF11 || keyDown(vkControl) || keyMessageAlt(lParam) || keyDown(vkShift) || keyDown(vkLWin) || keyDown(vkRWin) || !w.canGoFullScreen() {
 		return false
 	}
-	if ref, ok := w.chrome.keys["f11"]; ok && (ref.id != 0 || ref.role != driver.MenuToggleFullScreen) {
+	if ref, _, ok := w.lookupMenuShortcut("f11"); ok && (ref.id != 0 || ref.role != driver.MenuToggleFullScreen) {
 		return false
 	}
 	if !repeated(lParam) {
@@ -362,7 +388,7 @@ func (w *window) fullScreenKey(vk, lParam uintptr) bool {
 // isComposingKey reports whether an input method is actively composing on the
 // focused field or this message is VK_PROCESSKEY (0xE5).
 func (w *window) isComposingKey(vk uintptr) bool {
-	return vk == 0xe5 || (w.focus != nil && w.focus.isComposing())
+	return vk == 0xe5 || (w.focus != nil && (w.focus.isComposing() || w.focus.model.composition != nil))
 }
 
 // keyDown offers a key going down to the focused view that hears keys (View.OnKeyDown), before the keymap and the view's own keys, and reports whether it consumed the key. A modifier alone is reported but never consumed: no binding takes one, and the window follows the modifiers through its messages. Where no view that hears keys has the focus and the surface asked for held keys, the down is reported asynchronously with ID 0 and consumes nothing. Either way the window records the key with the view and the name it reported, the first time the key is seen going down, even as an auto-repeat (a key held as the window got the keyboard), so its up reaches the same view (keyUp); a recorded key going down again without repeating lost its up, which it reports first. Keys typed while a text field or a page has the focus are neither reported nor recorded; an input method composing sends VK_PROCESSKEY, which has no name.
@@ -444,6 +470,15 @@ func (w *window) passingField(name string, vk, lParam uintptr) *view {
 	return nil
 }
 
+// appTakesKey offers a key going down to the view with the focus and then to the app's and the application menu's shortcuts, and reports whether one took it. The menu key opens no context menu then (menuKeyTaken).
+func (w *window) appTakesKey(vk, lParam uintptr) bool {
+	taken := w.keyDown(vk, lParam) || w.shortcut(vk, lParam)
+	if vk == vkApps {
+		w.menuKeyTaken = taken
+	}
+	return taken
+}
+
 // keyUp reports a key the window recorded going down coming up (driver.EventKeyUp), to the view its down went to wherever the focus is now, with the modifiers still held, which GetKeyState no longer counts the released key among. An up the window recorded no down for (a key pressed in a field, or before the window had the keyboard) is not reported.
 func (w *window) keyUp(vk, lParam uintptr) {
 	if w.engine == nil {
@@ -496,31 +531,9 @@ func (w *window) releaseKeys() {
 // the app's own first, as driver.FindKey decides for a focused field and a
 // held key (lParam's repeat bit), then the application menu's.
 func (w *window) shortcut(vk, lParam uintptr) bool {
-	if len(w.keys) == 0 && len(w.chrome.keys) == 0 {
+	names := w.shortcutNames(vk, lParam)
+	if len(names) == 0 {
 		return false
-	}
-	name := keyName(vk)
-	if name == "" {
-		return false
-	}
-	ctrl, alt, shift := keyDown(vkControl), keyMessageAlt(lParam), keyDown(vkShift)
-	meta := keyDown(vkLWin) || keyDown(vkRWin)
-	var names []string
-	for _, control := range []string{"mod", "ctrl"} {
-		var parts []string
-		if ctrl {
-			parts = append(parts, control)
-		}
-		if alt {
-			parts = append(parts, "alt")
-		}
-		if shift {
-			parts = append(parts, "shift")
-		}
-		if meta {
-			parts = append(parts, "meta")
-		}
-		names = append(names, strings.Join(append(parts, name), "+"))
 	}
 	if id, consumed := w.keyMatcher.Match(names, w.focusKeyUse(), repeated(lParam), time.Now()); consumed {
 		if id != 0 {
@@ -529,6 +542,37 @@ func (w *window) shortcut(vk, lParam uintptr) bool {
 		return true
 	}
 	return slices.ContainsFunc(names, w.menuShortcut)
+}
+
+// shortcutTakes reports whether a shortcut may take a key press, without running it.
+func (w *window) shortcutTakes(vk, lParam uintptr) bool {
+	names := w.shortcutNames(vk, lParam)
+	if len(names) == 0 {
+		return false
+	}
+	matcher := w.keyMatcher // Match advances only the copy
+	_, consumed := matcher.Match(names, w.focusKeyUse(), repeated(lParam), time.Now())
+	return consumed || slices.ContainsFunc(names, func(name string) bool { _, _, ok := w.lookupMenuShortcut(name); return ok })
+}
+
+// hasMenuShortcuts reports whether an application menu's shortcuts reach w (lookupMenuShortcut).
+func (w *window) hasMenuShortcuts() bool {
+	opener := w.menuOpener()
+	return len(w.chrome.keys) > 0 || opener != nil && len(opener.chrome.keys) > 0
+}
+
+// shortcutNames returns the names a key press may have among the app's and the application menu's shortcuts, none when it can be none of them.
+func (w *window) shortcutNames(vk, lParam uintptr) []string {
+	if len(w.keys) == 0 && !w.hasMenuShortcuts() || w.isComposingKey(vk) {
+		return nil
+	}
+	layout, _, _ := activeKeyboardLayout.Call(0)
+	name := layoutKeyName(vk, layout)
+	if name == "" {
+		return nil
+	}
+	w.keyNaming.Saw(layoutChar('A', 0, layout)) // a letter on every layout, so punctuation on a letter's key has its Latin name at once
+	return w.keyNaming.ShortcutNames(name, positionOfKey(vk, lParam), keyMessageModifiers(lParam), false)
 }
 
 func keyDown(vk uintptr) bool {
@@ -559,25 +603,33 @@ func modifiers() driver.Modifiers {
 var keyNames = map[uintptr]string{
 	0x08: "backspace", 0x09: "tab", 0x0D: "enter", 0x1B: "escape", 0x20: "space",
 	0x21: "pageup", 0x22: "pagedown", 0x23: "end", 0x24: "home",
-	0x25: "left", 0x26: "up", 0x27: "right", 0x28: "down", 0x2C: "printscreen", 0x2E: "delete",
+	0x25: "left", 0x26: "up", 0x27: "right", 0x28: "down", 0x2C: "printscreen", 0x2D: "insert", 0x2E: "delete", vkApps: "contextmenu",
 	vkAdd: "+",
 }
 
 // keyName names a virtual key as core.NormalizeKey does, or "" for the
-// modifiers and keys it has no name for.
+// modifiers and keys it has no name for, on the active keyboard layout.
 func keyName(vk uintptr) string {
+	layout, _, _ := activeKeyboardLayout.Call(0)
+	return layoutKeyName(vk, layout)
+}
+
+// layoutKeyName is keyName on a keyboard layout. A layout without Latin letters keeps their virtual keys for its own letters, so there the key has what it types, as driver.DOMKeyName decides.
+func layoutKeyName(vk, layout uintptr) string {
 	switch {
 	case keyNames[vk] != "":
 		return keyNames[vk]
-	case vk >= 'A' && vk <= 'Z', vk >= '0' && vk <= '9':
-		return strings.ToLower(string(rune(vk)))
+	case vk >= 'A' && vk <= 'Z':
+		return driver.DOMKeyName(layoutChar(vk, 0, layout), "Key"+string(rune(vk)), false)
+	case vk >= '0' && vk <= '9':
+		return driver.DOMKeyName(layoutChar(vk, 0, layout), "Digit"+string(rune(vk)), false)
 	case vk >= 0x60 && vk <= 0x69: // the keypad's digits
 		return string(rune('0' + vk - 0x60))
 	case vk >= 0x70 && vk <= 0x87:
 		return "f" + strconv.Itoa(int(vk-0x6F))
 	}
 	// Punctuation, as the keyboard layout types it unshifted.
-	c, _, _ := mapVirtualKeyW.Call(vk, mapvkVKToChar)
+	c, _, _ := keyCodeVirtualKey.Call(vk, mapvkVKToChar, layout)
 	if r := rune(c & 0xffff); c&0x80000000 == 0 && unicode.IsPrint(r) && r != ' ' {
 		return string(unicode.ToLower(r))
 	}
@@ -588,12 +640,17 @@ func hit(v *view, p driver.Point, match func(*view) bool) *view {
 	return viewtree.Hit(v, p, match)
 }
 
+// above reports whether v shows above modal m though it is not in it.
+func above(v, m *view) bool {
+	return viewtree.Above(v, m, func(v *view) *view { return v.parent }, func(v *view) []*view { return v.children })
+}
+
 func viewAt(v *view, p driver.Point, match func(*view) bool) *view {
 	return viewtree.ViewAt(v, p, match)
 }
 
 func (v *view) PointerVisibility() (hidden, transparent bool) {
-	return v.viewStyle().Hidden, v.viewStyle().Opacity <= 0
+	return v.viewStyle().Hidden, v.kind != driver.KindModal && v.shownStyle().Opacity <= 0
 }
 
 func (v *view) PointerChildren(local driver.Point) (driver.Point, []*view) {
@@ -639,7 +696,12 @@ func (w *window) pressTarget(at driver.Point) *view {
 	if root == nil {
 		return nil
 	}
-	return viewAt(root, at, func(v *view) bool { return v.events.Has(driver.EventPress) || v.kind == driver.KindInput })
+	return viewAt(root, at, func(v *view) bool {
+		if v.linkText() {
+			return v.linkAt(at)
+		}
+		return v.events.Has(driver.EventPress) || v.kind == driver.KindInput
+	})
 }
 
 // pressOn reports a click at at on v, its press target, with the
@@ -659,12 +721,26 @@ func (w *window) pressOn(v *view, at driver.Point) {
 	w.engine.Dispatch(ev)
 }
 
-func textOf(v *view) (*textLayout, bool) {
+type indexedText interface {
+	indexAt(x, y float32) int
+}
+
+func textOf(v *view) (indexedText, bool) {
 	if v == nil || v.kind != driver.KindText {
 		return nil, false
 	}
-	l, ok := v.text.(*textLayout)
+	l, ok := v.text.(indexedText)
 	return l, ok
+}
+
+// contextMenuKey opens the context menu the menu key or Shift+F10 asks for, once what else uses keys left them: the focused field's, or the one of the view with the focus or the nearest around it.
+func (w *window) contextMenuKey() {
+	if w.scanner != nil || w.alert != nil || w.fullscreenVideo != nil || w.fieldContextMenu(nil) {
+		return
+	}
+	if v := w.controlFocus; w.focusableView(v) {
+		w.engine.Dispatch(driver.Event{Kind: driver.EventContextMenu, ID: v.id, Modifiers: modifiers(), Keyboard: true})
+	}
 }
 
 // contextIndexAt returns the UTF-8 byte offset of the glyph under surface
@@ -701,7 +777,7 @@ func (w *window) contextMenu(at driver.Point) {
 	})
 	if v != nil {
 		ev := driver.Event{Kind: driver.EventContextMenu, ID: v.id,
-			Point: v.surfacePoint(at), Page: at, Modifiers: modifiers()}
+			Point: v.surfacePoint(at), Page: at, Modifiers: modifiers(), Pointer: mousePointerKind()}
 		if v.kind == driver.KindText {
 			ev.Index = idx
 		}

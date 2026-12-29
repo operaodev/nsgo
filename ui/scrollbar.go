@@ -34,6 +34,7 @@ type Scrollbar struct {
 	Horizontal bool
 	Mode       func() base.ScrollbarMode
 	Label      string
+	LabelFunc  func() string
 	TestID     string
 	Style      core.Style
 }
@@ -41,6 +42,7 @@ type Scrollbar struct {
 // Render implements core.Node.
 func (s Scrollbar) Render(cx *core.Scope) core.Node {
 	look := scrollbarLook(cx, s.Horizontal)
-	return base.Scrollbar{Scroll: s.Scroll, Horizontal: s.Horizontal, Mode: s.Mode, Label: s.Label, TestID: s.TestID,
+	label, labelFunc := textPair(s.Label, s.LabelFunc)
+	return base.Scrollbar{Scroll: s.Scroll, Horizontal: s.Horizontal, Mode: s.Mode, Label: label, LabelFunc: labelFunc, TestID: s.TestID,
 		Style: look.Style.Merge(s.Style), ThumbStyle: look.ThumbStyle, ThumbStyleFunc: look.ThumbStyleFunc}
 }

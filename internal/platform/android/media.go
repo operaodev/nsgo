@@ -107,7 +107,7 @@ func (s *surface) configureNative(key nativeKey, c *driver.NativeConfig) nativeI
 		s.natives[key] = v
 		factory := s.components[c.Component]
 		if factory == nil && c.Component == driver.TabBarComponent {
-			factory = newTabBar
+			factory = s.newTabBar
 		}
 		if factory == nil && c.Component == driver.SwitchComponent {
 			factory = newSystemSwitch

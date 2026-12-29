@@ -34,6 +34,7 @@ const (
 	callCall    = 1 // a call or post of the app's
 	callOpenURL = 2 // a URL the app opens, for the host's handler
 	callError   = 3 // a failure the app did not catch
+	callStopped = 4 // the app ended by itself, though its process goes on, and why
 )
 
 // embedHost is the surface's end of the channel.
@@ -63,12 +64,15 @@ func newEmbedHost() *embedHost {
 
 // options are what the engine takes of the host.
 func (s *surface) hostOptions() engine.HostOptions {
-	return engine.HostOptions{Channel: s.host.ch, Settings: s.host.settings, OnError: func(err error) {
-		s.send(msgHostCall, func(w *writer) {
-			w.byte(callError)
-			w.str(err.Error())
-		})
-	}}
+	tell := func(part byte) func(error) {
+		return func(err error) {
+			s.send(msgHostCall, func(w *writer) {
+				w.byte(part)
+				w.str(err.Error())
+			})
+		}
+	}
+	return engine.HostOptions{Channel: s.host.ch, Settings: s.host.settings, OnError: tell(callError), OnStopped: tell(callStopped)}
 }
 
 // hostMessage handles a msgHost.

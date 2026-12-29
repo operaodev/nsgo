@@ -330,13 +330,16 @@ func (p *classProps) resolveCurrent(s *Style) {
 		}
 		*c = r
 	}
-	for _, c := range []*Color{&p.ringColor, &p.insetRingColor, &p.shadowColor,
-		&p.insetShadowColor, &p.ringOffsetColor, &p.textShadowColor, &p.dropColor} {
-		resolveProp(c, false)
-	}
-	for _, c := range []*Color{&p.gradient.from.color, &p.gradient.via.color, &p.gradient.to.color} {
-		resolveProp(c, true)
-	}
+	resolveProp(&p.ringColor, false)
+	resolveProp(&p.insetRingColor, false)
+	resolveProp(&p.shadowColor, false)
+	resolveProp(&p.insetShadowColor, false)
+	resolveProp(&p.ringOffsetColor, false)
+	resolveProp(&p.textShadowColor, false)
+	resolveProp(&p.dropColor, false)
+	resolveProp(&p.gradient.from.color, true)
+	resolveProp(&p.gradient.via.color, true)
+	resolveProp(&p.gradient.to.color, true)
 }
 
 // filterPart is one filter function a utility sets.
@@ -447,7 +450,17 @@ func (p *classProps) finish(s *Style) {
 	}
 	p.resolveCurrent(s)
 	if p.hasRing || p.hasShadow || p.insetShadows != nil || p.hasInsetRing {
-		var out []BoxShadow
+		capN := len(p.insetShadows) + len(p.shadows)
+		if p.hasInsetRing {
+			capN++
+		}
+		if p.hasRing {
+			capN++
+			if p.ringOffset > 0 && !p.ringInset {
+				capN++
+			}
+		}
+		out := make([]BoxShadow, 0, capN)
 		for _, sh := range p.insetShadows {
 			out = append(out, tint(sh, p.insetShadowColor, 0))
 		}
@@ -471,9 +484,6 @@ func (p *classProps) finish(s *Style) {
 		}
 		for _, sh := range p.shadows {
 			out = append(out, tint(sh, p.shadowColor, p.shadowAlpha))
-		}
-		if out == nil {
-			out = []BoxShadow{}
 		}
 		s.Shadows = out
 	}
@@ -544,7 +554,7 @@ func (p *classProps) finish(s *Style) {
 
 type classRule struct {
 	cond      classCond
-	decls     []classDecl
+	decl      classDecl
 	rank      classRank
 	important bool
 	relations []classRelation
@@ -583,6 +593,8 @@ type classList struct {
 	// peerDependent is set when rules follow preceding siblings.
 	peerDependent bool
 	unknown       []string
+	// hasImportant is set when any rule carries the ! important modifier.
+	hasImportant bool
 	// spacing is set when the view gives its children margins.
 	spacing    bool
 	relational bool
@@ -660,38 +672,54 @@ func (rt *runtime) parseClasses(env *classEnv, s string) *classList {
 }
 
 func (t *tailwindTheme) parse(s string) *classList {
-	return t.parseFor(s, DefaultTheme(), hostColors{})
+	return t.parseFor(s, &defaultThemeTemplate, hostColors{})
 }
 
 func (t *tailwindTheme) parseFor(s string, theme *Theme, host hostColors) *classList {
 	parser := *t
 	parser.palette, parser.hostColors = theme, host
 	l := &classList{tw: t, theme: theme, tokens: host.id, class: s}
+	if s != "" {
+		l.rules = make([]classRule, 0, strings.Count(s, " ")+1)
+	}
+	needsSort := false
 	for token := range strings.FieldsSeq(s) {
+		before := len(l.rules)
 		if !parser.parseToken(l, token) {
 			l.unknown = append(l.unknown, token)
+		} else if len(l.rules) > before {
+			r := &l.rules[len(l.rules)-1]
+			if r.important || len(r.rank) > 0 {
+				needsSort = true
+			}
 		}
 	}
 	// Stable: equal ranks keep the order of the string.
-	slices.SortStableFunc(l.rules, func(a, b classRule) int {
-		if a.important != b.important {
-			if a.important {
-				return 1
+	if needsSort && len(l.rules) > 1 {
+		slices.SortStableFunc(l.rules, func(a, b classRule) int {
+			if a.important != b.important {
+				if a.important {
+					return 1
+				}
+				return -1
 			}
-			return -1
-		}
-		return a.rank.compare(b.rank)
-	})
+			return a.rank.compare(b.rank)
+		})
+	}
 	return l
 }
 
 // splitVariants splits a token at the colons outside brackets: the
 // variants, then the utility.
 func splitVariants(token string) []string {
-	var parts []string
+	return splitVariantsInto(token, nil)
+}
+
+func splitVariantsInto(token string, parts []string) []string {
 	depth, start := 0, 0
-	var quote rune
-	for i, c := range token {
+	var quote byte
+	for i := 0; i < len(token); i++ {
+		c := token[i]
 		if quote != 0 {
 			if c == quote {
 				quote = 0
@@ -716,8 +744,15 @@ func splitVariants(token string) []string {
 }
 
 func (t *tailwindTheme) parseToken(l *classList, token string) bool {
-	parts := splitVariants(token)
-	utility, variants := parts[len(parts)-1], parts[:len(parts)-1]
+	var utility string
+	var variants []string
+	var vbuf [6]string
+	if strings.IndexByte(token, ':') < 0 {
+		utility = token
+	} else {
+		parts := splitVariantsInto(token, vbuf[:0])
+		utility, variants = parts[len(parts)-1], parts[:len(parts)-1]
+	}
 	important := false
 	if u, ok := strings.CutPrefix(utility, "!"); ok {
 		utility, important = u, true
@@ -791,16 +826,19 @@ func (t *tailwindTheme) parseToken(l *classList, token string) bool {
 		return true
 	}
 	t.sawStep = false
-	decls, env := t.utility(utility)
+	decl, env := t.utility(utility)
 	step := t.sawStep
 	t.sawStep = false
-	if decls == nil {
+	if decl == nil {
 		return false
 	}
 	if (cond.placeholder || cond.selection) && !colorOnly(utility, cond.placeholder) {
 		return false
 	}
-	l.rules = append(l.rules, classRule{cond: cond, decls: decls, rank: rank, important: important, relations: relations})
+	if important {
+		l.hasImportant = true
+	}
+	l.rules = append(l.rules, classRule{cond: cond, decl: decl, rank: rank, important: important, relations: relations})
 	// The states a rule reads of the view with the classes are its own; the others are read of views its selectors reach.
 	own := &cond
 	if len(relations) > 0 {
@@ -1195,8 +1233,14 @@ func (l *classList) resolveInto(env *classEnv, normal, important *Style, normalP
 	*important = Style{}
 	*normalProps = classProps{}
 	*importantProps = classProps{}
-	var parts map[*Style]*classProps
-	var order []*Style
+	type statePropsEntry struct {
+		s *Style
+		p classProps
+	}
+	var stateBuf [4]statePropsEntry
+	stateN := 0
+	var extraParts map[*Style]*classProps
+	var extraOrder []*Style
 	type stateFill struct{ background, gradient bool }
 	var normalFill, importantFill stateFill
 	var resolvedFills map[*Style]stateFill
@@ -1207,15 +1251,26 @@ func (l *classList) resolveInto(env *classEnv, normal, important *Style, normalP
 		if s == important {
 			return importantProps
 		}
-		if parts == nil {
-			parts = map[*Style]*classProps{}
+		for i := range stateN {
+			if stateBuf[i].s == s {
+				return &stateBuf[i].p
+			}
 		}
-		if c := parts[s]; c != nil {
+		if stateN < len(stateBuf) {
+			idx := stateN
+			stateN++
+			stateBuf[idx] = statePropsEntry{s: s, p: classProps{state: true}}
+			return &stateBuf[idx].p
+		}
+		if extraParts == nil {
+			extraParts = map[*Style]*classProps{}
+		}
+		if c := extraParts[s]; c != nil {
 			return c
 		}
 		c := &classProps{state: true}
-		parts[s] = c
-		order = append(order, s)
+		extraParts[s] = c
+		extraOrder = append(extraOrder, s)
 		return c
 	}
 	for i := range l.rules {
@@ -1235,9 +1290,7 @@ func (l *classList) resolveInto(env *classEnv, normal, important *Style, normalP
 		case c.placeholder || c.selection:
 			var s Style
 			var sp classProps
-			for _, d := range r.decls {
-				d(&s, &sp, env)
-			}
+			r.decl(&s, &sp, env)
 			if c.placeholder {
 				if s.Color != 0 {
 					base.PlaceholderColor = s.Color
@@ -1265,9 +1318,7 @@ func (l *classList) resolveInto(env *classEnv, normal, important *Style, normalP
 		if r.resolvedState {
 			var probe Style
 			var pp classProps
-			for _, d := range r.decls {
-				d(&probe, &pp, env)
-			}
+			r.decl(&probe, &pp, env)
 			bg := probe.hasBackground()
 			grad := probe.Gradients != nil || pp.gradient != (gradientParts{})
 			switch target {
@@ -1287,20 +1338,31 @@ func (l *classList) resolveInto(env *classEnv, normal, important *Style, normalP
 				resolvedFills[target] = fill
 			}
 		}
-		for _, d := range r.decls {
-			d(target, tp, env)
-		}
+		r.decl(target, tp, env)
 	}
 	normalProps.finish(normal)
 	if normalFill.background && !normalFill.gradient {
 		normal.Gradients = []Gradient{}
 	}
-	importantProps.finish(important)
-	if importantFill.background && !importantFill.gradient {
-		important.Gradients = []Gradient{}
+	if l.hasImportant {
+		importantProps.finish(important)
+		if importantFill.background && !importantFill.gradient {
+			important.Gradients = []Gradient{}
+		}
 	}
-	for _, s := range order {
-		cp := parts[s]
+	for i := range stateN {
+		s := stateBuf[i].s
+		cp := &stateBuf[i].p
+		cp.gradient.inherit(normalProps.gradient)
+		cp.finish(s)
+		if resolvedFills != nil {
+			if fill := resolvedFills[s]; fill.background && !fill.gradient {
+				s.Gradients = []Gradient{}
+			}
+		}
+	}
+	for _, s := range extraOrder {
+		cp := extraParts[s]
 		cp.gradient.inherit(normalProps.gradient)
 		cp.finish(s)
 		if resolvedFills != nil {

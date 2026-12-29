@@ -15,6 +15,9 @@ const FirstFrame = 50 * time.Millisecond
 // HandleBand is the width of the band that takes a drag to resize.
 const HandleBand core.Points = 3
 
+// HandleStep is how far a key or an action of assistive technology moves a handle.
+const HandleStep core.Points = 10
+
 // Part is the class and styles the app gives one of a component's parts.
 type Part struct {
 	Class string
@@ -47,6 +50,19 @@ var Fill = core.Style{Position: core.Absolute, Top: core.Pt(0), Right: core.Pt(0
 // Cover is an overlay over its whole root view; overlays are as large as
 // their content otherwise.
 var Cover = core.Style{Position: core.Absolute, Top: core.Pt(0), Left: core.Pt(0), Width: core.Pct(100), Height: core.Pct(100)}
+
+// Backdrop gives v, a backdrop, press for its presses, except one that goes on the double click its popup opened on.
+func Backdrop(v core.View, press func()) core.View {
+	// Hearing the press go down has the core count it from there, however long it is held.
+	v.OnPressDown = func(core.PressEvent) {}
+	v.OnPress = func(e core.PressEvent) {
+		if !e.Carried {
+			press()
+		}
+	}
+	v.NoFocus = true
+	return v
+}
 
 // Important returns class with every utility Important (opacity-0 is
 // opacity-0!), as NSH's toast root does.

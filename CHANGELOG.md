@@ -1,199 +1,255 @@
 # Changelog
 
-## [0.7.0] - 2026-12-17
+## [0.8.0] - 2026-12-28
 
-NSGo 0.7.0 replaces Sparkle and WinSparkle with a built-in signed updater, adds GPU compute, ray queries, real-time camera/screen/voice APIs, and in-app DevTools, and includes breaking API changes listed below.
+NSGo 0.8.0 unifies semantic theme colors into `core.Color`, adds three-column `SplitView` navigation, rich-editor toolbars and whole-document screen-reader support, compressed/CUDA GPU textures, and pure-Go DMG packaging, and includes breaking API changes listed below.
 
 ### Highlights
 
-- **Built-in direct updater.** Replace Sparkle and WinSparkle with signed `nsgo-update.yaml` manifests, mirror fallback, multi-channel feeds, headless APIs, localized notes, and hybrid ML-DSA-65/Ed25519 keys. (#4709, #4713, #4716, #4727 by @oneo-me)
-- **GPU compute and ray queries.** Run WGSL compute pipelines on Metal, Direct3D 11, OpenGL, and headless Vulkan, with BLAS/TLAS acceleration structures and `ray_query` on Metal, Vulkan, and software. (#4581, #4620, #4621, #4623, #4695, #4803 by @oneo-me)
-- **Real-time camera, screen capture, and voice.** Stream raw camera frames with `camera`, pick displays or windows in `screencapture`, and run full-duplex voice I/O with OS echo cancellation in `audio/voice`. (#4535, #4536, #4537, #4538)
-- **In-app DevTools panel.** Inspect live elements, reactive state, logs, and commit profiles inside running apps via `devtools`, enabled with `-panel` or `dev.panel: true` and omitted from release builds.
+- **Semantic theme colors.** Widen `core.Color` to `uint64` carrying theme tokens, `currentColor`, and `color-mix()` on `Style` and `Canvas`, with `geometry` value types and `HStack`/`VStack`/`ZStack`. (#5162, #5164, #5190, #5242 by @oneo-me)
+- **SplitView and rich-editor UX.** Add three-column `SplitView` (Liquid Glass on iOS), `richeditor` toolbars, `Details`, and block drag handles, and read whole documents to screen readers. (#4813, #5030, #5041, #5250, #5293, #5810, #5812 by @oneo-me)
+- **GPU compute, compressed/CUDA textures, and present modes.** Add `gpu.NewComputeRenderer`, BC/BC6H/ETC2/ASTC/KTX2 and `ExternalCUDA` textures, `gpu.Waker`, and mailbox/immediate present. (#2296, #5405, #5487, #5636, #5910, #5918, #6018 by @oneo-me, @houko)
+- **Pure-Go DMG, SVG icons, delta patches, and `nsgo serve`.** Build mountless macOS DMGs and `icon.svg` assets in Go, package external builds, serve web builds, and ship binary update patches. (#4936, #5055, #5275, #5319, #5669 by @oneo-me, @Moraxyc)
 
 ### Breaking
 
-- Rename `Bounds` and `PageBounds` to `Frame` and `Page` on `core.CaretEvent` and `editor.Bounds`. (#3727, #3728 by @Laotree)
-- Replace `DesktopViewProps.DragValue` and `core.DragValue` with `desktop.StartDrag` and updated `nsgotest` drag helpers. (#4756 by @oneo-me)
-- Require non-empty `BundleIDs` and X.509 certificate verification by default in `verify.GameCenterVerifier`. (#3865)
-- Apple: Draw iPhone text at authored sizes instead of 17/13 scaling and remove `nsgo.UseAuthoredFontSizes`. (#4233 by @oneo-me)
-- Use `core.Notification.Image` only for large pictures and move avatars to `core.Notification.Icon`. (#4645 by @Moraxyc)
-- Return `([]string, error)` from `core.Scope.RegisterFont` with the registered font family names. (#4592, #4664 by @oneo-me)
-- Change `base/richeditor` `Plugin.HandleClick` to receive `(v *Session, c Click)` instead of separate arguments.
-- Add optional `...core.ClipboardOptions` to `core.Scope.SetClipboard`, changing its method-value type. (#4142 by @houko)
-- Change `core.CurrentColor` to `core.DeferredColor` and restrict `core.ParseColor` to concrete CSS colors. (#4296, #4563 by @oneo-me)
-- GPU: Deliver pipelined software readbacks and texture loads on the caller via `renderer.WaitIdle()`. (#4312 by @J4ck1e2000)
-- Return `bool` from `base/terminal` `Terminal.Send` and `Terminal.Paste` to report backpressure refusal. (#3973)
-- Remove `Color` from `ui.Button` and `ui.AlertAction` in favor of `ui.ButtonVariant` and theme accent roles. (#4045)
-- Add `Clauses []CompositionClause` to `core.Composition`, making it non-comparable with `==`. (#4367 by @fanlusky)
-- Updater: Remove `Sparkle.framework`, `WinSparkle.dll`, `SetUpdaterAutomaticDownloads`, and `SetUpdaterChannel`. (#4713 by @oneo-me)
-- Updater: Replace `updatekey` Ed25519-only helpers with algorithm-aware `PublicKey` and `SecretKey` methods. (#4716 by @oneo-me)
-- Updater: Pass `updater.Update` to `Download`/`Install`, move `SetPolicy` into `Configure`, and split background install. (#4710 by @oneo-me)
-- Updater: Replace `core.UpdateCheck` `Signature`/`Key` with `SHA256`, `Size`, and `Sources`. (#4709 by @oneo-me)
-- Updater: Replace `State.Available` and `Notes` strings with structured `updater.Release` and `updater.Notes` values. (#4727 by @oneo-me)
-- Linux: Skip self-updating dpkg and pacman packages lacking NSGo's direct-release marker unless policy overrides it. (#4718 by @oneo-me)
+- Widen `core.Color` to `uint64`, require `Scope.ResolveColor` on tokens, and unify `CurrentColor` and `ParseColor`. (#5162, #5164, #5242 by @oneo-me)
+- Remove `DeferredColor`, `DeferredColors`, `DeferredEdgeColors`, `ColorValue`, `ParseColorValue`, and `PaintDeferred`. (#5242 by @oneo-me)
+- Remove `Style.Box`, `ui.HStack`, `ui.Spacer`, `ui.Text*`, `ui.Tabular`, `ui.Icon*`, and `ui.Colored`/`Filled`/`Fixed`. (#5162, #5164, #5242 by @oneo-me)
+- Drop `*core.Scope` from `ui.FocusRing` and `ui.Hovered`, and make `ui.CardStyle` a `core.Style` value. (#5242 by @oneo-me)
+- Pass `core.PressEvent` with held modifier keys to `ui.Link.OnPress`. (#4932)
+- Replace `core.View.WheelNotchesOnly` with `core.View.WheelActivation` and return `bool` from `core.View.OnWheel`.
+- Show a view's own style during keyframe `Delay` and after the final iteration on every backend by default. (#5377 by @houko)
+- Report the active keyboard layout's own letter in `KeyEvent.Key` on Windows and the web too, such as Cyrillic. (#5867 by @oneo-me)
+- Count `base.Carousel` slides in tree order when the track runs right to left, matching `Index` and `OnChange`. (#5356 by @oneo-me)
+- Replace `AccessibilityDocument.SelectionBounds` with `Runs`, placing text on the `core.Text` showing it. (#4813)
+- Take only an expression in `core.Ref.Evaluate`, wrapping statement blocks as `(() => { ... })()`. (#5694 by @houko)
+- Editor: Offer Escape to a `richeditor` plugin only when `TakesEscape` is true, and return `Search` as an `Extension`. (#4857, #6196 by @oneo-me, @carvalab)
+- Editor: Pass `ScrollAlignment` and `animate` to `richeditor.Ref.RevealPosition`, and a break side to `CoordsAtPos`. (#5639, #5640, #5641 by @oneo-me)
+- Editor: Remove `CaptureKeys`, `LastKey`, and `KeyCount` from rich-editor suggestions in favor of `OnKey`. (#5639, #5641 by @oneo-me)
+- GPU: Keep `NewHardwareRenderer` for drawing, move Vulkan compute to `NewComputeRenderer`, and own `WriteTexture` bytes. (#4870, #5487 by @oneo-me)
+- CLI: Leave non-store macOS packages unsigned without `-sign` or `sign.identity` (pass `-sign -` for ad hoc). (#5669, #5670 by @oneo-me)
+- nsgotest: Embed `PointerState` on `Event`, use `[]HeaderSymbol` on `ScreenConfig`, and use `DrawingRenderer`. (#5028, #5385, #5446, #5447 by @oneo-me)
+- nsgotest: Remove `App.ScrollHandle` and require `PopupMaterials` explicitly for material popups on macOS. (#5207)
+- GPU: Refuse WGSL operators that need parentheses, such as `a && b || c`, as browsers do. (#6799, #6802 by @oneo-me)
+- GPU: Report copies between textures of different sample counts, or past their bounds, instead of clipping them. (#6699 by @oneo-me)
+- CLI: Reject `apple.info` keys NSGo writes itself, naming the setting to use instead. (#6394 by @oneo-me)
+- nsgotest: Limit `NoGPUCompute` to what WebGL 2 and GLES 3.0 share, with `EditGPUFeatures` to turn features on. (#5340 by @oneo-me)
 
 ### Added
 
-- Core: Add `core.Watch`, `core.NewAsyncMemo`, `Resource.Await`, `IsPending`, `core.Latest`, and `NewAsyncTransition`.
-- Core: Add `core.SharedStyle`, incremental `core.Element` prop setters, `core.NewPlaceholder`, and `core.Box` helpers. (#4683, #4685, #4796 by @oneo-me, @carvalab)
-- Core: Add `core.ColorMap` (`NewAnchorScheme`, `OKLCHScheme`, `HCTScheme`) and `Theme.Mapped` for theme remapping. (#4660 by @Moraxyc)
-- Core: Add `core.Env.AccentColor` across macOS, Windows, Linux, iOS, Android, and Web, with `App.SetAccentColor`. (#4331, #4556, #4819 by @oneo-me)
-- Core: Add `core.Scope.SetFontScale`, `core.SystemFonts`, `core.Scope.ConfigDir`, and `core.Scope.ClearTextSelection`. (#4650, #4819 by @Moraxyc)
-- Core: Add `core.Ref.InsertText`, `core.View.FocusScope`, `core.View.NoScrollAnchor`, and `core.List.AnimateFollowEnd`. (#4240, #4324, #4598, #4599, #4615 by @oneo-me)
-- Core: Add `ActiveDescendant` and `Controls` accessibility refs across all native backends, Web, and `base` popups. (#4594, #4595, #4798 by @oneo-me)
-- Core: Add `core.ScreenShared` transitions with `View.MatchID` and page transition lifecycle callbacks on `core.Screen`. (#4812)
-- Core: Add `core.Span` hover styles, tooltips, subscripts, superscripts, baseline shifts, and `core.VerticalAlignCenter`. (#3713, #4818 by @iFwu, @houko)
-- Core: Add sensitive and expiring clipboard writes via `core.ClipboardOptions` on Apple, Android, Windows, and Linux. (#4142 by @houko)
-- Core: Add `core.Notification.Image` and `core.Notification.Icon` across desktop, mobile, watchOS, and Web. (#4346, #4557, #4645 by @oneo-me, @Moraxyc)
-- Core: Add `core.OnBackgroundRefresh` and `core.OnBackgroundProcessing` with storage, data-dir, and secrets access. (#740, #4170)
-- Core: Add Spotlight search indexing on Apple and static/dynamic app shortcuts on iOS and Android. (#4173)
-- Core: Add device credential fallback (`AuthenticateUser`), writable directory picking, and `ChooseSaveDestination`. (#4009, #4201, #4633 by @Moraxyc)
-- Core: Add `core.Scope.ReadAssetWith` progress reporting and `core.NativeRuntime` diagnostics on Linux. (#4241, #4644 by @oneo-me, @Moraxyc)
-- Desktop: Add cross-window drag sessions (`desktop.StartDrag`), in-window value drag-and-drop, and `desktop.SystemWakes`. (#4326, #4554, #4756, #4811 by @oneo-me, @houko)
-- Desktop: Add `desktop.OnLaunchData`, `desktop.RestartWith`, `SetMainWindowMaximized`, and `single_instance: strict`. (#4643, #4646, #4648, #4780, #4788 by @oneo-me, @Moraxyc)
-- Desktop: Support mounting into secondary windows and panels from shared scopes via `Window.Scope` and `Window.Mount`. (#3794)
-- Media: Add `core.DecodeImage`, `core.ProbeImage`, `core.RasterizeSVG`, `image/svg.Rasterize`, and Linux/Windows BMP. (#4242, #4649, #4658 by @Moraxyc, @J4ck1e2000)
-- Media: Add `core.ExtractVideoFrame`, `core.Video.OnFirstFrame`, `core.Image.Still`, and `core.ImageSource.Headers`. (#3745, #4670 by @oneo-me)
-- Media: Add WOFF 1.0, WOFF2, and Apple TTC/OTC collection support in `core.Scope.RegisterFont` and `nsgo.Fonts`. (#4592, #4593, #4664 by @oneo-me, @J4ck1e2000)
-- Media: Add audio output device routing, `core.AudioSessionVoiceChat`, mobile call routes, and iOS/tvOS Now Playing. (#4236, #4238, #4535)
-- Components: Add `ui.Masonry`, `ui.ListRow`, two-line `ui.SidebarItem`, and adaptive sidebar/rail/bar `ui.TabShell`. (#487, #4172, #4247, #4250 by @oneo-me, @houko)
-- Components: Add `core.HeaderSearch` on navigation headers, `base.EmojiByShortcode`, and live divider drag callbacks. (#4010, #4418, #4579, #4605 by @oneo-me)
-- Components: Add `ui.Select` popup sizing props, `SettingsCategory.Dimmed`, and reactive `TitleFunc`/`LabelFunc` props. (#2237, #4163, #4181, #4188, #4430 by @oneo-me, @houko)
-- Editor: Add `base/editor` `OnEdit`, `LineSpans`, and lazy line accessors for large files. (#3849, #4097)
-- Editor: Add `base/richeditor` search and replace, `RevealPosition`, autocapitalize props, and screen-reader support. (#4338, #4458, #4813, #4814 by @oneo-me, @carvalab)
-- Editor: Add `base/textview` `CodeBlockMaxLines`, `RenderCustomLive`, colored spans, and interactive `Spoiler` blocks. (#3716, #4652, #4653 by @iFwu, @Moraxyc)
-- Terminal: Add `CursorPainter`, `SmoothBlink`, `LabelFunc`, OSC 9/777 `OnNotification`, and DEC mode 2048 resize. (#3751, #3752, #4332, #4698 by @houko, @fanlusky)
-- GPU: Add `PreciseMath` pipeline option, WGSL pointer parameters, and `Device.SupportsHardwareRayQuery()`. (#4591, #4622, #4661, #4741 by @oneo-me)
-- WebView: Add `Env.WebViewCapabilities`, `core.Ref.EvaluateContext` timeouts, and `core.ErrWebProcessGone`. (#3814, #3815, #3816, #4405)
-- i18n: Ship Japanese (`ja`) and Traditional Chinese (`zh-Hant`) catalogs, runtime `Catalog.Merge`, and short dates. (#4073, #4255, #4328, #4819 by @oneo-me)
-- Purchases: Add subscription offer metadata, `SubscriptionStatus`, and Android `NsgoBillingBridge` for embedded hosts. (#4011, #4161)
-- Widgets: Add configurable widget parameters on iOS, macOS, and Android, and bundle widgets in embedded Android AARs. (#4141 by @houko)
-- Android: Add Material You `Env.DynamicColors` and `Theme.Dynamic`, Android 13+ glass, and `PanScrollHandoff`. (#4258, #4569, #4816 by @oneo-me, @henry-wm)
-- Android: Add predictive back progress (`BackOptions.OnProgress`) and multi-surface `NsgoEngine` attach/detach. (#3808, #3809, #3810, #4327 by @oneo-me)
-- Windows: Add portable builds, `windows.remove_on_uninstall`, browser-style video controls, and `Composition.Clauses`. (#4367, #4465, #4510, #4712, #4820 by @oneo-me, @fanlusky, @kong6001)
-- Linux: Add `linux.packages` installer selection and Wayland compositor capability probing. (#3734, #3824 by @Laotree)
-- Web: Serve `public/` static files via `web.public` and set static page titles via `web.title`. (#3707, #3709 by @J4ck1e2000)
-- CLI: Add `nsgo licenses`, `publish preflight updates`, `sign updates`/`feed`, and `nsgo test -tags`/`-offscreen`. (#4267, #4435, #4635, #4716, #4719, #4728 by @oneo-me, @Moraxyc, @houko, @Session500)
-- CLI: Add `file_types.platforms`, `licenses.notices` for non-Go assets, `nsgo-vendor.yaml`, and terminal welcome output. (#4159, #4632, #4635 by @Moraxyc, @jiaz)
-- NativeExt: Add `InvokeOnce`, sync invoke timeouts, async host dispatch, and `Host.ResidentMetrics()`. (#3818, #3819, #4485 by @Session500)
+- Core: Add `NewLinkedSignal`, `Scope.Carry`, `FocusOnTyping`, `WatchBounds`, `WatchDirection`, and `AppDirs`. (#4865, #5182, #5211, #5220, #5356, #5515, #6252, #6476 by @oneo-me, @houko)
+- Core: Add stylus `PointerState`, `View.OnAuxClick`, `TouchPassive`, `CancelPress`, and YAML action keymaps. (#5028, #5032, #5144, #5265, #5766 by @oneo-me)
+- Core: Add `AccessOpen` confining, `ClipboardOptions.HTML`/`Done`, `SaveOptions` filters, and `Scope.PickMedia`. (#5082, #5168, #5639, #6386, #6387, #6398, #6411 by @oneo-me, @houko, @rxliuli)
+- Core: Add `Native.Focusable`, `Input` context-menu actions and reactive `Func` props, and `Ref.CommitComposition`. (#4934, #5072, #5204, #5308, #5309, #5311 by @oneo-me)
+- Core: Add `FadingEdge`, `ScrollbarInset`, `FlexContent`, and `List` `RevealIndex`, `OnPrefetch`, and `RetainNearbyRows`. (#5034, #5043, #5403, #5958 by @oneo-me, @houko, @XiaoMengXinX)
+- Core: Add `RoleList`, `RoleListItem`, `RoleTabPanel`, `RoleTimer`, `AccessibilityCurrent`, and `ElementsHidden`. (#5113, #5165, #5383, #5408, #6300 by @houko)
+- Core: Add `Drawing.SetDither`, `Path.Grow`/`Reset`, `NewDrawing`, `KeyframeAnimation.Fill`, and `LayoutAnimation.OnEnd`. (#5377, #5384, #5405, #5492, #5522, #5733, #6490 by @oneo-me, @houko)
+- Styles: Add `@container` queries, `BackgroundClip`, `DecorationZigzag`, `TextIndent`, `ClipPath`, and `FontSmoothing`. (#5044, #5074, #5112, #5140, #5333, #5426 by @oneo-me, @Laotree, @henry-wm)
+- Styles: Support theme tokens and `calc()`/`min()`/`max()`/`clamp()` in classes, `cubic-bezier`, and `transition-[...]`. (#5198, #5199, #5201, #5331 by @oneo-me, @QuentinHsu)
+- Desktop: Add `desktop.SetAppIcon`, `PanelOptions.Floating`, `WindowLevelScreenSaver`, and Linux primary selection. (#4900, #4984, #5084, #5158)
+- Mobile: Add iOS `HoldBackgroundTime`, `OnFileDrop`, `UITextLoupeSession`, `HeaderSymbol.Badge`, and header scroll fade. (#5169, #5446, #5762, #5877, #6296 by @oneo-me, @rxliuli)
+- Mobile: Add Android fast-follow asset packs, `allow_backup`, `min_sdk`, `screen_orientation`, and `SharedItem.Subject`. (#5002, #5003, #5106, #5345, #5762 by @oneo-me)
+- Media: Add `CanPlayMedia`, `MediaDecoders`, `screencapture.PickStream` audio, Linux MPRIS 2, and web Media Session. (#5527, #5528 by @oneo-me, @Moraxyc)
+- Media: Add `audio.MonoOutput`, `PlayerOptions.LoopEnd`, and `Voice` `Offset`, `LoopStart`/`LoopEnd`, and `FadeIn`. (#5222, #5234, #5249, #5374, #5376, #5516, #5913 by @houko, @Laotree)
+- Components: Add `MenuButton`, `Sheet` `Detents`/`Grabber`, `AlertConfig.Input`, `Dialog.Busy`, and `NoCloseOnEscape`. (#5005, #5012, #5067, #5069, #5393, #5969, #6032 by @oneo-me, @houko)
+- Components: Add `DataTable` cell range selection/copy, `dock.Area.OnPanelDropOutside`, and divider double-click reset. (#4866, #5007, #5008, #5211 by @oneo-me)
+- Components: Add `Composer` `ContinueLists`/`SubmitBehavior`/`EditorHeight`, `NumberInput.Live`, and alphanumeric OTP. (#5112, #5996, #6003, #6159, #6268, #6455 by @houko, @Laotree)
+- Components: Add `Select` controlled search, `Combobox` `AutoFocus`/`NoFilter`/`Loading`, `OnDraftChange`, and `Row`. (#5067, #5207, #5970, #6144 by @oneo-me, @houko)
+- Editor: Add snippet completions, SQL highlighting, `ToggleTabMovesFocus`, and `ReadOnlyFunc`/`SoftWrapFunc`. (#5053, #5213, #5950, #6246, #6270, #6402, #6417 by @houko, @iceyy-y)
+- Editor: Add `DiffView` `Decorations`, `NoHighlighting`, `StatsOf`, and `IgnoreWhitespace`, and `TextView.Headings`. (#5209, #5400, #5401, #6309, #6471 by @oneo-me, @houko)
+- RichEditor: Auto-grow up to `MaxHeight`, track scrolling, preserve link titles, and add regex escapes and `$&`/`$$`. (#4857, #5638, #5640 by @oneo-me, @carvalab)
+- Terminal: Add Sixel and iTerm2 inline images, bundled themes, `MouseReportingBypass`, `SelectedText`, and TUI cells. (#4985, #5171, #5219, #5415, #6262, #6320 by @oneo-me)
+- GPU: Add 3D and mip/layer storage textures, `@builtin(frag_depth)`, float/`RG11B10Float`, and `CheckPipelineLowering`. (#5097, #5317, #5339, #6023, #6027, #6050 by @houko)
+- GPU: Add handle `Closed`/`OnClose` hooks, `SurfaceSampleCount`, `ViewDimension` checks, and indirect/step-rate flags. (#5259, #5334, #5461, #5908, #6258, #6259 by @houko)
+- WebView: Add `AllowNavigation`, `OnDownloadStart`, `OnFullScreenChange`, `Inspectable`, and `RunInBackground`. (#5108, #5351, #5518, #5696, #5701, #5703, #6460 by @oneo-me, @houko)
+- i18n: Add pure-Go CLDR `NewCollator`, `FormatUnit`, `FormatRelativeTime`, `FormatList`, and `FormatNumberWith` options. (#5193, #5194 by @oneo-me)
+- Services: Add experimental Linux BlueZ (`ble`), Linux Secret portal, `gamepad.WithBackButtons`, and widget animations. (#5154, #5381, #5394, #5964 by @operaodev, @v-elves, @houko)
+- Targets: Add HarmonyOS stylus/accent/transition/`ClipPath`, web `onPanic`/`onExit` and `web.mount`, and `build.cgo`. (#5079, #5087, #5132, #5193, #5221, #5316 by @oneo-me, @houko)
+- CLI & Testing: Add `nsgo check -format json` and Tailwind checks, `-embed -slices`, and `LayoutTree`/`ViewPacing`. (#5165, #5433, #5903, #5915, #6110, #6462, #6543 by @houko, @iFwu)
+- Core: Add `Window.Focused`, `Env.WindowFocused`, `DirectoryFromURL`, and `ClipboardOptions.Done` on more targets. (#5089, #6395, #6552, #6586 by @houko, @oneo-me)
+- Core: Honor `KeyframeAnimation.FrameRate` natively and report `View.AccessibilityCurrent` on every target. (#5167, #5525, #6598, #6626 by @oneo-me)
+- Desktop: Add app shortcuts to Dock menus, Jump Lists, and Linux launchers, and `WindowControls.Offset`. (#5086, #5544, #6594, #6628 by @oneo-me)
+- Desktop: Blend Windows and Linux menu bars with the title bar, enable Edit items by the focused editor, and add Linux F11. (#5086, #5656, #6594, #6636 by @oneo-me)
+- Linux: Blur behind popups through the compositor and authenticate users with polkit's dialog. (#5291, #6469, #6614 by @oneo-me, @houko)
+- Mobile: Add `apple.devices`, hardware Tab and F1–F24 from a focused `Input`, and Android's file picker for web pages. (#5287, #5712, #6394, #6641 by @oneo-me)
+- Mobile: Report a page's element full screen on Android through `WebView.OnFullScreenChange`. (#5707 by @oneo-me)
+- Mobile: Tell iOS, tvOS, and Android hosts once when an embedded app has stopped. (#6657 by @houko)
+- Components: Add reactive `*Func` twins across `base` and `ui`, and pull to refresh on `List` with `OnRefresh`. (#5749, #6516, #6635 by @oneo-me, @houko)
+- Components: Add `ResizeHandleState` styling to `dock.Area` and `ResizablePanelGroup`. (#5628, #6631 by @everyx, @oneo-me)
+- Components: Show `PopupMenu` and `MenuButton` menus on the web, and `TextView`'s link menu on iOS and the web. (#5292 by @oneo-me)
+- Editor: Draw inline IME preedit text, clause underlines, and carets inside a composition. (#5607, #6627 by @oneo-me)
+- GPU & Terminal: Support `FormatBGRA8UnormSRGB` on WebGL 2 and Kitty graphics feature queries. (#5325, #5592, #6632 by @oneo-me)
+- Services: Add `systemproxy.ForRequest` and let `updater/component` fetch another app's signed installer. (#6468, #6533 by @houko)
+- Targets: Add `harmonyos.orientation`/`min_sdk` and `web.brotli_quality`, and draw zigzag decorations on more targets. (#5347, #5431, #6624, #6629, #6650 by @oneo-me, @houko)
+- nsgotest: Record haptics in `App.Haptics` and show the crashed thread of a simulator app that ends in a test. (#6741, #6753 by @houko, @oneo-me)
+- nsgotest: Add `App.SetPickError`, `NSGO_TEST_TIMEOUT_SCALE`, and `nsgo test -target web -server`. (#5464, #5635, #6760, #6893, #6926 by @houko, @oneo-me)
+- Editor: Add `OnLinePress` to `DiffView` for presses on a line's text by pointer, keyboard, or screen reader. (#5530)
+- GPU: Add `NewSoftwareRendererFromConfig`, and hardware and compute renderers that can run on software adapters. (#5360, #5535 by @oneo-me)
+- GPU: Add BC4, BC5, EAC R11/RG11, 16-bit unorm, and one- and two-channel half-float textures. (#5460, #5534)
+- Android: Take files dragged in from other apps with `OnFileDrop`, and magnify text as selection handles move. (#5512, #6307 by @oneo-me)
+- Components: Add a one-row look, `Variant: chat.ComposerInline`, and `MaxLines` to `chat.Composer`. (#6095 by @oneo-me)
+- Accessibility: Tell screen readers a control's keys with `View.KeyShortcuts` and the `Shortcut` of `ui` controls. (#5828 by @oneo-me)
+- Terminal: Add `Ref.Viewport` and `View.OnViewportChange` to align content with a terminal's rows. (#6284 by @oneo-me)
+- Linux: Open a menu bar's menu with Alt and the first letter of its title. (#5953 by @oneo-me)
+- Media: Read bundled files in parts with `Scope.OpenAsset`, a seekable reader for long media. (#5538 by @oneo-me)
 
 ### Changed
 
-- Core: Evaluate `core.NewMemo` lazily on first read and auto-sleep unobserved memos on upstream writes.
-- Core: Derive `DefaultTheme` accent roles and Linux/Windows selection highlights from `Env.AccentColor` when unset. (#4331, #4556 by @oneo-me)
-- Core: Speed up view commits, keyed `List` updates, flexbox layout, reactive text updates, and Tailwind style sharing. (#3720, #3759, #4685, #4737, #4796 by @oneo-me, @houko, @carvalab)
-- Core: Cull offscreen `core.Scroll` rows and lazily build `Each` rows near the viewport. (#4683 by @carvalab)
-- Components: Lift bottom `Sheet` and compact `Dialog` above keyboards, and keep `ui.TabShell` rails/sidebars visible. (#487 by @houko, @henry-wm)
-- Editor: Make `base/editor` layout, row recycling, mark search, and `base/richeditor` block reconciliation incremental. (#3848, #3849, #4095, #4097)
-- Media: Decode local images natively off Go's heap on Apple, Linux (glycin), and Windows (WIC scaled). (#4451, #4657 by @oneo-me, @Moraxyc)
-- Apple: Apply `macos.entitlements` across dev, test, and build, and cut AppKit/UIKit hit-test and menu overhead. (#4580, #4739 by @carvalab, @XiaoMengXinX)
-- Android: Theme `SystemSwitch` with the app palette, use round-rect GPU clips, and parallelize page text prep. (#3822, #4258, #4817, #4837 by @oneo-me, @XiaoMengXinX)
-- Linux: Report window resizes asynchronously from GTK, cache static canvas rasters, and make WebKitGTK optional. (#3731, #4686 by @oneo-me, @Laotree)
-- Windows: Present only damaged regions in transparent windows and skip off-damage flat filters. (#3783 by @oneo-me)
-- WebView: Fail closed with `ErrWebDataStoreUnsupported` and `ErrWebRestrictionUnsupported` when isolation is unavailable. (#3814, #3816)
-- CLI: Stop embedding `libghostty-vt` in staged desktop releases, parallelize `nsgo check`, and stream Web builds. (#3733, #4178, #4209, #4268 by @Laotree, @OpenWaygate)
-- CLI: Keep `updates.legacy_appcasts` on by default for v0.6 upgrades and detect Android runtime Java drift. (#3825, #4713 by @oneo-me)
-- CLI: Use CJK ICU word breaking on Linux and Windows, and gate private Apple web-session calls behind an opt-in adapter. (#3826)
+- Core: Cut view commit, text cache, Tailwind class merge, frame-move, and layout stats overhead, and add phase traces. (#5520, #5521, #6476 by @oneo-me)
+- Core: Preserve native views and focused inputs across `Dynamic` reruns, append `storage.log`, and narrow `List` culling. (#4888, #4917, #4960, #5182, #5185, #5343, #5403 by @oneo-me, @XiaoMengXinX)
+- Core: Keep renamed or moved public APIs for one minor release as deprecated `//go:fix inline` forwarders. (#4899)
+- Components: Eliminate quadratic passes in large `RichEditor`, `Editor`, `TextView`, `Combobox`, `DiffView`, and `Plot`. (#5230, #5503, #5504 by @oneo-me)
+- Media & Canvas: Support 12032×9024 bitmaps, zero-alloc `FillRect`/`StrokeRect`, shared rasters, and Java decodes. (#4883, #4896, #5047, #5825, #6006 by @oneo-me, @Moraxyc, @houko, @Laotree)
+- Rendering: Unify border-over-child stacking, 8-space `Text` tabs, `SelectionColor` tinting, and stack transitions. (#5141, #5178, #5892, #5893, #5896, #6311 by @oneo-me)
+- Apple: Keep iOS navigation bars fixed across pushes, morph iOS 26 Liquid Glass `MenuButton`s, and decode in sRGB/P3. (#4872, #5069, #5617, #5769, #5972 by @oneo-me)
+- Android: Widen `TEXT_BATCH` stack packing, cut blur/frame/bitmap allocations, and use native system scroll indicators. (#4910, #4961, #4962, #5035, #5522, #6476 by @oneo-me, @XiaoMengXinX)
+- Linux & Windows: Cut view memory ~45%, widen Linux text batches, nine-slice D2D shadows, and draw Win11 materials. (#4871, #4873, #5207, #5444, #5501, #6013, #6476 by @oneo-me)
+- CLI: Narrow cross-target `nsgo check`, emit one-line `nsgo i18n` catalogs, and parallelize `nsgo test -target web`. (#5105, #5160, #5304, #5669, #6264 by @oneo-me, @OpenWaygate)
+- Core: Reduce CPU time and allocations in commits, reactive updates, list sync, Tailwind, colors, and i18n. (#6532 by @houko)
+- Components: Speed up streaming Markdown, search, editors, data tables, plots, flows, commit graphs, and large diffs. (#6512 by @houko)
+- Terminal & GPU: Reuse `Mirror` render state, and speed up shader parsing and the software GPU device. (#5821, #5822, #6658 by @houko, @oneo-me)
+- Android & Linux: Share a backdrop capture among nearby effects, and take no Android frames for hidden animations. (#5411 by @oneo-me)
+- Rendering: Slide and cross-fade popped stack pages out over the page below outside iOS. (#5143, #6582 by @oneo-me)
+- Web: Leave the WOFF decoder out of releases that never use it. (#6652 by @houko)
+- Rendering: Reduce allocations in interaction looks, tooltip target scans, and streaming text fades. (#6805 by @houko)
+- Web: Draw `DrawVertices` quads as native images, and raster only the visible part of a mesh. (#5829 by @oneo-me)
+- Terminal: Scroll by pixels with touchpads, touch, and the scroll bar, which may rest between two rows. (#6563 by @oneo-me)
+- Android: Package sound and video resources uncompressed in APKs, so players read them in place. (#5538 by @oneo-me)
+
+### Deprecated
+
+- GPU: Deprecate the `NewSoftwareRendererWith…` functions in favor of `NewSoftwareRendererFromConfig`. (#5535 by @oneo-me)
 
 ### Fixed
 
-- Core: Fix touch responder leaks, `RequestAnimationFrame`/owner cleanup leaks, and flush recovery after `core.Catch`. (#3801, #3857, #3955, #4274, #4313, #4321, #4481 by @oneo-me, @J4ck1e2000, @saieshshirodkar)
-- Core: Fix `storage.json` cross-process locking, `List` inverted anchor jumps, and percentage-height layout caching. (#3805, #3834, #3835, #3842)
-- Core: Fix linear text measurement, `CanvasNode` accessibility reconciliation, and `RegisterFont` invalidation scoping. (#3812, #3821, #4368, #4424, #4490 by @saieshshirodkar)
-- Components: Fix `EmojiPicker` and `Command` list recycling lag, `ui.Tree` chevron reuse, and `ui.Stepper` failed steps. (#4262, #4314 by @J4ck1e2000)
-- Components: Fix `ui.Chat` token/attachment handling, `Select`/`Combobox` focus, and `Slider`/`NumberInput` snapping. (#3964, #3975, #3977, #4194, #4294, #4295 by @zy19940510)
-- Components: Fix `datatable`, `flow`, `diff`, `commitgraph`, and `plot` scalability and wide-character diff widths. (#3874, #3875, #3876, #3878, #4748, #4774 by @oneo-me, @J4ck1e2000)
-- Editor: Fix `base/editor` Unicode completions, multibyte typing, regex replace, and read-only hidden sink behavior. (#3970, #4272, #4349 by @J4ck1e2000)
-- Editor: Fix `base/richeditor` Markdown escaping, task-list splits, link hit bounds, and table/nesting safety limits. (#3968, #3969, #3971, #3972, #4251, #4273, #4352, #4353, #4415, #4668 by @J4ck1e2000, @Session500, @KurobaRemu)
-- Terminal: Fix Kitty graphics animations and file/shm probes, OSC 22/mouse-tracking cursors, and wide-cell cursors. (#3754, #4174, #4398, #4414, #4757 by @oneo-me, @houko, @everyx)
-- Terminal: Fix backpressure prefix ordering, serialized PTY resize order, and immediate `Done` on natural exit. (#3850, #3973, #4164, #4333 by @houko, @everyx)
-- GPU: Fix `BeginFrame` fence deadlocks, device-loss recovery, retained resource restores, and `PipelineCache` wiring. (#3773, #3828, #3830, #3836, #3961, #3962, #4024)
-- GPU: Fix Metal/HLSL/GLSL/WGSL shader translation for arrays, `arrayLength`, reserved names, and unconditional loops. (#3829, #3866, #3867, #3868, #3869, #4256, #4588, #4589, #4590, #4614, #4735, #4736 by @oneo-me)
-- GPU: Compute 2x2 quad derivatives and mipmap LOD on software GPU and run large WGSL compute via WGL on Windows. (#4198, #4344, #4738 by @oneo-me, @houko)
-- Media: Fix Apple CoreAudio RT locks, Windows WASAPI drops, Linux mixer gaps, and microphone stop/buffer races. (#3837, #3861, #4034, #4283, #4311, #4516 by @oneo-me, @carvalab, @houko)
-- Media: Fix Apple animated image restarts, animation downscaling, disk-cache revalidation, and `Variants` keys. (#3744, #3855, #4275, #4471 by @J4ck1e2000, @saieshshirodkar)
-- WebView: Recover from crashed renderer processes on Apple, Linux, Windows, and Android, and settle `Evaluate` callbacks. (#3815, #4405, #4411, #4596, #4597)
-- Apple: Fix nested menu/alert `OnMain` stalls, modal focus and mouse-up crashes, Metal pools, and iOS `OnQuit` flushing. (#3839, #3856, #3918, #3984, #4725 by @J4ck1e2000, @XiaoMengXinX)
-- Apple: Fix CoreText long lines, synthetic italics, scroll edge effects, scrollbar thumb lag, and VoiceOver selection. (#4096, #4104, #4123, #4135, #4197, #4357, #4641, #4813 by @houko, @jiaz, @Moraxyc, @J4ck1e2000)
-- Apple: Fix macOS panel clamping, `Command+Q` forwarding, `WatchPointer` coords, Intel simulators, and watchOS wire bugs. (#3788, #3791, #3862, #3982, #3983, #4126, #4450, #4505, #4692 by @oneo-me, @Heyana, @ShutianKa)
-- Android: Fix backdrop blur clips/redraws, text RPC timeout recovery, detached `Activity` leaks, and `epoll_pwait`. (#3806, #3807, #4286, #4682, #4764, #4802 by @XiaoMengXinX, @J4ck1e2000)
-- Android: Fix TalkBack canvas announcements, cloud write ordering, widget family sizing, and permission routing. (#3999, #4000, #4020, #4021, #4145, #4342 by @oneo-me, @houko)
-- Linux: Fix Wayland popups and idle polling, GTK text batching, caret freezes, portals, and fractional scale. (#3747, #4334, #4448, #4638, #4640, #4659, #4800 by @oneo-me, @carvalab, @Moraxyc, @merrkry)
-- Linux: Fix GStreamer video preroll/teardown deadlocks, tray rendering, window decoration layout, and `malloc_trim`. (#3748, #3749, #3750, #3870, #3871, #3872, #3873, #4385, #4403, #4408, #4419, #4549, #4551 by @oneo-me)
-- Windows: Fix D3D/D2D device loss, COM pinning, full shutdown teardown, partial clips, and Liquid Glass redraws. (#3827, #3840, #3841, #3919, #4062, #4382, #4383 by @oneo-me)
-- Windows: Fix TSF IME composition and candidates, emoji atlas stutter, modal dialogs, toasts, and installer cleanup. (#3851, #3978, #3993, #4046, #4196, #4351, #4367, #4380, #4465, #4656 by @oneo-me, @fanlusky, @Moraxyc, @J4ck1e2000)
-- Web: Fix `wasmsplit` lazy-chunk reachability, offline Brotli/SRI service workers, WebKit preload, and full teardown. (#3831, #3845, #3846, #4263, #4610, #4704 by @J4ck1e2000)
-- MiniProgram: Fix `setData` chunking, `USER_DATA_PATH` LRU pinning, storage errors, and HarmonyOS storage/input/widgets. (#3832, #3847, #3852, #3985, #3987, #3988, #3989, #4035, #4041, #4043 by @houko)
-- i18n: Fix 12-hour day-period placement, BC Gregorian years, duplicate `nsgo i18n` params, and Arabic plural cases. (#3877, #4171, #4284, #4299, #4565, #4634 by @oneo-me, @Moraxyc)
-- Updater: Fix channel-switch status clearing, stall-watchdog HTTP `Range` resumes, in-place restarts, and Nix detection. (#3981, #4033, #4708 by @oneo-me)
-- CLI: Fix App Store Connect uploads, `nsgo sign` capabilities, `nsgo mcp` restarts, `nsgo dev` handoffs, and `nsgotest`. (#3767, #3844, #3991, #3994, #4031, #4038, #4350, #4544, #4691 by @oneo-me, @houko)
+- Core: Fix `List` anchor/reorder drift, nested mounts, lazy `Each` reveal reflows, and spare-cell animation suspension. (#4881, #4958, #5468, #5469, #5483, #5956, #6111, #6221 by @oneo-me, @houko, @XiaoMengXinX, @rxliuli, @Laotree, @iFwu)
+- Core: Fix responder bubbling, double-click modal dismissal, `Dynamic` hover/holder handoff, Tab order, and `OnError`. (#5387, #5836, #6108, #6359, #6376, #6486, #6492, #6530 by @oneo-me, @houko, @XiaoMengXinX, @J4ck1e2000, @iFwu)
+- Layout & Styles: Fix intrinsic flex `MinWidth`, wrapping `MaxContent`, `AspectRatio` clamping, and `Fixed` insets. (#4941, #5201, #5391, #5392, #5957, #6031, #6335, #6405 by @oneo-me, @houko, @J4ck1e2000, @iceyy-y, @kvnloo, @751836594)
+- Layout & Styles: Eliminate arm64 fused multiply-add color, gradient, raster, and keyframe drift relative to amd64. (#5297, #5914, #6021, #6079, #6163 by @houko)
+- Accessibility & Input: Fix modal screen-reader isolation, non-Latin shortcuts, Tab stops, Escape, and read-only Return. (#5115, #5204, #5358, #5774, #5867, #5868, #5869, #5871, #6196, #6202, #6357, #6362 by @oneo-me, @houko)
+- Components: Fix `DataTable` RTL, cell Tab stops, and column sizing, `DatePicker` presets, and `DockArea` compact drags. (#5211, #5341, #5398, #5862, #5998, #6010, #6160, #6244 by @oneo-me, @houko, @Laotree, @J4ck1e2000)
+- Components: Fix `Slider`/`Carousel` RTL, popup focus restoration, disabled field fading, and `Dialog` tall scrolling. (#5207, #5356, #5626, #5627, #5761, #5771, #5881, #5949, #5958, #6011, #6064, #6242, #6243, #6361 by @oneo-me, @houko, @J4ck1e2000, @everyx)
+- Editor: Fix CJK carets, 20k-line horizontal scrolling, `ReplaceAll` >10k matches, echo races, and iOS touch selection. (#5227, #5348, #5400, #5951, #6160, #6246, #6275, #6280, #6329 by @oneo-me, @houko, @rxliuli)
+- RichEditor: Fix Select All commands, IME composition undo/replacement, RTL tables, bubble menus, and Markdown saves. (#4890, #5217, #5362, #5363, #5365, #5638, #5639, #5640, #5810, #5820, #6107, #6118 by @oneo-me, @J4ck1e2000, @iFwu, @751836594)
+- TextView & Terminal: Fix CJK autolinks, padded-span selections, table floors, Sixel/Kitty seams, and TUI layout. (#4945, #4985, #5171, #5215, #5225, #5230, #5248, #5415, #6358, #6421 by @oneo-me, @houko, @everyx, @Diffumist)
+- GPU: Prune non-fragment WGSL helpers, and fix WGSL handle helpers, built-in stages, AMD `insertBits`, and `select`. (#4891, #5335, #5532, #5629, #5650, #5651, #5912, #6049, #6053, #6066, #6151, #6476 by @oneo-me, @houko, @J4ck1e2000, @751836594)
+- GPU: Fix D3D11 graphics storage, Metal discrete buffers, GL OOMs and upright textures, and software taps. (#5247, #5324, #5338, #5339, #5419, #5488, #5489, #5624, #5675, #5708, #5722, #6156 by @oneo-me, @houko, @Laotree)
+- GPU: Fix frame fences, handle races, image texture conversions, draw index bases, and WebGL buffer copies. (#5986, #6015, #6017, #6020, #6045, #6214, #6258, #6260, #6292 by @houko, @J4ck1e2000)
+- Media: Trim MP3 delays, fix WebP colors and VP8X sizes, and share frozen canvas pixel buffers. (#4875, #4926, #4939, #5024, #5110, #5276, #5647, #5906, #6042, #6059, #6147, #6148, #6314, #6348 by @oneo-me, @houko, @J4ck1e2000, @abdelrahmanwesamgad, @AtharvVhanalkar, @751836594)
+- WebView: Support CSP-strict `Evaluate`, dialog/file prompts, pointer lock, hidden reloads, and Android `WebHTML` bridge. (#5694, #5695, #5697, #5698, #5699, #6476, #6477 by @oneo-me, @houko)
+- Apple: Fix autorelease pools, CJK selection/breaks, synthetic italics, gradients, and full-screen hide. (#4980, #4999, #5264, #5272, #5332, #5364, #5389, #5423, #5471, #5486, #5498, #5531, #5622, #5646, #5891, #5894, #5905, #6456 by @oneo-me, @houko, @J4ck1e2000, @iFwu, @Laotree)
+- Apple: Fix macOS 27 titlebars/trays/privacy, sub-image renders, input baselines, file drags, and trackpad swipes. (#5336, #5648, #5769, #5952, #5976, #6070, #6094, #6353, #6455, #6475 by @oneo-me, @houko, @J4ck1e2000, @rxliuli, @ayangweb, @abdelrahmanwesamgad, @monkeyWie)
+- Apple: Fix iOS 26 header glass, expanded `SplitView` hangs, view filters, first-use `gpu.View`/haptics, and sheets. (#5301, #5446, #5688, #5972, #6106, #6130, #6133, #6154, #6155, #6287, #6390 by @oneo-me, @houko, @rxliuli)
+- Android: Fix scroll/clip gates, pull-to-refresh, zoom/snap settling, and touchpad wheel/pinch. (#4878, #4885, #4909, #4946, #4947, #4956, #4957, #4983, #5102, #5245, #5671, #5884, #6124, #6198, #6199, #6339, #6347, #6450 by @oneo-me, @houko, @XiaoMengXinX, @J4ck1e2000, @XYenon)
+- Android: Fix input selection/undo, modal keyboard focus, CJK text retries, picked-image OOMs, and 3D transitions. (#5021, #5457, #5482, #5672, #5762, #5778, #5859, #5896, #6025, #6026, #6311 by @oneo-me, @houko, @XiaoMengXinX)
+- Linux: Fix Wayland activation and backdrop blur, GTK 4.14 glyph widths, Pango CJK baselines, and BlueZ cancel. (#764, #4913, #4929, #4994, #5229, #5310, #5451, #5490, #5491, #5584, #5718, #5850, #5990, #6029, #6067, #6470 by @oneo-me, @houko, @everyx, @operaodev)
+- Linux: Fix IBus composition, input paste/focus events, popup placement, window sizing, alerts, and tray restarts. (#5772, #5773, #5848, #5849, #5853, #5857, #5861, #5863, #5865, #5866, #5872, #5875, #5878, #6013, #6037, #6363, #6385 by @oneo-me, @houko)
+- Windows: Fix IME `FocusOnTyping`, ARM64 emoji/UIA, input scaling/drops, clipboard, and dark resize. (#4862, #4907, #4995, #5063, #5509, #5618, #5734, #5782, #5858, #5870, #5873, #5874, #5876, #6197, #6316, #6317, #6369, #6476 by @oneo-me, @houko, @Moraxyc, @iceyy-y, @NemoAlex)
+- Windows: Fix nine-sliced D2D swap-chain retries, tray menus, MSIX/path validation, and busy-file reinstalls/uninstalls. (#5240, #5412, #5444, #6022, #6080, #6164 by @oneo-me, @houko, @ayangweb)
+- Web: Fix Chromium image freeing, touch/scroll/hit-slop/IME handling, and tinted image caching. (#5223, #5273, #5372, #5388, #5439, #5764, #5765, #5766, #5767, #5880, #5882, #6182, #6298, #6334, #6337, #6422 by @oneo-me, @houko)
+- Web: Fix modal stacking and entrance cancellation, accessible groups, and keyframe continuity. (#5407, #5768, #5854, #5855, #5856 by @oneo-me, @houko)
+- HarmonyOS & MiniProgram: Fix ArkUI hit-testing, sticky headers, and scroll zoom, and mini-program/game touches. (#5883, #5898, #5899, #5900, #5901 by @oneo-me)
+- Updater & CLI: Fix cross-process update locks, in-place macOS bundle swaps, icon fallback without Xcode, and CI runners. (#4856, #4940, #5118, #5189, #5367, #5463, #5704, #5961, #5993, #5994, #6019, #6454 by @oneo-me, @houko, @Laotree, @carvalab, @henry-wm, @751836594)
+- nsgotest: Isolate target file/URL actions, fix simulator logs and header presses, and align headless focus waits. (#4959, #4979, #5165, #5379, #5380, #5382, #5608, #5692, #5916, #5919, #5947, #5968, #5974, #5991, #5995, #6038, #6047, #6063 by @houko, @J4ck1e2000)
+- nsgotest: Fix macOS popup screenshots, iOS/Android scroll steps, posted dialog presses, and offscreen audio/idle tests. (#6073, #6077, #6129, #6132, #6140, #6174, #6222, #6223, #6253, #6282, #6295, #6364, #6374, #6457 by @oneo-me, @houko)
+- Core: Fix overlay and grid item widths, wrapping columns with `MaxHeight`, and lists that lose their focused row. (#6580, #6752, #6769, #6771 by @houko)
+- Core: Fix `PanEvent.Position` in nested views and through transforms, and tooltips that stop updating. (#5674, #6768 by @oneo-me, @houko)
+- Accessibility: Keep Tab and screen readers in tree order under `ZIndex` and recycled `List` rows. (#5277, #5278, #5279, #6602, #6617, #6620 by @oneo-me)
+- Accessibility: Fix hidden canvas announcements, `DataTable` under VoiceOver, command palette rows, and Windows alerts. (#5519, #6487, #6623, #6873 by @oneo-me, @houko)
+- Input: Fix `insert`, `printscreen`, and `f13`–`f20` keys, and Android's `LongPress` taking twice its time. (#6685 by @oneo-me)
+- Components: Keep the fill of disabled checked controls and list and line numbers on one line, and wrap long first words. (#6426, #6428, #6750 by @houko, @oneo-me)
+- Terminal: Open links with a tap on touch screens, and show Kitty images placed relative to a placeholder. (#5591, #6748 by @oneo-me)
+- GPU: Copy every layer, slice, and block-compressed or depth texture, and keep BGRA colors in place on every backend. (#5325, #6699 by @oneo-me)
+- GPU: Render to mip levels, layers, and 3D slices on more backends, and keep 4x views antialiased. (#5285, #5323, #6722, #6723 by @oneo-me)
+- GPU: Fix WGSL side-effect order, helper barriers, vertex atomics, `PreciseMath` NaN, and Windows offscreen images. (#5453, #6579, #6687, #6715, #6726, #6778, #6784, #6792 by @oneo-me)
+- Canvas: Keep geometric-precision text smooth beside emoji and joiners, and fade emoji with their letters. (#6230, #6639, #6649, #6678, #6683, #6684, #6691, #6698 by @oneo-me)
+- Media: Keep Linux apps responsive when audio outputs or the sound server hang, and loops playing as outputs change. (#6502, #6808, #6809, #6811, #6819 by @oneo-me, @houko)
+- Media: Keep Android loop points to the microsecond, and web and mini-game sounds evenly on time. (#5539, #6706, #6714 by @oneo-me)
+- WebView: Lay out pages that load while hidden, and keep Android apps running without a WebView provider. (#5116, #5731, #6548 by @oneo-me, @houko)
+- iOS: Keep a three-column `SplitView` from ending the app on iPad, and match its sliding columns' corners. (#6105, #6642, #6741 by @oneo-me)
+- iOS: Fix nested scroll drags, sheets opened while another closes, keyboard insets and looks, and bar presses. (#5466, #5470, #5634, #6615, #6622, #6749, #6751 by @rxliuli, @oneo-me, @houko)
+- Apple: Fix centered emoji on macOS 26, new windows covering the front one, and a hanging notification service. (#6397, #6494, #6525 by @houko)
+- Apple: Let hosts release an embedded view in its `onError`. (#6657 by @houko)
+- Android: Fix keyboard hand-off between pages, embedded safe areas, picked CSV files, and `Font.Language` in canvases. (#5496, #6553, #6609, #6610, #6611 by @houko, @oneo-me)
+- Android: Leave a page's full screen by Escape or as its view hides, and restore the user's per-app language. (#5667, #5707 by @oneo-me)
+- Linux: Fix clipped, indented, letter-spaced, and long-word text, placeholders, and long values in inputs. (#5137, #5939, #6427, #6575, #6717, #6718 by @oneo-me, @houko)
+- Linux: Fix menu freezes and focus on GTK 4.14, window heights, clipped shadows, and quitting with nested GPU views. (#5206, #6472, #6558, #6592, #6636, #6664, #6720, #6736 by @oneo-me, @houko)
+- Windows: Compose from the first letter, also in embedded views, and fix input menus and clicks by aligned text. (#5063, #6593, #6728, #6737, #6791 by @NemoAlex, @oneo-me)
+- Windows & Linux: Select transformed text under the pointer, and run key bindings from Edit menu roles. (#5484, #5941, #6636 by @oneo-me)
+- Web: Fix builds without Liquid Glass, pans on page blur, and clipped glass backdrops. (#5744, #6638, #6679 by @oneo-me, @houko)
+- HarmonyOS & MiniProgram: Fix hit-testing of moving layers, font families, Han forms, and placeholders. (#5300, #5497, #5572, #6601, #6633 by @oneo-me)
+- nsgotest: Fix `-offscreen` macOS runs, undo steps, second-window menus, and Return in multiline fields. (#5467, #6396, #6595, #6599, #6612, #6616, #6767 by @houko, @rxliuli, @oneo-me)
+- nsgotest: Reach far views, pass over untouchable ones, end transitions between steps, and release finished subtests. (#5173, #5174, #6491, #6806, #6818, #6838, #6853, #6868 by @oneo-me, @houko)
+- CLI: Show panics of Examples and `TestMain` in `nsgo test`, and align its web key and composition steps. (#6568, #6676 by @houko, @oneo-me)
+- Apple: Fix macOS selection of transformed text, its scrolling while dragging, and multiline placeholders. (#6834, #6862, #6921 by @oneo-me)
+- Android: Keep translucent text colors, and pack apps without NSGo's runtime with their activity aliases. (#6186, #6906, #6940 by @oneo-me)
+- iOS: Let VoiceOver reach the options of a select, combobox, or date picker shown as a sheet. (#6882 by @houko)
+- Linux: Play to the output `audio.SetOutputDevice` chooses, and launch AppImages with `DBusActivatable` set. (#5524, #6844, #6905 by @oneo-me)
+- Linux: Launch Flatpaks from menus and through D-Bus activation, and install those with URL schemes or file types. (#6916, #6927 by @oneo-me)
+- Web: Let a mouse drag select the selectable text of a pressable view. (#5530)
+- Windows & Linux: Size growing multiline inputs to their lines, and on Windows follow `LineHeight` and stay fast. (#5943, #6810, #6856 by @oneo-me)
+- Media: Keep apps on Apple and Windows responsive when an audio output does not answer. (#6843 by @oneo-me)
+- GPU & Media: Load `file:` URLs with a drive or share on the software GPU, and refuse those naming another host. (#6879 by @oneo-me)
+- GPU: Refuse formats and indirect draws on the software GPU that its features rule out. (#5340 by @oneo-me)
+- macOS & Linux: Enable a context menu's editing and window items by the window it opened in, not the key window. (#6936, #6950, #6994 by @oneo-me)
+- Windows: Keep translucent drag images' colors, and run the app menu's shortcuts in windows without a menu. (#6024, #6908 by @oneo-me)
+- Web: Follow what other tabs write to an app's storage, in `localStorage` and IndexedDB. (#6291 by @oneo-me)
+- nsgotest: Press a view at the end of a scroll view on Android, whose stretched edge took the press.
+- Linux: Hide an auto-hiding menu bar once its menu closes, and keep focus as `NoActivate` panels show under sway. (#5621, #5953 by @oneo-me)
+- Windows & Linux: Leave `YieldsToMenu` keys to the app menu's items in windows the app opened. (#6931 by @oneo-me)
+- CLI: Build targets other than macOS with a notary key and no signing identity. (#6883, #6944 by @oneo-me)
+- nsgotest: Follow a menu a second window sets in the headless macOS menu bar. (#6955 by @oneo-me)
 
 ### Security
 
-- Harden `nsgo` pinned downloads with HTTPS-only redirects, caps, and locks, and validate `nsgo.yaml` and GitHub remotes. (#3853, #4473 by @saieshshirodkar)
-- Confine `asset:` URI reads with `os.OpenRoot`, cap image/EXIF allocations, and sanitize Android picked-file paths. (#3854, #3859, #4028, #4030, #4359, #4373 by @saieshshirodkar)
-- Verify Game Center signing certificates against embedded Apple roots and `*.gc.apple.com` public-key URLs. (#3865)
-- Harden updater HTTPS redirects, signed manifest checks, and Linux `pkexec` staging against downgrade and TOCTOU swaps. (#3833, #3990)
-- Enforce monotonic storage/secrets quotas, restrict privileged APIs in restricted scopes, and lock Windows pipes. (#3843, #4029)
-- Stage desktop `nativeext` binaries in private `0700`/`0500` directories before verification and reject unverified loads. (#3817, #3820)
-- Allowlist link URL schemes via `core.CheckLinkURL` across text/terminal views and block dangerous Windows URI schemes. (#3959)
-- Bind Linux WebKitGTK bridge messages to per-navigation generation tokens so stale cross-origin replies are dropped. (#3813)
+- Re-verify mirror update manifests against the origin and adopt newer origin builds to prevent stale mirror pinning. (#4901 by @houko)
+- Scope update manifest replay protection to the installation's own channels so other channels cannot mask replays. (#4901 by @houko)
+- Reject update manifests naming a different application ID and emit the app ID from `nsgo build` and `nsgo sign updates`. (#4901 by @houko)
+- Cap update downloads strictly at the signed byte length and fail sources that truncate payloads early. (#4901 by @houko)
+- Restrict the macOS update helper to requests from the parent app and re-verify staged bundles before swapping. (#4901 by @houko)
 
-### Migrating from 0.6
+### Migrating from 0.7
 
-- `core.CaretEvent` and `editor.Bounds`: `event.Bounds` → `event.Frame`, `event.PageBounds` → `event.Page`.
-- `core.Scope.RegisterFont`: `err := cx.RegisterFont(data)` → `families, err := cx.RegisterFont(data)`.
-- `core.Scope.SetClipboard`: wrap method values as `func(text string) { cx.SetClipboard(text) }`.
-- `core.Notification`: move sender avatars from `Image` to `Icon`; keep `Image` for large pictures.
-- `core.Composition`: compare with `reflect.DeepEqual` or individual fields instead of `==`.
-- `nsgo.UseAuthoredFontSizes`: remove the option from `nsgo.Run` and set phone font sizes explicitly.
-- `ui.Button` and `ui.AlertAction`: `Color: colors.Danger` → `Variant: ui.ButtonDanger` (or customize `core.Theme` accent roles with `Variant: ui.ButtonPrimary`).
-- `base/terminal`: update function values for `Terminal.Send` and `Terminal.Paste` to return `bool`.
-- `gpu` software readbacks: call `renderer.WaitIdle()` after `SetPipelined(true)` instead of waiting on a worker channel.
-- `verify.GameCenterVerifier`: set `BundleIDs` (and `Roots` for test CAs).
-- `updatekey`: `Generate()` → `Generate(updatekey.Ed25519)`, `DecodePublic`/`DecodeSecret` → `ParsePublic`/`ParseSecret`, `EncodePublic(k)`/`EncodeSecret(k)`/`ID(k)` → `k.String()`/`k.ID()`, raw key → `k.Ed25519()`.
-- `updater` and `core` updater helpers:
-  - `core.SetUpdaterAutomaticDownloads` / `core.SetUpdaterChannel` → `updater.SetAutomaticDownloads` / `updater.SetChannel`.
-  - `updater.SetPolicy(p)` → `updater.Configure(updater.Config{Policy: p})`.
-  - `core.InstallUpdateInBackground` → `core.DownloadUpdateInBackground` + `core.InstallStagedUpdate`.
-  - `core.UpdateCheck`: replace `Signature` and `Key` with `SHA256`, `Size`, and `Sources`.
-  - `updater.Status(cx).Available` → `updater.Status(cx).Available.Version`; `Notes` → `Available.Notes.Markdown` (or `Releases[0]` on `core.UpdaterState`).
-  - Remove CI/release steps that sign, notarize, or cache Sparkle or WinSparkle, and publish `nsgo-update.yaml` beside installers.
-  - Linux distro/AUR packages: set `updater.Configure(updater.Config{Policy: ...})` if you still want self-updates without NSGo's direct-release marker.
+- `core.Color`: now `uint64` carrying semantic tokens, `CurrentColor`, and `ParseColor("color-mix(...)")`; remove `DeferredColors`, `ColorValue`, `ParseColorValue`, and `PaintDeferred`, and call `cx.ResolveColor(c)` before `.Components()` or `.Dark()`.
+- `ui` stacks, text, icons, and fills: replace `Style.Box` / `ui.HStack` / `ui.Spacer` with `core.VStack` / `core.HStack` / `core.Spacer`, `ui.Text*` with `core.Text` (`core.Format`), `ui.Icon*` with `core.Icon`, and `ui.Colored`/`Filled` with `core.Color*`/`ui.Color*`.
+- `ui` style helpers: `ui.FocusRing(cx)` → `ui.FocusRing()`, `ui.Hovered(cx, c)` → `ui.Hovered(c)`, `ui.CardStyle(cx)` → `ui.CardStyle`.
+- `ui.Link.OnPress`: `func()` → `func(core.PressEvent)`.
+- `core.View` wheel handling: `WheelNotchesOnly: true` → `WheelActivation: core.WheelActivation{Source: core.WheelNotches}`; `OnWheel: func(e core.WheelEvent)` → `OnWheel: func(e core.WheelEvent) bool`.
+- `core.KeyframeAnimation`: set `Fill: core.AnimationFillForwards` (or `Both`) to retain the final keyframe after completion.
+- `core.Ref.Evaluate`: pass a single JS expression; wrap multi-statement scripts in `(() => { ... })()`.
+- `core.AccessibilityDocument`: replace `SelectionBounds` with `Runs` (`[]core.AccessibilityRun`) on the rendered `core.Text`.
+- `base/richeditor`: set `Plugin.TakesEscape`, add `richeditor.Search(...)` to `Extensions`, update `RevealPosition(pos, align, animate)` and `CoordsAtPos(pos, side)`, and replace suggestion `CaptureKeys`/`LastKey`/`KeyCount` with `OnKey`.
+- `gpu`: use `gpu.NewComputeRenderer` for headless Vulkan compute/ray queries, and pass an unaliased slice to `Device.WriteTexture` (which takes ownership without copying).
+- `gpu` copies: use `ResolveTexture` between textures of different sample counts, and keep copies within their texture or buffer.
+- WGSL: add parentheses where operators mix, such as `(a && b) || c` or `a << (b + c)`.
+- `nsgotest`: turn on what a test of `NoGPUCompute` needs beyond WebGL 2 and GLES 3.0 with `nsgotest.EditGPUFeatures`.
+- `apple.info`: move keys NSGo writes itself to the setting the error names, such as `apple.devices`.
+- `nsgo build` on macOS: pass `-sign -` explicitly for ad-hoc signing when no signing identity is configured.
+- `nsgotest`: read `ev.Pointer` from `PointerState`, use `[]HeaderSymbol` on `RightSymbols`, use `nsgotest.DrawingRenderer` instead of `RenderDrawing`, drop `ScrollHandle`, and set `Env{PopupMaterials: true}` for material popups.
 
 ```diff
-// Desktop value drag sessions
-- core.DesktopViewProps{DragValue: ..., OnDragValueEnd: ...}
-+ sess, err := desktop.StartDrag(cx, desktop.DragOptions{
-+     Type: "myapp.tab", Data: []byte(id), Value: tab, Actions: desktop.DragActionMove,
-+     OnEnd: func(res desktop.DragResult) {},
-+ })
-```
-
-```diff
-// Deferred colors
-- mix, err := core.ParseColor("color-mix(in srgb, currentColor 50%, white)")
-- s := core.Style{Background: core.CurrentColor, Shadows: []core.BoxShadow{core.Ring(2, core.CurrentColor)}}
-+ mix, err := core.ParseColorValue("color-mix(in srgb, currentColor 50%, white)")
+// Unified semantic and deferred colors on core.Style
+- mix, err := core.ParseColorValue("color-mix(in srgb, currentColor 50%, white)")
+- s := core.Style{
+-     DeferredColors: &core.DeferredColors{Background: core.CurrentColor},
+-     Shadows:        []core.BoxShadow{{Spread: 2, DeferredColor: mix}},
+- }
++ mix, err := core.ParseColor("color-mix(in srgb, currentColor 50%, white)")
 + s := core.Style{
-+     DeferredColors: &core.DeferredColors{Background: core.CurrentColor},
-+     Shadows:        []core.BoxShadow{{Spread: 2, DeferredColor: core.CurrentColor}},
++     Background: core.CurrentColor,
++     Shadows:    []core.BoxShadow{{Spread: 2, Color: mix}},
 + }
 ```
 
 ```diff
-// RichEditor Plugin.HandleClick
-- HandleClick: func(v *Session, pos, clicks int, mod bool) bool { ... }
-+ HandleClick: func(v *Session, c Click) bool { ... }
-```
+// Core stacks, text formatting, and wheel consumption
+- ui.HStack("gap-2", ui.Textf("Count: %d", n), ui.Spacer())
++ core.HStack("gap-2", core.Text{ContentFunc: core.Format("Count: %d", n)}, core.Spacer{})
 
-```diff
-// Headless updater download and install
-- updater.Download(cx, dir, onProgress, onDone)
-+ updater.Find(cx, false, func(u updater.Update) {
-+     updater.Download(cx, u, func(err error) {
-+         if err == nil { updater.Install(cx, nil) }
-+     })
-+ })
+- core.View{WheelNotchesOnly: true, OnWheel: func(e core.WheelEvent) { handle(e) }}
++ core.View{
++     WheelActivation: core.WheelActivation{Source: core.WheelNotches},
++     OnWheel:         func(e core.WheelEvent) bool { return handle(e) },
++ }
 ```

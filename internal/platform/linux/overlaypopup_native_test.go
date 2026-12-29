@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ebitengine/purego"
+
 	"github.com/nsgo-dev/nsgo/core"
 	"github.com/nsgo-dev/nsgo/internal/driver"
 )
@@ -112,6 +114,89 @@ func TestOverlayShowsPastItsWindow(t *testing.T) {
 		}
 		if time.Now().After(deadline) {
 			t.Fatal("the popover stayed after its overlay closed")
+		}
+	}
+}
+
+// TestOverlayDrawsIconsPastItsWindow opens a menu off each edge of its
+// window, each with an icon, in popovers of their own: an icon the
+// compositor put past the window is in sight there and draws, rather than
+// waiting on as a canvas outside the window would. A compositor that keeps
+// popups within their window, or a screen with no room around it, as for a
+// tiled window, leaves nothing to check.
+func TestOverlayDrawsIconsPastItsWindow(t *testing.T) {
+	if testing.Short() {
+		t.Skip("opens a window")
+	}
+	icon := core.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><rect width="24" height="24" fill="currentColor"/></svg>`))
+	app := func(cx *core.Scope) core.Node {
+		edge := func(style core.Style, place core.Placement, id string) []core.Node {
+			var trigger core.Ref
+			style.Position, style.Width, style.Height, style.Background = core.Absolute, core.Pt(40), core.Pt(20), driver.RGB(0xcccccc)
+			return []core.Node{
+				core.View{Ref: &trigger, Style: style},
+				core.Overlay{Anchor: &trigger, Placement: place, Align: core.AlignStart,
+					Style: core.Style{Width: core.Pt(60), Height: core.Pt(60), Background: driver.RGB(0x2244aa)},
+					Children: []core.Node{
+						core.Icon{SVG: icon, TestID: id, Style: core.Style{Position: core.Absolute, Left: core.Pt(22), Top: core.Pt(22),
+							Width: core.Pt(16), Height: core.Pt(16), Color: driver.RGB(0xffffff)}},
+					}},
+			}
+		}
+		var children []core.Node
+		children = append(children, edge(core.Style{Left: core.Pt(0), Top: core.Pt(100)}, core.PlaceLeft, "left")...)
+		children = append(children, edge(core.Style{Right: core.Pt(0), Top: core.Pt(100)}, core.PlaceRight, "right")...)
+		children = append(children, edge(core.Style{Left: core.Pt(100), Top: core.Pt(0)}, core.PlaceTop, "top")...)
+		children = append(children, edge(core.Style{Left: core.Pt(100), Bottom: core.Pt(0)}, core.PlaceBottom, "bottom")...)
+		return core.View{Style: core.Style{FlexGrow: 1, Background: driver.RGB(0xffffff)}, Children: children}
+	}
+	w := startTestWindow(t, app, Options{Title: "nsgo-overlay-icons-past-window", Width: 300, Height: 200})
+
+	type seen struct{ past, inSight, waiting bool }
+	var composited, placed bool
+	var icons map[string]seen
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		w.onLoop(t, func() {
+			composited = popupsEnabled(w.surface)
+			root := w.view(w.root)
+			placed = len(w.overlayPopups) == 4 && root != nil
+			icons = map[string]seen{}
+			for _, p := range w.overlayPopups {
+				placed = placed && p.toldSet && p.node != 0
+				if root == nil {
+					continue
+				}
+				width, height := driver.Points(gtkWidgetGetWidth(root.widget)), driver.Points(gtkWidgetGetHeight(root.widget))
+				for _, v := range w.views {
+					if v == nil || v.parent != p.v || v.viewProps().TestID == "" {
+						continue
+					}
+					// Past the window where the compositor put its menu.
+					at := driver.Point{X: p.v.frame.Origin.X + v.frame.Origin.X, Y: p.v.frame.Origin.Y + v.frame.Origin.Y}
+					size := v.frame.Size
+					past := at.X+size.Width <= 0 || at.Y+size.Height <= 0 || at.X >= width || at.Y >= height
+					icons[v.viewProps().TestID] = seen{past: past, inSight: w.inSight(v), waiting: v.canvas.hidden}
+				}
+			}
+		})
+		if !composited {
+			t.Skip("no compositor: overlays stay in the window")
+		}
+		ok, anyPast := placed && len(icons) == 4, false
+		for _, ic := range icons {
+			if ic.past {
+				anyPast = true
+				ok = ok && ic.inSight && !ic.waiting
+			}
+		}
+		if ok && anyPast {
+			return
+		}
+		if time.Now().After(deadline) {
+			if placed && !anyPast {
+				t.Skip("the compositor put no menu past the window")
+			}
+			t.Fatalf("an icon past the window is not drawn (placed %v): %+v", placed, icons)
 		}
 	}
 }
@@ -471,5 +556,81 @@ func TestOverlayPopupUnflippedShadowMenuStaysBelowAnchor(t *testing.T) {
 	}
 	if frame.Origin.X < anchor.Origin.X-6 || frame.Origin.X > anchor.Origin.X+6 {
 		t.Fatalf("unflipped menu X = %v, want near %v (frame=%+v)", frame.Origin.X, anchor.Origin.X, frame)
+	}
+}
+
+// TestOverlayPopupInputRegionFollowsPointerEvents checks that a popover lets
+// the pointer through as its overlay starts to close in place, and takes it
+// again as the overlay opens once more before it is gone: neither moves or
+// sizes it, so no layout of the popover follows.
+func TestOverlayPopupInputRegionFollowsPointerEvents(t *testing.T) {
+	if testing.Short() {
+		t.Skip("opens a window")
+	}
+	var scope *core.Scope
+	var closing *core.Signal[bool]
+	app := func(cx *core.Scope) core.Node {
+		scope, closing = cx, core.NewSignal(cx, false)
+		var trigger core.Ref
+		return core.View{Style: core.Style{Width: core.Pt(300), Height: core.Pt(200), Background: driver.RGB(0xffffff)}, Children: []core.Node{
+			core.View{Ref: &trigger, Style: core.Style{Position: core.Absolute, Left: core.Pt(20), Top: core.Pt(150),
+				Width: core.Pt(80), Height: core.Pt(30), Background: driver.RGB(0xcccccc)}},
+			core.Overlay{Anchor: &trigger, Placement: core.PlaceBottom, Align: core.AlignStart, TestID: "menu",
+				Style: core.Style{Width: core.Pt(120), Height: core.Pt(150), Background: driver.RGB(0x2244aa)},
+				StyleFunc: func() core.Style {
+					if closing.Get() {
+						return core.Style{PointerEvents: core.PointerEventsNone}
+					}
+					return core.Style{}
+				}},
+		}}
+	}
+	w := startTestWindow(t, app, Options{Title: "nsgo-overlay-input-region", Width: 300, Height: 200})
+	var popup *overlayPopup
+	composited := true
+	for deadline := time.Now().Add(5 * time.Second); popup == nil && composited; time.Sleep(20 * time.Millisecond) {
+		w.onLoop(t, func() {
+			composited = popupsEnabled(w.surface)
+			if len(w.overlayPopups) == 1 && w.overlayPopups[0].toldSet {
+				popup = w.overlayPopups[0]
+			}
+		})
+		if time.Now().After(deadline) {
+			t.Fatal("the compositor placed no popover")
+		}
+	}
+	if !composited {
+		t.Skip("no compositor to show popovers")
+	}
+	var isEmpty func(region uintptr) int32
+	purego.RegisterLibFunc(&isEmpty, cairoLib, "cairo_region_is_empty")
+	// takes is whether the region last set on the popover's surface takes the pointer.
+	var takes, set bool
+	setRegion := gdkSurfaceSetInputRegion
+	w.onLoop(t, func() {
+		surface := gtkNativeGetSurface(gtkWidgetGetNative(popup.popover))
+		gdkSurfaceSetInputRegion = func(s, region uintptr) {
+			if s == surface {
+				takes, set = region == 0 || isEmpty(region) == 0, true
+			}
+			setRegion(s, region)
+		}
+	})
+	defer w.onLoop(t, func() { gdkSurfaceSetInputRegion = setRegion })
+	for _, close := range []bool{true, false} {
+		// Past the layouts of the popover's own appearing.
+		time.Sleep(300 * time.Millisecond)
+		w.onLoop(t, func() { set = false })
+		scope.Post(func() { closing.Set(close) })
+		for deadline := time.Now().Add(2 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+			var ok bool
+			w.onLoop(t, func() { ok = set && takes == !close })
+			if ok {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("closing %v: the popover's input region is set %v, takes the pointer %v, want %v", close, set, takes, !close)
+			}
+		}
 	}
 }

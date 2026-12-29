@@ -14,6 +14,14 @@ import (
 	"github.com/nsgo-dev/nsgo/ui"
 )
 
+var (
+	diffSeparatorHoverStyle  = core.Style{Background: core.ColorText.Faded(0.08)}
+	diffSeparatorActiveStyle = core.Style{Background: core.ColorText.Faded(0.14)}
+	diffActionHoverStyle     = core.Style{Background: core.ColorSurfaceHover}
+	diffActionActiveStyle    = core.Style{Background: core.ColorSurfacePressed}
+	lineFocusStyle           = ui.FocusRing(-2)
+)
+
 // View is diff.DiffView in ui's look: 12 point text on 18
 // point lines (FontSize and LineHeight replace them), added and deleted
 // lines tinted across their gutters in MyGo's change colors, in the darker
@@ -26,10 +34,38 @@ type View diff.DiffView
 // Render implements core.Node.
 func (v View) Render(cx *core.Scope) core.Node {
 	out := diff.DiffView(v)
-	if out.FontSize == 0 {
+	fontSizeFunc, lineHeightFunc := out.FontSizeFunc, out.LineHeightFunc
+	fontSizeField, lineHeightField := out.FontSize, out.LineHeight
+	fontSize := func() core.Points {
+		if fontSizeFunc != nil {
+			if size := fontSizeFunc(); size != 0 {
+				return size
+			}
+		} else if fontSizeField != 0 {
+			return fontSizeField
+		}
+		return ui.TypeCode.FontSize
+	}
+	lineHeight := func() core.Points {
+		if lineHeightFunc != nil {
+			if lh := lineHeightFunc(); lh != 0 {
+				return lh
+			}
+		} else if lineHeightField != 0 {
+			return lineHeightField
+		}
+		return fontSize() * 1.5
+	}
+	if fontSizeFunc != nil {
+		out.FontSize, out.FontSizeFunc = 0, fontSize
+	} else if out.FontSize == 0 {
 		out.FontSize = ui.TypeCode.FontSize
 	}
-	if out.LineHeight == 0 {
+	if lineHeightFunc != nil {
+		out.LineHeight, out.LineHeightFunc = 0, lineHeight
+	} else if fontSizeFunc != nil {
+		out.LineHeight, out.LineHeightFunc = 0, lineHeight
+	} else if out.LineHeight == 0 {
 		out.LineHeight = out.FontSize * 1.5
 	}
 	if out.SeparatorHeight == 0 {
@@ -41,8 +77,9 @@ func (v View) Render(cx *core.Scope) core.Node {
 	if out.RenderSeparator == nil {
 		out.RenderSeparator = func(cx *core.Scope, s diff.Separator) core.Node { return separator(cx, s, out.Ref) }
 	}
+	hasStaticApp := v.StylesFunc == nil && !isZeroDiffStyles(&v.Styles)
 	out.StylesFunc = ui.Themed(cx, func() diff.Styles {
-		s := styles(cx, out.LineHeight)
+		s := styles(cx, lineHeight())
 		unified := v.Unified
 		if v.UnifiedFunc != nil {
 			unified = v.UnifiedFunc()
@@ -50,11 +87,17 @@ func (v View) Render(cx *core.Scope) core.Node {
 		if unified {
 			s.Side = core.Style{}
 		}
-		app := v.Styles
-		if v.StylesFunc != nil {
-			app = v.StylesFunc()
+		if v.OnLinePress != nil {
+			// The line the keyboard focus is on.
+			s.Content.FocusVisible = lineFocusStyle
 		}
-		return merge(s, app)
+		if v.StylesFunc != nil {
+			return merge(s, v.StylesFunc())
+		}
+		if hasStaticApp {
+			return merge(s, v.Styles)
+		}
+		return s
 	})
 	return out
 }
@@ -76,8 +119,8 @@ func separator(cx *core.Scope, s diff.Separator, ref *diff.Ref) core.Node {
 		icon = lucide.ChevronDown
 	}
 	place.CornerRadius = 6
-	place.Hover = &core.Style{Background: core.ColorText.Faded(0.08)}
-	place.Active = &core.Style{Background: core.ColorText.Faded(0.14)}
+	place.Hover = &diffSeparatorHoverStyle
+	place.Active = &diffSeparatorActiveStyle
 	place.FocusVisible = ui.FocusRing(-2)
 	return base.Button{Label: locales.DiffExpandAll(cx), OnPress: func(core.PressEvent) { ref.Expand(s.Gap, diff.ExpandEvery, 0) },
 		Desktop: core.DesktopViewProps{WindowDrag: core.WindowDragOff}, Style: place,
@@ -94,7 +137,7 @@ type RegionActions struct {
 
 // Render implements core.Node.
 func (a RegionActions) Render(cx *core.Scope) core.Node {
-	var buttons []core.Node
+	buttons := make([]core.Node, 0, 2)
 	if a.OnStage != nil {
 		buttons = append(buttons, regionAction(cx, locales.DiffStage(cx), a.OnStage))
 	}
@@ -109,7 +152,7 @@ func regionAction(_ *core.Scope, label string, press func()) core.Node {
 	return base.Button{OnPress: func(core.PressEvent) { press() }, Label: label,
 		Style: core.Style{Height: core.Pt(20), Padding: core.Symmetric(0, 8), AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter,
 			CornerRadius: 5, BorderWidth: 1, Background: ui.ColorRaised, BorderColor: core.ColorBorder,
-			Hover: &core.Style{Background: core.ColorSurfaceHover}, Active: &core.Style{Background: core.ColorSurfacePressed},
+			Hover: &diffActionHoverStyle, Active: &diffActionActiveStyle,
 			FocusVisible: ui.FocusRing(-2)},
 		Children: []core.Node{core.Text{Content: label, MaxLines: 1, Style: core.Style{FontSize: 11, Color: core.ColorText}}}}
 }
@@ -162,28 +205,45 @@ func dashes(c core.Color, lh core.Points) core.Gradient {
 	}}
 }
 
+func mergePart(dst *core.Style, over core.Style) {
+	if !over.IsZero() {
+		*dst = dst.Merge(over)
+	}
+}
+
+func isZeroDiffStyles(o *diff.Styles) bool {
+	return o.Side.IsZero() && o.Gutter.IsZero() && o.LineNumber.IsZero() &&
+		o.LineNumberAdded.IsZero() && o.LineNumberDeleted.IsZero() &&
+		o.Content.IsZero() && o.Line.IsZero() && o.LineAdded.IsZero() &&
+		o.LineDeleted.IsZero() && o.Filler.IsZero() && o.WordAdded.IsZero() &&
+		o.WordDeleted.IsZero() && o.IndicatorAdded.IsZero() && o.IndicatorDeleted.IsZero() &&
+		o.Separator.IsZero() && o.HunkActions.IsZero() && o.FileHeader.IsZero() &&
+		o.LineSelected.IsZero() && o.Annotation.IsZero() && o.AddAnnotation.IsZero() &&
+		o.Region.IsZero()
+}
+
 // merge is s with o over it, part by part.
 func merge(s, o diff.Styles) diff.Styles {
-	s.Side = s.Side.Merge(o.Side)
-	s.Gutter = s.Gutter.Merge(o.Gutter)
-	s.LineNumber = s.LineNumber.Merge(o.LineNumber)
-	s.LineNumberAdded = s.LineNumberAdded.Merge(o.LineNumberAdded)
-	s.LineNumberDeleted = s.LineNumberDeleted.Merge(o.LineNumberDeleted)
-	s.Content = s.Content.Merge(o.Content)
-	s.Line = s.Line.Merge(o.Line)
-	s.LineAdded = s.LineAdded.Merge(o.LineAdded)
-	s.LineDeleted = s.LineDeleted.Merge(o.LineDeleted)
-	s.Filler = s.Filler.Merge(o.Filler)
-	s.WordAdded = s.WordAdded.Merge(o.WordAdded)
-	s.WordDeleted = s.WordDeleted.Merge(o.WordDeleted)
-	s.IndicatorAdded = s.IndicatorAdded.Merge(o.IndicatorAdded)
-	s.IndicatorDeleted = s.IndicatorDeleted.Merge(o.IndicatorDeleted)
-	s.Separator = s.Separator.Merge(o.Separator)
-	s.HunkActions = s.HunkActions.Merge(o.HunkActions)
-	s.FileHeader = s.FileHeader.Merge(o.FileHeader)
-	s.LineSelected = s.LineSelected.Merge(o.LineSelected)
-	s.Annotation = s.Annotation.Merge(o.Annotation)
-	s.AddAnnotation = s.AddAnnotation.Merge(o.AddAnnotation)
-	s.Region = s.Region.Merge(o.Region)
+	mergePart(&s.Side, o.Side)
+	mergePart(&s.Gutter, o.Gutter)
+	mergePart(&s.LineNumber, o.LineNumber)
+	mergePart(&s.LineNumberAdded, o.LineNumberAdded)
+	mergePart(&s.LineNumberDeleted, o.LineNumberDeleted)
+	mergePart(&s.Content, o.Content)
+	mergePart(&s.Line, o.Line)
+	mergePart(&s.LineAdded, o.LineAdded)
+	mergePart(&s.LineDeleted, o.LineDeleted)
+	mergePart(&s.Filler, o.Filler)
+	mergePart(&s.WordAdded, o.WordAdded)
+	mergePart(&s.WordDeleted, o.WordDeleted)
+	mergePart(&s.IndicatorAdded, o.IndicatorAdded)
+	mergePart(&s.IndicatorDeleted, o.IndicatorDeleted)
+	mergePart(&s.Separator, o.Separator)
+	mergePart(&s.HunkActions, o.HunkActions)
+	mergePart(&s.FileHeader, o.FileHeader)
+	mergePart(&s.LineSelected, o.LineSelected)
+	mergePart(&s.Annotation, o.Annotation)
+	mergePart(&s.AddAnnotation, o.AddAnnotation)
+	mergePart(&s.Region, o.Region)
 	return s
 }

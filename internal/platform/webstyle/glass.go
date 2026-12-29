@@ -166,3 +166,72 @@ func GlassUnsafeAncestor(vs *driver.ViewStyle) bool {
 	}
 	return false
 }
+
+// ComputeGlassBackdropClip computes the stage-pixel snapshot rectangle
+// (sx, sy, ex, ey) to copy and blur behind a Liquid Glass box
+// [boxLeft, boxTop, boxRight, boxBottom] with Gaussian blur padding pad,
+// clamped to both the stage bitmap (0..stageW, 0..stageH) and the intersected
+// ancestor overflow clip [clipLeft, clipTop, clipRight, clipBottom]. It reports
+// false when no part of the glass box is visible inside the effective clip,
+// matching Windows' computeGlassClip (internal/platform/windows/glass_logic.go).
+func ComputeGlassBackdropClip(boxLeft, boxTop, boxRight, boxBottom, pad, clipLeft, clipTop, clipRight, clipBottom, stageW, stageH float64) (sx, sy, ex, ey float64, ok bool) {
+	if stageW <= 0 || stageH <= 0 || boxRight <= boxLeft || boxBottom <= boxTop {
+		return 0, 0, 0, 0, false
+	}
+	cL := max(clipLeft, 0)
+	cT := max(clipTop, 0)
+	cR := min(clipRight, stageW)
+	cB := min(clipBottom, stageH)
+	if cR <= cL || cB <= cT {
+		return 0, 0, 0, 0, false
+	}
+	vL := max(boxLeft, cL)
+	vT := max(boxTop, cT)
+	vR := min(boxRight, cR)
+	vB := min(boxBottom, cB)
+	if vR <= vL || vB <= vT {
+		return 0, 0, 0, 0, false
+	}
+	// Round clip bounds inward so fractional overflow clips never include
+	// exterior or border-blended texels outside the clip.
+	minSX := min(max(math.Ceil(cL), 0), stageW)
+	minSY := min(max(math.Ceil(cT), 0), stageH)
+	maxEX := min(max(math.Floor(cR), 0), stageW)
+	maxEY := min(max(math.Floor(cB), 0), stageH)
+	if pad < 0 {
+		pad = 0
+	}
+	sx = max(minSX, math.Floor(boxLeft-pad))
+	sy = max(minSY, math.Floor(boxTop-pad))
+	ex = min(maxEX, math.Ceil(boxRight+pad))
+	ey = min(maxEY, math.Ceil(boxBottom+pad))
+	// If a sub-pixel clip collapsed the inward-rounded range, fall back to
+	// outward rounding around the visible sliver so at least one pixel is copied.
+	if sx >= ex {
+		if stageW < 1 {
+			return 0, 0, 0, 0, false
+		}
+		sx = min(max(math.Floor(vL), 0), math.Floor(stageW)-1)
+		if sx < 0 {
+			sx = 0
+		}
+		ex = min(max(math.Ceil(vR), sx+1), stageW)
+		if sx >= ex {
+			return 0, 0, 0, 0, false
+		}
+	}
+	if sy >= ey {
+		if stageH < 1 {
+			return 0, 0, 0, 0, false
+		}
+		sy = min(max(math.Floor(vT), 0), math.Floor(stageH)-1)
+		if sy < 0 {
+			sy = 0
+		}
+		ey = min(max(math.Ceil(vB), sy+1), stageH)
+		if sy >= ey {
+			return 0, 0, 0, 0, false
+		}
+	}
+	return sx, sy, ex, ey, true
+}

@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/nsgo-dev/nsgo/audio"
+	"github.com/nsgo-dev/nsgo/systemproxy"
 )
 
 // Source describes a stream. Use URI for remote HTTP media, with Headers sent
@@ -150,7 +151,7 @@ func sameOrigin(a, b *url.URL) bool {
 }
 
 var transport = &http.Transport{
-	Proxy:                 http.ProxyFromEnvironment,
+	Proxy:                 systemproxy.ForRequest,
 	DialContext:           (&net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
 	ForceAttemptHTTP2:     true,
 	ResponseHeaderTimeout: 30 * time.Second,

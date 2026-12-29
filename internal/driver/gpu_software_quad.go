@@ -32,6 +32,7 @@ type softQuadLane struct {
 	fragCoord   [4]float32
 	frontFacing bool
 	outs        [maxSoftColorAttachments][4]float32
+	depth       float32
 	discarded   bool
 }
 
@@ -64,6 +65,7 @@ func (c *softDrawCtx) readyQuad() *softQuad {
 		l.ctx.fragLocals = make([]irVal, len(c.fragLocals))
 		l.ctx.interpVaryings = make([]irVal, len(c.interpVaryings))
 		l.ctx.callStack = nil
+		l.ctx.temps = irTemps{}
 		l.ctx.localStorage = nil
 		l.quad = q
 		l.index = i
@@ -88,7 +90,7 @@ func (c *softDrawCtx) stopQuad() {
 func (l *softQuadLane) run(yield func(struct{}) bool) {
 	l.yield = yield
 	for {
-		l.outs, l.discarded = l.ctx.runFragment(l.fragCoord, l.ctx.interpVaryings, l.frontFacing)
+		l.outs, l.depth, l.discarded = l.ctx.runFragment(l.fragCoord, l.ctx.interpVaryings, l.frontFacing)
 		l.quad.waiting[l.index] = false
 		if !yield(struct{}{}) {
 			return

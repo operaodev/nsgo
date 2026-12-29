@@ -4,10 +4,10 @@ import (
 	"bytes"
 	"encoding/base64"
 	"errors"
-	"fmt"
 	"slices"
 	"strconv"
 	"time"
+	"unicode/utf8"
 
 	"github.com/nsgo-dev/nsgo/base/terminal/internal/vt"
 )
@@ -49,13 +49,13 @@ type Mirror struct {
 	// ids are the identities of the rows the last frame showed, which
 	// rows keep as they scroll; sent is how each was drawn, and main the
 	// main screen's while the alternate screen shows.
-	ids        []vt.RowID
-	sent, main [][]byte
+	ids, nextIDs []vt.RowID
+	sent, main   []sentLine
 	// scrollback is how many rows the main screen's scrollback held at the
 	// last frame that showed the main screen.
 	scrollback int
 	// modes, colors, cursor and title are what the last frame set of them.
-	modes, colors, cursor, title string
+	modes, colors, cursor, title []byte
 	// imgs are the images sent of the main and the alternate screens, and
 	// placement the last id of a placement made.
 	imgs      [2]mirroredImages
@@ -63,6 +63,45 @@ type Mirror struct {
 	// clipOut is what programs copied since the last frame, which each
 	// Mirror passes on.
 	clipOut []string
+	// Reusable per-frame scratch buffers (guarded by t.mu).
+	reader     lineReader
+	screen     []line
+	scrollBuf  []line
+	modesBuf   []byte
+	colorsBuf  []byte
+	titleBuf   []byte
+	seenImages map[imageKey]bool
+	placeBuf   []imageKey
+}
+
+// sentLine is the last row state sent to the mirrored terminal.
+type sentLine struct {
+	valid bool
+	wrap  bool
+	vt    []byte
+}
+
+func (s *sentLine) set(l line) {
+	s.valid = true
+	s.wrap = l.wrap
+	s.vt = append(s.vt[:0], l.vt...)
+}
+
+func (s *sentLine) matches(l line) bool {
+	return s.valid && s.wrap == l.wrap && bytes.Equal(s.vt, l.vt)
+}
+
+func resetSent(s []sentLine, rows int) []sentLine {
+	if cap(s) < rows {
+		return make([]sentLine, rows)
+	}
+	s = s[:rows]
+	for i := range s {
+		s[i].valid = false
+		s[i].wrap = false
+		s[i].vt = s[i].vt[:0]
+	}
+	return s
 }
 
 // NewMirror returns a Mirror of the terminal, whose first frame starts the
@@ -85,6 +124,12 @@ func (m *Mirror) Close() {
 	defer t.mu.Unlock()
 	m.closed = true
 	m.clipOut = nil
+	m.ids, m.nextIDs = nil, nil
+	m.sent, m.main = nil, nil
+	m.screen, m.scrollBuf = nil, nil
+	m.reader = lineReader{}
+	m.modesBuf, m.colorsBuf, m.titleBuf = nil, nil, nil
+	m.seenImages, m.placeBuf = nil, nil
 	t.mirrors = slices.DeleteFunc(t.mirrors, func(o *Mirror) bool { return o == m })
 }
 
@@ -101,20 +146,34 @@ func (m *Mirror) Reset() {
 // as one a synchronized update holds back.
 func (m *Mirror) Frame() (frame []byte, due bool) {
 	t := m.t
+	t.rsMu.Lock()
+	defer t.rsMu.Unlock()
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.term == nil || m.closed {
+	if t.term == nil || t.rs == nil || m.closed {
 		return nil, false
 	}
-	if t.term.Mode(vt.ModeSyncOutput) && t.held && time.Since(t.heldSince) < time.Second {
+	if t.held && t.term.Mode(vt.ModeSyncOutput) && time.Since(t.heldSince) < time.Second {
 		return nil, true
 	}
 	var out bytes.Buffer
-	m.frame(&out)
+	m.frame(&out, t.rs)
 	return out.Bytes(), false
 }
 
-func (m *Mirror) frame(out *bytes.Buffer) {
+func (m *Mirror) trimScratch() {
+	m.reader.trim()
+	if cap(m.scrollBuf) > 4096 {
+		m.scrollBuf = nil
+	} else {
+		clear(m.scrollBuf)
+		m.scrollBuf = m.scrollBuf[:0]
+	}
+	clear(m.screen)
+	m.screen = m.screen[:0]
+}
+
+func (m *Mirror) frame(out *bytes.Buffer, rs *vt.RenderState) {
 	t := m.t
 	term := t.term
 	cols, rows := term.Size()
@@ -123,50 +182,53 @@ func (m *Mirror) frame(out *bytes.Buffer) {
 	if !term.AtBottom() {
 		term.ScrollToBottom()
 	}
-	// A render state of its own, each time, copies the terminal whole: one
-	// kept would copy the rows the terminal marked changed, and the marks
-	// go to whatever render state reads them first, another Mirror's.
-	rs, err := vt.NewRenderState()
-	if err != nil {
-		return
-	}
-	defer rs.Free()
+	// Reuse the terminal's shared RenderState (under t.rsMu -> t.mu): every
+	// Mirror and View updates the same snapshot, so dirty marks consumed by
+	// one Mirror are already reflected in rs for the next Mirror. Mirror
+	// never calls rs.Clean(), preserving dirty bits for any attached View.
 	rs.Update(term)
-	ids := make([]vt.RowID, 0, rows)
-	screen := make([]line, 0, rows)
+	cursor := rs.Cursor()
+
+	m.reader.resetFrame()
+	defer m.trimScratch()
+
+	ids := m.nextIDs[:0]
+	screen := m.screen[:0]
 	rs.Rows()
 	for y := 0; rs.NextRow(); y++ {
 		ids = append(ids, rs.RowID())
-		screen = append(screen, readLine(term, rs, y))
+		screen = append(screen, m.reader.readLine(term, rs, y))
 	}
+	m.screen = screen
+
 	top := scrollback // the screen's first row, from the top of the scrollback
 	if alt {
 		top = 0
 	}
 	switch {
 	case !m.started || cols != m.cols || rows != m.rows:
-		m.restart(out, screen, alt, top)
+		m.restart(out, rs, cols, screen, alt, top)
 	case alt != m.alt && !alt && scrollback != m.scrollback:
 		// Rows went to the main screen's scrollback before its program
 		// took the alternate screen, which hid them: start over.
-		m.restart(out, screen, alt, top)
+		m.restart(out, rs, cols, screen, alt, top)
 	case alt != m.alt:
 		if alt {
 			out.WriteString("\x1b[?1049h")
-			m.main, m.sent = m.sent, make([][]byte, rows)
+			m.main, m.sent = m.sent, resetSent(m.main, rows)
 		} else {
 			out.WriteString("\x1b[?1049l")
 			m.sent, m.main = m.main, nil
 		}
-		m.redraw(out, screen)
+		m.redraw(out, cols, screen)
 	default:
 		scrolled := 0
 		if !alt {
-			scrolled = m.scrolled(ids, scrollback)
+			scrolled = m.scrolled(rs, ids, scrollback)
 		}
 		switch {
 		case scrolled < 0: // lost track: start over
-			m.restart(out, screen, alt, top)
+			m.restart(out, rs, cols, screen, alt, top)
 		case scrolled > 0:
 			// Rows went to the scrollback: they pass through the other
 			// screen's top in order, the screen's rows after them. A
@@ -177,25 +239,28 @@ func (m *Mirror) frame(out *bytes.Buffer) {
 			if scrollback < m.scrollback && scrollback <= scrolled {
 				out.WriteString("\x1b[3J")
 			}
-			m.write(out, append(m.lines(top-scrolled, top), screen...))
+			m.scrollBuf = readLines(term, rs, &m.reader, m.scrollBuf[:0], top-scrolled, top)
+			m.scrollBuf = append(m.scrollBuf, screen...)
+			m.write(out, cols, m.scrollBuf)
 		default:
 			if scrollback < m.scrollback {
 				out.WriteString("\x1b[3J") // the scrollback was cleared
 			}
-			m.redraw(out, screen)
+			m.redraw(out, cols, screen)
 		}
 	}
-	m.started, m.cols, m.rows, m.alt, m.ids = true, cols, rows, alt, ids
+	m.started, m.cols, m.rows, m.alt = true, cols, rows, alt
+	m.ids, m.nextIDs = ids, m.ids
 	if !alt {
 		m.scrollback = scrollback
 	}
-	m.images(out, term, alt, top, rows)
-	m.state(out, rs.Cursor())
+	m.images(out, term, rs, alt, top, rows)
+	m.state(out, cursor)
 }
 
 // scrolled returns how many rows scrolled off the screen since the last
 // frame, which ids are the rows of now, or -1 when it cannot tell.
-func (m *Mirror) scrolled(ids []vt.RowID, scrollback int) int {
+func (m *Mirror) scrolled(rs *vt.RenderState, ids []vt.RowID, scrollback int) int {
 	if len(ids) == 0 || len(m.ids) == 0 {
 		return -1
 	}
@@ -219,7 +284,7 @@ func (m *Mirror) scrolled(ids []vt.RowID, scrollback int) int {
 	// frame's first row, now in the scrollback. The scrollback's growth
 	// tells it too, but for one at its limit, which lets go of rows as it
 	// takes others.
-	if n := scrolledPast(m.t.term, m.ids[0], scrollback); n > 0 {
+	if n := scrolledPast(m.t.term, rs, m.ids[0], scrollback); n > 0 {
 		return n
 	}
 	if grew > 0 {
@@ -232,27 +297,22 @@ func (m *Mirror) scrolled(ids []vt.RowID, scrollback int) int {
 // scrollback rows, are below the row id, from the bottom up, a screen's
 // worth at a time, or -1 when it holds no such row. It leaves the viewport
 // at the bottom.
-func scrolledPast(term *vt.Terminal, id vt.RowID, scrollback int) int {
+func scrolledPast(term *vt.Terminal, rs *vt.RenderState, id vt.RowID, scrollback int) int {
 	_, rows := term.Size()
 	defer term.ScrollToBottom()
 	for y := scrollback; y > 0; {
 		y = max(y-rows, 0)
 		term.ScrollToRow(y)
-		// A render state of its own, as readLines reads.
-		rs, err := vt.NewRenderState()
-		if err != nil {
-			return -1
-		}
 		rs.Update(term)
 		off := int(term.Scrollbar().Offset)
 		found := -1
 		rs.Rows()
 		for i := 0; rs.NextRow(); i++ {
-			if r := off + i; r < scrollback && found < 0 && rs.RowID() == id {
+			if r := off + i; r < scrollback && rs.RowID() == id {
 				found = scrollback - r
+				break
 			}
 		}
-		rs.Free()
 		if found >= 0 {
 			return found
 		}
@@ -263,7 +323,7 @@ func scrolledPast(term *vt.Terminal, id vt.RowID, scrollback int) int {
 
 // restart starts the other terminal over: its scrollback and screen, then
 // this one's, row by row.
-func (m *Mirror) restart(out *bytes.Buffer, screen []line, alt bool, top int) {
+func (m *Mirror) restart(out *bytes.Buffer, rs *vt.RenderState, cols int, screen []line, alt bool, top int) {
 	// Both screens' images go too, which frames send again: those sent by
 	// their ids, as deleting the placements that show (d=A) leaves those
 	// of the scrollback, which the other terminal keeps over its screen
@@ -274,9 +334,10 @@ func (m *Mirror) restart(out *bytes.Buffer, screen []line, alt bool, top int) {
 	out.WriteString("\x1b[?1049l" + noImages)
 	m.deleteImages(out, &m.imgs[0])
 	out.WriteString("\x1b[0m\x1b[H\x1b[2J\x1b[3J")
-	m.modes, m.cursor = "", ""
+	m.modes = m.modes[:0]
+	m.cursor = m.cursor[:0]
 	m.imgs = [2]mirroredImages{}
-	m.sent = make([][]byte, len(screen))
+	m.sent = resetSent(m.sent, len(screen))
 	m.main = nil
 	if alt {
 		// The main screen of a full-screen program's terminal is not to be
@@ -285,40 +346,41 @@ func (m *Mirror) restart(out *bytes.Buffer, screen []line, alt bool, top int) {
 		// empty now.
 		m.scrollback = -1
 		out.WriteString("\x1b[?1049h")
-		m.redraw(out, screen)
+		m.redraw(out, cols, screen)
 		return
 	}
-	m.write(out, append(m.lines(0, top), screen...))
+	m.scrollBuf = readLines(m.t.term, rs, &m.reader, m.scrollBuf[:0], 0, top)
+	m.scrollBuf = append(m.scrollBuf, screen...)
+	m.write(out, cols, m.scrollBuf)
 }
-
-// lines reads the rows of the scrollback from up to to, counted from its
-// top.
-func (m *Mirror) lines(from, to int) []line { return readLines(m.t.term, from, to) }
 
 // readLines reads rows from up to to, counted from the top of the
 // scrollback, a screen's worth at a time, through the viewport, which it
-// leaves at the bottom; each with a render state of its own (see frame).
-func readLines(term *vt.Terminal, from, to int) []line {
-	out := make([]line, 0, max(0, to-from))
+// leaves at the bottom, with rs updated to it: what is read of rs next is of the screen.
+func readLines(term *vt.Terminal, rs *vt.RenderState, reader *lineReader, dst []line, from, to int) []line {
+	out := dst
 	if to <= from {
 		return out
 	}
+	if need := to - from; cap(out)-len(out) < need {
+		out = slices.Grow(out, need)
+	}
+	base := len(out)
 	_, rows := term.Size()
 	for y := from; y < to; {
 		term.ScrollToRow(y)
-		rs, err := vt.NewRenderState()
-		if err != nil {
-			break
-		}
 		rs.Update(term)
 		off := int(term.Scrollbar().Offset)
 		rs.Rows()
 		for i := 0; rs.NextRow(); i++ {
-			if r := off + i; r == from+len(out) && r < to {
-				out = append(out, readLine(term, rs, i))
+			r := off + i
+			if r >= to {
+				break
+			}
+			if r == from+(len(out)-base) {
+				out = append(out, reader.readLine(term, rs, i))
 			}
 		}
-		rs.Free()
 		next := off + rows
 		if next <= y {
 			break
@@ -326,7 +388,8 @@ func readLines(term *vt.Terminal, from, to int) []line {
 		y = next
 	}
 	term.ScrollToBottom()
-	for len(out) < to-from {
+	rs.Update(term)
+	for len(out)-base < to-from {
 		out = append(out, line{}) // not to be read: drawn empty
 	}
 	return out
@@ -335,9 +398,14 @@ func readLines(term *vt.Terminal, from, to int) []line {
 // write draws lines one after the other from the other screen's top, so
 // that those before the screen's, its last rows, go to its scrollback, as
 // they went to this one's.
-func (m *Mirror) write(out *bytes.Buffer, lines []line) {
+func (m *Mirror) write(out *bytes.Buffer, cols int, lines []line) {
 	rows := len(m.sent)
 	screen := len(lines) - rows
+	need := 16
+	for _, l := range lines {
+		need += len(l.vt) + 20
+	}
+	out.Grow(need)
 	out.WriteString("\x1b[H")
 	for i, l := range lines {
 		last := i == len(lines)-1
@@ -345,9 +413,9 @@ func (m *Mirror) write(out *bytes.Buffer, lines []line) {
 		if !last {
 			next = &lines[i+1]
 		}
-		k := m.row(out, l, next, i > 0 && lines[i-1].wrap)
+		m.row(out, cols, l, next, i > 0 && lines[i-1].wrap)
 		if i >= screen {
-			m.sent[i-screen] = k
+			m.sent[i-screen].set(l)
 		}
 		if !last && !l.wrap {
 			out.WriteString("\r\n")
@@ -357,13 +425,14 @@ func (m *Mirror) write(out *bytes.Buffer, lines []line) {
 
 // redraw draws again the rows of the screen that changed, and those of the
 // soft-wrapped lines they are in, from their lines' first rows.
-func (m *Mirror) redraw(out *bytes.Buffer, screen []line) {
+func (m *Mirror) redraw(out *bytes.Buffer, cols int, screen []line) {
 	rows := len(screen)
 	if len(m.sent) != rows {
-		m.sent = make([][]byte, rows)
+		m.sent = resetSent(m.sent, rows)
 	}
+	var numBuf [20]byte
 	for y := 0; y < rows; y++ {
-		if m.sent[y] != nil && bytes.Equal(screen[y].key(), m.sent[y]) {
+		if m.sent[y].matches(screen[y]) {
 			continue
 		}
 		// From the first row of its line, which a soft wrap continues.
@@ -371,18 +440,31 @@ func (m *Mirror) redraw(out *bytes.Buffer, screen []line) {
 		for s > 0 && screen[s-1].wrap {
 			s--
 		}
-		fmt.Fprintf(out, "\x1b[%dH", s+1)
+		out.WriteString("\x1b[")
+		out.Write(strconv.AppendInt(numBuf[:0], int64(s+1), 10))
+		out.WriteByte('H')
 		for first := s; s < rows; s++ {
 			var next *line
 			if s+1 < rows && screen[s].wrap {
 				next = &screen[s+1]
 			}
-			m.sent[s] = m.row(out, screen[s], next, s > first)
+			m.row(out, cols, screen[s], next, s > first)
+			m.sent[s].set(screen[s])
 			if next == nil {
 				break
 			}
 		}
 		y = s
+	}
+}
+
+var spaceChunk = bytes.Repeat([]byte{' '}, 256)
+
+func writeSpaces(out *bytes.Buffer, n int) {
+	for n > 0 {
+		k := min(n, len(spaceChunk))
+		out.Write(spaceChunk[:k])
+		n -= k
 	}
 }
 
@@ -392,11 +474,10 @@ func (m *Mirror) redraw(out *bytes.Buffer, screen []line) {
 // for one a soft wrap continues, cont, which starts with the cursor still
 // at the end of the row before, waiting to wrap, which a clear would clear
 // instead; with nothing on it, a blank wraps there first, and the clear
-// after takes it. It returns what identifies how it drew it.
-func (m *Mirror) row(out *bytes.Buffer, l line, next *line, cont bool) []byte {
-	cols := m.t.size.cols
-	if c, _ := m.t.term.Size(); c > 0 {
-		cols = c
+// after takes it.
+func (m *Mirror) row(out *bytes.Buffer, cols int, l line, next *line, cont bool) {
+	if cols <= 0 {
+		cols = m.t.size.cols
 	}
 	out.WriteString("\x1b[0m")
 	switch {
@@ -418,12 +499,11 @@ func (m *Mirror) row(out *bytes.Buffer, l line, next *line, cont bool) []byte {
 			to--
 		}
 		if l.end < to {
-			out.Write(bytes.Repeat([]byte{' '}, to-l.end))
+			writeSpaces(out, to-l.end)
 		}
 	} else if l.end < cols {
 		out.WriteString("\x1b[K")
 	}
-	return l.key()
 }
 
 // line is a row of a terminal as a Mirror draws it.
@@ -440,18 +520,78 @@ type line struct {
 	wrap, spacerHead, startsWide bool
 }
 
-// key identifies how the line shows.
-func (l line) key() []byte {
-	w := byte(0)
-	if l.wrap {
-		w = 1
+const sgrReset = "\x1b[0m"
+
+var sgrResetBytes = []byte(sgrReset)
+
+type sgrSpan struct {
+	off uint32
+	len uint32
+}
+
+type styleCacheEntry struct {
+	id  uint16
+	off uint32
+	len uint32
+}
+
+// lineReader holds reusable scratch buffers for encoding terminal rows into
+// VT sequences without per-row buffer or map allocations.
+type lineReader struct {
+	vtBuf    []byte
+	sgrBuf   []byte
+	runeBuf  []rune
+	small    [8]styleCacheEntry
+	smallLen int
+	overflow map[uint16]sgrSpan
+}
+
+func (r *lineReader) resetFrame() {
+	r.vtBuf = r.vtBuf[:0]
+}
+
+func (r *lineReader) trim() {
+	if cap(r.vtBuf) > 256<<10 {
+		r.vtBuf = nil
 	}
-	return append([]byte{w}, l.vt...)
+	if cap(r.sgrBuf) > 16<<10 {
+		r.sgrBuf = nil
+	}
+	if len(r.overflow) > 64 {
+		r.overflow = nil
+	}
+}
+
+func (r *lineReader) lookupStyle(rs *vt.RenderState, x int, styleID uint16) []byte {
+	for i := range r.smallLen {
+		if r.small[i].id == styleID {
+			e := r.small[i]
+			return r.sgrBuf[e.off : e.off+e.len]
+		}
+	}
+	if r.smallLen == len(r.small) && r.overflow != nil {
+		if sp, ok := r.overflow[styleID]; ok {
+			return r.sgrBuf[sp.off : sp.off+sp.len]
+		}
+	}
+	off := uint32(len(r.sgrBuf))
+	r.sgrBuf = rs.CellStyle(x).AppendSGR(r.sgrBuf)
+	n := uint32(len(r.sgrBuf)) - off
+	if r.smallLen < len(r.small) {
+		r.small[r.smallLen] = styleCacheEntry{id: styleID, off: off, len: n}
+		r.smallLen++
+	} else {
+		if r.overflow == nil {
+			r.overflow = make(map[uint16]sgrSpan, 16)
+		}
+		r.overflow[styleID] = sgrSpan{off: off, len: n}
+	}
+	return r.sgrBuf[off : off+n]
 }
 
 // readLine reads the row the render state's row iterator is on, row y of
 // the viewport.
-func readLine(term *vt.Terminal, rs *vt.RenderState, y int) line {
+func (r *lineReader) readLine(term *vt.Terminal, rs *vt.RenderState, y int) line {
 	cells := rs.RowCells()
 	l := line{wrap: rs.RowWrapped()}
 	for x, c := range cells {
@@ -463,16 +603,27 @@ func readLine(term *vt.Terminal, rs *vt.RenderState, y int) line {
 		l.spacerHead = cells[n-1].Wide == vt.SpacerHead
 		l.startsWide = cells[0].Wide == vt.WideChar
 	}
-	var b bytes.Buffer
-	sgr, link := "\x1b[0m", ""
-	styles := map[uint16]string{}
-	var buf []rune
+	if l.end == 0 {
+		return l
+	}
+	r.sgrBuf = r.sgrBuf[:0]
+	r.smallLen = 0
+	if len(r.overflow) > 0 {
+		clear(r.overflow)
+	}
+	start := len(r.vtBuf)
+	vtBuf := r.vtBuf
+	var sgrCurBuf [96]byte
+	sgr := sgrResetBytes
+	sgrIsReset := true
+	var curStyleID uint16
+	var bgBuf [32]byte
+	link := ""
 	for x := range l.end {
 		c := cells[x]
 		if c.Wide == vt.SpacerTail || c.Wide == vt.SpacerHead {
 			continue
 		}
-		want := "\x1b[0m"
 		switch {
 		case c.HasBackground && c.Codepoint == 0 && !c.Grapheme:
 			// A cell without text that a program filled.
@@ -480,18 +631,30 @@ func readLine(term *vt.Terminal, rs *vt.RenderState, y int) line {
 			if c.Palette {
 				bg = vt.Color{Kind: 1, Index: c.Background.R}
 			}
-			want = vt.Style{BG: bg}.SGR()
-		case c.Style != 0:
-			s, ok := styles[c.Style]
-			if !ok {
-				s = rs.CellStyle(x).SGR()
-				styles[c.Style] = s
+			want := vt.Style{BG: bg}.AppendSGR(bgBuf[:0])
+			if !bytes.Equal(want, sgr) {
+				vtBuf = append(vtBuf, want...)
+				sgr = append(sgrCurBuf[:0], want...)
+				sgrIsReset = bytes.Equal(sgr, sgrResetBytes)
 			}
-			want = s
-		}
-		if want != sgr {
-			b.WriteString(want)
-			sgr = want
+			curStyleID = 0
+		case c.Style != 0:
+			if c.Style != curStyleID {
+				want := r.lookupStyle(rs, x, c.Style)
+				if !bytes.Equal(want, sgr) {
+					vtBuf = append(vtBuf, want...)
+					sgr = append(sgrCurBuf[:0], want...)
+					sgrIsReset = bytes.Equal(sgr, sgrResetBytes)
+				}
+				curStyleID = c.Style
+			}
+		default:
+			if !sgrIsReset {
+				vtBuf = append(vtBuf, sgrReset...)
+				sgr = sgrResetBytes
+				sgrIsReset = true
+			}
+			curStyleID = 0
 		}
 		uri := ""
 		if c.Hyperlink {
@@ -500,31 +663,38 @@ func readLine(term *vt.Terminal, rs *vt.RenderState, y int) line {
 			}
 		}
 		if uri != link {
-			fmt.Fprintf(&b, "\x1b]8;;%s\x1b\\", uri)
+			vtBuf = append(vtBuf, "\x1b]8;;"...)
+			vtBuf = append(vtBuf, uri...)
+			vtBuf = append(vtBuf, "\x1b\\"...)
 			link = uri
 		}
-		buf = buf[:0]
 		if c.Grapheme {
-			buf = rs.CellGraphemes(x, buf)
-		}
-		switch {
-		case len(buf) > 0:
-			for _, r := range buf {
-				b.WriteRune(r)
+			r.runeBuf = rs.CellGraphemes(x, r.runeBuf[:0])
+			if len(r.runeBuf) > 0 {
+				for _, ch := range r.runeBuf {
+					vtBuf = utf8.AppendRune(vtBuf, ch)
+				}
+				continue
 			}
-		case c.Codepoint != 0:
-			b.WriteRune(c.Codepoint)
-		default:
-			b.WriteByte(' ')
+		}
+		if c.Codepoint != 0 {
+			if c.Codepoint < utf8.RuneSelf {
+				vtBuf = append(vtBuf, byte(c.Codepoint))
+			} else {
+				vtBuf = utf8.AppendRune(vtBuf, c.Codepoint)
+			}
+		} else {
+			vtBuf = append(vtBuf, ' ')
 		}
 	}
 	if link != "" {
-		b.WriteString("\x1b]8;;\x1b\\")
+		vtBuf = append(vtBuf, "\x1b]8;;\x1b\\"...)
 	}
-	if sgr != "\x1b[0m" {
-		b.WriteString("\x1b[0m")
+	if !sgrIsReset {
+		vtBuf = append(vtBuf, sgrReset...)
 	}
-	l.vt = b.Bytes()
+	r.vtBuf = vtBuf
+	l.vt = vtBuf[start:len(vtBuf):len(vtBuf)]
 	return l
 }
 
@@ -626,11 +796,16 @@ func mouseLast(term *vt.Terminal, on []vt.Mode) (_ []vt.Mode, off vt.Mode) {
 // moveLast moves md to the end of the modes on, when it's on, or else
 // none of the setting's modes.
 func moveLast(on []vt.Mode, md vt.Mode, setting []vt.Mode) []vt.Mode {
-	if md == 0 || !slices.Contains(on, md) {
+	if md == 0 {
 		return on
 	}
-	on = slices.DeleteFunc(slices.Clone(on), func(o vt.Mode) bool { return o == md })
-	return append(on, md)
+	idx := slices.Index(on, md)
+	if idx < 0 {
+		return on
+	}
+	copy(on[idx:], on[idx+1:])
+	on[len(on)-1] = md
+	return on
 }
 
 // mouseEventsOn returns a mouse's event mode among those on.
@@ -643,37 +818,48 @@ func mouseEventsOn(on []vt.Mode) vt.Mode {
 	return 0
 }
 
-// programColors returns the sequences that set the colors programs set
+const hexDigits = "0123456789abcdef"
+
+func appendRGBHex(dst []byte, c vt.RGB) []byte {
+	return append(dst,
+		hexDigits[c.R>>4], hexDigits[c.R&0xf], '/',
+		hexDigits[c.G>>4], hexDigits[c.G&0xf], '/',
+		hexDigits[c.B>>4], hexDigits[c.B&0xf],
+	)
+}
+
+// appendProgramColors appends the sequences that set the colors programs set
 // (OSC 4, 10, 11, 12) and reset the others, which the other terminal's
 // own defaults then color.
-func programColors(term *vt.Terminal) string {
+func appendProgramColors(dst []byte, term *vt.Terminal) []byte {
 	set, def := term.Colors(false), term.Colors(true)
-	var b bytes.Buffer
-	osc := func(code string, c vt.RGB) {
-		fmt.Fprintf(&b, "\x1b]%s;rgb:%02x/%02x/%02x\x1b\\", code, c.R, c.G, c.B)
-	}
-	for _, c := range []struct {
-		code      string
-		set, def  vt.RGB
-		has, dhas bool
-	}{
-		{"10", set.Foreground, def.Foreground, set.HasForeground, def.HasForeground},
-		{"11", set.Background, def.Background, set.HasBackground, def.HasBackground},
-		{"12", set.Cursor, def.Cursor, set.HasCursor, def.HasCursor},
-	} {
-		if c.has && (!c.dhas || c.set != c.def) {
-			osc(c.code, c.set)
+	appendColor := func(code string, c, d vt.RGB, has, dhas bool) {
+		if has && (!dhas || c != d) {
+			dst = append(dst, "\x1b]"...)
+			dst = append(dst, code...)
+			dst = append(dst, ";rgb:"...)
+			dst = appendRGBHex(dst, c)
+			dst = append(dst, "\x1b\\"...)
 		} else {
-			fmt.Fprintf(&b, "\x1b]1%s\x1b\\", c.code)
+			dst = append(dst, "\x1b]1"...)
+			dst = append(dst, code...)
+			dst = append(dst, "\x1b\\"...)
 		}
 	}
-	b.WriteString("\x1b]104\x1b\\")
+	appendColor("10", set.Foreground, def.Foreground, set.HasForeground, def.HasForeground)
+	appendColor("11", set.Background, def.Background, set.HasBackground, def.HasBackground)
+	appendColor("12", set.Cursor, def.Cursor, set.HasCursor, def.HasCursor)
+	dst = append(dst, "\x1b]104\x1b\\"...)
 	for i := range set.Palette {
 		if set.Palette[i] != def.Palette[i] {
-			osc("4;"+strconv.Itoa(i), set.Palette[i])
+			dst = append(dst, "\x1b]4;"...)
+			dst = strconv.AppendInt(dst, int64(i), 10)
+			dst = append(dst, ";rgb:"...)
+			dst = appendRGBHex(dst, set.Palette[i])
+			dst = append(dst, "\x1b\\"...)
 		}
 	}
-	return b.String()
+	return dst
 }
 
 // state sets the cursor, the modes and the title, where they changed, and
@@ -681,70 +867,103 @@ func programColors(term *vt.Terminal) string {
 func (m *Mirror) state(out *bytes.Buffer, c vt.Cursor) {
 	t := m.t
 	term := t.term
-	var modes bytes.Buffer
-	var on []vt.Mode
+	modes := m.modesBuf[:0]
+	var onBuf [32]vt.Mode
+	on := onBuf[:0]
 	for _, md := range mirroredModes {
 		if term.Mode(md) {
 			on = append(on, md)
 		} else {
-			fmt.Fprintf(&modes, "\x1b[?%dl", md)
+			modes = append(modes, "\x1b[?"...)
+			modes = strconv.AppendInt(modes, int64(md), 10)
+			modes = append(modes, 'l')
 		}
 	}
 	on, off := mouseLast(term, on)
 	for _, md := range on {
-		fmt.Fprintf(&modes, "\x1b[?%dh", md)
+		modes = append(modes, "\x1b[?"...)
+		modes = strconv.AppendInt(modes, int64(md), 10)
+		modes = append(modes, 'h')
 	}
 	if off != 0 {
-		fmt.Fprintf(&modes, "\x1b[?%dl", off)
+		modes = append(modes, "\x1b[?"...)
+		modes = strconv.AppendInt(modes, int64(off), 10)
+		modes = append(modes, 'l')
 	}
-	mok := 1
+	mok := int64(1)
 	if term.ModifyOtherKeys() {
 		mok = 2
 	}
-	fmt.Fprintf(&modes, "\x1b[=%d;1u\x1b[>4;%dm", term.KittyKeyboardFlags(), mok)
+	modes = append(modes, "\x1b[="...)
+	modes = strconv.AppendInt(modes, int64(term.KittyKeyboardFlags()), 10)
+	modes = append(modes, ";1u\x1b[>4;"...)
+	modes = strconv.AppendInt(modes, mok, 10)
+	modes = append(modes, 'm')
 	if shape := term.MouseShape(); shape >= 0 && shape < len(shapeNames) {
-		fmt.Fprintf(&modes, "\x1b]22;%s\x1b\\", shapeNames[shape])
+		modes = append(modes, "\x1b]22;"...)
+		modes = append(modes, shapeNames[shape]...)
+		modes = append(modes, "\x1b\\"...)
 	}
-	if s := modes.String(); s != m.modes {
-		out.WriteString(s)
-		m.modes = s
+	m.modesBuf = modes
+	if !bytes.Equal(modes, m.modes) {
+		out.Write(modes)
+		m.modes = append(m.modes[:0], modes...)
 	}
-	if colors := programColors(term); colors != m.colors {
-		out.WriteString(colors)
-		m.colors = colors
+	m.colorsBuf = appendProgramColors(m.colorsBuf[:0], term)
+	if !bytes.Equal(m.colorsBuf, m.colors) {
+		out.Write(m.colorsBuf)
+		m.colors = append(m.colors[:0], m.colorsBuf...)
 	}
-	if title := term.Title(); title != m.title {
-		fmt.Fprintf(out, "\x1b]2;%s\x1b\\", title)
-		m.title = title
+	m.titleBuf = term.AppendTitle(m.titleBuf[:0])
+	if !bytes.Equal(m.titleBuf, m.title) {
+		out.WriteString("\x1b]2;")
+		out.Write(m.titleBuf)
+		out.WriteString("\x1b\\")
+		m.title = append(m.title[:0], m.titleBuf...)
 	}
 	for _, text := range m.clipOut {
-		fmt.Fprintf(out, "\x1b]52;c;%s\x1b\\", base64.StdEncoding.EncodeToString([]byte(text)))
+		out.WriteString("\x1b]52;c;")
+		out.WriteString(base64.StdEncoding.EncodeToString([]byte(text)))
+		out.WriteString("\x1b\\")
 	}
 	m.clipOut = nil
 	x, y := term.Cursor()
-	var cur bytes.Buffer
 	// A cursor as this terminal's options make it, which programs left
 	// alone or reset, is the default of the other terminal too (DECSCUSR
 	// 0), which takes its own options': a client's Cursor shows.
 	shape := 0
 	if c.Style != vtCursor(t.opts.Cursor) || c.Blinking {
-		shape = map[vt.CursorStyle]int{vt.CursorBlock: 2, vt.CursorUnderline: 4, vt.CursorBar: 6}[c.Style]
-		if shape == 0 {
+		switch c.Style {
+		case vt.CursorUnderline:
+			shape = 4
+		case vt.CursorBar:
+			shape = 6
+		default:
 			shape = 2
 		}
 		if c.Blinking {
 			shape--
 		}
 	}
-	visible := "l"
+	visible := byte('l')
 	if c.Visible {
-		visible = "h"
+		visible = 'h'
 	}
-	fmt.Fprintf(&cur, "\x1b[0m\x1b[%d;%dH\x1b[?25%s\x1b[%d q", y+1, x+1, visible, shape)
+	var curBuf [48]byte
+	cur := curBuf[:0]
+	cur = append(cur, "\x1b[0m\x1b["...)
+	cur = strconv.AppendInt(cur, int64(y+1), 10)
+	cur = append(cur, ';')
+	cur = strconv.AppendInt(cur, int64(x+1), 10)
+	cur = append(cur, "H\x1b[?25"...)
+	cur = append(cur, visible)
+	cur = append(cur, "\x1b["...)
+	cur = strconv.AppendInt(cur, int64(shape), 10)
+	cur = append(cur, " q"...)
 	// After rows, the cursor goes back, though it did not move.
-	if s := cur.String(); s != m.cursor || out.Len() > 0 {
-		out.WriteString(s)
-		m.cursor = s
+	if !bytes.Equal(cur, m.cursor) || out.Len() > 0 {
+		out.Write(cur)
+		m.cursor = append(m.cursor[:0], cur...)
 	}
 }
 
@@ -763,15 +982,27 @@ var shapeNames = []string{"default", "context-menu", "help", "pointer", "progres
 // over it. A full-screen program's screen has no history: History returns
 // nothing while the alternate screen shows.
 func (t *Terminal) History() []byte {
+	t.rsMu.Lock()
+	defer t.rsMu.Unlock()
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	term := t.term
 	if term == nil || term.AltScreen() {
 		return nil
 	}
+	rs := t.rs
+	if rs == nil || t.held {
+		var err error
+		rs, err = vt.NewRenderState()
+		if err != nil {
+			return nil
+		}
+		defer rs.Free()
+	}
 	cols, rows := term.Size()
 	sb := term.ScrollbackRows()
-	lines := readLines(term, 0, sb+rows)
+	var reader lineReader
+	lines := readLines(term, rs, &reader, nil, 0, sb+rows)
 	_, y := term.Cursor()
 	end := min(sb+y, len(lines)-1) // the last line, down to the cursor's
 	for end >= 0 && lines[end].end == 0 {
@@ -788,7 +1019,7 @@ func (t *Terminal) History() []byte {
 				to--
 			}
 			if l.end < to {
-				out.Write(bytes.Repeat([]byte{' '}, to-l.end))
+				writeSpaces(&out, to-l.end)
 			}
 			continue
 		}

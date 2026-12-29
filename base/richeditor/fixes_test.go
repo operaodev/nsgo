@@ -235,8 +235,8 @@ func TestLineEndAndKillStayOnCurrentHardLine(t *testing.T) {
 	if got := s.State().Selection.Head(); got != 4 {
 		t.Fatalf("initial head = %d, want 4", got)
 	}
-	line0, _ := s.CoordsAtPos(1)
-	middleBefore, _ := s.CoordsAtPos(4)
+	line0, _ := CoordsIn(app, s, 1, 1)
+	middleBefore, _ := CoordsIn(app, s, 4, 1)
 	if middleBefore.Y <= line0.Y {
 		t.Fatalf("middle line Y = %.2f, want below line 0 Y %.2f", middleBefore.Y, line0.Y)
 	}
@@ -250,7 +250,7 @@ func TestLineEndAndKillStayOnCurrentHardLine(t *testing.T) {
 	if ref.v.lineUpstream {
 		t.Fatal("after mod+right on empty hard-break line, lineUpstream = true, want false")
 	}
-	middleAfter, _ := s.CoordsAtPos(4)
+	middleAfter, _ := CoordsIn(app, s, 4, 1)
 	if middleAfter.Y != middleBefore.Y {
 		t.Fatalf("after mod+right Y = %.2f, want %.2f", middleAfter.Y, middleBefore.Y)
 	}
@@ -279,13 +279,13 @@ func TestLineEndAndKillStayOnCurrentHardLine(t *testing.T) {
 		s2.Dispatch(st.Tr().SetSelection(TextSelectionAt(st.Doc, 1, 1)))
 	})
 	app2.Settle()
-	wrapLine0, _ := s2.CoordsAtPos(1)
+	wrapLine0, _ := CoordsIn(app, s2, 1, 1)
 	app2.Key("end")
 	app2.Settle()
 	if !ref2.v.lineUpstream {
 		t.Fatal("End on soft-wrapped line 0 did not preserve upstream affinity")
 	}
-	atEnd, _ := s2.CoordsAtPos(s2.State().Selection.Head())
+	atEnd, _ := ref2.v.caretAt(s2.State().Selection.Head())
 	if atEnd.Y != wrapLine0.Y {
 		t.Fatalf("End on soft-wrapped line 0 moved to Y=%.2f, want line 0 Y=%.2f", atEnd.Y, wrapLine0.Y)
 	}
@@ -454,6 +454,72 @@ func TestTypingSameTextAfterCompositionReset(t *testing.T) {
 	}
 }
 
+func TestUpdateStateEndsActiveComposition(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		initial    string
+		replace    string
+		lateCommit bool
+	}{
+		{"empty_doc_inline_sink", "", "", false},
+		{"empty_doc_late_commit", "", "", true},
+		{"same_text_at_caret_late_commit", "hello", "hello", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := testFullSession(t, tc.initial+"\n")
+			var ref Ref
+			app := nsgotest.Start(t, func(*core.Scope) core.Node {
+				return View{Editor: s, Ref: &ref, AutoFocus: true, Style: core.Style{Width: core.Pt(400), Height: core.Pt(300)}}
+			}, nsgotest.Environment(core.Environment{OS: core.OSMacOS, Idiom: core.IdiomDesktop}))
+			app.Post(func() { s.Dispatch(s.State().Tr().SetSelection(SelectionAtEnd(s.State().Doc))) })
+			app.Settle()
+
+			const field = "role:textbox"
+			app.Compose(field, "ni")
+			if !tc.lateCommit {
+				app.Post(func() { ref.v.sinkChanged(tc.initial + "ni") })
+				app.Settle()
+			}
+			if got := ref.v.composing.GetUntracked(); got != "ni" {
+				t.Fatalf("expected active composition %q, got %q", "ni", got)
+			}
+
+			// App replaces the entire Session state (e.g. draft reset or switch),
+			// notifying subscribers with nil transactions.
+			app.Post(func() {
+				nextSess := testFullSession(t, tc.replace+"\n")
+				nextSess.Dispatch(nextSess.State().Tr().SetSelection(SelectionAtEnd(nextSess.State().Doc)))
+				s.UpdateState(nextSess.State())
+				if tc.lateCommit {
+					ref.v.sinkChanged(tc.replace + "ni")
+				}
+			})
+			app.Settle()
+
+			if got := ref.v.composing.GetUntracked(); got != "" {
+				t.Fatalf("composition did not end on UpdateState: %q", got)
+			}
+			if got := app.Find(field).Composing; got != "" {
+				t.Fatalf("native field still composing after UpdateState: %q", got)
+			}
+			if got := s.Text(); got != tc.replace {
+				t.Fatalf("late composition leaked after UpdateState: got %q, want %q", got, tc.replace)
+			}
+			if !ref.v.focused.GetUntracked() {
+				t.Fatal("editor lost focus after UpdateState")
+			}
+
+			// Selection and clean typing work on the new state.
+			app.Post(func() { s.Dispatch(s.State().Tr().SetSelection(SelectionAtEnd(s.State().Doc))) })
+			app.Settle()
+			app.Type(field, "X")
+			if got := s.Text(); got != tc.replace+"X" {
+				t.Fatalf("typing after UpdateState gave %q, want %q", got, tc.replace+"X")
+			}
+		})
+	}
+}
+
 func TestAppChangeElsewhereLeavesCompositionActive(t *testing.T) {
 	s := testFullSession(t, "first\n\nsecond\n")
 	var ref Ref
@@ -478,14 +544,203 @@ func TestAppChangeElsewhereLeavesCompositionActive(t *testing.T) {
 	}
 }
 
+func TestDispatchTransactionUpdateStateComposition(t *testing.T) {
+	t.Run("elsewhere_single_apply", func(t *testing.T) {
+		s := testFullSession(t, "first\n\nsecond\n")
+		s.DispatchTransaction = func(tr *Transaction) {
+			next, err := s.State().Apply(tr)
+			if err != nil {
+				t.Errorf("State.Apply: %v", err)
+				return
+			}
+			s.UpdateState(next)
+		}
+		var ref Ref
+		app := nsgotest.Start(t, func(*core.Scope) core.Node {
+			return View{Editor: s, Ref: &ref, AutoFocus: true, Style: core.Style{Width: core.Pt(400), Height: core.Pt(300)}}
+		}, nsgotest.Environment(core.Environment{OS: core.OSMacOS, Idiom: core.IdiomDesktop}))
+		app.Post(func() { s.Dispatch(s.State().Tr().SetSelection(SelectionAtEnd(s.State().Doc))) })
+		app.Settle()
+
+		const field = "role:textbox"
+		app.Compose(field, "ni")
+		// Remote edit in the first paragraph committed through DispatchTransaction -> State.Apply -> UpdateState.
+		app.Post(func() {
+			tr := s.State().Tr().InsertText("!", 1, 1)
+			tr.Origin = OriginRemote
+			s.Dispatch(tr)
+		})
+		app.Settle()
+
+		if got := ref.v.composing.GetUntracked(); got != "ni" {
+			t.Fatalf("unrelated DispatchTransaction/UpdateState edit ended composition: got %q, want %q", got, "ni")
+		}
+		if got := app.Find(field).Composing; got != "ni" {
+			t.Fatalf("native field lost composition on unrelated UpdateState edit: got %q, want %q", got, "ni")
+		}
+		app.Commit(field, "你")
+		if got := s.Text(); got != "!first\n\nsecond你" {
+			t.Fatalf("commit after unrelated UpdateState edit gave %q, want %q", got, "!first\n\nsecond你")
+		}
+	})
+
+	t.Run("elsewhere_batched_apply", func(t *testing.T) {
+		s := testFullSession(t, "first\n\nsecond\n")
+		var ref Ref
+		app := nsgotest.Start(t, func(*core.Scope) core.Node {
+			return View{Editor: s, Ref: &ref, AutoFocus: true, Style: core.Style{Width: core.Pt(400), Height: core.Pt(300)}}
+		}, nsgotest.Environment(core.Environment{OS: core.OSMacOS, Idiom: core.IdiomDesktop}))
+		app.Post(func() { s.Dispatch(s.State().Tr().SetSelection(SelectionAtEnd(s.State().Doc))) })
+		app.Settle()
+
+		const field = "role:textbox"
+		app.Compose(field, "ni")
+		app.Post(func() {
+			tr1 := s.State().Tr().InsertText("!", 1, 1)
+			tr1.Origin = OriginRemote
+			st1, err := s.State().Apply(tr1)
+			if err != nil {
+				t.Errorf("first State.Apply: %v", err)
+				return
+			}
+			tr2 := st1.Tr().InsertText("?", 2, 2)
+			tr2.Origin = OriginRemote
+			st2, err := st1.Apply(tr2)
+			if err != nil {
+				t.Errorf("second State.Apply: %v", err)
+				return
+			}
+			s.UpdateState(st2)
+		})
+		app.Settle()
+
+		if got := ref.v.composing.GetUntracked(); got != "ni" {
+			t.Fatalf("batched unrelated Apply/UpdateState ended composition: got %q, want %q", got, "ni")
+		}
+		if got := app.Find(field).Composing; got != "ni" {
+			t.Fatalf("native field lost composition on batched UpdateState edit: got %q, want %q", got, "ni")
+		}
+		app.Commit(field, "你")
+		if got := s.Text(); got != "!?first\n\nsecond你" {
+			t.Fatalf("commit after batched unrelated UpdateState edit gave %q, want %q", got, "!?first\n\nsecond你")
+		}
+	})
+
+	t.Run("caret_edit_ends_composition", func(t *testing.T) {
+		s := testFullSession(t, "first\n\nsecond\n")
+		s.DispatchTransaction = func(tr *Transaction) {
+			next, err := s.State().Apply(tr)
+			if err != nil {
+				t.Errorf("State.Apply: %v", err)
+				return
+			}
+			s.UpdateState(next)
+		}
+		var ref Ref
+		app := nsgotest.Start(t, func(*core.Scope) core.Node {
+			return View{Editor: s, Ref: &ref, AutoFocus: true, Style: core.Style{Width: core.Pt(400), Height: core.Pt(300)}}
+		}, nsgotest.Environment(core.Environment{OS: core.OSMacOS, Idiom: core.IdiomDesktop}))
+		app.Post(func() { s.Dispatch(s.State().Tr().SetSelection(SelectionAtEnd(s.State().Doc))) })
+		app.Settle()
+
+		const field = "role:textbox"
+		app.Compose(field, "ni")
+		app.Post(func() {
+			end := s.State().Selection.Head()
+			tr := s.State().Tr().InsertText("!", end, end)
+			tr.Origin = OriginRemote
+			s.Dispatch(tr)
+			ref.v.sinkChanged("first\u2029second!ni")
+		})
+		app.Settle()
+
+		if got := ref.v.composing.GetUntracked(); got != "" {
+			t.Fatalf("caret edit via DispatchTransaction/UpdateState did not end composition: %q", got)
+		}
+		if got := app.Find(field).Composing; got != "" {
+			t.Fatalf("native field still composing after caret edit via UpdateState: %q", got)
+		}
+		if got := s.Text(); got != "first\n\nsecond!" {
+			t.Fatalf("late composition leaked after caret edit via UpdateState: got %q, want %q", got, "first\n\nsecond!")
+		}
+	})
+
+	t.Run("earlier_snapshot_rollback_ends_composition", func(t *testing.T) {
+		s := testFullSession(t, "first\n\nsecond\n")
+		var ref Ref
+		app := nsgotest.Start(t, func(*core.Scope) core.Node {
+			return View{Editor: s, Ref: &ref, AutoFocus: true, Style: core.Style{Width: core.Pt(400), Height: core.Pt(300)}}
+		}, nsgotest.Environment(core.Environment{OS: core.OSMacOS, Idiom: core.IdiomDesktop}))
+		var saved *State
+		app.Post(func() {
+			s.Dispatch(s.State().Tr().SetSelection(SelectionAtEnd(s.State().Doc)))
+			saved = s.State()
+			s.Dispatch(s.State().Tr().InsertText("!", 1, 1))
+		})
+		app.Settle()
+
+		const field = "role:textbox"
+		app.Compose(field, "ni")
+		app.Post(func() {
+			s.UpdateState(saved)
+			ref.v.sinkChanged("first\u2029secondni")
+		})
+		app.Settle()
+
+		if got := ref.v.composing.GetUntracked(); got != "" {
+			t.Fatalf("rollback UpdateState did not end composition: %q", got)
+		}
+		if got := app.Find(field).Composing; got != "" {
+			t.Fatalf("native field still composing after rollback UpdateState: %q", got)
+		}
+		if got := s.Text(); got != "first\n\nsecond" {
+			t.Fatalf("late composition leaked after rollback UpdateState: got %q, want %q", got, "first\n\nsecond")
+		}
+	})
+
+	t.Run("independent_higher_seq_state_ends_composition", func(t *testing.T) {
+		s := testFullSession(t, "hello\n")
+		var ref Ref
+		app := nsgotest.Start(t, func(*core.Scope) core.Node {
+			return View{Editor: s, Ref: &ref, AutoFocus: true, Style: core.Style{Width: core.Pt(400), Height: core.Pt(300)}}
+		}, nsgotest.Environment(core.Environment{OS: core.OSMacOS, Idiom: core.IdiomDesktop}))
+		app.Post(func() { s.Dispatch(s.State().Tr().SetSelection(SelectionAtEnd(s.State().Doc))) })
+		app.Settle()
+
+		// Build a separate session state with a higher transaction count whose text at the caret still matches.
+		other := testFullSession(t, "hello\n")
+		other.Dispatch(other.State().Tr().InsertText("x", 1, 1))
+		other.Dispatch(other.State().Tr().Delete(1, 2))
+		other.Dispatch(other.State().Tr().SetSelection(SelectionAtEnd(other.State().Doc)))
+
+		const field = "role:textbox"
+		app.Compose(field, "ni")
+		app.Post(func() {
+			s.UpdateState(other.State())
+			ref.v.sinkChanged("helloni")
+		})
+		app.Settle()
+
+		if got := ref.v.composing.GetUntracked(); got != "" {
+			t.Fatalf("independent higher-seq UpdateState did not end composition: %q", got)
+		}
+		if got := app.Find(field).Composing; got != "" {
+			t.Fatalf("native field still composing after independent UpdateState: %q", got)
+		}
+		if got := s.Text(); got != "hello" {
+			t.Fatalf("late composition leaked after independent UpdateState: got %q, want %q", got, "hello")
+		}
+	})
+}
+
 func TestPastePlainTextUsesStoredMarks(t *testing.T) {
 	// 1. Turning bold on at a collapsed caret applies bold to pasted plain text and keeps it active.
 	s := testFullSession(t, "hello\n")
 	s.Dispatch(s.State().Tr().SetSelection(SelectionAtEnd(s.State().Doc)))
 	s.RunNamed("toggleBold", nil)
 	s.Paste(" world", "")
-	if got := s.Markdown(); got != "hello** world**\n" {
-		t.Fatalf("bold stored mark paste = %q, want %q", got, "hello** world**\n")
+	if got := s.Markdown(); got != "hello **world**\n" {
+		t.Fatalf("bold stored mark paste = %q, want %q", got, "hello **world**\n")
 	}
 	if !s.IsActive("bold", nil) {
 		t.Fatal("bold should remain active after pasting bold text")
@@ -542,7 +797,7 @@ func TestPressAndTapOnCaretKeepStoredMarks(t *testing.T) {
 		app.Key("mod+b")
 		app.Settle()
 
-		endCoords, ok := s.CoordsAtPos(6)
+		endCoords, ok := CoordsIn(app, s, 6, 1)
 		if !ok {
 			t.Fatal("missing coords at pos 6")
 		}
@@ -568,7 +823,7 @@ func TestPressAndTapOnCaretKeepStoredMarks(t *testing.T) {
 		// Turning bold off and clicking on caret keeps explicit empty StoredMarks.
 		app.Key("mod+b")
 		app.Settle()
-		endCoords, _ = s.CoordsAtPos(7)
+		endCoords, _ = CoordsIn(app, s, 7, 1)
 		pastEnd = core.Point{X: core.Points(endCoords.X + 40), Y: core.Points(endCoords.Y + endCoords.Height/2)}
 		app.Post(func() { ref.v.pressDown(pastEnd, 1, core.Modifiers{}) })
 		app.Settle()
@@ -580,7 +835,7 @@ func TestPressAndTapOnCaretKeepStoredMarks(t *testing.T) {
 		// Clicking a different position still clears stored marks.
 		app.Key("mod+b")
 		app.Settle()
-		startCoords, _ := s.CoordsAtPos(1)
+		startCoords, _ := CoordsIn(app, s, 1, 1)
 		app.Post(func() {
 			ref.v.pressDown(core.Point{X: core.Points(startCoords.X), Y: core.Points(startCoords.Y + startCoords.Height/2)}, 1, core.Modifiers{})
 		})
@@ -604,7 +859,7 @@ func TestPressAndTapOnCaretKeepStoredMarks(t *testing.T) {
 		app.Post(func() { s.RunNamed("toggleBold", nil) })
 		app.Settle()
 
-		endCoords, _ := s.CoordsAtPos(6)
+		endCoords, _ := CoordsIn(app, s, 6, 1)
 		pastEnd := core.Point{X: core.Points(endCoords.X + 40), Y: core.Points(endCoords.Y + endCoords.Height/2)}
 		app.Post(func() { ref.v.tap(pastEnd, pastEnd, core.Modifiers{}, 1) })
 		app.Settle()
@@ -765,5 +1020,42 @@ func TestMarkdownListItemsFollowSchema(t *testing.T) {
 	}
 	if _, err := ParseMarkdown(strictSchema, "- plain\n"); err != nil {
 		t.Fatalf("strict paragraph+ schema rejected plain item: %v", err)
+	}
+}
+
+// TestCoordsAtPosPicksASideOfASoftBreak asks for both places of a position
+// on a soft line break, whichever of them the caret is at, and for the one
+// place of the others.
+func TestCoordsAtPosPicksASideOfASoftBreak(t *testing.T) {
+	s := testFullSession(t, "aaaaabbbbb\n")
+	var ref Ref
+	app := nsgotest.Start(t, func(*core.Scope) core.Node {
+		return View{Editor: s, Ref: &ref, AutoFocus: true,
+			Styles: Styles{Nodes: map[string]core.Style{"paragraph": {Width: core.Pt(62), FontSize: 20}}},
+			Style:  core.Style{Width: core.Pt(300), Height: core.Pt(300)}}
+	}, nsgotest.Environment(core.Environment{OS: core.OSMacOS, Idiom: core.IdiomDesktop}))
+	app.Post(func() { s.Dispatch(s.State().Tr().SetSelection(TextSelectionAt(s.State().Doc, 1, 1))) })
+	app.Settle()
+	for _, where := range []string{"at the start", "at the soft break"} {
+		first, _ := CoordsIn(app, s, 5, 1)
+		before, ok1 := CoordsIn(app, s, 6, -1)
+		after, ok2 := CoordsIn(app, s, 6, 1)
+		zero, _ := CoordsIn(app, s, 6, 0)
+		if !ok1 || !ok2 || before.Y != first.Y || before.X <= first.X || after.Y <= first.Y || after.X >= first.X || zero != after {
+			t.Fatalf("caret %s: before %+v, after %+v, zero %+v, inside line 1 %+v", where, before, after, zero, first)
+		}
+		pageBefore, _ := PageCoordsIn(app, s, 6, -1)
+		pageAfter, _ := PageCoordsIn(app, s, 6, 1)
+		if pageAfter.Y-pageBefore.Y != after.Y-before.Y || pageBefore.X-pageAfter.X != before.X-after.X {
+			t.Fatalf("caret %s: page before %+v, after %+v", where, pageBefore, pageAfter)
+		}
+		if other, _ := CoordsIn(app, s, 5, -1); other != first {
+			t.Fatalf("caret %s: inside a line %+v, want %+v", where, other, first)
+		}
+		app.Key("end")
+		app.Settle()
+	}
+	if !ref.v.lineUpstream {
+		t.Fatal("End left the soft break's line")
 	}
 }

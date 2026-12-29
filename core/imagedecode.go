@@ -23,7 +23,7 @@ var (
 type DecodeImageOptions struct {
 	// MaxEdge bounds the longer side in pixels. Zero or less keeps the source size.
 	MaxEdge int
-	// MaxPixels limits source pixels before scaling, to at most 1 << 26 on every platform: zero, less or more uses 1 << 26.
+	// MaxPixels limits source pixels before scaling, to at most 12032 × 9024 on every platform: zero, less or more uses that limit.
 	MaxPixels int64
 }
 
@@ -36,7 +36,8 @@ type DecodedImage struct {
 
 // DecodeImage reads a raster image with the linked backend's native decoder.
 // It needs no view and may be called from any goroutine. Apple uses ImageIO,
-// Linux uses glycin and Windows uses WIC. Linux and Windows also try Go codecs.
+// Linux uses glycin, Windows uses WIC and Android the runtime's ImageDecoder.
+// Linux and Windows also try Go codecs.
 // A failure to decode wraps ImageDecode, and one to read a file ImageNetwork, as image loading's errors do; ErrImageDecodeUnsupported and ErrImageTooLarge still match with errors.Is.
 func DecodeImage(ctx context.Context, data []byte, opts DecodeImageOptions) (DecodedImage, error) {
 	host, err := imageDecoder(ctx)
@@ -132,7 +133,7 @@ func (opts DecodeImageOptions) normalized() DecodeImageOptions {
 }
 
 // maxDecodePixels is the most source pixels a headless decode takes on any platform, the bitmap limit of the Go decoders that back the native ones (imagedecode.MaxBitmapPixels).
-const maxDecodePixels = 1 << 26
+const maxDecodePixels = 12032 * 9024
 
 func (opts DecodeImageOptions) result(d driver.DecodedImage, err error) (DecodedImage, error) {
 	if err != nil {

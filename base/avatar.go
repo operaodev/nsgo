@@ -36,7 +36,8 @@ type Avatar struct {
 	// fallback's initials when Fallback is nil.
 	Name string
 	// Label is what assistive technology says, over Name.
-	Label string
+	Label     string
+	LabelFunc func() string
 	// Decorative hides it from assistive technology, a picture beside the
 	// name it shows, as HTML's alt="".
 	Decorative bool
@@ -59,9 +60,10 @@ type Avatar struct {
 	FallbackStyle   core.Style
 	Children        []core.Node
 	TestID          string
-	// OnLayout and Tooltip are its view's, as a core.View's.
-	OnLayout func(core.Bounds)
-	Tooltip  core.Node
+	// OnLayout, OnFocusIn, OnFocusOut and Tooltip are its view's, as a core.View's.
+	OnLayout              func(core.Bounds)
+	OnFocusIn, OnFocusOut func()
+	Tooltip               core.Node
 }
 
 // Render implements core.Node.
@@ -112,8 +114,18 @@ func (a Avatar) Render(cx *core.Scope) core.Node {
 		})
 	})
 	loaded := func() bool { return status.Get() == AvatarLoaded }
-	label := a.Label
-	if label == "" {
+	label, labelFunc := a.Label, a.LabelFunc
+	switch {
+	case labelFunc != nil:
+		read := labelFunc
+		label = ""
+		labelFunc = func() string {
+			if l := read(); l != "" {
+				return l
+			}
+			return a.Name
+		}
+	case label == "":
 		label = a.Name
 	}
 	hidden := func() bool { return true }
@@ -143,12 +155,13 @@ func (a Avatar) Render(cx *core.Scope) core.Node {
 			ElementsHidden: true, OnLoadStart: func() { set(AvatarLoading) },
 			OnLoad: func(core.Size) { set(AvatarLoaded) }, OnError: func(error) { set(AvatarError) }}
 	})
+	hasLabel := label != "" || labelFunc != nil
 	important := core.ImportantAuto
-	if a.Decorative || label == "" {
+	if a.Decorative || !hasLabel {
 		important = core.ImportantNoHideDescendants
 	}
-	return core.View{Class: a.Class, Style: a.Style, StyleFunc: a.StyleFunc, Role: core.RoleImage, Label: label, TestID: a.TestID, OnLayout: a.OnLayout, Tooltip: a.Tooltip,
-		Accessible: !a.Decorative && label != "", ImportantForAccessibility: important,
+	return core.View{Class: a.Class, Style: a.Style, StyleFunc: a.StyleFunc, Role: core.RoleImage, Label: label, LabelFunc: labelFunc, TestID: a.TestID, OnLayout: a.OnLayout, OnFocusIn: a.OnFocusIn, OnFocusOut: a.OnFocusOut, Tooltip: a.Tooltip,
+		Accessible: !a.Decorative && hasLabel, ImportantForAccessibility: important,
 		Children: append([]core.Node{fallback, image}, a.Children...)}
 }
 
@@ -201,18 +214,21 @@ type AvatarGroup struct {
 	Overflow core.Node
 	// OverflowLabel is what assistive technology says of it; without it,
 	// its content.
-	OverflowLabel string
-	OverflowClass string
-	OverflowStyle core.Style
-	Class         string
-	Style         core.Style
-	StyleFunc     func() core.Style
-	Children      []core.Node
-	Label         string
-	TestID        string
-	// OnLayout and Tooltip are its view's, as a core.View's.
-	OnLayout func(core.Bounds)
-	Tooltip  core.Node
+	OverflowLabel     string
+	OverflowLabelFunc func() string
+	OverflowClass     string
+	OverflowStyle     core.Style
+	Class             string
+	Style             core.Style
+	StyleFunc         func() core.Style
+	Children          []core.Node
+	Label             string
+	LabelFunc         func() string
+	TestID            string
+	// OnLayout, OnFocusIn, OnFocusOut and Tooltip are its view's, as a core.View's.
+	OnLayout              func(core.Bounds)
+	OnFocusIn, OnFocusOut func()
+	Tooltip               core.Node
 }
 
 // Render implements core.Node.
@@ -228,9 +244,9 @@ func (g AvatarGroup) Render(*core.Scope) core.Node {
 	}
 	children = slices.Clip(children)
 	if total > len(children) && g.Overflow != nil {
-		children = append(children, core.View{Accessible: g.OverflowLabel != "", Label: g.OverflowLabel,
+		children = append(children, core.View{Accessible: g.OverflowLabel != "" || g.OverflowLabelFunc != nil, Label: g.OverflowLabel, LabelFunc: g.OverflowLabelFunc,
 			Class: g.OverflowClass, Style: g.OverflowStyle, Children: []core.Node{g.Overflow}})
 	}
-	return core.View{Class: g.Class, Style: g.Style, StyleFunc: g.StyleFunc, Role: core.RoleGroup, Label: g.Label, TestID: g.TestID, OnLayout: g.OnLayout, Tooltip: g.Tooltip,
+	return core.View{Class: g.Class, Style: g.Style, StyleFunc: g.StyleFunc, Role: core.RoleGroup, Label: g.Label, LabelFunc: g.LabelFunc, TestID: g.TestID, OnLayout: g.OnLayout, OnFocusIn: g.OnFocusIn, OnFocusOut: g.OnFocusOut, Tooltip: g.Tooltip,
 		Children: children}
 }

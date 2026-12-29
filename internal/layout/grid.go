@@ -10,8 +10,11 @@ import (
 )
 
 var (
-	gridTrackBuffers = sync.Pool{New: func() any { s := make([]gridTrack, 0, 32); return &s }}
-	gridMatrixPool   = sync.Pool{New: func() any { return &cellOccupancyMatrix{} }}
+	gridTrackBuffers     = sync.Pool{New: func() any { s := make([]gridTrack, 0, 32); return &s }}
+	gridItemBuffers      = sync.Pool{New: func() any { s := make([]gridItem, 0, 32); return &s }}
+	gridPlacementBuffers = sync.Pool{New: func() any { s := make([]gridItemPlacement, 0, 32); return &s }}
+	gridItemPtrBuffers   = sync.Pool{New: func() any { s := make([]*gridItem, 0, 32); return &s }}
+	gridMatrixPool       = sync.Pool{New: func() any { return &cellOccupancyMatrix{} }}
 )
 
 // CSS grid layout: a partial implementation of CSS Grid Level 1
@@ -31,8 +34,8 @@ func computeGridLayout(n Node, in layoutInput) layoutOutput {
 	// 1. Compute the available grid space
 	// (https://www.w3.org/TR/css-grid-1/#available-grid-space).
 	aspectRatio := style.AspectRatio
-	padding := rectResolveOrZero(style.padding(), parentSize.Width)
-	border := rectResolveOrZero(style.border(), parentSize.Width)
+	padding := rectResolveOrZero(style.Padding, parentSize.Width)
+	border := rectResolveOrZero(style.Border, parentSize.Width)
 	paddingBorder := rectAdd(padding, border)
 	paddingBorderSize := rectSumAxes(paddingBorder)
 	var boxSizingAdjustment Size[float32]
@@ -40,11 +43,15 @@ func computeGridLayout(n Node, in layoutInput) layoutOutput {
 		boxSizingAdjustment = paddingBorderSize
 	}
 
-	minSize := optsAddF(optsAspectRatio(sizeMaybeResolve(style.MinSize, parentSize), aspectRatio), boxSizingAdjustment)
-	maxSize := optsAddF(optsAspectRatio(sizeMaybeResolve(style.MaxSize, parentSize), aspectRatio), boxSizingAdjustment)
+	minStyle := sizeMaybeResolve(style.MinSize, parentSize)
+	maxStyle := sizeMaybeResolve(style.MaxSize, parentSize)
+	minSize := optsAddF(minStyle, boxSizingAdjustment)
+	maxSize := optsAddF(maxStyle, boxSizingAdjustment)
+	transferredMin := optsAddF(optsAspectRatio(minStyle, aspectRatio), boxSizingAdjustment)
+	transferredMax := optsAddF(optsAspectRatio(maxStyle, aspectRatio), boxSizingAdjustment)
 	var preferredSize Size[Opt]
 	if in.sizingMode == inherentSize {
-		preferredSize = optsAddF(optsAspectRatio(sizeMaybeResolve(style.Size, parentSize), aspectRatio),
+		preferredSize = optsAddF(resolveSize(style.Size, style.MinSize, style.MaxSize, parentSize, aspectRatio),
 			boxSizingAdjustment)
 	}
 
@@ -67,6 +74,14 @@ func computeGridLayout(n Node, in layoutInput) layoutOutput {
 	justifyItems := style.justifyItems()
 
 	resolvedStyleSize := optsOr(known, preferredSize)
+	// css-sizing-4: a definite size on one axis transfers through the aspect
+	// ratio to make the other definite, clamped by the transferred min and
+	// max.
+	definite := Size[bool]{
+		Width:  in.knownDimensionsAreDefinite.Width || !known.Width.Valid,
+		Height: in.knownDimensionsAreDefinite.Height || !known.Height.Valid,
+	}
+	resolvedStyleSize = transferAspectRatio(resolvedStyleSize, definite, aspectRatio, transferredMin, transferredMax)
 	constrained := spacesMaxF(spacesClampOpt(spacesMaybeSet(in.availableSpace, resolvedStyleSize), minSize, maxSize),
 		paddingBorderSize)
 	availableGridSpace := Size[AvailableSpace]{constrained.Width.subF(insetSum.Width), constrained.Height.subF(insetSum.Height)}
@@ -135,12 +150,34 @@ func computeGridLayout(n Node, in layoutInput) layoutOutput {
 	// not take part in placement and create no implicit tracks, so they are
 	// left out here.
 	childCount := n.ChildCount()
-	items := make([]gridItem, 0, childCount)
-	placements := make([]gridItemPlacement, 0, childCount)
+	itemBuf := gridItemBuffers.Get().(*[]gridItem)
+	items := (*itemBuf)[:0]
+	if cap(items) < childCount {
+		items = make([]gridItem, 0, childCount)
+	}
+	defer func() {
+		for i := range items {
+			items[i].node = nil
+			items[i].oofCandidates = nil
+		}
+		*itemBuf = items[:0]
+		gridItemBuffers.Put(itemBuf)
+	}()
+	placeBuf := gridPlacementBuffers.Get().(*[]gridItemPlacement)
+	placements := (*placeBuf)[:0]
+	if cap(placements) < childCount {
+		placements = make([]gridItemPlacement, 0, childCount)
+	}
+	hasHidden, hasOutOfFlow := false, false
 	for i := range childCount {
 		child := n.Child(i)
 		cs := child.Style()
-		if cs.Display == DisplayNone || cs.Position.isOutOfFlow() {
+		if cs.Display == DisplayNone {
+			hasHidden = true
+			continue
+		}
+		if cs.Position.isOutOfFlow() {
+			hasOutOfFlow = true
 			continue
 		}
 		placements = append(placements, gridItemPlacement{
@@ -157,6 +194,8 @@ func computeGridLayout(n Node, in layoutInput) layoutOutput {
 	// 5. Grid item placement: give each item a definite area.
 	matrix := acquireCellOccupancyMatrix(estColCounts, estRowCounts)
 	placeGridItems(matrix, items, placements, style.GridAutoFlow)
+	*placeBuf = placements[:0]
+	gridPlacementBuffers.Put(placeBuf)
 
 	// Placement can add tracks.
 	finalColCounts := matrix.trackCounts(Horizontal)
@@ -367,6 +406,7 @@ func computeGridLayout(n Node, in layoutInput) layoutOutput {
 	// interleaved with candidates bubbled from in-flow children's subtrees,
 	// laid out by the out-of-flow pass after this algorithm.
 	var candidates []oofCandidate
+	hasBubbledOof := false
 
 	for i := range items {
 		it := &items[i]
@@ -386,6 +426,9 @@ func computeGridLayout(n Node, in layoutInput) layoutOutput {
 		contribution, y, height := gridAlignAndPositionItem(it.node, uint32(i), area,
 			Size[float32]{area.Right - area.Left, area.Bottom - area.Top}, alignItems, justifyItems, it.baselineShim,
 			direction, borderBox.Width, border, isScrollContainer, &it.oofCandidates)
+		if len(it.oofCandidates) > 0 {
+			hasBubbledOof = true
+		}
 		it.yPosition = y
 		it.height = height
 		itemOverflow = rectUnion(itemOverflow, contribution)
@@ -393,70 +436,72 @@ func computeGridLayout(n Node, in layoutInput) layoutOutput {
 
 	// Position hidden and out-of-flow children, merging in the candidates
 	// bubbled from in-flow children (items are in child order).
-	order := uint32(len(items))
-	next := 0
-	for index := range childCount {
-		if next < len(items) && int(items[next].sourceOrder) == index {
-			candidates = append(candidates, items[next].oofCandidates...)
-			items[next].oofCandidates = nil
-			next++
-			continue
-		}
-
-		child := n.Child(index)
-		cs := child.Style()
-
-		// Hidden children.
-		if cs.Display == DisplayNone {
-			child.LayoutState().Unrounded = Layout{Order: order}
-			performChildLayout(child, noneSize, noneSize, maxContentSpaces, inherentSize)
-			order++
-			continue
-		}
-
-		// Out-of-flow children become candidates for the out-of-flow pass,
-		// which lays out those this grid contains after this algorithm
-		// (resolving their grid areas from the detailed grid info stored
-		// below).
-		if cs.Position.isOutOfFlow() {
-			position := cs.Position
-			itemDirection := cs.Direction
-			justifySelf := cs.justifySelfOr(justifyItems).resolveSelfRelative(itemDirection, direction, true)
-			alignSelf := cs.alignSelfOr(alignItems).resolveSelfRelative(itemDirection, direction, false)
-
-			// The static-position rectangle: the grid area of the placement
-			// properties when this grid is the child's containing block, and
-			// otherwise the grid's content box, as if the child were the sole
-			// item in an area matching the grid's content edges (placement
-			// does not apply when the grid is not the containing block).
-			// https://www.w3.org/TR/css-grid-1/#static-position
-			var area Rect[float32]
-			if claims.forPosition(position) {
-				area = gridStaticPositionArea(cs, names, finalRowCounts, finalColCounts, rows, columns, direction,
-					border, gutter, borderBox)
-			} else {
-				area = Rect[float32]{
-					Left:   border.Left + padding.Left,
-					Right:  borderBox.Width - border.Right - padding.Right - gutter.X,
-					Top:    border.Top + padding.Top,
-					Bottom: borderBox.Height - border.Bottom - padding.Bottom - gutter.Y,
-				}
-				if direction.isRTL() {
-					area.Left = border.Left + padding.Left + gutter.X
-					area.Right = borderBox.Width - border.Right - padding.Right
-				}
+	if hasHidden || hasOutOfFlow || hasBubbledOof {
+		order := uint32(len(items))
+		next := 0
+		for index := range childCount {
+			if next < len(items) && int(items[next].sourceOrder) == index {
+				candidates = append(candidates, items[next].oofCandidates...)
+				items[next].oofCandidates = nil
+				next++
+				continue
 			}
 
-			candidates = append(candidates, oofCandidate{
-				node:     child,
-				order:    order,
-				position: position,
-				staticPosition: Point[axisStaticPosition]{
-					X: staticPositionFromAlignment(justifySelf, Line[float32]{area.Left, area.Right}, direction.isRTL()),
-					Y: staticPositionFromAlignment(alignSelf, Line[float32]{area.Top, area.Bottom}, false),
-				},
-			})
-			order++
+			child := n.Child(index)
+			cs := child.Style()
+
+			// Hidden children.
+			if cs.Display == DisplayNone {
+				child.LayoutState().Unrounded = Layout{Order: order}
+				performChildLayout(child, noneSize, noneSize, maxContentSpaces, inherentSize)
+				order++
+				continue
+			}
+
+			// Out-of-flow children become candidates for the out-of-flow pass,
+			// which lays out those this grid contains after this algorithm
+			// (resolving their grid areas from the detailed grid info stored
+			// below).
+			if cs.Position.isOutOfFlow() {
+				position := cs.Position
+				itemDirection := cs.Direction
+				justifySelf := cs.justifySelfOr(justifyItems).resolveSelfRelative(itemDirection, direction, true)
+				alignSelf := cs.alignSelfOr(alignItems).resolveSelfRelative(itemDirection, direction, false)
+
+				// The static-position rectangle: the grid area of the placement
+				// properties when this grid is the child's containing block, and
+				// otherwise the grid's content box, as if the child were the sole
+				// item in an area matching the grid's content edges (placement
+				// does not apply when the grid is not the containing block).
+				// https://www.w3.org/TR/css-grid-1/#static-position
+				var area Rect[float32]
+				if claims.forPosition(position) {
+					area = gridStaticPositionArea(cs, &names, finalRowCounts, finalColCounts, rows, columns, direction,
+						border, gutter, borderBox)
+				} else {
+					area = Rect[float32]{
+						Left:   border.Left + padding.Left,
+						Right:  borderBox.Width - border.Right - padding.Right - gutter.X,
+						Top:    border.Top + padding.Top,
+						Bottom: borderBox.Height - border.Bottom - padding.Bottom - gutter.Y,
+					}
+					if direction.isRTL() {
+						area.Left = border.Left + padding.Left + gutter.X
+						area.Right = borderBox.Width - border.Right - padding.Right
+					}
+				}
+
+				candidates = append(candidates, oofCandidate{
+					node:     child,
+					order:    order,
+					position: position,
+					staticPosition: Point[axisStaticPosition]{
+						X: staticPositionFromAlignment(justifySelf, Line[float32]{area.Left, area.Right}, direction.isRTL()),
+						Y: staticPositionFromAlignment(alignSelf, Line[float32]{area.Top, area.Bottom}, false),
+					},
+				})
+				order++
+			}
 		}
 	}
 

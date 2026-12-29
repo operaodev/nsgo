@@ -31,4 +31,4 @@ mobile.PlayHapticPattern(cx, mobile.HapticPattern{
 })
 ```
 
-`cx.Env().CanPlayHapticPattern()` memberi tahu apakah berfungsi: di iOS, Android, dan browser Android. Pola kosong menghentikan pemutaran. Tes membaca `app.HapticPatterns`.
+`cx.Env().CanPlayHapticPattern()` memberi tahu apakah berfungsi: di iOS, Android, dan browser Android. Pola kosong menghentikan pemutaran. Tes membaca `app.Haptics` dan `app.HapticPatterns`.

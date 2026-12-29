@@ -4,13 +4,16 @@ package macos
 
 import (
 	"bytes"
+	"maps"
 	"os"
 	"os/exec"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/ebitengine/purego/objc"
 
+	"github.com/nsgo-dev/nsgo/base"
 	"github.com/nsgo-dev/nsgo/core"
 	"github.com/nsgo-dev/nsgo/internal/driver"
 	"github.com/nsgo-dev/nsgo/internal/engine"
@@ -221,7 +224,7 @@ func findAX(root objc.ID, match func(objc.ID) bool) objc.ID {
 	seen := make(map[objc.ID]bool)
 	var find func(objc.ID) objc.ID
 	find = func(e objc.ID) objc.ID {
-		if e == 0 || seen[e] {
+		if e == 0 || seen[e] || !objc.Send[bool](e, sel("respondsToSelector:"), sel("accessibilityRole")) { // a cell's private proxies do not
 			return 0
 		}
 		seen[e] = true
@@ -709,6 +712,186 @@ func TestInvalidAccessibility(t *testing.T) {
 	})
 }
 
+func TestAccessibilityCurrent(t *testing.T) {
+	onMain(func() {
+		loadAppKit()
+		type posted struct {
+			element objc.ID
+			name    string
+		}
+		var notes []posted
+		origPost := axPost
+		realPost := origPost()
+		axPost = func() func(element, name, info objc.ID) {
+			return func(element, name, info objc.ID) {
+				notes = append(notes, posted{element: element, name: apple.GoString(name)})
+				realPost(element, name, info)
+			}
+		}
+		defer func() { axPost = origPost }()
+
+		nsStringClass := objc.ID(apple.Class("NSString"))
+		checkCurrent := func(label string, el objc.ID, wantListed bool, want string) {
+			t.Helper()
+			names := axAttrNames(el)
+			if gotListed := slices.Contains(names, axAttrARIACurrent); gotListed != wantListed {
+				t.Errorf("%s: accessibilityAttributeNames has %s = %v, want %v (names=%v)", label, axAttrARIACurrent, gotListed, wantListed, names)
+			}
+			raw := el.Send(sel("accessibilityAttributeValue:"), apple.NSString(axAttrARIACurrent))
+			if raw == 0 {
+				t.Errorf("%s: %s value is nil, want %q", label, axAttrARIACurrent, want)
+				return
+			}
+			if !objc.Send[bool](raw, sel("isKindOfClass:"), nsStringClass) {
+				t.Errorf("%s: %s value is not an NSString", label, axAttrARIACurrent)
+			}
+			if got := apple.GoString(raw); got != want {
+				t.Errorf("%s: %s = %q, want %q", label, axAttrARIACurrent, got, want)
+			}
+			if objc.Send[bool](el, sel("accessibilityIsAttributeSettable:"), apple.NSString(axAttrARIACurrent)) {
+				t.Errorf("%s: %s reported settable", label, axAttrARIACurrent)
+			}
+		}
+		checkNotes := func(label string, want ...posted) {
+			t.Helper()
+			if !slices.Equal(notes, want) {
+				t.Errorf("%s: notifications = %+v, want %+v", label, notes, want)
+			}
+			notes = nil
+		}
+
+		window := objc.ID(apple.Class("NSWindow")).Send(selAlloc).Send(sel("initWithContentRect:styleMask:backing:defer:"),
+			apple.Rect(0, 0, 320, 200), uint(0), uint(2), false)
+		window.Send(sel("setReleasedWhenClosed:"), false)
+		defer window.Send(selRelease)
+		content := window.Send(sel("contentView"))
+
+		// 1. Link cycling through all current kinds and back to none.
+		link := &view{id: 1, kind: driver.KindView, native: objc.ID(classView).Send(selNew)}
+		views[link.native] = link
+		link.native.Send(sel("setFrame:"), apple.Rect(0, 0, 120, 30))
+		content.Send(selAddSubview, link.native)
+		link.setProps(&driver.ViewProps{Role: driver.RoleLink, Label: "Page 1"})
+		checkNotes("link mount none")
+		checkCurrent("link initial", link.native, false, "false")
+
+		for _, tc := range []struct {
+			cur  driver.AccessibilityCurrent
+			want string
+		}{
+			{driver.AccessibilityCurrentTrue, "true"},
+			{driver.AccessibilityCurrentPage, "page"},
+			{driver.AccessibilityCurrentStep, "step"},
+			{driver.AccessibilityCurrentLocation, "location"},
+			{driver.AccessibilityCurrentDate, "date"},
+			{driver.AccessibilityCurrentTime, "time"},
+		} {
+			link.setProps(&driver.ViewProps{Role: driver.RoleLink, Label: "Page 1", Current: tc.cur})
+			checkCurrent("link "+tc.want, link.native, true, tc.want)
+			checkNotes("link -> "+tc.want, posted{element: link.native, name: axCurrentStateChanged})
+
+			// Unchanged Current does not re-post.
+			link.setProps(&driver.ViewProps{Role: driver.RoleLink, Label: "Page 1", Current: tc.cur})
+			checkCurrent("link "+tc.want+" unchanged", link.native, true, tc.want)
+			checkNotes("link unchanged " + tc.want)
+		}
+
+		link.setProps(&driver.ViewProps{Role: driver.RoleLink, Label: "Page 1", Current: driver.AccessibilityCurrentNone})
+		checkCurrent("link cleared", link.native, false, "false")
+		checkNotes("link -> none", posted{element: link.native, name: axCurrentStateChanged})
+		link.native.Send(sel("removeFromSuperview"))
+		delete(views, link.native)
+		link.native.Send(selRelease)
+
+		// 2. View with no explicit Role or Label still becomes an AXGroup when Current is set, without posting on mount.
+		step := &view{id: 2, kind: driver.KindView, native: objc.ID(classView).Send(selNew)}
+		views[step.native] = step
+		step.native.Send(sel("setFrame:"), apple.Rect(0, 0, 120, 30))
+		content.Send(selAddSubview, step.native)
+		step.setProps(&driver.ViewProps{Current: driver.AccessibilityCurrentStep})
+		checkNotes("step mount current")
+		if got := apple.GoString(step.native.Send(sel("accessibilityRole"))); got != "AXGroup" {
+			t.Errorf("bare current view role = %q, want AXGroup", got)
+		}
+		checkCurrent("mounted step", step.native, true, "step")
+		step.native.Send(sel("removeFromSuperview"))
+		delete(views, step.native)
+		step.native.Send(selRelease)
+
+		// 3. Hidden and AccessibleNo views neither expose AXARIACurrent nor post notifications.
+		for _, c := range []struct {
+			name  string
+			props driver.ViewProps
+		}{
+			{"accessible no", driver.ViewProps{Accessible: driver.AccessibleNo, Label: "Ignored"}},
+			{"hidden", driver.ViewProps{Role: driver.RoleLink, Label: "Hidden", ElementsHidden: true}},
+		} {
+			nv := &view{id: 3, kind: driver.KindView, native: objc.ID(classView).Send(selNew)}
+			views[nv.native] = nv
+			nv.native.Send(sel("setFrame:"), apple.Rect(0, 0, 100, 30))
+			content.Send(selAddSubview, nv.native)
+			p := c.props
+			nv.setProps(&p)
+			if names := axAttrNames(nv.native); slices.Contains(names, axAttrARIACurrent) {
+				t.Errorf("%s: non-element unexpectedly exposes %s", c.name, axAttrARIACurrent)
+			}
+			p.Current = driver.AccessibilityCurrentPage
+			nv.setProps(&p)
+			checkNotes(c.name + " none->page")
+			p.Current = driver.AccessibilityCurrentNone
+			nv.setProps(&p)
+			checkNotes(c.name + " page->none")
+			nv.native.Send(sel("removeFromSuperview"))
+			delete(views, nv.native)
+			nv.native.Send(selRelease)
+		}
+	})
+}
+
+// TestAccessibilityKeyShortcuts checks that a view's shortcuts are its AXKeyShortcutsValue, listed only while it has some, and never its help, and that a hidden view has none.
+func TestAccessibilityKeyShortcuts(t *testing.T) {
+	onMain(func() {
+		loadAppKit()
+		v := &view{id: 1, kind: driver.KindView, native: objc.ID(classView).Send(selNew)}
+		views[v.native] = v
+		defer func() {
+			delete(views, v.native)
+			v.native.Send(selRelease)
+		}()
+		for _, c := range []struct {
+			keys   string
+			hidden bool
+			want   string
+		}{
+			{"3", false, "3"},
+			{"meta+k alt+left", false, "Command+K Option+ArrowLeft"},
+			{"meta+k", true, ""},
+			{"", false, ""},
+		} {
+			v.setProps(&driver.ViewProps{Role: driver.RoleButton, Label: "Search", Hint: "Opens the search", KeyShortcuts: c.keys, ElementsHidden: c.hidden})
+			if listed := slices.Contains(axAttrNames(v.native), axAttrKeyShortcuts); listed != (c.want != "") {
+				t.Errorf("%q, hidden %v: %s listed = %v", c.keys, c.hidden, axAttrKeyShortcuts, listed)
+			}
+			if c.hidden {
+				continue
+			}
+			got := ""
+			if raw := v.native.Send(sel("accessibilityAttributeValue:"), apple.NSString(axAttrKeyShortcuts)); raw != 0 {
+				got = apple.GoString(raw)
+			}
+			if got != c.want {
+				t.Errorf("%q: %s = %q, want %q", c.keys, axAttrKeyShortcuts, got, c.want)
+			}
+			if help := apple.GoString(v.native.Send(sel("accessibilityHelp"))); help != "Opens the search" {
+				t.Errorf("%q: help = %q, want the hint alone", c.keys, help)
+			}
+			if objc.Send[bool](v.native, sel("accessibilityIsAttributeSettable:"), apple.NSString(axAttrKeyShortcuts)) {
+				t.Errorf("%q: %s reported settable", c.keys, axAttrKeyShortcuts)
+			}
+		}
+	})
+}
+
 // TestAccessibilityLevel checks, through the NSAccessibility properties VoiceOver reads, that a heading exposes ViewProps.Level as a 1-based accessibilityValue without disclosure level, that a tree item exposes it as a 0-based accessibilityDisclosureLevel, and that clearing Level removes both (#1594).
 func TestAccessibilityLevel(t *testing.T) { onMain(func() { accessibilityLevel(t) }) }
 
@@ -857,6 +1040,15 @@ func accessibilityFollowsChangedProps(t *testing.T) {
 		t.Errorf("cleared value = %q, want nil", apple.GoString(got))
 	}
 
+	set(driver.ViewProps{Role: driver.RoleProgressBar, Label: "Loading", Value: driver.AccessibilityValue{Max: 10, Now: 4}})
+	if n, ok := number(); !ok || n != 4 {
+		t.Errorf("progress value = %d, %v; want 4", n, ok)
+	}
+	set(driver.ViewProps{Role: driver.RoleProgressBar, Label: "Loading", Value: driver.AccessibilityValue{Max: 10, NoNow: true}})
+	if n, ok := number(); ok {
+		t.Errorf("indeterminate progress value = %d, want none", n)
+	}
+
 	set(driver.ViewProps{Role: driver.RoleButton, Label: "More", ElementsHidden: true})
 	if !is("isAccessibilityHidden") || is("isAccessibilityElement") {
 		t.Error("a view hiding its elements is still shown")
@@ -934,6 +1126,123 @@ func TestDocumentRectFollowsRuns(t *testing.T) {
 		}
 		if _, ok := v.documentRect(doc, driver.TextRange{Start: 0, End: 4}); ok {
 			t.Error("a range no run shows has a rect")
+		}
+	})
+}
+
+// TestListAndTabPanelRoles checks that a list is a content list whose items are its children, which VoiceOver counts, and that a tab panel and a timer are groups with WebKit's subroles for them.
+func TestListAndTabPanelRoles(t *testing.T) { onMain(func() { listAndTabPanelRoles(t) }) }
+
+func listAndTabPanelRoles(t *testing.T) {
+	loadAppKit()
+	var made []*view
+	mk := func(id driver.NodeID, p driver.ViewProps) *view {
+		v := &view{id: id, kind: driver.KindView, native: objc.ID(classView).Send(selNew)}
+		views[v.native] = v
+		made = append(made, v)
+		v.setProps(&p)
+		return v
+	}
+	defer func() {
+		for _, v := range made {
+			delete(views, v.native)
+			v.native.Send(selRelease)
+		}
+	}()
+	roles := func(v *view) [2]string {
+		return [2]string{apple.GoString(v.native.Send(sel("accessibilityRole"))), apple.GoString(v.native.Send(sel("accessibilitySubrole")))}
+	}
+	panel := mk(1, driver.ViewProps{Role: driver.RoleTabPanel, Label: "Candy"})
+	list := mk(2, driver.ViewProps{Role: driver.RoleList})
+	panel.native.Send(sel("addSubview:"), list.native)
+	var items, texts []*view
+	for i, name := range []string{"Lollipop", "Toffee", "Gum"} {
+		item := mk(driver.NodeID(3+i), driver.ViewProps{Role: driver.RoleListItem})
+		text := mk(driver.NodeID(6+i), driver.ViewProps{Role: driver.RoleText, Label: name})
+		item.native.Send(sel("addSubview:"), text.native)
+		list.native.Send(sel("addSubview:"), item.native)
+		items, texts = append(items, item), append(texts, text)
+	}
+	if got := roles(panel); got != [2]string{"AXGroup", "AXTabPanel"} {
+		t.Errorf("a tab panel is %q", got)
+	}
+	if got := roles(mk(20, driver.ViewProps{Role: driver.RoleTimer, Label: "0:10"})); got != [2]string{"AXGroup", "AXApplicationTimer"} {
+		t.Errorf("a timer is %q", got)
+	}
+	if got := roles(list); got != [2]string{"AXList", "AXContentList"} {
+		t.Errorf("a list is %q", got)
+	}
+	children := func(v *view) []objc.ID {
+		kids := v.native.Send(sel("accessibilityChildren"))
+		var out []objc.ID
+		for i := range objc.Send[int](kids, sel("count")) {
+			out = append(out, kids.Send(sel("objectAtIndex:"), i))
+		}
+		return out
+	}
+	if got := children(list); len(got) != 3 || got[0] != items[0].native || got[2] != items[2].native {
+		t.Errorf("a list of 3 items has children %v", got)
+	}
+	if got := roles(items[1]); got != [2]string{"AXGroup", ""} {
+		t.Errorf("a list item is %q", got)
+	}
+	if got := children(items[1]); len(got) != 1 || got[0] != texts[1].native {
+		t.Errorf("a list item's children are %v, want its text", got)
+	}
+}
+
+// TestModalHidesWhatItCoversFromVoiceOver walks a window's accessibility tree as a modal opens and closes.
+func TestModalHidesWhatItCoversFromVoiceOver(t *testing.T) {
+	if os.Getenv("NSGO_TEST_INPUT_ACCESS_PROCESS") != t.Name() {
+		cmd := exec.Command(os.Args[0], "-test.run=^"+t.Name()+"$", "-test.v", "-test.timeout=30s")
+		cmd.Env = append(os.Environ(), "NSGO_TEST_INPUT_ACCESS_PROCESS="+t.Name())
+		if out, err := cmd.CombinedOutput(); err != nil || !bytes.Contains(out, []byte("\nPASS\n")) {
+			t.Fatalf("native accessibility test did not pass (%v):\n%s", err, out)
+		}
+		return
+	}
+	onMain(func() {
+		loadAppKit()
+		win := objc.ID(classWindow).Send(selAlloc).Send(sel("initWithContentRect:styleMask:backing:defer:"),
+			apple.Rect(0, 0, 200, 200), uint(styleTitled), uint(2), false)
+		win.Send(sel("setReleasedWhenClosed:"), false)
+		s := newSurface(Options{Width: 200, Height: 200}, false)
+		s.window = win
+		win.Send(sel("setContentView:"), s.native)
+		defer s.destroy()
+		button := func(label string) core.Node {
+			return core.View{Role: core.RoleButton, Label: label, OnPress: func(core.PressEvent) {}, Style: core.Style{Width: core.Pt(80), Height: core.Pt(30)}}
+		}
+		var scope *core.Scope
+		var open, sheet *core.Signal[bool]
+		s.engine = engine.Start(s, func(cx *core.Scope) core.Node {
+			scope, open, sheet = cx, core.NewSignal(cx, false), core.NewSignal(cx, false)
+			return core.View{Children: []core.Node{
+				core.View{Children: []core.Node{button("under"), core.Input{Label: "field"}}},
+				core.Show{When: open.Get, Then: func(*core.Scope) core.Node { return core.Modal{Children: []core.Node{button("inside")}} }},
+				base.Sheet{Open: sheet.Get, Children: []core.Node{button("sheet")}},
+			}}
+		}, engine.Options{Size: driver.Size{Width: 200, Height: 200}})
+		s.engine.Sync()
+		for _, step := range [][2]bool{{false, false}, {true, false}, {false, false}, {true, false}, {true, true}} {
+			on, over := step[0], step[1]
+			scope.Post(func() { open.Set(on); sheet.Set(over) })
+			want := map[string]bool{"under": !on, "field": !on, "inside": on, "sheet": over}
+			var got map[string]bool
+			for deadline := time.Now().Add(3 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+				s.engine.Sync()
+				s.applyQueued()
+				got = map[string]bool{"field": findAX(win, axIs("AXTextField", "field")) != 0}
+				for _, label := range []string{"under", "inside", "sheet"} {
+					got[label] = findAX(win, axIs("AXButton", label)) != 0
+				}
+				if maps.Equal(got, want) || time.Now().After(deadline) {
+					break
+				}
+			}
+			if !maps.Equal(got, want) {
+				t.Errorf("with the modal open %t and the sheet over it %t, VoiceOver finds %v, want %v", on, over, got, want)
+			}
 		}
 	})
 }

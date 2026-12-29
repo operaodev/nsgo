@@ -61,6 +61,83 @@ func TestRemoveAppData(t *testing.T) {
 	}
 }
 
+func TestRemoveCacheData(t *testing.T) {
+	base := t.TempDir()
+	m := testManifest()
+	dir := filepath.Join(base, m.ID)
+	for _, name := range []string{"games/level.pak", "WebView2/EBWebView/Cookies", "models/x", "keep"} {
+		file := filepath.Join(dir, name)
+		if err := os.MkdirAll(filepath.Dir(file), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(file, []byte("data"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := removeCacheData("", m); err != nil {
+		t.Fatal(err)
+	}
+	if err := removeCacheData(base, m); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "models/x")); err != nil {
+		t.Fatal("default uninstall removed cache", err)
+	}
+	m.RemoveCacheOnUninstall = []string{"games", "WebView2", "missing/file"}
+	if err := m.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if err := removeCacheData("", m); err == nil {
+		t.Fatal("missing LOCALAPPDATA fell back to the working directory")
+	}
+	for range 2 {
+		if err := removeCacheData(base, m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, name := range m.RemoveCacheOnUninstall {
+		if _, err := os.Stat(filepath.Join(dir, name)); !os.IsNotExist(err) {
+			t.Errorf("%s still present: %v", name, err)
+		}
+	}
+	for _, name := range []string{"models/x", "keep"} {
+		if got, err := os.ReadFile(filepath.Join(dir, name)); err != nil || string(got) != "data" {
+			t.Errorf("%s changed: %q, %v", name, got, err)
+		}
+	}
+}
+
+func TestRemoveCacheDataLinks(t *testing.T) {
+	base := t.TempDir()
+	m := testManifest()
+	dir := filepath.Join(base, m.ID)
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	victim := filepath.Join(dir, "keep")
+	if err := os.WriteFile(victim, []byte("data"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(m.ID, filepath.Join(base, "other.app")); err != nil {
+		t.Skipf("symlink not available: %v", err)
+	}
+	if err := os.Symlink(".", filepath.Join(dir, "alias")); err != nil {
+		t.Fatal(err)
+	}
+	m.RemoveCacheOnUninstall = []string{"alias/keep"}
+	if err := removeCacheData(base, m); err == nil {
+		t.Fatal("followed an intermediate link")
+	}
+	m.ID = "other.app"
+	m.RemoveCacheOnUninstall = []string{"keep"}
+	if err := removeCacheData(base, m); err == nil {
+		t.Fatal("followed the app directory link")
+	}
+	if _, err := os.Stat(victim); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestRemoveAppDataLinks(t *testing.T) {
 	base := t.TempDir()
 	m := testManifest()
@@ -93,17 +170,25 @@ func TestRemoveAppDataLinks(t *testing.T) {
 }
 
 func TestInvalidUninstallDataPaths(t *testing.T) {
-	m := testManifest()
-	for _, name := range []string{".", "..", "../sibling", "/other", "a/../b", "C:/data", `a\b`, "a:b", "*", "a./b", "a /b"} {
-		m.RemoveOnUninstall = []string{name}
-		if err := m.Validate(); err == nil {
-			t.Errorf("accepted %q", name)
+	for _, tc := range []struct {
+		kind string
+		set  func(*Manifest, []string)
+	}{
+		{"data", func(m *Manifest, paths []string) { m.RemoveOnUninstall, m.RemoveCacheOnUninstall = paths, nil }},
+		{"cache", func(m *Manifest, paths []string) { m.RemoveCacheOnUninstall, m.RemoveOnUninstall = paths, nil }},
+	} {
+		m := testManifest()
+		for _, name := range []string{".", "..", "../sibling", "/other", "a/../b", "C:/data", `a\b`, "a:b", "*", "a./b", "a /b", "CON", "NUL.txt", "a/com1", "CONIN$", "CONOUT$.log", "COM¹", "lpt³.dat"} {
+			tc.set(&m, []string{name})
+			if err := m.Validate(); err == nil {
+				t.Errorf("accepted %s %q", tc.kind, name)
+			}
 		}
-	}
-	m.ID = ".."
-	m.RemoveOnUninstall = []string{"keep"}
-	if err := m.Validate(); err == nil {
-		t.Error("accepted unsafe application ID")
+		m.ID = ".."
+		tc.set(&m, []string{"keep"})
+		if err := m.Validate(); err == nil {
+			t.Errorf("accepted unsafe application ID for %s", tc.kind)
+		}
 	}
 }
 
@@ -156,6 +241,43 @@ func TestExtractAndUninstallKeepUnrelatedFiles(t *testing.T) {
 		t.Fatalf("owned empty directory remains: %v", err)
 	}
 }
+
+// TestExtractCreatesAFolderRemovedBeforeItOpens removes the empty folder between its creation and its opening, as the batch of an uninstaller that just finished can.
+func TestExtractCreatesAFolderRemovedBeforeItOpens(t *testing.T) {
+	defer func() { openRoot = os.OpenRoot }()
+	m := testManifest()
+	names := append(slices.Clone(m.Files), "Uninstall.exe")
+	archive, _ := testArchive(t, names)
+
+	destination := filepath.Join(t.TempDir(), "installed")
+	opened := 0
+	openRoot = func(name string) (*os.Root, error) {
+		if opened++; opened <= 2 {
+			if err := os.Remove(name); err != nil {
+				t.Errorf("the folder was not created again: %v", err)
+			}
+		}
+		return os.OpenRoot(name)
+	}
+	if err := Extract(destination, m, archive, nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range names {
+		if data, err := os.ReadFile(filepath.Join(destination, filepath.FromSlash(name))); err != nil || string(data) != "payload "+name {
+			t.Errorf("extracted %s: %q, %v", name, data, err)
+		}
+	}
+
+	// A folder that never stays ends the installation with the error.
+	openRoot = func(name string) (*os.Root, error) {
+		os.Remove(name)
+		return os.OpenRoot(name)
+	}
+	if err := Extract(filepath.Join(t.TempDir(), "installed"), m, archive, nil); !os.IsNotExist(err) {
+		t.Errorf("a folder removed every time gave %v", err)
+	}
+}
+
 func TestExtractValidatesAllEntriesBeforeWriting(t *testing.T) {
 	for _, bad := range []string{"../outside", "/outside", `dir\outside`, `C:/outside`, "App.exe"} {
 		t.Run(bad, func(t *testing.T) {
@@ -219,11 +341,26 @@ func TestExtractDoesNotFollowADirectoryLinkOutsideTheRoot(t *testing.T) {
 	}
 }
 func TestManifestRejectsAmbiguousAndReservedFiles(t *testing.T) {
-	for _, name := range []string{"app.EXE", "Uninstall.exe", "../outside", `C:\outside`} {
+	for _, name := range []string{"app.EXE", "Uninstall.exe", "../outside", `C:\outside`, "NUL.txt", "con", "dir/com1.dat", "lpt¹/file.txt", "CONIN$.log", "aux.v2", "dir./file.txt", "dir /file.txt", "file ", "bad?.txt"} {
 		m := testManifest()
 		m.Files = append(m.Files, name)
 		if err := m.Validate(); err == nil {
 			t.Errorf("accepted manifest file %q", name)
+		}
+	}
+	for _, dir := range []string{"CON", "sub/NUL", "com²", "trailing."} {
+		m := testManifest()
+		m.Dirs = append(m.Dirs, dir)
+		if err := m.Validate(); err == nil {
+			t.Errorf("accepted manifest directory %q", dir)
+		}
+	}
+	for _, exe := range []string{"NUL.exe", "con.exe", "aux.v2.exe", "COM1.exe", "lpt³.exe"} {
+		m := testManifest()
+		m.Exe = exe
+		m.Files = []string{exe}
+		if err := m.Validate(); err == nil {
+			t.Errorf("accepted manifest executable %q", exe)
 		}
 	}
 	m := testManifest()

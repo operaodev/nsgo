@@ -278,7 +278,7 @@ func TestAndroidOverlayDeclarations(t *testing.T) {
 	if p.androidOverlay() || slices.ContainsFunc(p.androidPermissions(), func(s string) bool { return strings.Contains(s, "FOREGROUND_SERVICE") }) {
 		t.Errorf("an app without overlays asks for %v", p.androidPermissions())
 	}
-	if m := aarManifest(false, nil, false, false, false, false, false, ""); strings.Contains(m, "FOREGROUND_SERVICE") || strings.Contains(m, "OverlayService") || strings.Contains(m, "SYSTEM_ALERT_WINDOW") {
+	if m := aarManifest(false, nil, false, false, false, false, false, false, apk.FCM{}, ""); strings.Contains(m, "FOREGROUND_SERVICE") || strings.Contains(m, "OverlayService") || strings.Contains(m, "SYSTEM_ALERT_WINDOW") {
 		t.Errorf("a library without overlays declares them:\n%s", m)
 	}
 	p.Android.Permissions = append(p.Android.Permissions, "android.permission.SYSTEM_ALERT_WINDOW")
@@ -286,7 +286,7 @@ func TestAndroidOverlayDeclarations(t *testing.T) {
 	if got := p.androidPermissions(); !p.androidOverlay() || !slices.Equal(got, want) {
 		t.Errorf("an app with overlays asks for %v, want %v", got, want)
 	}
-	m := aarManifest(true, nil, false, false, false, false, false, "")
+	m := aarManifest(true, nil, false, false, false, false, false, false, apk.FCM{}, "")
 	if err := xml.Unmarshal([]byte(m), new(struct{})); err != nil {
 		t.Fatalf("the library's manifest is no XML: %v\n%s", err, m)
 	}
@@ -355,7 +355,7 @@ func TestAndroidLibraryWidgets(t *testing.T) {
 	if len(widgets.Classes) != 1 || len(widgets.Resources) == 0 {
 		t.Fatalf("widgets %+v", widgets)
 	}
-	m := aarManifest(false, nil, false, false, false, false, false, widgets.Receivers)
+	m := aarManifest(false, nil, false, false, false, false, false, false, apk.FCM{}, widgets.Receivers)
 	if err := xml.Unmarshal([]byte(m), new(struct{})); err != nil {
 		t.Fatalf("the library's manifest is no XML: %v\n%s", err, m)
 	}
@@ -380,7 +380,7 @@ func TestAndroidLibraryWidgets(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if m := aarManifest(false, nil, false, false, false, false, false, cfgWidgets.Receivers); !strings.Contains(m, `android:name="dev.oneo.nsgo.WidgetConfigure"`) || !strings.Contains(m, `dev.oneo.nsgo.widget.parameters`) {
+	if m := aarManifest(false, nil, false, false, false, false, false, false, apk.FCM{}, cfgWidgets.Receivers); !strings.Contains(m, `android:name="dev.oneo.nsgo.WidgetConfigure"`) || !strings.Contains(m, `dev.oneo.nsgo.widget.parameters`) {
 		t.Fatalf("configurable library manifest:\n%s", m)
 	}
 }
@@ -461,5 +461,42 @@ func TestAndroidAARWidgets(t *testing.T) {
 	}
 	if m := string(old["AndroidManifest.xml"]); strings.Contains(m, component) || len(old["R.txt"]) != 0 || len(entries(bytes.NewReader(old["classes.jar"]))) != 2 {
 		t.Errorf("an AAR with an older runtime carries widgets:\n%s", m)
+	}
+}
+
+// TestWidgetPlatforms holds each platform's packages to the kinds that name it.
+func TestWidgetPlatforms(t *testing.T) {
+	p := &project{ID: "dev.example.app", Widgets: []widgetKind{{Kind: "phone", Platforms: []string{"ios", "android"}}, {Kind: "desk", Platforms: []string{"macos"}}, {Kind: "all"}}}
+	for _, tc := range []struct {
+		ios       bool
+		has, lack string
+	}{{true, `"phone"`, `"desk"`}, {false, `"desk"`, `"phone"`}} {
+		src, err := kindsSwift(p, tc.ios)
+		if err != nil || !strings.Contains(src, tc.has) || strings.Contains(src, tc.lack) || !strings.Contains(src, `"all"`) {
+			t.Errorf("ios=%v: Kinds.swift lacks %s or has %s: %v\n%s", tc.ios, tc.has, tc.lack, err, src)
+		}
+	}
+	android, err := p.androidWidgets()
+	if err != nil || len(android) != 2 || android[0].Kind != "phone" || android[1].Kind != "all" {
+		t.Errorf("Android widgets = %+v, %v", android, err)
+	}
+
+	p.Widgets = p.Widgets[:1]
+	app := t.TempDir()
+	if err := addMacWidgets(t.Context(), p, app, "arm64"); err != nil {
+		t.Fatal(err)
+	}
+	if entries, err := os.ReadDir(app); err != nil || len(entries) != 0 {
+		t.Errorf("a phone's widget added %v to the macOS app: %v", entries, err)
+	}
+	if got := p.widgetPlist(false); got != "" {
+		t.Errorf("macOS Info.plist has %s", got)
+	}
+	if !p.iosExtension() || !strings.Contains(p.widgetPlist(true), widgetGroupKey) {
+		t.Error("the iOS app has no widget extension")
+	}
+	p.Widgets[0].Platforms = []string{"android"}
+	if p.iosExtension() {
+		t.Error("the iOS app has an extension for Android's widget")
 	}
 }

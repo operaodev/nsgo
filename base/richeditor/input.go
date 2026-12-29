@@ -4,6 +4,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode/utf16"
 	"unicode/utf8"
@@ -12,6 +13,8 @@ import (
 	"github.com/nsgo-dev/nsgo/core"
 )
 
+var nextCompositionID atomic.Uint64
+
 const (
 	edgeTick         = 16 * time.Millisecond
 	edgeZone         = 16.0
@@ -19,7 +22,8 @@ const (
 	edgeRamp         = 80.0
 )
 
-// pressState is a drag's: where it started and by what unit.
+// pressState is a drag's: where it started and by what unit, 0 while no
+// press selects, such as one a plugin took.
 type pressState struct {
 	dragging bool
 	unit     int
@@ -27,7 +31,10 @@ type pressState struct {
 	// from and to are what the press selected, for a drag by words or
 	// blocks.
 	from, to int
-	last     core.Point
+	// node says the press selected the node from from to to, which stays
+	// selected until the pointer gets past it.
+	node bool
+	last core.Point
 	// mod held, a drag across blocks covers them whole on release.
 	mod bool
 }
@@ -36,7 +43,7 @@ type pressState struct {
 // methods, as the code Editor's.
 func (v *rv) sinkView() core.Node {
 	clear := core.RGBA(0xffffff, 0)
-	field := core.Input{Ref: v.sinkRef, Label: v.p.Label, AutoFocus: v.p.AutoFocus, AutoCapitalize: v.p.AutoCapitalize, NoAutoCorrect: v.p.NoAutoCorrect, Value: v.sink.Get, HideCaret: true,
+	field := core.Input{Ref: v.sinkRef, Label: v.p.Label, AutoFocus: v.p.AutoFocus, AutoCapitalize: v.p.AutoCapitalize, NoAutoCorrect: v.p.NoAutoCorrect, InputAccessoryViewID: v.p.InputAccessoryViewID, ReturnKeyType: v.p.ReturnKeyType, ReturnKeyTypeFunc: v.p.ReturnKeyTypeFunc, Value: v.sink.Get, HideCaret: true,
 		PasteBehavior: core.PasteReport, SubmitBehavior: core.SubmitBehaviorSubmit,
 		ReadonlyFunc: func() bool { v.rev.Get(); return !v.s.Editable() },
 		OnPaste:      v.pasted, OnEditAction: v.editAction, OnTextCommand: v.textCommand, OnChange: v.sinkChanged,
@@ -54,14 +61,17 @@ func (v *rv) sinkView() core.Node {
 		OnCaretDrag:       v.caretDragged,
 		OnCompositionChange: func(c core.Composition) {
 			v.resettingComposition = false
+			if v.p.OnCompositionChange != nil {
+				v.p.OnCompositionChange(c)
+			}
 			if c.Composing {
-				v.setComposing(c.Text)
+				v.setComposition(c.Text, c.Selection, c.HasSelection, c.Clauses)
 				return
 			}
 			if v.composing.GetUntracked() == "" {
 				return
 			}
-			v.setComposing("")
+			v.setComposition("", core.TextRange{}, false, nil)
 			v.flushSink(true)
 		},
 		OnFocus: func() {
@@ -83,11 +93,12 @@ func (v *rv) sinkView() core.Node {
 			v.rev.Get()
 			v.geo.Get()
 			v.composing.Get()
+			v.compRev.Get()
 			st := v.s.State()
-			r, ok := v.CoordsAtPos(st.Selection.Head())
+			r, ok := v.caretAt(st.Selection.Head())
 			if !ok {
 				if pos, found := nonTextHead(st.Doc, st.Selection, 1, false); found {
-					r, _ = v.CoordsAtPos(pos)
+					r, _ = v.caretAt(pos)
 				}
 			}
 			y := core.Points(r.Y) - v.scrollY.Get()
@@ -97,19 +108,24 @@ func (v *rv) sinkView() core.Node {
 				caret = 0
 			}
 			return core.Style{Position: core.Absolute, Left: core.Pt(core.Points(r.X)), Top: core.Pt(max(y, 0)), Width: core.Pt(1), Height: core.Pt(core.Points(max(r.Height, 1))),
-				Overflow: core.Hidden,
-				Color:    clear, Background: clear, SelectionColor: clear, CaretColor: caret, Padding: core.Edges{}, BorderWidth: 0}
+				PhysicalEdges: core.PhysicalEdges{Inset: core.SideLeft | core.SideRight},
+				Overflow:      core.Hidden,
+				Color:         clear, Background: clear, SelectionColor: clear, CaretColor: caret, Padding: core.Edges{}, BorderWidth: 0}
 		}}
 	if v.access != nil {
 		field.AccessibilityDocument = v.accessibleDocument
 		if field.Label == "" {
 			field.Label = v.p.Placeholder
+			field.LabelFunc = v.p.PlaceholderFunc
 		}
 	}
 	return field
 }
 
 func (v *rv) pasted(p core.PasteEvent) {
+	if v.p.OnPaste != nil && v.p.OnPaste(p) {
+		return
+	}
 	if len(p.Files) > 0 || len(p.URIs) > 0 {
 		if v.p.OnPasteFiles != nil {
 			paths := slices.Clone(p.URIs)
@@ -126,16 +142,34 @@ func (v *rv) pasted(p core.PasteEvent) {
 }
 
 func (v *rv) setComposing(text string) {
+	v.setComposition(text, core.TextRange{}, false, nil)
+}
+
+func (v *rv) setComposition(text string, sel core.TextRange, hasSel bool, clauses []core.CompositionClause) {
 	starts := v.composing.GetUntracked() == "" && text != ""
+	// Not for clauses alone, which move no caret the user scrolled away from.
+	moves := text != v.composing.GetUntracked() || hasSel != v.compHasSel || sel != v.compSel
 	// Composing first: the sink keeps what the input method composes in
 	// through the selection deletion or the block a gap cursor opens.
 	v.composing.Set(text)
+	if text == "" {
+		v.compSel, v.compHasSel, v.compClauses = core.TextRange{}, false, nil
+	} else {
+		v.compSel = sel
+		v.compHasSel = hasSel
+		v.compClauses = slices.Clone(clauses)
+	}
+	v.compRev.Update(func(n int) int { return n + 1 })
 	if starts {
-		v.compID++
+		v.compID = nextCompositionID.Add(1)
 		v.prepareComposition()
 	}
 	if b := v.textblockAt(v.s.State().Selection.From()); b != nil {
 		v.buildText(b)
+	}
+	if moves {
+		// What is composed is in no transaction to ask for it.
+		v.scheduleReveal(revealReq{kind: revealHead, align: core.ScrollAlignNearest})
 	}
 }
 
@@ -143,7 +177,7 @@ func (v *rv) prepareComposition() {
 	v.startingComposition = true
 	defer func() { v.startingComposition = false }()
 	if st := v.s.State(); v.s.Editable() && !st.Selection.Empty() {
-		tr := st.Tr().DeleteSelection().ScrollIntoView()
+		tr := CloseHistory(st.Tr().DeleteSelection().ScrollIntoView())
 		tr.Origin = OriginInput
 		tr.SetMeta(compositionID, v.compID)
 		v.s.Dispatch(tr)
@@ -157,6 +191,8 @@ func (v *rv) endCompositionForApp() {
 	}
 	v.resettingComposition = true
 	v.composing.Set("")
+	v.compSel, v.compHasSel, v.compClauses = core.TextRange{}, false, nil
+	v.compRev.Update(func(n int) int { return n + 1 })
 	// Record what the platform currently holds so syncSink replaces it with the new document's window even if v.typed already matched the new text.
 	v.typed = v.sink.GetUntracked()
 	v.sinkRef.CommitComposition()
@@ -219,20 +255,28 @@ func (v *rv) flushSink(composed bool) {
 	st := v.s.State()
 	sel := st.Selection
 	mapped := v.held && st.Doc == v.sinkDoc && held == v.sinkText
-	from, to := 0, 0
+	from, to, found := sel.From(), sel.To(), true
 	if mapped {
 		// An edit of an inline object's text, such as a mention's, takes
 		// the whole object.
 		from, to = v.sinkPos(utf16Len(held[:start]), false), v.sinkPos(utf16Len(held[:len(held)-end]), true)
+	} else if removed != "" {
+		from, found = v.beforeCaret(removed)
 	}
 	switch {
-	case !mapped:
-		for range utf8.RuneCountInString(removed) {
-			v.s.HandleKey("Backspace")
+	// The document never held what the sink lost, such as text it refused:
+	// a deletion is the user's Backspace all the same.
+	case !found:
+		if added == "" {
+			v.backspace()
 		}
+	case !mapped && removed == "":
 	// A Backspace of one character is the keymap's first, which may undo
 	// an input rule.
 	case added == "" && utf8.RuneCountInString(removed) == 1 && sel.Empty() && sel.Head() == to && v.s.HandleKey("Backspace"):
+	case added == "" && crossesFold(st.Doc, from, to):
+		// The sink takes back the line break it lost.
+		v.dirty = true
 	default:
 		if sel.From() != from || sel.To() != to {
 			v.s.Dispatch(st.Tr().SetSelection(TextSelectionAt(st.Doc, from, to)))
@@ -249,7 +293,8 @@ func (v *rv) flushSink(composed bool) {
 		v.s.TypeText(added, comp)
 	}
 	caret := core.TextRange{Start: diff.Caret, End: diff.Caret}
-	reported := v.fieldSel == caret
+	// A selection the editor sent says nothing of where the field is.
+	reported := v.fieldSel == caret && !v.fieldSent
 	v.typed, v.sinkSel = text, caret
 	v.edits++
 	v.flushing = false
@@ -260,8 +305,25 @@ func (v *rv) flushSink(composed bool) {
 	// document. Unless the field already reported the edit's caret (e.g.
 	// during composition), its next report may still be in the old text.
 	if !reported {
-		v.fieldSel = caret
+		v.fieldSel, v.fieldSent = caret, false
 	}
+}
+
+// beforeCaret is where removed, which the sink lost, starts in the document
+// when it is what stands before the caret there.
+func (v *rv) beforeCaret(removed string) (int, bool) {
+	sel, ok := v.s.State().Selection.(*TextSelection)
+	if !ok || sel.Cursor() == nil {
+		return 0, false
+	}
+	r := sel.Cursor()
+	text, atoms := inlineText(r.Parent(), spokenInline)
+	text = editsink.Sanitize(text, v.cx.Env().OS())
+	at := atoms.textOffset(r.ParentOffset)
+	if !strings.HasSuffix(text[:byteAt(text, at)], removed) {
+		return 0, false
+	}
+	return r.Start(r.Depth) + atoms.docOffset(at-utf16Len(removed)), true
 }
 
 // sinkBlock places a textblock in the sink's text: the UTF-16 offset of
@@ -349,8 +411,9 @@ func nextTextblock(r *ResolvedPos) (*Node, int, bool) {
 
 // sinkWindowOf joins a local window of textblocks around r.Parent() (immediate
 // previous textblock, active textblock, and immediate next textblock) and
-// preserves UTF-16 offsets within each one.
-func sinkWindowOf(r *ResolvedPos, os core.OS) (string, []sinkBlock) {
+// preserves UTF-16 offsets within each one. It stops at what a closed fold
+// hides, which no line after stands for.
+func sinkWindowOf(r *ResolvedPos, hidden hiddenRanges, os core.OS) (string, []sinkBlock) {
 	separator, replacer := editsink.Replacer(os)
 	type windowBlock struct {
 		node *Node
@@ -359,13 +422,13 @@ func sinkWindowOf(r *ResolvedPos, os core.OS) (string, []sinkBlock) {
 	var items [3]windowBlock
 	n := 0
 	cur := r.Start(r.Depth)
-	if prev, pos, ok := prevTextblock(r); ok && !spokenBetween(r.Doc(), pos+prev.Content.Size, cur) {
+	if prev, pos, ok := prevTextblock(r); ok && hidden.shown(pos) == pos && !spokenBetween(r.Doc(), pos+prev.Content.Size, cur) {
 		items[n] = windowBlock{prev, pos}
 		n++
 	}
 	items[n] = windowBlock{r.Parent(), cur}
 	n++
-	if next, pos, ok := nextTextblock(r); ok && !spokenBetween(r.Doc(), cur+r.Parent().Content.Size, pos) {
+	if next, pos, ok := nextTextblock(r); ok && hidden.shown(pos) == pos && !spokenBetween(r.Doc(), cur+r.Parent().Content.Size, pos) {
 		items[n] = windowBlock{next, pos}
 		n++
 	}
@@ -429,7 +492,7 @@ func (v *rv) sinkMoved(r core.TextRange) {
 		return
 	}
 	echo := r == v.fieldSel
-	v.fieldSel = r
+	v.fieldSel, v.fieldSent = r, false
 	edits, doc, center := v.edits, v.sinkDoc, v.sinkCenter
 	v.cx.Post(func() {
 		st := v.s.State()
@@ -439,7 +502,7 @@ func (v *rv) sinkMoved(r core.TextRange) {
 		if echo {
 			// Restore the caret in the new window, not the document position
 			// that happens to have the old offset in it.
-			v.fieldSel = v.sinkSel
+			v.fieldSel, v.fieldSent = v.sinkSel, true
 			v.sinkRef.SetSelection(v.sinkSel.Start, v.sinkSel.End)
 			return
 		}
@@ -483,7 +546,7 @@ func (v *rv) syncSink() {
 		if st.Doc != v.sinkDoc || center != v.sinkCenter {
 			v.sinkDoc = st.Doc
 			v.sinkCenter = center
-			v.sinkText, v.sinkBlocks = sinkWindowOf(r, v.cx.Env().OS())
+			v.sinkText, v.sinkBlocks = sinkWindowOf(r, v.hiddenRanges(), v.cx.Env().OS())
 		}
 		text = v.sinkText
 		at := v.sinkAt(st.Selection.Head())
@@ -499,7 +562,7 @@ func (v *rv) syncSink() {
 	} else if sel == v.sinkSel {
 		return
 	}
-	v.sinkSel = sel
+	v.sinkSel, v.fieldSent = sel, true
 	v.sinkRef.SetSelection(sel.Start, sel.End)
 }
 
@@ -510,7 +573,7 @@ func (v *rv) caretDragged(d core.CaretDrag) {
 	st := v.s.State()
 	switch d.Phase {
 	case core.GestureBegan:
-		r, ok := v.CoordsAtPos(st.Selection.Head())
+		r, ok := v.caretAt(st.Selection.Head())
 		v.dragging, v.dragX, v.dragY = ok, r.X, r.Y+r.Height/2
 	case core.GestureChanged:
 		if !v.dragging {
@@ -551,17 +614,22 @@ func (v *rv) keys(cx *core.Scope) {
 			}
 		})
 	}
+	bindIf := func(key, name string) {
+		if v.s.bindsKey(name) {
+			bind(key, name, nil)
+		}
+	}
 	for _, c := range keyChars {
 		ch := string(c)
 		switch ch {
 		case "c", "x", "v":
-			bind("mod+shift+"+ch, "Mod-Shift-"+ch, nil)
-			bind("mod+alt+"+ch, "Alt-Mod-"+ch, nil)
+			bindIf("mod+shift+"+ch, "Mod-Shift-"+ch)
+			bindIf("mod+alt+"+ch, "Alt-Mod-"+ch)
 			continue
 		}
-		bind("mod+"+ch, "Mod-"+ch, nil)
-		bind("mod+shift+"+ch, "Mod-Shift-"+ch, nil)
-		bind("mod+alt+"+ch, "Alt-Mod-"+ch, nil)
+		bindIf("mod+"+ch, "Mod-"+ch)
+		bindIf("mod+shift+"+ch, "Mod-Shift-"+ch)
+		bindIf("mod+alt+"+ch, "Alt-Mod-"+ch)
 	}
 	cx.OnKeyWith("mod+c", core.KeyOptions{When: core.KeyAlways}, v.copy)
 	cx.OnKeyWith("mod+x", core.KeyOptions{When: core.KeyAlways}, v.cut)
@@ -628,15 +696,33 @@ func (v *rv) keys(cx *core.Scope) {
 	}
 	bind("tab", "Tab", nil)
 	bind("shift+tab", "Shift-Tab", nil)
-	bind("escape", "Escape", nil)
+}
+
+// escapeKey binds Escape only while a plugin has a use for it, so any other
+// goes on to what is around the editor, such as a dialog.
+func (v *rv) escapeKey() core.Node {
+	return core.Show{When: func() bool {
+		v.rev.Get()
+		return v.focused.Get() && v.composing.Get() == "" && v.s.takesEscape()
+	}, Then: func(cx *core.Scope) core.Node {
+		cx.OnKeyWith("escape", core.KeyOptions{When: core.KeyAlways}, func() {
+			// This may have been bound during a drag, over the preview's binding.
+			if v.blockDrag.GetUntracked() != nil {
+				v.cancelDrag()
+			} else {
+				v.s.HandleKey("Escape")
+			}
+		})
+		return core.Group{}
+	}}
 }
 
 func (v *rv) copy() {
 	if v.s.State().Selection.Empty() {
 		return
 	}
-	text, _ := v.s.Copy()
-	v.cx.SetClipboard(text)
+	text, html := v.s.Copy()
+	v.cx.SetClipboard(text, core.ClipboardOptions{HTML: html})
 }
 
 func (v *rv) cut() {
@@ -644,9 +730,9 @@ func (v *rv) cut() {
 		v.copy()
 		return
 	}
-	text, _ := v.s.Cut()
-	if text != "" {
-		v.cx.SetClipboard(text)
+	text, html := v.s.Cut()
+	if text != "" || html != "" {
+		v.cx.SetClipboard(text, core.ClipboardOptions{HTML: html})
 	}
 }
 
@@ -657,6 +743,10 @@ func (v *rv) deleteWord(dir int) {
 		return
 	}
 	v.s.MoveWord(dir, true)
+	if crossesFold(v.s.State().Doc, before.Head(), v.s.State().Selection.Head()) {
+		v.s.Dispatch(v.s.State().Tr().SetSelection(before))
+		return
+	}
 	v.s.Run(DeleteSelection)
 }
 
@@ -922,6 +1012,7 @@ func (v *rv) pressDown(pt core.Point, clicks int, mods core.Modifiers) {
 	// Focus is applied after layout. Queue it during the press, while
 	// the click still lets a confined editor take focus.
 	defer v.sinkRef.Focus()
+	v.press = pressState{}
 	x, y := float64(pt.X), float64(pt.Y)
 	pos, ok := v.PosAtCoords(x, y)
 	if !ok {
@@ -944,7 +1035,7 @@ func (v *rv) pressDown(pt core.Point, clicks int, mods core.Modifiers) {
 		}
 	}
 	if l := v.leafAt(x, y); l != nil && isNodeSelectable(l.nowNode) {
-		v.s.Dispatch(st.Tr().SetSelection(NodeSelectionAt(st.Doc, l.pos)))
+		v.pressNode(l.pos, l.nowNode)
 		return
 	}
 	r := st.Doc.Resolve(pos)
@@ -969,15 +1060,52 @@ func (v *rv) pressDown(pt core.Point, clicks int, mods core.Modifiers) {
 	v.dispatchPointerSelection(st, sel)
 }
 
+// pressNode selects the node n at pos, which a press landed on.
+func (v *rv) pressNode(pos int, n *Node) {
+	st := v.s.State()
+	v.press = pressState{unit: 1, anchor: pos, from: pos, to: pos + n.NodeSize(), node: true}
+	v.s.Dispatch(st.Tr().SetSelection(NodeSelectionAt(st.Doc, pos)))
+}
+
+// onPressedNode reports whether a drag at pt, by the caret pos, has not got
+// past the node its press selected: a pointer that wobbles between a press
+// and its release leaves the node selected.
+func (v *rv) onPressedNode(pt core.Point, pos int) bool {
+	if !v.press.node {
+		return false
+	}
+	n := v.s.State().Doc.NodeAt(v.press.from)
+	if n == nil || !isNodeSelectable(n) || n.NodeSize() != v.press.to-v.press.from {
+		// An edit during the drag took it away.
+		v.press.node = false
+		return false
+	}
+	if n.IsInline() {
+		return pos >= v.press.from && pos <= v.press.to
+	}
+	l := v.leafAt(float64(pt.X), float64(pt.Y))
+	return l != nil && l.pos == v.press.from
+}
+
 func (v *rv) extendTo(pt core.Point) {
 	pos, ok := v.PosAtCoords(float64(pt.X), float64(pt.Y))
 	if !ok {
 		return
 	}
 	st := v.s.State()
+	if v.onPressedNode(pt, pos) {
+		if sel := NodeSelectionAt(st.Doc, v.press.from); !sel.Eq(st.Selection) {
+			v.s.Dispatch(st.Tr().SetSelection(sel))
+		}
+		return
+	}
 	r := st.Doc.Resolve(pos)
 	from, to := v.press.from, v.press.to
 	anchor, head := v.press.anchor, pos
+	if v.press.node {
+		// Text selected from the node covers it whichever way it goes.
+		anchor, head = sweepSelection(from, to, pos, pos)
+	}
 	if v.press.unit > 1 && r.Parent().InlineContent() {
 		a, z := r.Start(r.Depth), r.End(r.Depth)
 		if v.press.unit == 2 {
@@ -994,6 +1122,9 @@ func (v *rv) extendTo(pt core.Point) {
 // dragMove extends the selection to pt and, near or past the viewport's
 // edges, scrolls on a timer and extends it again, faster the farther out.
 func (v *rv) dragMove(pt core.Point) {
+	if v.press.unit == 0 {
+		return
+	}
 	v.press.dragging, v.press.last = true, pt
 	v.extendTo(pt)
 	if v.stop == nil && v.edgeSpeed() != 0 {
@@ -1028,6 +1159,10 @@ func (v *rv) edgeTick() {
 		y = min(y, float64(box.Size.Height)-float64(v.viewport.GetUntracked().Height))
 	}
 	y = max(y, 0)
+	if core.Points(y) == v.scrollY.GetUntracked() {
+		// At the document's end, or all of it shows: the next move starts it again.
+		return
+	}
 	v.vs.ScrollTo(core.Point{Y: core.Points(y)}, false)
 	v.press.last.Y += core.Points(y) - v.scrollY.GetUntracked()
 	v.scrollY.Set(core.Points(y))

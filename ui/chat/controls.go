@@ -11,6 +11,21 @@ import (
 	"github.com/nsgo-dev/nsgo/ui"
 )
 
+var (
+	chatAttachRemoveHoverStyle = core.Style{Background: core.ColorSurface, BorderWidth: 1, BorderColor: core.ColorAccent}
+	chatRemoveHoverStyle       = core.Style{Background: core.ColorText.Faded(0.09)}
+	chatChipDisabledStyle      = core.Style{Opacity: core.Alpha(0.7)}
+	chatOverlayHoverStyle      = core.Style{Background: chatOverlay}
+	chatOverlayStrongHover     = core.Style{Background: chatOverlayStrong}
+	chatTriggerClosedStyle     = core.Style{FocusVisible: ui.FocusRing(2), Hover: &chatOverlayHoverStyle}
+	chatTriggerOpenStyle       = core.Style{FocusVisible: ui.FocusRing(2), Background: chatOverlayStrong, Hover: &chatOverlayStrongHover}
+	chatTooltipTextStyle       = core.Style{
+		FontSize:   ui.TypeCaption.FontSize,
+		LineHeight: ui.TypeCaption.LineHeight,
+		Color:      core.ColorBackground,
+	}
+)
+
 // AttachmentPreview is a 64-point image tile with an optional remove
 // action, for rows of images alone; Attachment keeps mixed rows at one
 // height. Label names the image for assistive technology and its tooltip,
@@ -35,7 +50,7 @@ func (a AttachmentPreview) Render(_ *core.Scope) core.Node {
 	if a.RemoveLabel != "" {
 		children = append(children, base.Button{Label: a.RemoveLabel, OnPress: chatPress(a.OnRemove),
 			Style: core.Style{Position: core.Absolute, Top: core.Pt(3), Right: core.Pt(3), Width: core.Pt(18), Height: core.Pt(18), CornerRadius: 5, AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter,
-				Background: ui.Alpha(core.ColorBackground, 0.9), Hover: &core.Style{Background: core.ColorSurface, BorderWidth: 1, BorderColor: core.ColorAccent}},
+				Background: ui.Alpha(core.ColorBackground, 0.9), Hover: &chatAttachRemoveHoverStyle},
 			Children: []core.Node{core.Icon{SVGFunc: lucide.X, Style: core.Style{Width: core.Pt(11), Height: core.Pt(11), Color: core.ColorText}}}})
 	}
 	return ui.Tooltip{Text: a.Label, Trigger: core.View{Style: core.Style{Width: core.Pt(64), Height: core.Pt(64), FlexShrink: core.NoShrink, CornerRadius: 8, Overflow: core.Hidden, BorderWidth: 1,
@@ -81,7 +96,7 @@ func (a Attachment) Render(_ *core.Scope) core.Node {
 	} else {
 		children = append(children, base.Button{Label: a.RemoveLabel, OnPress: chatPress(a.OnRemove),
 			Style: core.Style{Group: "chat-remove", Width: core.Pt(18), Height: core.Pt(18), FlexShrink: core.NoShrink, CornerRadius: 4, AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter,
-				Hover: &core.Style{Background: core.ColorText.Faded(0.09)}, FocusVisible: ui.FocusRing(2)},
+				Hover: &chatRemoveHoverStyle, FocusVisible: ui.FocusRing(2)},
 			Children: []core.Node{core.Icon{SVGFunc: lucide.X, Style: core.Style{Width: core.Pt(11), Height: core.Pt(11), Color: core.ColorTextMuted}}}})
 	}
 	return core.View{Style: core.Style{Direction: core.Row, MinWidth: core.Pt(0), MaxWidth: core.Pt(220), Height: core.Pt(30), AlignItems: core.AlignCenter, Gap: 6, Padding: core.Symmetric(0, 4), CornerRadius: 7, BorderWidth: 1,
@@ -166,9 +181,11 @@ func (p Chip) shape() (core.Style, func() core.Style) {
 		shrink = chipYieldShrink
 	}
 	s := core.Style{Direction: core.Row, Height: core.Pt(26), MinWidth: core.Pt(0), FlexShrink: core.Shrink(shrink), Padding: core.Symmetric(0, 7), CornerRadius: 6, AlignItems: core.AlignCenter, Gap: 6,
-		Disabled: &core.Style{Opacity: core.Alpha(0.7)}}
+		Disabled: &chatChipDisabledStyle}
 	if p.Active == nil {
-		return s.Merge(chatTriggerStates(false)), nil
+		s.FocusVisible = ui.FocusRing(2)
+		s.Hover = &chatOverlayHoverStyle
+		return s, nil
 	}
 	return s, func() core.Style { return chatTriggerStates(p.Active()) }
 }
@@ -236,9 +253,22 @@ func (p Picker) Render(cx *core.Scope) core.Node {
 	style, states := chip.shape()
 	visible := func() []Option {
 		q := strings.ToLower(strings.TrimSpace(query.Get()))
+		if q == "" {
+			return p.Options
+		}
+		hasSpace := strings.IndexByte(q, ' ') >= 0
 		var out []Option
 		for _, o := range p.Options {
-			if q == "" || strings.Contains(strings.ToLower(o.Label+" "+o.Group+" "+o.Detail+" "+o.ID), q) {
+			if hasSpace {
+				if strings.Contains(strings.ToLower(o.Label+" "+o.Group+" "+o.Detail+" "+o.ID), q) {
+					out = append(out, o)
+				}
+				continue
+			}
+			if strings.Contains(strings.ToLower(o.Label), q) ||
+				strings.Contains(strings.ToLower(o.Group), q) ||
+				strings.Contains(strings.ToLower(o.Detail), q) ||
+				strings.Contains(strings.ToLower(o.ID), q) {
 				out = append(out, o)
 			}
 		}
@@ -313,7 +343,7 @@ func chatPickerRow(cx *core.Scope, o Option, leading bool, selected func() bool,
 	}})
 	return base.Button{Label: o.Label, Selected: selected, OnPress: chatPress(choose),
 		Style: core.Style{Direction: core.Row, MinWidth: core.Pt(0), Padding: core.Symmetric(6, 8), CornerRadius: 6, AlignItems: core.AlignCenter, Gap: 8,
-			Hover: &core.Style{Background: chatOverlay}, Focus: &core.Style{Background: chatOverlay}},
+			Hover: &chatOverlayHoverStyle, Focus: &chatOverlayHoverStyle},
 		Children: children}
 }
 
@@ -358,7 +388,7 @@ func chatTooltip(cx *core.Scope, text func() string) core.Node {
 		StyleFunc: func() core.Style {
 			return core.Style{Shadows: ui.FinOf(cx).Raised().Shadows}
 		},
-		Children: []core.Node{core.Text{ContentFunc: text, Style: ui.TypeCaption.Merge(core.Style{Color: core.ColorBackground})}}}
+		Children: []core.Node{core.Text{ContentFunc: text, Style: chatTooltipTextStyle}}}
 }
 
 // chatMeterStates fills a meter's trigger as it opens and under the pointer.
@@ -369,14 +399,10 @@ func chatMeterStates(open func() bool) func() core.Style {
 // chatTriggerStates fills a popup's trigger. Hover stays while it is open,
 // as a view without one stops hearing the pointer leave and stays hovered.
 func chatTriggerStates(open bool) core.Style {
-	fill := chatOverlay
-	s := core.Style{FocusVisible: ui.FocusRing(2)}
 	if open {
-		fill = chatOverlayStrong
-		s.Background = fill
+		return chatTriggerOpenStyle
 	}
-	s.Hover = &core.Style{Background: fill}
-	return s
+	return chatTriggerClosedStyle
 }
 
 func chatMeterColor(fraction float64) core.Color {
@@ -528,7 +554,7 @@ func chatQuotaRow(cx *core.Scope, row QuotaRow) core.Node {
 func chatQuotaAction(_ *core.Scope, label string, icon func() *core.SVG, disabled func() bool, press func()) core.Node {
 	return ui.Tooltip{Text: label, Trigger: base.Button{Label: label, Disabled: disabled, OnPress: chatPress(press),
 		Style: core.Style{Width: core.Pt(20), Height: core.Pt(20), FlexShrink: core.NoShrink, CornerRadius: 4, AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter,
-			Hover: &core.Style{Background: core.ColorText.Faded(0.05)}, FocusVisible: ui.FocusRing(2), Disabled: ui.Dimmed()},
+			Hover: &chatActionHoverStyle, FocusVisible: ui.FocusRing(2), Disabled: ui.Dimmed()},
 		Children: []core.Node{core.Icon{SVGFunc: icon, Style: core.Style{Width: core.Pt(13), Height: core.Pt(13), Color: core.ColorTextMuted}}}}}
 }
 
@@ -658,7 +684,7 @@ func (r ResultSummary) Render(cx *core.Scope) core.Node {
 			r.Conversation.StopFollowing()
 		},
 			Style: core.Style{Height: core.Pt(ui.ButtonHeight), AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter, Borders: core.Edges{Top: 1},
-				BorderColors: core.EdgeColors{Top: core.ColorBorder}, Hover: &core.Style{Background: chatOverlay}},
+				BorderColors: core.EdgeColors{Top: core.ColorBorder}, Hover: &chatOverlayHoverStyle},
 			Children: []core.Node{core.Text{
 				ContentFunc: func() string {
 					if expanded.Get() {

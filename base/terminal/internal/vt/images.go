@@ -134,14 +134,14 @@ type renderInfo struct {
 // graphics returns the image storage of the screen that shows, 0 without
 // one.
 func (t *Terminal) graphics() uintptr {
-	var g uintptr
-	if t.get(dataKittyGraphics, unsafe.Pointer(&g)) != nil {
+	t.scratch.graphics = 0
+	if !t.getOK(dataKittyGraphics, unsafe.Pointer(&t.scratch.graphics)) {
 		return 0
 	}
-	return g
+	return t.scratch.graphics
 }
 
-// Placements calls fn with each placement of the screen that shows.
+// Placements calls fn with each placement of the screen that shows. One relative to a virtual placement, which has no position but that of its placeholder cells, is not Visible here: RenderState.Placements finds it.
 func (t *Terminal) Placements(fn func(Placement)) {
 	g := t.graphics()
 	if g == 0 {

@@ -229,10 +229,7 @@ func (s *surface) keepFocusedClear() {
 	if scroll == nil {
 		return
 	}
-	bounds := objc.Send[apple.CGRect](scroll.native, selBounds)
-	inSurface := objc.Send[apple.CGRect](s.native, sel("convertRect:fromView:"), bounds, scroll.native)
-	top := objc.Send[apple.CGRect](s.native, selBounds).Size.Height - float64(kbHeight)
-	scroll.sc.keyboard = driver.Points(max(inSurface.Origin.Y+inSurface.Size.Height-top, 0))
+	scroll.sc.keyboard = s.keyboardOver(scroll)
 	scroll.setInset(scroll.sc.config.Behavior.ContentInset)
 	r := objc.Send[apple.CGRect](scroll.native, sel("convertRect:fromView:"), objc.Send[apple.CGRect](field.native, selBounds), field.native)
 	r.Size.Height += keyboardMargin
@@ -241,4 +238,24 @@ func (s *surface) keepFocusedClear() {
 	})
 	objc.ID(apple.Class("UIView")).Send(sel("animateWithDuration:animations:"), s.keyboardDuration.Seconds(), animations)
 	animations.Release()
+}
+
+// keyboardOver is how much of the scroll view v the open keyboard covers from below.
+func (s *surface) keyboardOver(v *view) driver.Points {
+	in := objc.Send[apple.CGRect](s.native, sel("convertRect:fromView:"), objc.Send[apple.CGRect](v.native, selBounds), v.native)
+	top := objc.Send[apple.CGRect](s.native, selBounds).Size.Height - float64(s.keyboardState.height())
+	return driver.Points(max(in.Origin.Y+in.Size.Height-top, 0))
+}
+
+// followKeyboardRoom gives the scroll view around the focused field the room the keyboard takes of it now. keepFocusedClear measures it as the keyboard comes up, before the app has laid out for the keyboard: a sheet that has moved above it since needs none.
+func (s *surface) followKeyboardRoom() {
+	v := s.keyboardScroll
+	if v == nil || s.viewOf(v.id) != v || s.keyboardState.height() <= 0 {
+		return
+	}
+	if over := s.keyboardOver(v); over != v.sc.keyboard {
+		v.sc.keyboard = over
+		v.setInset(v.sc.config.Behavior.ContentInset)
+		s.resizedScrolls = append(s.resizedScrolls, v)
+	}
 }

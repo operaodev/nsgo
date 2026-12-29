@@ -37,14 +37,17 @@ const (
 
 // winMenuItem is one item of a Win32 HMENU, kept beside the menu bar so that setting the menu again updates the items that changed with SetMenuItemInfoW, InsertMenuItemW and DeleteMenu instead of rebuilding the bar.
 type winMenuItem struct {
-	kind      winMenuKind
-	label     string
-	fType     uint32
-	fState    uint32
-	commandID uint32
-	children  []winMenuItem
-	handle    uintptr // the HMENU of a submenu, kept across updates
-	icon      driver.MenuIcon
+	kind        winMenuKind
+	label       string
+	fType       uint32
+	fState      uint32
+	appDisabled bool
+	role        driver.MenuRole
+	hasFallback bool
+	commandID   uint32
+	children    []winMenuItem
+	handle      uintptr // the HMENU of a submenu, kept across updates
+	icon        driver.MenuIcon
 	// iconKey identifies the icon's pixels: the icon, its size and, for a template icon, the appearance it is tinted for.
 	iconKey string
 	bitmap  uintptr // the HBITMAP attached to the item, owned by it
@@ -104,6 +107,10 @@ type winMenuOps interface {
 
 // buildWinMenuTree returns the items of entries as appendMenuTo always laid them out: each command's menuRef is appended to refs and numbered by its index there plus one; the roles Windows leaves out, menu holders with no items and submenus left with no items are left out; and a separator goes between items only. typeFlags are the MFT_* flags every item shares (window.menuTypeFlags).
 func buildWinMenuTree(entries []driver.MenuEntry, language string, typeFlags uint32, speak bool, look winMenuIconLook, refs *[]menuRef) []winMenuItem {
+	return buildWinMenuTreeValidated(entries, language, typeFlags, speak, look, refs, nil)
+}
+
+func buildWinMenuTreeValidated(entries []driver.MenuEntry, language string, typeFlags uint32, speak bool, look winMenuIconLook, refs *[]menuRef, validate func(role driver.MenuRole, hasFallback bool) bool) []winMenuItem {
 	var out []winMenuItem
 	separate := false
 	for i := range entries {
@@ -116,17 +123,24 @@ func buildWinMenuTree(entries []driver.MenuEntry, language string, typeFlags uin
 			continue
 		}
 		it := winMenuItem{
-			label:   strings.ReplaceAll(menutext.Label(language, e, ""), "&", "&&"),
-			fType:   typeFlags,
-			icon:    e.Icon,
-			iconKey: look.key(e.Icon),
+			label:       strings.ReplaceAll(menutext.Label(language, e, ""), "&", "&&"),
+			fType:       typeFlags,
+			appDisabled: e.Disabled,
+			role:        e.Role,
+			hasFallback: e.ID != 0,
+			icon:        e.Icon,
+			iconKey:     look.key(e.Icon),
 		}
-		if e.Disabled {
+		disabled := e.Disabled
+		if !disabled && len(e.Items) == 0 && validate != nil && menutext.IsEditingRole(e.Role) {
+			disabled = !validate(e.Role, e.ID != 0)
+		}
+		if disabled {
 			it.fState |= mfsGrayed
 		}
 		if len(e.Items) > 0 {
 			it.kind = winMenuSubmenu
-			it.children = buildWinMenuTree(e.Items, language, typeFlags, speak, look, refs)
+			it.children = buildWinMenuTreeValidated(e.Items, language, typeFlags, speak, look, refs, validate)
 			if len(it.children) == 0 {
 				continue
 			}
@@ -153,7 +167,80 @@ func buildWinMenuTree(entries []driver.MenuEntry, language string, typeFlags uin
 	return out
 }
 
-// syncWinMenu updates menu in place from old to next, keeping the items and submenu handles of the same kind and setting only the fields that changed. It reports whether an item of menu itself changed, which for the menu bar says DrawMenuBar is needed.
+// validateWinMenuSubtree finds target (either root itself or a submenu handle
+// inside items) and refreshes the enabled/grayed state of its editing-role
+// command items in place, keeping items' fState synchronized with the HMENU.
+func validateWinMenuSubtree(ops winMenuOps, root uintptr, items []winMenuItem, target uintptr, validate func(role driver.MenuRole, hasFallback bool) bool) (matched, changed bool) {
+	if root == 0 || target == 0 || validate == nil {
+		return false, false
+	}
+	if root == target {
+		return true, validateWinMenuSlice(ops, target, items, validate)
+	}
+	for i := range items {
+		if items[i].kind != winMenuSubmenu {
+			continue
+		}
+		if m, c := validateWinMenuSubtree(ops, items[i].handle, items[i].children, target, validate); m {
+			return true, c
+		}
+	}
+	return false, false
+}
+
+// validateWinMenuAll refreshes every editing-role item across root and all of
+// its submenus in place.
+func validateWinMenuAll(ops winMenuOps, root uintptr, items []winMenuItem, validate func(role driver.MenuRole, hasFallback bool) bool) bool {
+	if root == 0 || validate == nil {
+		return false
+	}
+	topChanged := validateWinMenuSlice(ops, root, items, validate)
+	for i := range items {
+		if items[i].kind == winMenuSubmenu && items[i].handle != 0 {
+			validateWinMenuAll(ops, items[i].handle, items[i].children, validate)
+		}
+	}
+	return topChanged
+}
+
+func validateWinMenuSlice(ops winMenuOps, menu uintptr, items []winMenuItem, validate func(role driver.MenuRole, hasFallback bool) bool) bool {
+	changed := false
+	for i := range items {
+		it := &items[i]
+		if it.kind != winMenuCommand || it.appDisabled || !menutext.IsEditingRole(it.role) {
+			continue
+		}
+		nextState := it.fState &^ mfsGrayed
+		if !validate(it.role, it.hasFallback) {
+			nextState |= mfsGrayed
+		}
+		if nextState != it.fState {
+			it.fState = nextState
+			ops.updateItem(menu, uint32(i), it, winMenuDiff{fStateChanged: true})
+			changed = true
+		}
+	}
+	return changed
+}
+
+func winMenuCommandDisabled(items []winMenuItem, commandID uint32) bool {
+	for i := range items {
+		it := &items[i]
+		switch it.kind {
+		case winMenuCommand:
+			if it.commandID == commandID {
+				return it.fState&mfsGrayed != 0
+			}
+		case winMenuSubmenu:
+			if winMenuCommandDisabled(it.children, commandID) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// syncWinMenu updates menu in place from old to next, keeping the items and submenu handles of the same kind and setting only the fields that changed. It reports whether an item of menu itself changed, other than in its id, which for the menu bar says DrawMenuBar is needed.
 func syncWinMenu(ops winMenuOps, menu uintptr, old, next []winMenuItem) bool {
 	changed := false
 	common := min(len(old), len(next))
@@ -179,7 +266,7 @@ func syncWinMenu(ops winMenuOps, menu uintptr, old, next []winMenuItem) bool {
 		}
 		if d.any() {
 			ops.updateItem(menu, pos, n, d)
-			changed = true
+			changed = changed || d != winMenuDiff{idChanged: true} // an id shows nowhere
 		}
 		if d.iconChanged && o.bitmap != 0 {
 			ops.freeBitmap(o.bitmap)
@@ -315,6 +402,8 @@ type firstShow struct {
 	pending bool
 	// held defers the show while the window is still being placed (hold), and due records that the first batch arrived meanwhile, so release shows it then.
 	held, due bool
+	// showing is set while presentFirst shows it.
+	showing bool
 }
 
 func (f *firstShow) arm(hidden bool) { f.pending, f.due = !hidden, false }

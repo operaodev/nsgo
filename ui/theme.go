@@ -182,9 +182,11 @@ func (f Fins) Chip() Finish { return f.shown().chip }
 // Glass is a bar floating over content: translucent, blurred, rimmed.
 func (f Fins) Glass() Finish { return f.floating(f.shown().glass) }
 
+var menuBackdrop = []core.Filter{core.Blur(24)}
+
 // Menu is a floating popup panel (menus, popovers, dropdowns): the
 // system's material with a translucent tint where popups draw one
-// (core.Env.PopupMaterials: macOS, Windows 11), and opaque on the theme's
+// (core.Env.PopupMaterials: macOS, Windows 11, Linux compositors with popup blur), and opaque on the theme's
 // surface elsewhere.
 func (f Fins) Menu() Finish {
 	p := f.cx.Palette()
@@ -192,7 +194,7 @@ func (f Fins) Menu() Finish {
 	fin.Border = p.Border
 	if f.cx.Env().PopupMaterials() {
 		fin.Background = Alpha(p.Surface, 0.45)
-		fin.Backdrop = []core.Filter{core.Blur(24)}
+		fin.Backdrop = menuBackdrop
 		fin.BackdropMaterial = core.BackdropRegular
 		return fin
 	}
@@ -257,7 +259,27 @@ func (f Finish) Style() core.Style {
 }
 
 // Over merges the finish into s, keeping what s sets.
-func (f Finish) Over(s core.Style) core.Style { return f.Style().Merge(s) }
+func (f Finish) Over(s core.Style) core.Style {
+	if s.Background == 0 {
+		s.Background = f.Background
+	}
+	if s.Gradients == nil {
+		s.Gradients = f.Gradients
+	}
+	if s.Shadows == nil {
+		s.Shadows = f.Shadows
+	}
+	if s.BorderColor == 0 {
+		s.BorderColor = f.Border
+	}
+	if s.BackdropFilters == nil {
+		s.BackdropFilters = f.Backdrop
+	}
+	if s.BackdropMaterial == 0 {
+		s.BackdropMaterial = f.BackdropMaterial
+	}
+	return s
+}
 
 // finishes are NSGo's: flat surfaces, a hairline shadow under raised
 // controls and the knob, and a soft one under what floats. Fins gives
@@ -336,14 +358,39 @@ func Lerp(v core.AnimatedNode, from, to float64) core.AnimatedNode {
 	return core.Interpolate(v, core.Interpolation{Input: []float64{0, 1}, Output: []float64{from, to}})
 }
 
+const (
+	focusRingMinOffset = -4
+	focusRingMaxOffset = 4
+)
+
+var (
+	hoveredStyle = core.Style{Background: core.ColorText.Faded(0.05)}
+	focusRings   = func() [focusRingMaxOffset - focusRingMinOffset + 1]core.Style {
+		var rings [focusRingMaxOffset - focusRingMinOffset + 1]core.Style
+		for i := range rings {
+			rings[i] = core.Style{
+				OutlineWidth:  2,
+				OutlineColor:  core.ColorFocus,
+				OutlineOffset: core.Points(focusRingMinOffset + i),
+			}
+		}
+		return rings
+	}()
+)
+
 // Hovered is a pressable under the pointer: a whisper of the text color
-// over its surface, quieter than pressed and than selected.
+// over its surface, quieter than pressed and than selected. Treat the
+// returned style as read-only.
 func Hovered() *core.Style {
-	return &core.Style{Background: core.ColorText.Faded(0.05)}
+	return &hoveredStyle
 }
 
-// FocusRing is the keyboard focus, for a FocusVisible style: a 2-point ring of info inside the
-// view's edge (offset 2 puts it outside, around a filled button).
+// FocusRing is the keyboard focus, for a FocusVisible style: a 2-point ring of the
+// accent-derived focus color inside the view's edge (offset 2 puts it outside,
+// around a filled button). Treat the returned style as read-only.
 func FocusRing(offset core.Points) *core.Style {
-	return &core.Style{OutlineWidth: 2, OutlineColor: ColorInfo, OutlineOffset: offset}
+	if i := int(offset); core.Points(i) == offset && i >= focusRingMinOffset && i <= focusRingMaxOffset {
+		return &focusRings[i-focusRingMinOffset]
+	}
+	return &core.Style{OutlineWidth: 2, OutlineColor: core.ColorFocus, OutlineOffset: offset}
 }

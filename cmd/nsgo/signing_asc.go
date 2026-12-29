@@ -303,7 +303,7 @@ func (p *project) appleSigningSpecs(targets []string, cacheDir string) []applePr
 				main.requireCloudKV = cloud.KVStore
 				main.requireCloudContainers = slices.Clone(cloud.Containers)
 			}
-			if p.LiveActivities.Enabled {
+			if a := p.LiveActivities; a.Enabled && (a.Push == nil || *a.Push) {
 				addCap(&main.capabilities, "PUSH_NOTIFICATIONS")
 				main.requirePush = true
 			}
@@ -477,7 +477,7 @@ func (p *project) appleSigningSpecs(targets []string, cacheDir string) []applePr
 				profileKey:  "macos_profile",
 				cachePath:   cachedAppleProfilePath(cacheDir, "macos", p.ID),
 			}
-			if len(p.Widgets) > 0 || p.Apple.AppGroup != "" {
+			if len(p.WidgetsOn("macos")) > 0 || p.Apple.AppGroup != "" {
 				addCap(&main.capabilities, "APP_GROUPS")
 				main.requireAppGroup = p.appGroup()
 			}
@@ -514,7 +514,7 @@ func (p *project) appleSigningSpecs(targets []string, cacheDir string) []applePr
 			}
 			specs = append(specs, main)
 
-			if len(p.Widgets) > 0 {
+			if len(p.WidgetsOn("macos")) > 0 {
 				id := p.ID + ".widgets"
 				s := appleProfileSpec{
 					target:          "macos",
@@ -1299,18 +1299,16 @@ func applyAppleSigningPlan(ctx context.Context, p *project, plan *appleSigningPl
 
 // decodeProfilePlistPure extracts and decodes the XML property list from
 // either a plain XML plist or a CMS-signed Apple provisioning profile without
-// shelling out to macOS's security command, so profile inspection runs on
-// Linux and Windows as well as macOS.
+// shelling out to macOS's security command or importing signer certificates,
+// so profile inspection runs on Linux, Windows and locked-keychain macOS hosts.
 func decodeProfilePlistPure(data []byte) (map[string]any, error) {
-	trimmed := bytes.TrimSpace(data)
-	plistBytes := trimmed
-	if !bytes.HasPrefix(trimmed, []byte("<?xml")) {
-		start := bytes.Index(data, []byte("<?xml"))
-		end := bytes.LastIndex(data, []byte("</plist>"))
-		if start < 0 || end < start {
-			return nil, errors.New("provisioning profile contains no XML property list")
+	plistBytes := bytes.TrimSpace(data)
+	if !bytes.HasPrefix(plistBytes, []byte("<?xml")) {
+		content, ok := cmsSignedContent(data)
+		if !ok {
+			return nil, errors.New("cannot read provisioning profile: invalid CMS SignedData")
 		}
-		plistBytes = data[start : end+len("</plist>")]
+		plistBytes = content
 	}
 	v, err := decodePlist(plistBytes)
 	if err != nil {

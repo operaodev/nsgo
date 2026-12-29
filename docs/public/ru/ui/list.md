@@ -53,4 +53,4 @@ ui.List{
 
 ## Загрузка и прокрутка
 
-`OnLoadMore` срабатывает у конца. `Ref` прокручивает через `ScrollToIndex` и `ScrollToEnd`. Подробнее — в разделе [Списки и прокрутка](../lists.md).
+`OnLoadMore` срабатывает у конца. `OnRefresh` и `Refreshing` добавляют «потянуть для обновления». `Ref` прокручивает через `ScrollToIndex` и `ScrollToEnd`. Подробнее — в разделе [Списки и прокрутка](../lists.md).

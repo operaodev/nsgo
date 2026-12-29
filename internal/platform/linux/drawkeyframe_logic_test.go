@@ -180,7 +180,7 @@ func TestKeyframeDrawFlipReallocatesOnce(t *testing.T) {
 }
 
 // TestFiniteKeyframeEndsApplied checks a finite animation: after its last
-// iteration At returns its last frame with running false while the style
+// iteration At returns what its fill holds with running false while the style
 // still names the keyframes (Animation.Active() stays true), so the resting
 // matrix still applies and the view still draws it in its snapshot. The view
 // is no longer stepped then, so the flag must flip at a change to its style:
@@ -224,5 +224,101 @@ func TestFiniteKeyframeEndsApplied(t *testing.T) {
 	v.ownStyle().Animation = driver.KeyframeAnimation{}
 	if v.drawKeyframe() {
 		t.Fatal("a view without a keyframe animation should not draw one")
+	}
+}
+
+func TestKeyframeFrameRatePacesDrawsAndSettles(t *testing.T) {
+	prevDraw, prevAlloc, prevParent := gtkWidgetQueueDraw, gtkWidgetQueueAllocate, gtkWidgetGetParent
+	var draws, allocs int
+	gtkWidgetQueueDraw = func(uintptr) { draws++ }
+	gtkWidgetQueueAllocate = func(uintptr) { allocs++ }
+	gtkWidgetGetParent = func(w uintptr) uintptr {
+		if w == 2 {
+			return 1
+		}
+		return 0
+	}
+	t.Cleanup(func() {
+		gtkWidgetQueueDraw, gtkWidgetQueueAllocate, gtkWidgetGetParent = prevDraw, prevAlloc, prevParent
+	})
+
+	steps := driver.CustomKeyframes(
+		driver.KeyframeStep{Offset: 0, Opacity: driver.Alpha(1), TranslateX: 0},
+		driver.KeyframeStep{Offset: 1, Opacity: driver.Alpha(0.25), TranslateX: 1},
+	)
+
+	for _, fill := range []driver.KeyframeFill{driver.FillNone, driver.FillForwards} {
+		w := &window{root: 1}
+		root := &view{id: 1, widget: 1, kind: driver.KindView, win: w, style: new(driver.DefaultViewStyle)}
+		v := &view{
+			id:     2,
+			widget: 2,
+			kind:   driver.KindView,
+			win:    w,
+			parent: root,
+			style:  new(driver.DefaultViewStyle),
+			frame:  driver.Bounds{Size: driver.Size{Width: 40, Height: 40}},
+		}
+		root.children = []*view{v}
+		w.views = []*view{nil, root, v}
+
+		start := time.Now()
+		v.ownStyle().Animation = driver.KeyframeAnimation{
+			Keyframes:  steps,
+			Duration:   250 * time.Millisecond,
+			Iterations: 1,
+			FrameRate:  10, // 100 ms period
+			Fill:       fill,
+		}
+		v.keyframeStart = start
+		w.resetKeyframePacer(v, v.viewStyle().Animation)
+		v.keyframeDrawn = v.drawKeyframe()
+
+		if k, ok := v.keyframe(); !ok || k.TranslateX != 0 || k.Opacity != 1 {
+			t.Fatalf("fill %d initial keyframe = (%+v, %v), want step 0", fill, k, ok)
+		}
+
+		// Period 0 at 0ms draws once; intermediate 60 Hz ticks (16..83ms) queue neither draw nor allocate.
+		draws, allocs = 0, 0
+		if !w.step(v, start, true) || draws != 1 || allocs != 0 {
+			t.Fatalf("fill %d period 0: draws=%d allocs=%d", fill, draws, allocs)
+		}
+		draws, allocs = 0, 0
+		for _, ms := range []time.Duration{16, 33, 50, 66, 83} {
+			if !w.step(v, start.Add(ms*time.Millisecond), true) {
+				t.Fatalf("fill %d stopped early at %dms", fill, ms)
+			}
+		}
+		if draws != 0 || allocs != 0 {
+			t.Fatalf("fill %d skipped ticks queued draws=%d allocs=%d, want 0", fill, draws, allocs)
+		}
+		if k, _ := v.keyframe(); k.TranslateX != 0 {
+			t.Fatalf("fill %d skipped ticks advanced TranslateX to %v, want held 0", fill, k.TranslateX)
+		}
+
+		// 100ms (period 1) and 200ms (period 2 = 0.8) each draw once.
+		if !w.step(v, start.Add(100*time.Millisecond), true) || !w.step(v, start.Add(200*time.Millisecond), true) {
+			t.Fatalf("fill %d stopped early before 250ms", fill)
+		}
+		if draws != 2 {
+			t.Fatalf("fill %d periods 1..2 draws = %d, want 2", fill, draws)
+		}
+
+		// 250ms ends mid-period: MUST queue the final draw, return keep=false, and show settled style.
+		draws, allocs = 0, 0
+		if w.step(v, start.Add(250*time.Millisecond), true) {
+			t.Fatalf("fill %d still kept animating at 250ms", fill)
+		}
+		if draws != 1 {
+			t.Fatalf("fill %d final settled tick draws = %d, want 1", fill, draws)
+		}
+		k, _ := v.keyframe()
+		wantX, wantOp := float32(0), float32(1)
+		if fill == driver.FillForwards {
+			wantX, wantOp = 1, 0.25
+		}
+		if k.TranslateX != wantX || k.Opacity != wantOp {
+			t.Fatalf("fill %d settled keyframe = %+v, want TranslateX=%v Opacity=%v", fill, k, wantX, wantOp)
+		}
 	}
 }

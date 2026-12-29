@@ -119,9 +119,8 @@ func decodeWindowsMenuIcon(icon driver.MenuIcon, size int) *imagedecode.Image {
 }
 
 // menuIconBitmap creates a 32-bit premultiplied BGRA HBITMAP for icon at w's DPI. The caller owns the returned HBITMAP and must free it with DeleteObject after the menu that references it is destroyed.
-func (w *window) menuIconBitmap(icon driver.MenuIcon) uintptr {
+func (w *window) menuIconBitmap(icon driver.MenuIcon, dark bool) uintptr {
 	size := w.menuIconSize()
-	dark := w != nil && w.shownDark()
 	pix := menuIconPixels(icon, size, dark)
 	if len(pix) < size*size*4 {
 		return 0

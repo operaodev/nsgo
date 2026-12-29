@@ -18,6 +18,8 @@ type textEngine struct {
 	// milliseconds, and a commit that lays out a list again measures the same
 	// rows without wiping the whole cache on overflow.
 	cache measureCache
+	// locale is the system's, which ArkUI shapes in (hostFamily).
+	locale string
 }
 
 // prepare shapes text once, as the engine asks; measuring is the host's.
@@ -32,24 +34,38 @@ type prepared struct {
 
 // Measure returns the text's size wrapped at maxWidth, which Auto leaves unwrapped: the size of the text drawn, without its attachments' characters, with MaxLines applied.
 func (p *prepared) Measure(maxWidth driver.Points) driver.Size {
-	return measureLimited(drawnText(p.text.Text), p.text.Style, p.text.MaxLines, p.text.Ellipsize, maxWidth, p.engine.measure)
+	text := brokenText(p.text.Text, p.lineEdits(maxWidth))
+	return measureLimited(drawnText(text), p.text.Style, p.text.MaxLines, p.text.Ellipsize, maxWidth, p.engine.measure)
+}
+
+func (p *prepared) lineEdits(width driver.Points) []lineEdit {
+	return lineEdits(p.text.Text, p.text.Style, p.text.MaxLines, width, p.engine.measure)
 }
 
 // Layout returns the text as it will be drawn: the render layer lays it out
-// with ArkUI, at the frame the engine measured for it.
-func (p *prepared) Layout(size driver.Size) driver.TextLayout { return &layout{size: size} }
+// with ArkUI, at the frame the engine measured for it, its lines ended where
+// its style asks.
+func (p *prepared) Layout(size driver.Size) driver.TextLayout {
+	return &layout{size: size, edits: p.lineEdits(size.Width)}
+}
 
 // Release frees nothing: the text is the engine's.
 func (p *prepared) Release() {}
 
 // layout is text left to the render layer to draw.
-type layout struct{ size driver.Size }
+type layout struct {
+	size  driver.Size
+	edits []lineEdit
+}
 
+func (l *layout) Retain()  {}
 func (l *layout) Release() {}
 
 // measure asks the host for the size of text in style, wrapped at maxWidth.
 func (e *textEngine) measure(text string, style driver.TextStyle, maxWidth driver.Points) driver.Size {
 	f := normalizeMeasureFont(style.Font)
+	// The key holds the families a language resolves to, so two languages share a measurement only where the host draws them alike.
+	f.Family, _ = hostFamily(f, e.locale)
 	w := measureWidthKey(maxWidth)
 	indent := max(style.Indent, 0)
 	key := measureKey{text: text, size: f.Size, weight: f.Weight, italic: f.Italic, family: f.Family, width: w, indent: indent}

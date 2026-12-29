@@ -143,10 +143,10 @@ func TestTrayIconIsStraightARGB(t *testing.T) {
 }
 
 // TestTrayIconRefusesOversizedPNGWithoutDecoding keeps a header-only PNG
-// claiming 9000x9000 (81M pixels, past imagedecode.MaxBitmapPixels) from
-// allocating its claimed 324MiB bitmap before the decode fails.
+// claiming 11000x11000 (121M pixels, past imagedecode.MaxBitmapPixels) from
+// allocating its claimed 462MiB bitmap before the decode fails.
 func TestTrayIconRefusesOversizedPNGWithoutDecoding(t *testing.T) {
-	data := oversizedTrayPNG(t, 9000, 9000)
+	data := oversizedTrayPNG(t, 11000, 11000)
 	var before, after runtime.MemStats
 	runtime.GC()
 	runtime.ReadMemStats(&before)
@@ -263,13 +263,6 @@ func TestTrayServesItsItemAndMenuOverDBus(t *testing.T) {
 		}
 		return reply
 	}
-	reply := call("AboutToShow", gVariantNewInt32(0))
-	if child := gVariantGetChildValue(reply, 0); gVariantGetBoolean(child) == 0 {
-		t.Error("AboutToShow asked for no update")
-	} else {
-		gVariantUnref(child)
-	}
-	gVariantUnref(reply)
 	type node struct {
 		id       int32
 		props    map[string]string
@@ -311,9 +304,18 @@ func TestTrayServesItsItemAndMenuOverDBus(t *testing.T) {
 		defer gVariantUnref(v)
 		return read(v)
 	}
-	root := layout(0, -1)
-	if len(root.children) != 5 {
-		t.Fatalf("layout %+v", root)
+	// The menu is ready before the host's first AboutToShow, so its first
+	// popup maps with the full layout instead of clipping items added later.
+	var root node
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		w.onLoop(t, func() {})
+		root = layout(0, -1)
+		if len(root.children) == 5 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("initial menu layout = %+v, want entries before AboutToShow", root)
+		}
 	}
 	ids := map[int32]bool{0: true}
 	for _, c := range root.children {
@@ -345,7 +347,20 @@ func TestTrayServesItsItemAndMenuOverDBus(t *testing.T) {
 			t.Fatal("the submenu's item was not chosen")
 		}
 	}
-	gVariantUnref(call("AboutToShow", gVariantNewInt32(0)))
+	gVariantUnrefNonZero(dbusCall(bus, names[0], trayItemPath, trayItemInterface, "ProvideXdgActivationToken", str("token-of-the-click")))
+	w.onLoop(t, func() {
+		if activation.token != "token-of-the-click" {
+			t.Errorf("a click's activation token is %q", activation.token)
+		}
+		activation.token = ""
+	})
+	reply := call("AboutToShow", gVariantNewInt32(0))
+	if child := gVariantGetChildValue(reply, 0); gVariantGetBoolean(child) == 0 {
+		t.Error("AboutToShow asked for no update")
+	} else {
+		gVariantUnref(child)
+	}
+	gVariantUnref(reply)
 	root = layout(0, -1)
 	gVariantUnref(call("Event", gVariantNewInt32(root.children[4].id), str("clicked"), gVariantNewVariant(gVariantNewInt32(0)), gVariantNewUint32(0)))
 	w.engine.Sync()

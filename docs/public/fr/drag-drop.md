@@ -42,7 +42,7 @@ dragdrop.Area{Children: []core.Node{
 
 Le glissement est un raccourci : proposez un élément de menu ou un bouton pour la même action. Testez-le avec `app.DragTo("id:poster", "id:playlist")` ([tests](testing.md)).
 
-Les fichiers déposés depuis d'autres applications arrivent par `OnFileDrop`.
+Les fichiers déposés depuis d'autres applications arrivent par `OnFileDrop`. `core.FileFromURL` ouvre l'URL d'un fichier en `core.File` et, sur ordinateur, `core.DirectoryFromURL` celle d'un dossier en `core.Directory`, qui se lit comme un dossier choisi.
 
 ## Fichiers hors de l'application
 
@@ -61,6 +61,7 @@ core.View{
 
 - L'autre application copie les fichiers ; `DragFilesMove` lui permet de les déplacer.
 - `OnDragFilesEnd` rapporte `core.DragCopied`, `DragMoved`, `DragLinked` ou `DragCancelled`.
-- Les téléphones et le web l'ignorent.
+- Sur iOS, le glissement commence quand la vue est maintenue puis déplacée ; l'autre application copie toujours, et `IOS.LoadDragFile` n'écrit un fichier que lorsqu'elle le demande.
+- Android et le web l'ignorent.
 
 Testez-le avec `app.DragFilesOut("id:recording", core.DragCopied)`.

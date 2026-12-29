@@ -13,6 +13,7 @@ import (
 	"context"
 	"errors"
 	"math"
+	"runtime"
 	"time"
 	"unsafe"
 
@@ -34,8 +35,13 @@ type picture struct {
 	size driver.Size
 	svg  bool
 	// native holds frames[0].Pix when WIC decoded it outside Go's heap;
-	// nil when pixels are on Go's heap.
-	native *nativePixels
+	// nil when pixels are on Go's heap. cleanup frees it should the
+	// picture become unreachable first.
+	native  *nativePixels
+	cleanup runtime.Cleanup
+	// shared, when set, owns native and frames for every view showing
+	// this decode (picturecache.go).
+	shared *sharedPicture
 }
 
 // animated reports whether the picture has frames to play.
@@ -79,6 +85,7 @@ type imageSlot struct {
 	frame           int
 	start           time.Time
 	playing, ended  bool
+	run             uint64 // counts the times it started playing; only the last one's frame callback goes on, through a refit's new picture too
 	animation       *animationBitmaps
 	animationFailed *gfx
 	// bitmap is frame as a Direct2D bitmap, tinted with tint, made in
@@ -146,7 +153,7 @@ func (s *imageSlot) showPixels(src driver.ImageSource) {
 	p := src.Pixels
 	w, h := p.Rect.Dx(), p.Rect.Dy()
 	var pix []byte
-	if s.pic != nil && s.pic.native == nil && s.pic.width == w && s.pic.height == h && len(s.pic.frames) == 1 && len(s.pic.frames[0].Pix) == w*h*4 {
+	if s.pic != nil && s.pic.native == nil && s.pic.shared == nil && s.pic.width == w && s.pic.height == h && len(s.pic.frames) == 1 && len(s.pic.frames[0].Pix) == w*h*4 {
 		pix = s.pic.frames[0].Pix
 	} else {
 		s.pic.free()
@@ -249,6 +256,23 @@ func (w *window) load(v *view, s *imageSlot, report bool) {
 	}
 	src := s.src
 	request := w.imageDecodeRequest(v, s)
+	key, cacheable := pictureCacheKey(src, request)
+	if cacheable {
+		if pic := pictures.get(key); pic != nil {
+			s.load = nil
+			cancel()
+			s.pic = pic
+			w.play(v, s)
+			if report {
+				size := driver.Size{Width: driver.Points(math.Round(float64(pic.size.Width))),
+					Height: driver.Points(math.Round(float64(pic.size.Height)))}
+				w.report(v, driver.Event{Kind: driver.EventLoad, ID: v.id, Size: size})
+				w.report(v, driver.Event{Kind: driver.EventLoadEnd, ID: v.id})
+			}
+			w.redrawView(v)
+			return
+		}
+	}
 	go func() {
 		var pic *picture
 		var err error
@@ -283,6 +307,9 @@ func (w *window) load(v *view, s *imageSlot, report bool) {
 					w.report(v, driver.Event{Kind: driver.EventLoadEnd, ID: v.id})
 				}
 				return
+			}
+			if cacheable {
+				pic = pictures.put(key, pic)
 			}
 			s.pic.free()
 			s.pic = pic
@@ -333,14 +360,15 @@ func decodeImageGo(data []byte, still bool) (*picture, error) {
 }
 
 // decodeRequestedImage routes a decode: WIC off the Go heap for the formats
-// it handles (still JPEG/PNG, GIF, WebP frames, BMP/TIFF/ICO), imagedecode
+// it handles (still JPEG/PNG, GIF, WebP frames, BMP) and for those only an
+// installed codec may read, such as TIFF, AVIF and HEIF, imagedecode
 // otherwise.
 func decodeRequestedImage(ctx context.Context, data []byte, request imageDecodeRequest) (*picture, error) {
 	if wicDisabled() {
 		return decodeWithImagedecode(data, request)
 	}
 	format := imagedecode.Sniff(data)
-	if format == imagedecode.Unknown && wicAdditionalBitmap(data) {
+	if format == imagedecode.Unknown {
 		return decodeWIC(ctx, data, request)
 	}
 	if wicStill(data) || format == imagedecode.GIF || (format == imagedecode.WebP && wicMayDecodeWebP()) {
@@ -406,7 +434,11 @@ func decodeImageFileRequest(ctx context.Context, lf imageload.LocalFile, request
 		}
 	}
 	if tryWIC {
-		pic, werr := wicDecodeFileRequest(ctx, lf, request, progress)
+		turn := lf.Orientation(head)
+		pic, werr := wicDecodeFileRequest(ctx, lf, request.asStored(turn), progress)
+		if werr == nil {
+			pic, werr = pic.upright(turn)
+		}
 		if werr == nil {
 			if progress != nil && lf.Size > 0 {
 				progress(lf.Size, lf.Size)
@@ -430,13 +462,14 @@ func decodeImageFileRequest(ctx context.Context, lf imageload.LocalFile, request
 // play plays s's picture in v from its first frame when it is animated
 // and v does not tint it, until it ends, v goes or s changes.
 func (w *window) play(v *view, s *imageSlot) {
-	pic := s.pic
-	if pic == nil || !pic.animated() || s.playing || s.ended || visible(v.viewStyle().TintColor) {
+	if s.pic == nil || !s.pic.animated() || s.playing || s.ended || visible(v.viewStyle().TintColor) {
 		return
 	}
 	s.frame, s.start, s.playing = 0, time.Now(), true
+	s.run++
+	run := s.run
 	w.onFrame(func(now time.Time) bool {
-		if s.pic != pic || v.deleted || !s.playing {
+		if s.run != run || v.deleted || !s.playing {
 			return false
 		}
 		if s == &v.placeholder && v.source.pic != nil {
@@ -450,7 +483,7 @@ func (w *window) play(v *view, s *imageSlot) {
 			w.redrawView(v)
 			return false
 		}
-		frame, more := pic.frameAt(now.Sub(s.start))
+		frame, more := s.pic.frameAt(now.Sub(s.start))
 		if frame != s.frame {
 			s.frame = frame
 			w.redrawView(v)
@@ -553,11 +586,11 @@ func pictureBitmap(dc *comObject, p *picture, pix []byte, cs driver.ImageColorSp
 }
 
 // tintInto copies premultiplied pixels from src to dst with their colors
-// replaced by tint's, keeping their alpha.
+// replaced by tint's, their alpha multiplied by its.
 func tintInto(dst, src []byte, tint driver.Color) {
 	r, g, b := uint32(tint>>24&0xff), uint32(tint>>16&0xff), uint32(tint>>8&0xff)
 	for i := 0; i+3 < len(src); i += 4 {
-		a := uint32(src[i+3])
+		a := uint32(src[i+3]) * uint32(tint&0xff) / 255
 		dst[i], dst[i+1], dst[i+2], dst[i+3] = byte(b*a/255), byte(g*a/255), byte(r*a/255), byte(a)
 	}
 }
@@ -584,11 +617,6 @@ func (w *window) fadeIn(v *view, s *imageSlot) {
 	})
 }
 
-func (w *window) imageBox(style *driver.ViewStyle, width, height float32) rectF {
-	bw := w.borderEdges(style)
-	return rectF{bw[3], bw[0], width - bw[1], height - bw[2]}
-}
-
 // imageHit uses the alpha of the source or placeholder at p, in the
 // same fitted rectangle and frame that drawImage uses.
 func (w *window) imageHit(v *view, size driver.Size, p driver.Point) bool {
@@ -596,7 +624,7 @@ func (w *window) imageHit(v *view, size driver.Size, p driver.Point) bool {
 	if driver.Painted(driver.KindView, style, 0, 0) {
 		return true
 	}
-	box := w.imageBox(style, float32(size.Width), float32(size.Height))
+	box := rectF{0, 0, float32(size.Width), float32(size.Height)}
 	if box.empty() || float32(p.X) < box.left || float32(p.X) >= box.right ||
 		float32(p.Y) < box.top || float32(p.Y) >= box.bottom {
 		return false
@@ -694,11 +722,11 @@ func (p *painter) drawPicture(v *view, s *imageSlot, tint driver.Color, r rectF)
 		return
 	}
 	// The effect draws in the picture's own pixels, one DIP each, which
-	// the world transform maps onto d; a blur radius is twice the
-	// standard deviation, in points, as NSH reads it.
+	// the world transform maps onto d; a blur radius is the standard
+	// deviation, in points, as CSS's blur() reads it.
 	sx := float64(d.right-d.left) / float64(s.pic.width)
 	sy := float64(d.bottom-d.top) / float64(s.pic.height)
-	sigma := blur / 2 / float32(max(min(sx, sy), 1e-6))
+	sigma := blur / float32(max(min(sx, sy), 1e-6))
 	const standardDeviation, borderMode, borderHard = 0, 2, 1
 	const d2dPropertyEnum = 11
 	effect.call(effectSetValue, standardDeviation, d2dPropertyFloat, uintptr(unsafe.Pointer(&sigma)), 4)

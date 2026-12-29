@@ -25,7 +25,7 @@ esac
 `)
 			// Keep this process fixture independent of the Mac's desktop.
 			stubOpen(t, `printf 'open %s\n' "$*" >> "$NSGO_SIMULATOR_COMMANDS"`)
-			udid, err := bootSimulator(t.Context(), iOS, "test-device")
+			udid, err := bootSimulator(t.Context(), iOS, iOS.device, "test-device")
 			if state == "NotReady" {
 				if err == nil || udid != "" || !strings.Contains(err.Error(), "bootstatus") {
 					t.Fatalf("unready simulator: %q, %v", udid, err)

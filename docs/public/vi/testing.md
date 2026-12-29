@@ -112,7 +112,7 @@ nsgo test -target macos
 
 Trên macOS, cửa sổ kiểm thử mặc định sẽ hiển thị. Dùng `nsgo test -target macos -offscreen` để kiểm thử một cửa sổ gốc duy nhất khi cửa sổ đó đang ẩn. Bạn vẫn có thể nhấp nút chuột chính, kéo, cuộn và chụp ảnh khung nhìn. AppKit vẽ lại khung nhìn khi chụp. Hãy hiển thị cửa sổ để kiểm tra tiêu điểm và hình ảnh cuối cùng trên màn hình.
 
-`-offscreen` yêu cầu `nsgotest.Main` hoặc `nsgotest.MainFunc` và không thể dùng cùng `-activate` hoặc `-fps`. Trường văn bản, thao tác nhấn phím, bảng điều khiển và hộp thoại hệ thống sẽ khiến bài kiểm thử thất bại. Tùy chọn này chỉ điều khiển môi trường kiểm thử của NSGo. Các lệnh gọi trực tiếp tới API hệ thống vẫn có thể ảnh hưởng đến màn hình làm việc.
+`-offscreen` yêu cầu `nsgotest.Main` hoặc `nsgotest.MainFunc` và không thể dùng cùng `-activate` hoặc `-fps`. Trường văn bản, lớp phủ được neo (`core.Overlay` có `Anchor`), thao tác nhấn phím, bảng điều khiển và hộp thoại hệ thống sẽ khiến bài kiểm thử thất bại. Sau đó cửa sổ không còn được vẽ, nên bước, truy vấn hoặc ảnh chụp màn hình tiếp theo sẽ kết thúc bài kiểm thử và nêu tên thao tác đó. Tùy chọn này chỉ điều khiển môi trường kiểm thử của NSGo. Các lệnh gọi trực tiếp tới API hệ thống vẫn có thể ảnh hưởng đến màn hình làm việc.
 
 Target: `macos`, `windows`, `linux`, `tui`, `web`, `ios`, `ios_simulator`, `tvos_simulator`, `watchos_simulator`, `android` hoặc `harmonyos`.
 

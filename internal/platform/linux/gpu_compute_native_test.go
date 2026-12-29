@@ -17,24 +17,39 @@ import (
 	"github.com/nsgo-dev/nsgo/internal/driver"
 )
 
-type testLinuxGLHost struct {
-	opts headlessOptions
+// testLinuxGLHost is headlessHost, on OpenGL ES alone with forceES.
+type testLinuxGLHost struct{ forceES bool }
+
+func (h testLinuxGLHost) NewGPUHeadless(cfg driver.GPUViewConfig, width, height int, software bool, emit func(*driver.GPUEvent)) (driver.GPUHeadless, error) {
+	return newGPUHeadless(cfg, width, height, emit, headlessOptions{software: software, forceES: h.forceES})
 }
 
-func (h testLinuxGLHost) NewGPUHeadless(cfg driver.GPUViewConfig, width, height int, emit func(*driver.GPUEvent)) (driver.GPUHeadless, error) {
-	return newGPUHeadlessWithOptions(cfg, width, height, emit, h.opts)
+// newAnyGPUHeadless makes a device on the machine's GPU, or on Mesa's software rasterizer where it has none.
+func newAnyGPUHeadless(cfg driver.GPUViewConfig, width, height int, emit func(*driver.GPUEvent), forceES bool) (*headlessGPU, error) {
+	h, err := newGPUHeadless(cfg, width, height, emit, headlessOptions{forceES: forceES})
+	if err != nil {
+		return newGPUHeadless(cfg, width, height, emit, headlessOptions{software: true, forceES: forceES})
+	}
+	return h, nil
 }
 
 func newTestGLRenderer(t *testing.T, width, height int, forceES bool) *gpu.HardwareRenderer {
 	t.Helper()
 	prev := driver.GPUHeadlessHost
-	driver.GPUHeadlessHost = testLinuxGLHost{opts: headlessOptions{allowSoftware: true, forceES: forceES}}
-	r, err := gpu.NewHardwareRenderer(width, height, gpu.FormatUndefined)
+	driver.GPUHeadlessHost = testLinuxGLHost{forceES}
+	r, err := gpu.NewHardwareRendererFromConfig(width, height, gpu.HardwareRendererConfig{Adapter: gpu.AdapterHardwareFirst})
 	driver.GPUHeadlessHost = prev
 	if err != nil {
 		t.Skipf("EGL context unavailable (forceES=%v): %v", forceES, err)
 	}
 	t.Cleanup(r.Close)
+	return r
+}
+
+// newTestGLComputeRenderer is newTestGLRenderer on a context that runs compute passes.
+func newTestGLComputeRenderer(t *testing.T, width, height int, forceES bool) *gpu.HardwareRenderer {
+	t.Helper()
+	r := newTestGLRenderer(t, width, height, forceES)
 	if !r.Device().SupportsCompute() {
 		t.Skipf("%s (%s) does not support compute", r.Device().Adapter().API, r.Device().Adapter().Description)
 	}
@@ -96,7 +111,7 @@ func TestLinuxOpenGLComputeParity(t *testing.T) {
 		{"opengles", true, gpu.APIOpenGLES},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			r := newTestGLRenderer(t, 32, 32, tc.forceES)
+			r := newTestGLComputeRenderer(t, 32, 32, tc.forceES)
 			dev := r.Device()
 			t.Logf("running compute on %s (%s / %s), limits=%+v", dev.Adapter().API, dev.Adapter().Vendor, dev.Adapter().Description, dev.Limits())
 			if tc.forceES && dev.Adapter().API != gpu.APIOpenGLES {
@@ -468,6 +483,87 @@ struct VertexOut {
 				}
 				if texBytes[0] != 0 || texBytes[1] != 0 || texBytes[2] != 255 || texBytes[3] != 255 {
 					t.Errorf("storageTex(0,0) = %v, want [0 0 255 255]", texBytes[:4])
+				}
+			})
+
+			// Each mip level of each layer of a 2D-array texture is written through a storage binding of that one subresource (#6023).
+			t.Run("storage_texture_mip_levels", func(t *testing.T) {
+				const mipWGSL = `
+@group(0) @binding(0) var dst: texture_storage_2d<rgba8unorm, write>;
+@group(0) @binding(1) var<uniform> marker: vec4<u32>;
+
+@compute @workgroup_size(4, 4)
+fn fill(@builtin(global_invocation_id) gid: vec3<u32>) {
+	let size = textureDimensions(dst);
+	if (gid.x < size.x && gid.y < size.y) {
+		textureStore(dst, vec2<i32>(gid.xy), vec4<f32>(f32(size.x), f32(size.y), f32(gid.x * 16u + gid.y), f32(marker.x)) / 255.0);
+	}
+}
+`
+				const w, h, layers = 8, 4, 2
+				levels := gpu.MaxMipLevels(w, h)
+				tex, err := dev.CreateTexture(nil, gpu.TextureDesc{Dimension: gpu.Dim2DArray, Width: w, Height: h, Layers: layers, MipLevels: levels, Format: gpu.FormatRGBA8Unorm, Usage: gpu.TextureStorageBinding | gpu.TextureCopySrc})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer tex.Close()
+				layout, err := dev.CreateBindGroupLayout(nil, []gpu.BindGroupLayoutEntry{
+					{Binding: 0, Visibility: gpu.StageCompute, Type: gpu.BindingStorageTexture},
+					{Binding: 1, Visibility: gpu.StageCompute, Type: gpu.BindingUniform},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				pipe, err := dev.CreateComputePipeline(nil, gpu.ComputePipelineDesc{
+					Compute: gpu.ShaderStage{Module: gpu.MustCompileWGSL(mipWGSL), EntryPoint: "fill"},
+					Layouts: []*gpu.BindGroupLayout{layout},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				marker := func(layer, level uint32) uint32 { return layer*levels + level + 1 }
+				enc := dev.BeginEncoder()
+				cp := enc.BeginComputePass()
+				cp.SetPipeline(pipe)
+				for layer := range uint32(layers) {
+					for level := range levels {
+						buf, err := dev.CreateBuffer(nil, gpu.BufferDesc{Usage: gpu.UsageUniform, Data: packGLUint32s(marker(layer, level), 0, 0, 0)})
+						if err != nil {
+							t.Fatal(err)
+						}
+						group, err := dev.CreateBindGroup(nil, layout, []gpu.BindGroupEntry{{Binding: 0, Texture: tex, MipLevel: level, ArrayLayer: layer}, {Binding: 1, Buffer: buf}})
+						if err != nil {
+							t.Fatal(err)
+						}
+						cp.SetBindGroup(0, group)
+						if err := cp.Dispatch(w/4, h/4, 1); err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
+				cp.End()
+				dev.Submit(enc.Finish())
+				r.WaitIdle()
+				if err := r.LastError(); err != nil {
+					t.Fatalf("device error: %v", err)
+				}
+				for layer := range uint32(layers) {
+					for level := range levels {
+						lw, lh := max(uint32(w)>>level, 1), max(uint32(h)>>level, 1)
+						var px []byte
+						var readErr error
+						dev.ReadTexture(tex, gpu.TextureRegion{MipLevel: level, ArrayLayer: layer, Width: lw, Height: lh}, func(rgba []byte, err error) { px, readErr = rgba, err })
+						r.WaitIdle()
+						if readErr != nil || len(px) != int(lw*lh*4) {
+							t.Fatalf("ReadTexture level %d layer %d: len=%d err=%v", level, layer, len(px), readErr)
+						}
+						for i := range lw * lh {
+							x, y := i%lw, i/lw
+							if got, want := [4]byte(px[i*4:]), [4]byte{byte(lw), byte(lh), byte(x*16 + y), byte(marker(layer, level))}; got != want {
+								t.Fatalf("level %d layer %d texel (%d,%d) = %v, want %v (size, coordinates, marker)", level, layer, x, y, got, want)
+							}
+						}
+					}
 				}
 			})
 
@@ -928,6 +1024,106 @@ fn sample_it() {
 					if math.Abs(float64(got-w)) > 1e-2 {
 						t.Errorf("channel %d = %v, want %v", i, got, w)
 					}
+				}
+			})
+
+			t.Run("render_pipeline_storage_buffer_with_pipeline_cache", func(t *testing.T) {
+				const storageRenderWGSL = `
+@group(0) @binding(0) var<storage, read> palette: array<vec4<f32>>;
+
+@vertex
+fn vs_main(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+	var pos = array<vec2<f32>, 3>(
+		vec2<f32>(-1.0, -1.0),
+		vec2<f32>(3.0, -1.0),
+		vec2<f32>(-1.0, 3.0),
+	);
+	return vec4<f32>(pos[vid], 0.0, 1.0);
+}
+
+@fragment
+fn fs_main() -> @location(0) vec4<f32> {
+	return palette[0];
+}
+`
+				cacheDir := t.TempDir()
+				mod := gpu.MustCompileWGSL(storageRenderWGSL)
+
+				renderWithCache := func(t *testing.T, renderer *gpu.HardwareRenderer, cache *gpu.PipelineCache, wantHits, wantComps uint64, rgba [4]float32) color.RGBA {
+					t.Helper()
+					d := renderer.Device()
+					d.SetPipelineCache(cache)
+					t.Cleanup(func() { d.SetPipelineCache(nil) })
+
+					buf, err := d.CreateBuffer(nil, gpu.BufferDesc{
+						Usage: gpu.UsageStorage,
+						Data:  packF32(rgba[0], rgba[1], rgba[2], rgba[3]),
+					})
+					if err != nil {
+						t.Fatalf("CreateBuffer: %v", err)
+					}
+					bgl, err := d.CreateBindGroupLayout(nil, []gpu.BindGroupLayoutEntry{
+						{Binding: 0, Visibility: gpu.StageFragment, Type: gpu.BindingTypeReadOnlyStorageBuffer},
+					})
+					if err != nil {
+						t.Fatalf("CreateBindGroupLayout: %v", err)
+					}
+					bg, err := d.CreateBindGroup(nil, bgl, []gpu.BindGroupEntry{{Binding: 0, Buffer: buf}})
+					if err != nil {
+						t.Fatalf("CreateBindGroup: %v", err)
+					}
+					pipe, err := d.CreatePipeline(nil, gpu.PipelineDesc{
+						Label:    "storage-render-cached",
+						Vertex:   gpu.ShaderStage{Module: mod, EntryPoint: "vs_main"},
+						Fragment: gpu.ShaderStage{Module: mod, EntryPoint: "fs_main"},
+						Layouts:  []*gpu.BindGroupLayout{bgl},
+						Targets:  []gpu.ColorTargetState{{Format: d.SurfaceFormat()}},
+					})
+					if err != nil {
+						t.Fatalf("CreatePipeline with PipelineCache: %v", err)
+					}
+					if st := cache.CacheStats(); st.Hits != wantHits || st.Compilations != wantComps {
+						t.Fatalf("cache stats = %+v, want Hits=%d Compilations=%d", st, wantHits, wantComps)
+					}
+
+					enc := d.BeginEncoder()
+					rp := enc.BeginRenderPass(gpu.RenderPassDesc{})
+					rp.ClearColor(core.RGB(0x000000))
+					rp.SetPipeline(pipe)
+					rp.SetBindGroup(0, bg)
+					rp.Draw(3, 0)
+					rp.End()
+					d.Submit(enc.Finish())
+					renderer.WaitIdle()
+					if err := renderer.LastError(); err != nil {
+						t.Fatalf("device error: %v", err)
+					}
+					img, err := renderer.Image()
+					if err != nil {
+						t.Fatalf("Image: %v", err)
+					}
+					return img.RGBAAt(16, 16)
+				}
+
+				// Launch 1: cold compile populates GLSL 4.30 / GLES 3.10 artifacts and storage slots on disk.
+				cache1, err := gpu.NewPipelineCache(cacheDir)
+				if err != nil {
+					t.Fatalf("NewPipelineCache 1: %v", err)
+				}
+				got1 := renderWithCache(t, r, cache1, 0, 1, [4]float32{0.2, 0.8, 0.4, 1.0})
+				if got1.R < 45 || got1.R > 57 || got1.G < 198 || got1.G > 210 || got1.B < 96 || got1.B > 108 || got1.A != 255 {
+					t.Fatalf("cold cached storage render pixel = %+v, want ~(51, 204, 102, 255)", got1)
+				}
+
+				// Launch 2: warm disk-reloaded cache hits cached GLSL 4.30 / GLES 3.10 artifacts and binds SSBO properly.
+				cache2, err := gpu.NewPipelineCache(cacheDir)
+				if err != nil {
+					t.Fatalf("NewPipelineCache 2: %v", err)
+				}
+				r2 := newTestGLRenderer(t, 32, 32, tc.forceES)
+				got2 := renderWithCache(t, r2, cache2, 1, 0, [4]float32{0.8, 0.2, 0.6, 1.0})
+				if got2.R < 198 || got2.R > 210 || got2.G < 45 || got2.G > 57 || got2.B < 147 || got2.B > 159 || got2.A != 255 {
+					t.Fatalf("warm cached storage render pixel = %+v, want ~(204, 51, 153, 255)", got2)
 				}
 			})
 		})

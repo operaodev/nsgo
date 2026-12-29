@@ -34,7 +34,10 @@ import (
 // core.CheckLinkURL (http, https, mailto, tel, the app's nsgo.yaml
 // url_schemes, and LinkSchemes) open with Scope.OpenURL and existing local
 // paths open with Scope.OpenFile. Relative paths use the shell's OSC 7
-// directory, or Options.Dir before a local shell reports one.
+// directory, or Options.Dir before a local shell reports one. A finger has
+// no key to hold, so its tap opens a hyperlink or a URL the same way, and
+// does all a tap does, the focus included, anywhere else and on local paths
+// found in the text.
 //
 // On touch screens a bar of the keys software keyboards lack shows over
 // the keyboard while the view has the focus, and the grid keeps to what
@@ -43,6 +46,18 @@ type View struct {
 	Terminal *Terminal
 	// AllowClipboardRead and AllowClipboardWrite permit program-initiated reads and writes (OSC 52 / Kitty), denied by default. Apps own consent UI. An explicit user paste independently offers only its text/PNG snapshot.
 	AllowClipboardRead, AllowClipboardWrite bool
+	// CopyOnSelect copies each finished selection (mouse selection, long press,
+	// or SelectAll) automatically: CopyOnSelectOff by default,
+	// CopyOnSelectPrimary for the primary selection where Env.PrimarySelection
+	// is true (without touching the regular clipboard), or
+	// CopyOnSelectClipboard for the system clipboard on all platforms.
+	CopyOnSelect CopyOnSelect
+	// MiddleClickAction is what a middle click does. MiddleClickIgnore by
+	// default; MiddleClickPasteFromSelection pastes the primary selection
+	// whenever the platform supports it (Env.PrimarySelection). Apps that want
+	// to honor the desktop preference can check Env.PrimaryPaste() when setting
+	// MiddleClickAction.
+	MiddleClickAction MiddleClickAction
 	// Font is the terminal's font: the platform's fixed-pitch font at 13
 	// points when its family and size are unset. Bold and italic text
 	// take its variants.
@@ -107,8 +122,10 @@ type View struct {
 	MenuItemStyle     core.Style
 	MenuItemStyleFunc func() core.Style
 	MenuItemLeading   func(cx *core.Scope, action Action) core.Node
-	// MouseReporting allows programs to capture the mouse when they request it; nil means true. Turning it off leaves selection and scrolling to the view. Shift also bypasses mouse capture for selection.
+	// MouseReporting allows programs to capture the mouse when they request it; nil means true. Turning it off leaves selection and scrolling to the view. Shift also bypasses mouse capture unless MouseReportingBypass overrides it.
 	MouseReporting func() bool
+	// MouseReportingBypass, when set, reports whether a mouse button event is handled by the terminal view or an enclosing menu instead of being reported to the program while mouse reporting is active. When nil, Shift bypasses mouse reporting.
+	MouseReportingBypass func(core.MouseButtonEvent) bool
 	// MouseScrollMultiplier scales wheel reports and alternate-screen arrow keys, separately for touchpads and discrete wheels, and the scrollback lines a wheel's notch moves (Discrete). A touchpad scrolls the scrollback natively.
 	MouseScrollMultiplier MouseScrollMultiplier
 	// Class is Tailwind CSS classes, as core.View's, under Style.
@@ -127,6 +144,11 @@ type View struct {
 	// OnSizeChange receives the size of the screen in cells as the view
 	// sets it.
 	OnSizeChange func(cols, rows int)
+	// OnViewportChange receives what the view shows and where whenever that
+	// changes: as it scrolls, output comes, the grid or its cells change size
+	// or the alternate screen comes and goes. It runs once the frame is drawn,
+	// at most once a frame, and Ref.Viewport returns the same.
+	OnViewportChange func(Viewport)
 	// OnOpenLink, when set, sees an activated link first. Returning true means
 	// the app handled it; false falls back to Scope.OpenFile for local paths
 	// and Scope.OpenURL for URLs allowed by core.CheckLinkURL (http, https,
@@ -168,14 +190,17 @@ func (p View) Render(cx *core.Scope) core.Node {
 	v := &view{p: p, t: p.Terminal, cx: cx,
 		rev: core.NewSignal(cx, 0), selRev: core.NewSignal(cx, 0), selCanvasRev: core.NewSignal(cx, 0),
 		sink: core.NewSignal(cx, ""), composing: core.NewSignal(cx, ""),
-		clauses: core.NewSignalFunc(cx, []core.CompositionClause(nil), slices.Equal),
-		focused: core.NewSignal(cx, false), content: core.NewSignal(cx, core.Points(0)),
+		clauses:   core.NewSignalFunc(cx, []core.CompositionClause(nil), slices.Equal),
+		composeAt: core.NewSignal(cx, core.TextRange{}),
+		focused:   core.NewSignal(cx, false), content: core.NewSignal(cx, core.Points(0)),
 		caret: core.NewSignal(cx, core.Bounds{Size: core.Size{Width: 8, Height: 16}}), sinkRef: &core.Ref{}, scrollRef: &core.Ref{},
 		selected: core.NewSignal(cx, false), ctrlOn: core.NewSignal(cx, false), altOn: core.NewSignal(cx, false),
 		linkOn:   core.NewSignal(cx, false),
 		fontSize: core.NewSignal(cx, configuredFontSize(p.Font)),
 		gridSize: core.NewSignal(cx, [2]int{clampGridDim(p.Cols), clampGridDim(p.Rows)}),
-		bounds:   core.NewSignal(cx, core.Bounds{}), rootRef: &core.Ref{}}
+		bounds:   core.NewSignal(cx, core.Bounds{}), rootRef: &core.Ref{},
+		layer:    newScrollLayer(cx),
+		viewport: core.NewSignal(cx, Viewport{}), colors: core.NewSignal(cx, Colors{}), gone: core.NewSignal(cx, false)}
 	v.selOffscreen = cx.NewOffscreenImage(core.Size{}, 0, func(d *core.Drawing) {
 		v.paintSelectedScreen(d, v.lastSize, 0, len(v.rowCache)-1)
 	})
@@ -186,8 +211,10 @@ func (p View) Render(cx *core.Scope) core.Node {
 			if p.Ref.v == v {
 				p.Ref.v = nil
 			}
+			v.gone.Set(true)
 		})
 	}
+	v.ended = core.NewSignal(cx, v.t == nil || v.t.hasEnded())
 	v.cellW, v.cellH = 8, 16
 	if v.t != nil {
 		v.bindClipboard()
@@ -237,12 +264,16 @@ func (p View) Render(cx *core.Scope) core.Node {
 			core.View{StyleFunc: func() core.Style {
 				return core.Style{Position: core.Absolute, Left: core.Pt(0), Top: core.Pt(0), Right: core.Pt(0), Bottom: core.Pt(v.keyboardOverlap())}
 			}, Children: []core.Node{
-				core.View{Style: core.Style{FlexGrow: 1, FlexShrink: core.Shrink(1), MinHeight: core.Pt(0), Position: core.Relative, Overflow: core.Hidden}, Children: []core.Node{
-					core.Canvas{Style: fill, Draw: v.draw},
-					v.selectionRectView(0),
-					v.selectionRectView(1),
-					v.selectionRectView(2),
-					core.Canvas{Style: selFill, Draw: v.drawSelection},
+				core.View{Style: core.Style{FlexGrow: 1, FlexShrink: core.Shrink(1), MinHeight: core.Pt(0), Position: core.Relative, Overflow: core.Hidden}, StyleFunc: v.backStyle, Children: []core.Node{
+					v.scrollLayerView([]core.Node{
+						core.Canvas{Style: fill, Draw: v.draw},
+						core.Canvas{StyleFunc: v.nextStyle, Draw: v.drawNext},
+						v.selectionRectView(0),
+						v.selectionRectView(1),
+						v.selectionRectView(2),
+						core.Canvas{Style: selFill, Draw: v.drawSelection},
+					}),
+					v.edgesView(selFill),
 					core.Scroll{
 						Ref: v.scrollRef, Style: fill, TestID: v.testID("scroll"), OnScroll: v.scrolled, Behavior: keepKeyboard,
 						HideIndicator: p.HideIndicator,
@@ -254,8 +285,10 @@ func (p View) Render(cx *core.Scope) core.Node {
 			}},
 			// Keys go to an input method while it composes.
 			core.Show{When: func() bool { return v.focused.Get() && v.composing.Get() == "" }, Then: func(cx *core.Scope) core.Node {
-				v.bindKeys(cx)
-				return nil
+				return core.Dynamic(func(cx *core.Scope) core.Node {
+					v.bindKeys(cx, v.ended.Get())
+					return nil
+				})
 			}},
 		}),
 	}
@@ -282,11 +315,14 @@ type view struct {
 	selRev       *core.Signal[int]
 	selCanvasRev *core.Signal[int]
 	pending      atomic.Bool
-	clipboard    *clipboardHost
+	// ended says whether the program has ended, or there is none.
+	ended     *core.Signal[bool]
+	clipboard *clipboardHost
 	// sink is what the sink holds, composing what an input method
 	// composes in it, and sent the sink's text the program has.
 	sink, composing *core.Signal[string]
 	clauses         *core.Signal[[]core.CompositionClause] // the parts of composing its input method styles
+	composeAt       *core.Signal[core.TextRange]           // the caret or selection in composing
 	sent            string
 	focused         *core.Signal[bool]
 	cursor          *core.Signal[vt.Cursor]
@@ -304,29 +340,50 @@ type view struct {
 	bounds  *core.Signal[core.Bounds]
 	rootRef *core.Ref
 	// link is the link under the mouse, hover the cell of the viewport the
-	// mouse is over while hovered, armed that the key opening links is
-	// held, linkOn that the mouse shows a hand as a press would open link,
-	// and pressedLink the link a press opens as it ends there.
+	// mouse is over while hovered and hoverAt its place in the view, armed
+	// that the key opening links is held, linkOn that the mouse shows a hand
+	// as a press would open link, and pressedLink the link a press opens as
+	// it ends there.
 	link                         link
 	hover                        [2]int
+	hoverAt                      core.Point
 	hovered                      bool
 	armed                        bool
 	linkOn                       *core.Signal[bool]
 	pressedLink                  Link
 	promptPress                  gridCell
 	promptPressed, promptDragged bool
+	// linkTap is a finger's press on a link, the zero value without one.
+	linkTap linkTap
 
 	// The grid as the last drawing laid it out, in points.
 	cellW, cellH, padX, padY float32
 	cols, rows               int
 	reported                 [2]int // the size OnSizeChange last had
-	ratio                    float32
-	lastSize                 core.Size
+	// viewport is what Ref.Viewport returns, viewportReported what
+	// OnViewportChange last had and viewportPosted that it is to be called.
+	viewport         *core.Signal[Viewport]
+	viewportReported Viewport
+	viewportPosted   bool
+	// colors is what Ref.Colors returns, colorsRead what it was made of, last
+	// compared at colorsGen under colorsTheme.
+	colors      *core.Signal[Colors]
+	colorsRead  vt.Colors
+	colorsGen   uint64
+	colorsTheme *Theme
+	// gone tells what read either that the view is unmounted: another theme
+	// builds it again, with its own.
+	gone     *core.Signal[bool]
+	ratio    float32
+	lastSize core.Size
 	// scrollY is the scroll layer's offset; setY the one the view last
 	// scrolled it to, whose report it ignores as it ignores stale ones.
 	scrollY, setY     float64
 	wantScrollRow     int
 	scrollPostPending bool
+	// layer moves the drawn rows by what scrollY is past the viewport's row
+	// (scroll.go).
+	layer scrollLayer
 	// rowCache retains precomputed row spans, runs, and decorations across
 	// frames using RenderState dirty tracking.
 	rowCache    []cachedRow
@@ -350,6 +407,7 @@ type view struct {
 	lastFocused       bool
 	lastComposing     string
 	lastClauses       []core.CompositionClause
+	lastComposeAt     core.TextRange
 	lastContentGen    uint64
 	lastScrollbar     vt.Scrollbar
 	hasLastFrame      bool
@@ -362,8 +420,10 @@ type view struct {
 	// Guarded by the terminal's mu.
 	keys  *vt.KeyEncoder
 	mouse *vt.MouseEncoder
-	// mouseHeld are the buttons whose press was reported to the program.
+	// mouseHeld are the buttons whose press was reported to the program;
+	// mouseBypassed are the buttons whose press bypassed mouse reporting.
 	mouseHeld      uint8
+	mouseBypassed  uint8
 	wheelX, wheelY float64
 	gesture        *vt.Gesture
 	selecting      bool
@@ -414,6 +474,11 @@ func clampGridDim(n int) int {
 	return min(n, 0xFFFF)
 }
 
+// cellPixels returns the size of a cell in whole pixels, as programs and pictures take it: the closest one, since a picture is shown through as many cells as it needs of that size.
+func (v *view) cellPixels() (width, height int) {
+	return max(int(math.Round(float64(v.cellW*v.ratio))), 1), max(int(math.Round(float64(v.cellH*v.ratio))), 1)
+}
+
 // layout sizes the grid for the canvas's size, applying any explicit Cols/Rows
 // override, and returns the primary font's text metrics.
 func (v *view) layout(d *core.Drawing, size core.Size) core.TextMetrics {
@@ -453,28 +518,32 @@ func (v *view) draw(d *core.Drawing, size core.Size) {
 	v.ratio = max(cx.Env().PixelRatio(), 1)
 	th := v.theme(dark)
 	focused := v.focused.Get()
-	composing, clauses := v.composing.Get(), v.clauses.Get()
+	composing, clauses, composeAt := v.composing.Get(), v.clauses.Get(), v.composeAt.Get()
 	metrics := v.layout(d, size)
 	resized := size != v.lastSize
 	v.lastSize = size
 	t := v.t
 	if t == nil {
-		d.SetFillColor(th.Background).FillRect(0, 0, float32(size.Width), float32(size.Height))
+		v.drawBlank(d, th, size)
 		return
 	}
+	// Read once pending is clear, from when on the program's end asks for
+	// another frame, and the locks are free.
+	defer func() { cx.Untrack(func() { v.ended.Set(t.hasEnded()) }) }()
 	t.rsMu.Lock()
 	t.mu.Lock()
 	v.pending.Store(false)
 	if t.term == nil || t.rs == nil {
 		t.mu.Unlock()
 		t.rsMu.Unlock()
-		d.SetFillColor(th.Background).FillRect(0, 0, float32(size.Width), float32(size.Height))
+		v.drawBlank(d, th, size)
 		return
 	}
 	themeDropped := t.useTheme(th)
 	t.lang = i18n.Language(cx)
 	if v.cols > 0 && v.rows > 0 {
-		t.viewResize(gridSize{v.cols, v.rows, int(v.cellW * v.ratio), int(v.cellH * v.ratio)})
+		cw, ch := v.cellPixels()
+		t.viewResize(gridSize{v.cols, v.rows, cw, ch})
 	}
 	// A synchronized update shows when it ends, or after a second.
 	if t.held && time.Since(t.heldSince) > time.Second {
@@ -487,6 +556,8 @@ func (v *view) draw(d *core.Drawing, size core.Size) {
 	altScreen := t.term.AltScreen()
 	sb := t.term.Scrollbar()
 	contentGen := t.contentGen
+	align := v.layer.align || t.find.align
+	v.layer.align, t.find.align = false, false
 	updated := false
 	var gsnap graphicsSnapshot
 	var animDelay time.Duration
@@ -503,11 +574,16 @@ func (v *view) draw(d *core.Drawing, size core.Size) {
 			}
 		}
 		updated = t.rs.BeginUpdate(t.term) == nil
+		v.readNext(sb, altScreen)
+		v.readOutputEnd(contentGen)
 		gsnap = v.captureGraphicsLocked()
 		// Output and scrolling move what is under the mouse.
 		v.findLink()
 		cols, rows := t.term.Size()
 		v.matches, v.matchBuf = t.viewportMatches(v.matches, v.matchBuf, cols, rows)
+		if v.layer.hasNext {
+			v.matches = t.nextMatches(v.matches, cols, rows)
+		}
 	}
 	t.mu.Unlock()
 
@@ -521,7 +597,7 @@ func (v *view) draw(d *core.Drawing, size core.Size) {
 	hadOverlaySel := v.selMode != selInline && len(v.selRects) > 0
 	fr := frame{
 		v: v, d: d, rs: t.rs, th: th, metrics: metrics,
-		focused: focused, composing: composing, clauses: clauses, altScreen: altScreen,
+		focused: focused, composing: composing, clauses: clauses, composeAt: composeAt, altScreen: altScreen,
 		contentGen: contentGen, sb: sb, updated: updated,
 	}
 	fr.paint(size)
@@ -567,13 +643,28 @@ func (v *view) draw(d *core.Drawing, size core.Size) {
 		if fr.hasCaret && fr.caret != v.caret.GetUntracked() {
 			v.caret.Set(fr.caret)
 		}
+		if fr.recolored {
+			v.colors.Set(colorsOf(&fr.colors))
+		}
 		if sel := fr.anySel; sel != v.selected.GetUntracked() {
 			v.selected.Set(sel)
 		}
 		if hadOverlaySel || hasOverlaySel || v.nativeSelActive || v.canvasSelActive {
 			v.bumpSelectionOverlay()
 		}
-		v.syncScroll(size, sb, resized)
+		v.syncScroll(size, sb, resized, align)
+		v.placeLayer(size, updated, fr.edges)
+	})
+}
+
+// drawBlank draws the view without a terminal to show.
+func (v *view) drawBlank(d *core.Drawing, th *Theme, size core.Size) {
+	d.SetFillColor(th.Background).FillRect(0, 0, float32(size.Width), float32(size.Height))
+	v.cx.Untrack(func() {
+		v.layer.back.Set(th.Background)
+		v.setViewport(Viewport{})
+		v.colorsRead, v.colorsTheme = vt.Colors{}, nil
+		v.colors.Set(Colors{})
 	})
 }
 
@@ -601,27 +692,23 @@ func (f *frame) searchColors(x, y int) (bg, fg core.Color, matched bool) {
 	return 0, 0, false
 }
 
-func (f *frame) paintMatches(y int) {
-	v := f.v
-	for _, m := range f.matchRows[y] {
-		bg, _, _ := f.searchColors(m.x0, y)
-		f.d.SetFillColor(bg).FillRect(v.padX+float32(m.x0)*v.cellW, v.padY+float32(y)*v.cellH, float32(m.x1-m.x0+1)*v.cellW, v.cellH)
-	}
-}
-
 // syncScroll sizes the scroll layer for the scrollback and brings it to the
 // row of the terminal's viewport from the frame's snapshot, keeping steady-state
 // updates in the same commit as the canvas draw without re-locking Terminal.mu.
 // A layer already on that row stays where it is: it rests between rows as the
-// user scrolls it, and moving it would stop the gesture and its momentum.
-func (v *view) syncScroll(size core.Size, sb vt.Scrollbar, resized bool) {
+// user scrolls it, and moving it would stop the gesture and its momentum. With
+// align it goes to the row itself, as whole lines scroll.
+func (v *view) syncScroll(size core.Size, sb vt.Scrollbar, resized, align bool) {
+	if v.setScrollEnd(int(sb.Total - min(sb.Len, sb.Total))) {
+		align = true
+	}
 	contentH := size.Height + core.Points(float32(sb.Total-min(sb.Len, sb.Total))*v.cellH)
 	if contentH != v.content.GetUntracked() {
 		v.content.Set(contentH)
 	}
 	wantRow := int(sb.Offset)
 	v.wantScrollRow = wantRow
-	if int(math.Round(v.scrollY/float64(v.cellH))) == wantRow {
+	if row, past := v.scrollRow(); row == wantRow && (!align || past == 0) {
 		return
 	}
 	if resized {
@@ -632,12 +719,13 @@ func (v *view) syncScroll(size core.Size, sb vt.Scrollbar, resized bool) {
 			v.scrollPostPending = true
 			v.cx.Post(func() {
 				v.scrollPostPending = false
-				if int(math.Round(v.scrollY/float64(v.cellH))) == v.wantScrollRow {
+				if row, _ := v.scrollRow(); row == v.wantScrollRow {
 					return
 				}
 				y := float64(v.wantScrollRow) * float64(v.cellH)
 				v.setY, v.scrollY = y, y
 				v.scrollRef.ScrollTo(core.Point{Y: core.Points(y)}, false)
+				v.moveLayer()
 			})
 		}
 		return
@@ -655,12 +743,13 @@ func (v *view) scrolled(e core.ScrollEvent) {
 		return
 	}
 	y := float64(e.Offset.Y)
-	v.scrollY = y
 	if math.Abs(y-v.setY) < 0.5 || v.t == nil {
+		// The offset the view asked for, as the platform rounded it.
+		v.scrollY = v.setY
 		return
 	}
-	v.setY = math.NaN()
-	row := int(math.Round(y / float64(v.cellH)))
+	v.scrollY, v.setY = y, math.NaN()
+	row, _ := v.scrollRow()
 	// A layer at its end follows the output, wherever the content ended
 	// as the platform clamped it.
 	end := y >= float64(e.ContentSize.Height-e.Size.Height)-0.5
@@ -682,8 +771,12 @@ func (v *view) scrolled(e core.ScrollEvent) {
 	}
 	t.mu.Unlock()
 	if moved {
+		// The rows and the layer change together, as the frame draws.
 		t.redraw()
+		return
 	}
+	v.moveLayer()
+	v.hoverScrolled()
 }
 
 type bgSpan struct {
@@ -700,6 +793,7 @@ type cachedRow struct {
 	valid    bool
 	bgSpans  []bgSpan
 	padRects []padRect
+	edges    []padRect // the room above the first row or below the last
 	runs     []run
 	decos    []deco
 	selA     int
@@ -749,14 +843,19 @@ type frame struct {
 	contentGen uint64
 	sb         vt.Scrollbar
 	updated    bool
-	cursor     vt.Cursor
-	caret      core.Bounds
-	hasCaret   bool
+	// recolored reports colors other than Ref.Colors has.
+	recolored bool
+	// edges reports that the colors around the rows may have changed.
+	edges    bool
+	cursor   vt.Cursor
+	caret    core.Bounds
+	hasCaret bool
 	// cursorNext is how soon a CursorPainter asked to draw again.
 	cursorNext time.Duration
 	// composing is what an input method composes.
 	composing string
 	clauses   []core.CompositionClause // its parts its input method styles, nil for none
+	composeAt core.TextRange           // the caret or selection in it
 	contrast  map[[2]core.Color]core.Color
 }
 
@@ -834,15 +933,14 @@ func (f *frame) paint(size core.Size) {
 	cw, ch := v.cellW, v.cellH
 	ox, oy := v.padX, v.padY
 	m := f.metrics
-	base := (ch-(m.Ascent+m.Descent))/2 + m.Ascent
 	bg := color(f.colors.Background)
 	if !v.p.Transparent {
 		d.SetFillColor(bg).FillRect(0, 0, float32(size.Width), float32(size.Height))
 	}
-	f.paintGraphics(0, 0)
+	v.paintGraphicsTo(d, 0, 0, v.rows)
 	selection := v.selectionColor(f.th, f.colors)
 	selMode := v.selectionModeFor(f.th, selection)
-	cur := rs.Cursor()
+	cur := v.nextCursor(rs.Cursor())
 	f.cursor = cur
 	var cursorRun cursorCell
 	def := resolved{fg: color(f.colors.Foreground), bg: bg}
@@ -901,10 +999,23 @@ func (f *frame) paint(size core.Size) {
 
 		if rowDirty {
 			v.rowsRebuilt++
-			f.buildRow(cr, y, rows, cols, size, selMode, selA, selB, sel, linkA, linkB, linked, rowMatches, def, bg, selection, cur, &cursorRun, &buf)
+			f.edges = f.edges || y == 0 || y == rows-1
+			f.buildRow(rs, cr, y, rows, cols, size, selMode, selA, selB, sel, linkA, linkB, linked, rowMatches, def, bg, selection, cur, &cursorRun, &buf)
 		} else if onCursorRow {
 			cursorRun = v.lastCursorRun
 		}
+	}
+	if v.layer.hasNext {
+		// Copied apart from the render state, whose rows end with the
+		// viewport, and so built anew each time.
+		selA, selB, sel := 0, 0, false
+		if s := v.layer.nextSel; s.y == rows {
+			selA, selB, sel = s.x0, s.x1, true
+			f.anySel = true
+			selSpans = append(selSpans, s)
+		}
+		linkA, linkB, linked := v.link.cells(rows)
+		f.buildRow(&v.layer.nextCells, &v.layer.next, rows, rows, cols, size, selMode, selA, selB, sel, linkA, linkB, linked, f.matchRows[rows], def, bg, selection, cur, &cursorRun, &buf)
 	}
 	v.selMode = selMode
 	v.selSpans = selSpans
@@ -915,47 +1026,38 @@ func (f *frame) paint(size core.Size) {
 	// selection rectangles (only in selInline mode), then search matches,
 	// text runs and decorations.
 	for y := 0; y < rows && y < len(v.rowCache); y++ {
-		cr := &v.rowCache[y]
-		if !cr.valid {
-			continue
+		if cr := &v.rowCache[y]; cr.valid {
+			v.paintRowBack(d, cr, y)
 		}
-		ry := oy + float32(y)*ch
-		for _, pr := range cr.padRects {
-			pixelRect(d, pr.c, pr.x, pr.y, pr.w, pr.h, v.ratio)
-		}
-		for _, sp := range cr.bgSpans {
-			pixelRect(d, sp.c, ox+float32(sp.x0)*cw, ry, float32(sp.x1-sp.x0)*cw, ch, v.ratio)
-		}
-		f.paintGraphics(1, y)
 	}
-	if selMode == selInline && len(v.selRects) > 0 {
-		v.addSelectionRectsPath(d, v.selRects)
+	if rects := v.viewportSelRects(); selMode == selInline && len(rects) > 0 {
+		v.addSelectionRectsPath(d, rects)
 		d.SetFillColor(selection).Fill()
 	}
 	for y := 0; y < rows && y < len(v.rowCache); y++ {
-		cr := &v.rowCache[y]
-		if !cr.valid {
-			continue
+		if cr := &v.rowCache[y]; cr.valid {
+			v.paintRowText(d, f.th, cr, y, m, f.fonts, false)
 		}
-		ry := oy + float32(y)*ch
-		f.paintMatches(y)
-		for _, r := range cr.runs {
-			x := ox + float32(r.x)*cw
-			if r.graphic != 0 {
-				drawGraphics(d, r.graphic, x, ry, cw, ch, v.ratio, r.fg)
-				continue
-			}
-			d.SetFillColor(r.fg).FillText(r.str, x, ry+base, f.fontOf(r.bold, r.italic))
-		}
-		v.paintRowDecos(d, cr.decos, ry, cw, base, m.Ascent, false)
 	}
-	f.paintGraphics(2, 0)
+	v.paintGraphicsTo(d, 2, 0, v.rows)
 
 	if cur.Visible && cur.InView {
+		// The row past the viewport draws its own cursor (drawNext).
+		here := cur.Y < rows
 		f.caret, f.cursorNext = v.paintCursorAndComposition(
-			d, cur, &cursorRun, f.colors, f.th, m, f.fonts, f.focused, f.composing, f.clauses, true, true,
+			d, cur, &cursorRun, f.colors, f.th, m, f.fonts, f.focused, f.composing, f.clauses, f.composeAt, here, here,
 		)
 		f.hasCaret = true
+	}
+
+	// Only output and another theme change the colors. A frame that did not
+	// read the terminal may still draw others, which a Mirror read.
+	if !f.updated || f.contentGen != v.colorsGen || f.th != v.colorsTheme {
+		f.recolored = f.colors != v.colorsRead
+		v.colorsRead = f.colors
+		if f.updated {
+			v.colorsGen, v.colorsTheme = f.contentGen, f.th
+		}
 	}
 
 	// Snapshot main-frame state for decoupled selection overlay redraws.
@@ -968,6 +1070,7 @@ func (f *frame) paint(size core.Size) {
 	v.lastFocused = f.focused
 	v.lastComposing = f.composing
 	v.lastClauses = slices.Clone(f.clauses)
+	v.lastComposeAt = f.composeAt
 	if f.updated {
 		v.lastContentGen = f.contentGen
 		v.lastScrollbar = f.sb
@@ -975,7 +1078,17 @@ func (f *frame) paint(size core.Size) {
 	v.hasLastFrame = true
 }
 
+// rowCells are the cells of a row to draw: a render state's current row, or
+// one read apart from it.
+type rowCells interface {
+	RowCells() []vt.Cell
+	CellStyle(x int) vt.Style
+	CellGraphemes(x int, buf []rune) []rune
+	RowPrompt() vt.RowPrompt
+}
+
 func (f *frame) buildRow(
+	rs rowCells,
 	cr *cachedRow,
 	y, rows, cols int,
 	size core.Size,
@@ -986,7 +1099,7 @@ func (f *frame) buildRow(
 	def resolved, bg, selection core.Color,
 	cur vt.Cursor, cursorRun *cursorCell, buf *[]rune,
 ) {
-	v, rs := f.v, f.rs
+	v := f.v
 	cells := rs.RowCells()
 	styles := map[uint16]resolved{}
 	styleOf := func(c vt.Cell, x int) resolved {
@@ -1012,7 +1125,7 @@ func (f *frame) buildRow(
 		f.contrast[key] = adjusted
 		return adjusted
 	}
-	cr.padRects = f.paddingRow(cr.padRects[:0], y, rows, cols, cells, styleOf, size)
+	cr.padRects, cr.edges = f.paddingRow(cr.padRects[:0], cr.edges[:0], rs, y, rows, cols, cells, styleOf, size)
 	cr.bgSpans = cr.bgSpans[:0]
 	runs := cr.runs[:0]
 	var cur0 *run
@@ -1076,7 +1189,7 @@ func (f *frame) buildRow(
 		if selMode == selInline && sel && x >= selA && x <= selB {
 			fg = selFg
 		}
-		if c.Codepoint == kittyPlaceholder {
+		if c.Codepoint == vt.ImagePlaceholder {
 			continue
 		}
 		if st.underline != 0 {
@@ -1188,10 +1301,12 @@ func (v *view) sinkView() core.Node {
 		OnCompositionChange: func(c core.Composition) {
 			if c.Composing {
 				v.clauses.Set(c.Clauses)
+				v.composeAt.Set(composeCaret(c))
 				v.composing.Set(c.Text)
 				return
 			}
 			v.clauses.Set(nil)
+			v.composeAt.Set(core.TextRange{})
 			v.composing.Set("")
 			v.flushSink()
 		},
@@ -1217,7 +1332,7 @@ func (v *view) sinkView() core.Node {
 		},
 		StyleFunc: func() core.Style {
 			c := v.caret.Get()
-			return core.Style{Position: core.Absolute, Left: core.Pt(c.Origin.X), Top: core.Pt(c.Origin.Y),
+			return core.Style{Position: core.Absolute, Left: core.Pt(c.Origin.X), Top: core.Pt(c.Origin.Y - v.layer.past.Get()),
 				Width: core.Pt(1), Height: core.Pt(c.Size.Height), Overflow: core.Hidden,
 				Color: clear, Background: clear,
 				SelectionColor: clear, FontSize: v.font(false, false).Size, Padding: core.Edges{}, BorderWidth: 0,
@@ -1363,8 +1478,9 @@ func (v *view) focusReport(gained bool) {
 
 // bindKeys binds the keys the sink must not take while the view has the
 // focus: those typing no text, Control's and, but on Apple platforms,
-// where Option types characters, Alt's; and copy and paste.
-func (v *view) bindKeys(cx *core.Scope) {
+// where Option types characters, Alt's; and copy and paste. Escape goes on
+// to what is around the terminal, such as a dialog, once its program ended.
+func (v *view) bindKeys(cx *core.Scope, ended bool) {
 	apple := core.Untracked(cx, cx.Env().AppleKeys)
 	var pass map[string]bool
 	if len(v.p.PassKeys) != 0 {
@@ -1401,6 +1517,9 @@ func (v *view) bindKeys(cx *core.Scope) {
 			}
 			if m&1 != 0 {
 				name = "shift+" + name
+			}
+			if name == "escape" && ended {
+				continue
 			}
 			sendKey(name)
 		}
@@ -1442,6 +1561,7 @@ func (v *view) scrollToTop() bool {
 		return false
 	}
 	t.term.ScrollToTop()
+	v.layer.align = true
 	t.mu.Unlock()
 	t.redraw()
 	return true
@@ -1473,9 +1593,7 @@ func (v *view) scrollLines(lines int) bool {
 		t.mu.Unlock()
 		return false
 	}
-	if lines != 0 {
-		t.term.ScrollBy(lines)
-	}
+	v.scrollByLocked(lines)
 	t.mu.Unlock()
 	t.redraw()
 	return true
@@ -1495,16 +1613,24 @@ func (v *view) scrollPages(pages int) bool {
 	if rows <= 0 {
 		_, rows = t.term.Size()
 	}
-	if pages != 0 && rows > 0 {
-		t.term.ScrollBy(pages * rows)
-	}
+	v.scrollByLocked(pages * rows)
 	t.mu.Unlock()
 	t.redraw()
 	return true
 }
 
-// copy puts the selection on the clipboard.
-func (v *view) copy() {
+// copySelectionOnSelect copies the current selection according to CopyOnSelect.
+func (v *view) copySelectionOnSelect() {
+	switch v.p.CopyOnSelect {
+	case CopyOnSelectPrimary:
+		v.copyPrimarySelection()
+	case CopyOnSelectClipboard:
+		v.copy()
+	}
+}
+
+// copyPrimarySelection puts the selection on the primary selection.
+func (v *view) copyPrimarySelection() {
 	t := v.t
 	if t == nil {
 		return
@@ -1516,8 +1642,29 @@ func (v *view) copy() {
 	}
 	t.mu.Unlock()
 	if text != "" {
+		v.cx.SetPrimarySelection(text)
+	}
+}
+
+// copy puts the selection on the clipboard.
+func (v *view) copy() {
+	if text := v.selectedText(); text != "" {
 		v.cx.SetClipboard(text)
 	}
+}
+
+func (v *view) selectedText() string {
+	t := v.t
+	if t == nil {
+		return ""
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.term == nil {
+		return ""
+	}
+	text, _ := t.term.SelectionText()
+	return text
 }
 
 // selectAll selects the scrollback and the screen.
@@ -1539,28 +1686,52 @@ func (v *view) selectAll() {
 	}
 	t.mu.Unlock()
 	v.finishSelectionUpdate(needMain, needOverlay, selChanged, anySel)
+	v.copySelectionOnSelect()
 }
 
-// cellAt returns the cell under a point of the scroll layer's content, and
-// the point in the grid's pixels.
+// cellAt returns the cell under a point of the scroll layer's content, the
+// nearest one that shows, and the point in the grid's pixels. While the layer
+// is between rows the last cell is one row past the viewport's.
 func (v *view) cellAt(p core.Point) (col, row int, px, py float64) {
+	top, _ := v.scrollRow()
+	first := float64(top) * float64(v.cellH)
 	x := float32(p.X) - v.padX
-	y := float32(float64(p.Y)-v.scrollY) - v.padY
+	y := float32(float64(p.Y)-first) - v.padY
+	past := float32(v.scrollY - first)
+	shown := min(max(y, past), past+float32(v.rows)*v.cellH-1/max(v.ratio, 1)/2)
 	col = max(0, min(int(math.Floor(float64(x/v.cellW))), v.cols-1))
-	row = max(0, min(int(math.Floor(float64(y/v.cellH))), v.rows-1))
+	row = max(0, min(int(math.Floor(float64(shown/v.cellH))), v.viewRows()-1))
 	return col, row, float64(x * v.ratio), float64(y * v.ratio)
 }
 
-func (v *view) pressDown(e core.PressEvent) {
-	// A read-only view takes the keys for copying, but no software keyboard.
+// focusSink gives the view the keys as it is pressed. A read-only view takes them for copying, but no software keyboard.
+func (v *view) focusSink() {
 	if !v.p.ReadOnly || core.Untracked(v.cx, v.cx.Env().Desktop) {
 		v.sinkRef.Focus()
 	}
+}
+
+func (v *view) pressDown(e core.PressEvent) {
+	if v.tapping(e.Pointer) {
+		return // a tap opens the link, and brings up no keyboard
+	}
+	v.focusSink()
 	enabled := v.mouseEnabled()
 	t := v.t
 	if t == nil {
 		return
 	}
+	tracking := false
+	if enabled {
+		t.mu.Lock()
+		tracking = t.term != nil && t.term.MouseTracking()
+		t.mu.Unlock()
+	}
+	bypassed := tracking && v.mouseBypass(core.MouseButtonEvent{
+		Position: e.Position, PagePosition: e.PagePosition, Modifiers: e.Modifiers,
+		Button: core.MouseButtonLeft, Clicks: e.Clicks,
+		Pointer: core.PointerMouse, Pressure: 0.5,
+	})
 	needMain, needOverlay, selChanged, anySel := false, false, false, false
 	t.mu.Lock()
 	if t.term != nil {
@@ -1569,7 +1740,7 @@ func (v *view) pressDown(e core.PressEvent) {
 		switch {
 		case v.opensLinks(e.Modifiers) && v.linkAt(col, row).url != "":
 			v.pressedLink = v.linkAt(col, row).target()
-		case enabled && t.term.MouseTracking() && !e.Modifiers.Shift:
+		case enabled && t.term.MouseTracking() && !bypassed:
 		case e.Modifiers.Alt && !e.Modifiers.Control && !e.Modifiers.Platform && !e.Modifiers.Shift && !v.p.ReadOnly:
 			if _, _, inside := v.promptCell(e.Position); inside {
 				if _, ok := t.promptDistance(col, row); ok {
@@ -1636,6 +1807,7 @@ func (v *view) mouseMove(e core.MouseEvent) {
 		return
 	}
 	col, row, _, _ := v.cellAt(e.Position)
+	v.hoverAt = core.Point{X: e.Position.X, Y: e.Position.Y - core.Points(v.scrollY)}
 	hover, armed := [2]int{col, row}, v.opensLinks(e.Modifiers)
 	if v.hovered && hover == v.hover && armed == v.armed {
 		return
@@ -1681,6 +1853,10 @@ func (v *view) opensLinks(held core.Modifiers) bool {
 // t.mu is held and the terminal is running while the mouse hovers.
 func (v *view) findLink() bool {
 	var l link
+	if v.hovered {
+		// The rows may have moved under a still pointer.
+		v.hover[0], v.hover[1], _, _ = v.cellAt(core.Point{X: v.hoverAt.X, Y: v.hoverAt.Y + core.Points(v.scrollY)})
+	}
 	if v.hovered && (!v.p.NoLinkHighlight || v.armed) {
 		l = v.linkAt(v.hover[0], v.hover[1])
 	}
@@ -1717,7 +1893,8 @@ func (v *view) dragTo(p core.Point) bool {
 		cur, hasCur := t.term.Selection()
 		return hasCur != hadPrev || (hasCur && cur != prev)
 	}
-	geo := vt.Geometry{Columns: v.cols, CellWidth: int(v.cellW * v.ratio), Height: int(float32(v.rows) * v.cellH * v.ratio)}
+	cw, _ := v.cellPixels()
+	geo := vt.Geometry{Columns: v.cols, CellWidth: cw, Height: int(float32(v.rows) * v.cellH * v.ratio)}
 	if s, ok := v.gesture.Drag(t.term, ref, px, py, geo, false); ok {
 		return v.setSelectionLocked(&s)
 	}
@@ -1726,6 +1903,11 @@ func (v *view) dragTo(p core.Point) bool {
 
 func (v *view) pressUp(e core.PressEvent) {
 	t := v.t
+	if v.linkTap.link.URL != "" {
+		v.linkTap.pressed = true
+		v.openTapped()
+		return
+	}
 	if v.promptPressed {
 		v.promptPressed = false
 		col, row, inside := v.promptCell(e.Position)
@@ -1770,6 +1952,7 @@ func (v *view) pressUp(e core.PressEvent) {
 	}
 	t.mu.Unlock()
 	v.finishSelectionUpdate(needMain, needOverlay, selChanged, anySel)
+	v.copySelectionOnSelect()
 }
 
 func (v *view) openLink(l Link) {

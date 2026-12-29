@@ -3,7 +3,11 @@
 package offscreen_test
 
 import (
+	"fmt"
+	"runtime"
 	"slices"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -13,6 +17,7 @@ import (
 	"github.com/nsgo-dev/nsgo/core"
 	"github.com/nsgo-dev/nsgo/internal/platform/apple"
 	"github.com/nsgo-dev/nsgo/nsgotest"
+	"github.com/nsgo-dev/nsgo/ui"
 )
 
 func TestMain(m *testing.M) { nsgotest.Main(m) }
@@ -136,5 +141,128 @@ func TestOffscreenOverflowMove(t *testing.T) {
 	app.Press("id:child")
 	if !slices.Equal(moves, []string{"child", "parent"}) {
 		t.Fatalf("overflow moves = %v, want [child parent]", moves)
+	}
+}
+
+// The shell hides the title bar, and its headers are window drag areas. They mount and take presses, but move, zoom or minimize nothing.
+func TestOffscreenSidebarShell(t *testing.T) {
+	t.Run("plain", func(t *testing.T) { testSidebarShell(t, ui.SidebarShellPlain) })
+	t.Run("inset", func(t *testing.T) { testSidebarShell(t, ui.SidebarShellInset) }) // moves the window controls too
+}
+
+func testSidebarShell(t *testing.T, variant ui.SidebarShellVariant) {
+	var pressed atomic.Int32
+	app := nsgotest.Start(t, func(*core.Scope) core.Node {
+		return ui.SidebarShell{
+			Variant: variant,
+			Sidebar: []core.Node{core.View{TestID: "red", Style: core.Style{Height: core.Pt(120), Background: core.RGB(0xff0000)}}},
+			Header: []core.Node{core.View{TestID: "handle", Style: core.Style{Width: core.Pt(80), Height: core.Pt(20)},
+				// The step presses only views that listen, and this one leaves the press to the drag area.
+				OnTouch: func(core.TouchEvent) {}}},
+			Content: []core.Node{core.View{TestID: "blue", Style: core.Style{Height: core.Pt(120), Background: core.RGB(0x0000ff)},
+				OnPress: func(core.PressEvent) { pressed.Add(1) }}},
+		}
+	}, nsgotest.Size(700, 400))
+	before := windowFrame()
+	app.DoublePress("id:handle") // zooms or minimizes a window on screen
+	if after := windowFrame(); after != before {
+		t.Errorf("the window went from %v to %v", before, after)
+	}
+	app.Press("id:blue")
+	if n := pressed.Load(); n != 1 {
+		t.Errorf("the content took %d presses, want 1", n)
+	}
+	img := app.Capture()
+	scale := float64(img.Bounds().Dx()) / 700
+	for id, blue := range map[string]bool{"id:red": false, "id:blue": true} {
+		f := app.Find(id).WindowFrame()
+		x := int(float64(f.Origin.X+f.Size.Width/2) * scale)
+		y := int(float64(f.Origin.Y+f.Size.Height/2) * scale)
+		if r, _, b, _ := img.At(x, y).RGBA(); (b > r) != blue || max(r, b) < 0xc000 || min(r, b) > 0x4000 {
+			t.Errorf("%s at (%d, %d) is red %#x, blue %#x", id, x, y, r, b)
+		}
+	}
+	checkHidden(t)
+}
+
+func windowFrame() (frame apple.CGRect) {
+	apple.OnMainSync(func() {
+		app := objc.ID(apple.Class("NSApplication")).Send(apple.Sel("sharedApplication"))
+		windows := app.Send(apple.Sel("windows"))
+		for i := range objc.Send[uint](windows, apple.Sel("count")) {
+			if w := windows.Send(apple.Sel("objectAtIndex:"), i); objc.Send[bool](w, apple.Sel("isKindOfClass:"), apple.Class("NsgoWindow")) {
+				frame = objc.Send[apple.CGRect](w, apple.Sel("frame"))
+			}
+		}
+	})
+	return frame
+}
+
+// expectedFailure stands in for a test that must fail: Errorf, which the host calls on the main thread, only records, and Fatalf ends the goroutine that runs the test.
+type expectedFailure struct {
+	testing.TB
+	mu              sync.Mutex
+	reported, ended string
+}
+
+func (e *expectedFailure) Helper() {}
+func (e *expectedFailure) Errorf(format string, args ...any) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.reported = fmt.Sprintf(format, args...)
+}
+func (e *expectedFailure) Fatalf(format string, args ...any) {
+	e.mu.Lock()
+	e.ended = fmt.Sprintf(format, args...)
+	e.mu.Unlock()
+	runtime.Goexit()
+}
+
+// The host draws nothing after it refuses a text field or an anchored overlay, so the next step must end the test and name it, not capture a blank window or press a view that is not there (#6767).
+func TestOffscreenRefusalEndsTheNextStep(t *testing.T) {
+	button := core.View{TestID: "button", OnPress: func(core.PressEvent) {},
+		Style: core.Style{Width: core.Pt(100), Height: core.Pt(40)}}
+	input := func(*core.Scope) core.Node { return core.Input{Placeholder: "field"} }
+	overlay := func(*core.Scope) core.Node {
+		anchor := &core.Ref{}
+		return core.View{Ref: anchor, Style: core.Style{Width: core.Pt(100), Height: core.Pt(20)}, Children: []core.Node{
+			core.Overlay{Anchor: anchor, Placement: core.PlaceBottom, Children: []core.Node{core.Text{Content: "menu"}}},
+		}}
+	}
+	for _, c := range []struct {
+		name, op string
+		refused  func(*core.Scope) core.Node
+		next     func(*nsgotest.App)
+	}{
+		{"input then capture", "ItemCreate input", input, func(app *nsgotest.App) { app.Capture() }},
+		{"input then press", "ItemCreate input", input, func(app *nsgotest.App) { app.Press("id:button") }},
+		{"anchored overlay then capture", "ItemViewProps BeyondWindow", overlay, func(app *nsgotest.App) { app.Capture() }},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			tb := &expectedFailure{TB: t}
+			started, passed := false, false
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				app := nsgotest.Start(tb, func(cx *core.Scope) core.Node {
+					return core.View{Children: []core.Node{core.Text{Content: "text"}, c.refused(cx), button}}
+				}, nsgotest.Size(200, 160))
+				started = true
+				c.next(app)
+				passed = true
+			}()
+			<-done
+			tb.mu.Lock()
+			defer tb.mu.Unlock()
+			if !started || passed {
+				t.Errorf("started %v, step passed %v, want the step after Start to end the test", started, passed)
+			}
+			if !strings.Contains(tb.reported, c.op) {
+				t.Errorf("the host reported %q, want %s", tb.reported, c.op)
+			}
+			if !strings.Contains(tb.ended, c.op) || !strings.Contains(tb.ended, "-offscreen") {
+				t.Errorf("the step ended the test with %q, want %s and -offscreen", tb.ended, c.op)
+			}
+		})
 	}
 }

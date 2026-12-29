@@ -211,3 +211,112 @@ func TestTouchScenePointerEventsAndHidden(t *testing.T) {
 		t.Fatalf("hit (80,80) = %v, want 1", h)
 	}
 }
+
+func TestTouchSceneBulkDetachOrderAndScaling(t *testing.T) {
+	const total = 5000
+	scene := newTouchScene(nil)
+	initItems := make([]driver.MountItem, 0, total*2+1)
+	initItems = append(initItems, driver.MountItem{Kind: driver.ItemCreate, ID: 1, View: driver.KindView})
+	for id := driver.NodeID(2); id < driver.NodeID(total+2); id++ {
+		initItems = append(initItems,
+			driver.MountItem{Kind: driver.ItemCreate, ID: id, View: driver.KindView},
+			driver.MountItem{Kind: driver.ItemInsert, ID: id, Parent: 1},
+		)
+	}
+	scene.applyBatch(&driver.MountBatch{Root: 1, Items: initItems})
+
+	// Remove/delete 3/4 of children in one batch, then reinsert one removed
+	// node and recreate one deleted ID to verify compaction ordering.
+	detachItems := make([]driver.MountItem, 0, total+8)
+	for id := driver.NodeID(2); id < driver.NodeID(total+2); id++ {
+		if id%4 == 0 {
+			continue
+		}
+		kind := driver.ItemDelete
+		if id%4 == 1 {
+			kind = driver.ItemRemove
+		}
+		detachItems = append(detachItems, driver.MountItem{Kind: kind, ID: id})
+	}
+	detachItems = append(detachItems,
+		driver.MountItem{Kind: driver.ItemInsert, ID: 5, Parent: 1, Before: 8},
+		driver.MountItem{Kind: driver.ItemCreate, ID: 2, View: driver.KindView},
+		driver.MountItem{Kind: driver.ItemInsert, ID: 2, Parent: 1, Before: 4},
+		driver.MountItem{Kind: driver.ItemDelete, ID: 4},
+	)
+	started := time.Now()
+	scene.applyBatch(&driver.MountBatch{Root: 1, Items: detachItems})
+	if elapsed := time.Since(started); elapsed > 2*time.Second {
+		t.Fatalf("bulk detach of %d nodes took %v, expected linear compaction", total, elapsed)
+	}
+
+	root := scene.nodes[1]
+	wantKeep := total/4 + 1 // kept id%4==0 minus deleted 4, plus reinserted 2 and 5
+	if len(root.children) != wantKeep {
+		t.Fatalf("root.children len = %d, want %d", len(root.children), wantKeep)
+	}
+	if root.children[0].id != 2 || root.children[1].id != 5 {
+		t.Fatalf("leading children = [%d, %d], want [2, 5]", root.children[0].id, root.children[1].id)
+	}
+	for i, child := range root.children[2:] {
+		wantID := driver.NodeID(8 + 4*i)
+		if child.id != wantID || child.parent != root {
+			t.Fatalf("child[%d] = id %d parent %v, want id %d", i+2, child.id, child.parent, wantID)
+		}
+	}
+	if scene.nodes[3] != nil || scene.nodes[4] != nil || scene.nodes[9].parent != nil {
+		t.Fatal("deleted nodes retained or removed node stayed attached")
+	}
+}
+
+func TestTouchSceneTransitioningTransformInUnclippedParent(t *testing.T) {
+	scene := newTouchScene(nil)
+	from := driver.DefaultViewStyle
+	from.Transform = driver.Transform{TranslateX: 100}
+	to := driver.DefaultViewStyle
+	to.Transition = driver.Transition{Duration: time.Second, Easing: driver.Linear}
+
+	// Parent 2 is 60x60 unclipped with Transformed=false (target child style has no transform), while child 3 transitions TranslateX from 100 back to 0.
+	scene.applyBatch(&driver.MountBatch{Root: 1, Items: []driver.MountItem{
+		{Kind: driver.ItemCreate, ID: 1, View: driver.KindView},
+		{Kind: driver.ItemCreate, ID: 2, View: driver.KindView},
+		{Kind: driver.ItemCreate, ID: 3, View: driver.KindView},
+		{Kind: driver.ItemInsert, ID: 2, Parent: 1},
+		{Kind: driver.ItemInsert, ID: 3, Parent: 2},
+		{Kind: driver.ItemFrame, ID: 1, Frame: driver.Bounds{Size: driver.Size{Width: 300, Height: 200}}},
+		{Kind: driver.ItemFrame, ID: 2, Frame: driver.Bounds{Size: driver.Size{Width: 60, Height: 60}}},
+		{Kind: driver.ItemFrame, ID: 3, Frame: driver.Bounds{Size: driver.Size{Width: 60, Height: 60}}},
+		{Kind: driver.ItemViewStyle, ID: 3, ViewStyle: &to},
+		{Kind: driver.ItemEvents, ID: 3, Events: 1 << driver.EventTouch},
+	}})
+
+	// Standalone fallback without scene.style uses target style ([0, 60)).
+	if h := scene.hit(scene.nodes[1], driver.Point{X: 80, Y: 30}); h == nil || h.id != 1 {
+		t.Fatalf("standalone hit(80,30) = %v, want root 1", h)
+	}
+
+	tr := driver.StartStyleTransition(nil, from, to, 0, driver.TransitionDrawn, driver.AnimatedValues{})
+	if tr == nil {
+		t.Fatal("expected transform transition")
+	}
+	halfway, _ := tr.At(500 * time.Millisecond) // TranslateX = 50 -> [50, 110)
+	scene.style = func(id driver.NodeID) (driver.ViewStyle, bool) {
+		if id == 3 {
+			return halfway, true
+		}
+		return driver.ViewStyle{}, false
+	}
+
+	ev := driver.Event{
+		Kind:    driver.EventTouch,
+		Phase:   driver.GestureBegan,
+		Touches: []driver.Touch{{ID: 0, PagePosition: driver.Point{X: 80, Y: 30}, Changed: true}},
+	}
+	scene.captureTouches(&ev)
+	if got := ev.TouchGeometry.Targets[0]; got != 3 {
+		t.Fatalf("mid-transition target at (80,30) = %d, want 3", got)
+	}
+	if pts := ev.TouchGeometry.Positions[3]; len(pts) != 1 || !nearPoint(pts[0], driver.Point{X: 30, Y: 30}) {
+		t.Fatalf("mid-transition child local = %v, want (30, 30)", pts)
+	}
+}

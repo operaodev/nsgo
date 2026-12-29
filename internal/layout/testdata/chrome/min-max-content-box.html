@@ -1,0 +1,85 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Containers sized by their content between a min and a max</title>
+<style>
+  div { box-sizing: border-box; position: relative; }
+</style>
+<body>
+<script>
+// Prints each case as a fixture of ../README.md: a container that takes its content's size in 400px, up to a max or down to a min size, with padding or borders of 12px around its content. Its content is 30px by 10px boxes that wrap, so its height follows the width it is measured at.
+const text = "display: flex; flex-wrap: wrap; align-content: flex-start";
+const column = "display: flex; flex-direction: column";
+const limits = {
+  max: "max-width: 160px",
+  max_percent: "max-width: 40%",
+  min: "min-width: 500px",
+  min_percent: "min-width: 125%",
+  min_max: "min-width: 100px; max-width: 160px",
+  max_content_box: "max-width: 160px; box-sizing: content-box",
+  none: "",
+};
+const insets = { bare: "", padding: "padding: 12px", border: "border: 12px solid transparent" };
+
+function box(style, ...nodes) {
+  const div = document.createElement("div");
+  div.style.cssText = style;
+  div.append(...nodes);
+  return div;
+}
+
+const words = () => Array.from({ length: 14 }, () => box("display: block; width: 30px; height: 10px"));
+
+// Each longhand of the inline style that fixtures know is an attribute of the same name.
+function input(e, indent) {
+  let attrs = ` position="${getComputedStyle(e).position}" box-sizing="${getComputedStyle(e).boxSizing}"`;
+  for (const name of e.style) {
+    const side = name.match(/^border-(top|right|bottom|left)-width$/);
+    if (side) attrs += ` border-${side[1]}="${e.style.getPropertyValue(name)}"`;
+    else if (name !== "box-sizing" && !name.startsWith("border-")) attrs += ` ${name}="${e.style.getPropertyValue(name)}"`;
+  }
+  const inner = [...e.children].map(c => input(c, indent + "  ")).join("");
+  return `${indent}<div${attrs}` + (inner ? `>\n${inner}${indent}</div>\n` : "/>\n");
+}
+
+function output(e, parent, indent) {
+  const r = e.getBoundingClientRect();
+  const attrs = ` x="${r.x - parent.x}" y="${r.y - parent.y}" width="${r.width}" height="${r.height}"`;
+  const inner = [...e.children].map(c => output(c, r, indent + "  ")).join("");
+  return `${indent}<node${attrs}` + (inner ? `>\n${inner}${indent}</node>\n` : "/>\n");
+}
+
+let xml = "";
+function print(name, root, width = "400px") {
+  // A root takes its content's size in the viewport, as a flex item that is not stretched does.
+  const viewport = box(`display: flex; flex-direction: column; align-items: flex-start; width: ${width}`, root);
+  document.body.append(viewport);
+  xml += `<test name="${name}" use-rounding="false">
+  <viewport width="${width}" height="max-content"/>
+  <input>
+${input(root, "    ")}  </input>
+  <expectations>
+${output(root, root.getBoundingClientRect(), "    ")}  </expectations>
+</test>
+`;
+  viewport.remove();
+}
+
+for (const [limitName, limit] of Object.entries(limits)) {
+  for (const [insetName, inset] of Object.entries(insets)) {
+    const name = `${limitName}_${insetName}`;
+    const style = `${limit}; ${inset}`;
+    print(`column_${name}`, box(`${column}; ${style}`, box(text, ...words())));
+    print(`column_start_${name}`, box(`${column}; align-items: flex-start; ${style}`, box(text, ...words())));
+    print(`wrapping_row_${name}`, box(`${text}; ${style}`, ...words()));
+    print(`grid_item_${name}`, box("display: grid; width: 400px; justify-items: start; align-items: start",
+      box(`${column}; ${style}`, box(text, ...words()))));
+    print(`absolute_${name}`, box("display: flex; width: 400px; height: 200px",
+      box(`${column}; position: absolute; ${style}`, box(text, ...words()))));
+    if (limitName === "max") {
+      print(`column_max_content_${name}`, box(`${column}; ${style}`, box(text, ...words())), "max-content");
+      print(`wrapping_column_${name}`, box(`display: flex; flex-flow: column wrap; align-content: flex-start; width: 300px; max-height: ${inset ? 64 : 60}px; ${inset}`, ...words()));
+    }
+  }
+}
+document.body.textContent = xml;
+</script>

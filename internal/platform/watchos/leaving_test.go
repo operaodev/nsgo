@@ -149,8 +149,8 @@ func TestLeavingGhostFadesOutAndEmitsDelayedDelete(t *testing.T) {
 	root := tr.createNode(driver.KindView, 1)
 	card := tr.createNode(driver.KindView, 2)
 	child := tr.createNode(driver.KindText, 3)
-	tr.insertNode(card, root, nil, nil)
-	tr.insertNode(child, card, nil, nil)
+	tr.insertNode(card, root, nil, nil, t0)
+	tr.insertNode(child, card, nil, nil, t0)
 	tr.setRootNode(1)
 	tr.setNodeFrame(root, rectBounds(0, 0, 200, 200), nil, t0)
 	tr.setNodeFrame(card, rectBounds(10, 20, 100, 80), nil, t0)
@@ -166,18 +166,16 @@ func TestLeavingGhostFadesOutAndEmitsDelayedDelete(t *testing.T) {
 	// Delete card and its child during a 400ms linear opacity layout animation.
 	tr.batch = 2
 	delStart := t0.Add(time.Second)
-	lb := tr.newLayoutBatch(&driver.LayoutAnimation{
-		Delete: &driver.LayoutTransition{Curve: driver.LayoutLinear, Property: driver.LayoutOpacity, Duration: 400 * time.Millisecond},
-	}, delStart, false)
+	leave := &driver.LayoutTransition{Curve: driver.LayoutLinear, Property: driver.LayoutOpacity, Duration: 400 * time.Millisecond}
 
 	var retired, destroyed []driver.NodeID
 	onRetire := func(n *watchNode) { retired = append(retired, n.hostID) }
 	onDestroy := func(n *watchNode) { destroyed = append(destroyed, n.hostID) }
 
-	if !tr.deleteNode(card, lb, onRetire, onDestroy) {
+	if !tr.deleteNode(card, leave, delStart, onRetire, onDestroy) {
 		t.Fatal("expected card to be retained as a leaving ghost")
 	}
-	if !tr.deleteNode(child, lb, onRetire, onDestroy) {
+	if !tr.deleteNode(child, nil, delStart, onRetire, onDestroy) {
 		t.Fatal("expected child inside leaving card to retire with it")
 	}
 	tr.flushNodeLooks(delStart)
@@ -269,9 +267,9 @@ func TestLeavingGhostScaleDelaySpringAndMidEntrance(t *testing.T) {
 	scaled := tr.createNode(driver.KindView, 2)
 	delayed := tr.createNode(driver.KindView, 3)
 	spring := tr.createNode(driver.KindView, 4)
-	tr.insertNode(scaled, root, nil, nil)
-	tr.insertNode(delayed, root, nil, nil)
-	tr.insertNode(spring, root, nil, nil)
+	tr.insertNode(scaled, root, nil, nil, t0)
+	tr.insertNode(delayed, root, nil, nil, t0)
+	tr.insertNode(spring, root, nil, nil, t0)
 	tr.setRootNode(1)
 	tr.setNodeFrame(root, rectBounds(0, 0, 200, 200), nil, t0)
 	tr.setNodeFrame(scaled, rectBounds(0, 0, 100, 60), nil, t0)
@@ -282,10 +280,8 @@ func TestLeavingGhostScaleDelaySpringAndMidEntrance(t *testing.T) {
 
 	// 1. Scale exit: shrinks around center (50, 30) while keeping opacity 1.
 	t1 := t0.Add(time.Second)
-	lbScale := tr.newLayoutBatch(&driver.LayoutAnimation{
-		Delete: &driver.LayoutTransition{Curve: driver.LayoutLinear, Property: driver.LayoutScale, Duration: 200 * time.Millisecond},
-	}, t1, false)
-	if !tr.deleteNode(scaled, lbScale, nil, nil) {
+	scale := &driver.LayoutTransition{Curve: driver.LayoutLinear, Property: driver.LayoutScale, Duration: 200 * time.Millisecond}
+	if !tr.deleteNode(scaled, scale, t1, nil, nil) {
 		t.Fatal("scaled view did not leave")
 	}
 	tr.flushNodeLooks(t1)
@@ -312,10 +308,8 @@ func TestLeavingGhostScaleDelaySpringAndMidEntrance(t *testing.T) {
 
 	// 2. Delayed exit: holds full opacity during delay, fades after delay, deletes at delay+duration.
 	t2 := t1.Add(time.Second)
-	lbDelay := tr.newLayoutBatch(&driver.LayoutAnimation{
-		Delete: &driver.LayoutTransition{Curve: driver.LayoutLinear, Property: driver.LayoutOpacity, Delay: 100 * time.Millisecond, Duration: 200 * time.Millisecond},
-	}, t2, false)
-	if !tr.deleteNode(delayed, lbDelay, nil, nil) {
+	late := &driver.LayoutTransition{Curve: driver.LayoutLinear, Property: driver.LayoutOpacity, Delay: 100 * time.Millisecond, Duration: 200 * time.Millisecond}
+	if !tr.deleteNode(delayed, late, t2, nil, nil) {
 		t.Fatal("delayed view did not leave")
 	}
 	tr.flushNodeLooks(t2)
@@ -346,8 +340,7 @@ func TestLeavingGhostScaleDelaySpringAndMidEntrance(t *testing.T) {
 	// 3. Spring exit: runs until settled, clamps opacity in [0, 1], then emits opDelete.
 	t3 := t2.Add(time.Second)
 	springTr := driver.LayoutTransition{Curve: driver.LayoutSpring, Response: 250 * time.Millisecond, DampingRatio: 0.5, Property: driver.LayoutOpacity}
-	lbSpring := tr.newLayoutBatch(&driver.LayoutAnimation{Delete: &springTr}, t3, false)
-	if !tr.deleteNode(spring, lbSpring, nil, nil) {
+	if !tr.deleteNode(spring, &springTr, t3, nil, nil) {
 		t.Fatal("spring view did not leave")
 	}
 	tr.flushNodeLooks(t3)
@@ -372,13 +365,10 @@ func TestLeavingGhostScaleDelaySpringAndMidEntrance(t *testing.T) {
 
 	// 4. Mid-entrance deletion: starts leaving smoothly from current appear progress (0.4), not 1.0.
 	t4 := end.Add(time.Second)
-	lbIn := tr.newLayoutBatch(&driver.LayoutAnimation{
-		Create: &driver.LayoutTransition{Curve: driver.LayoutLinear, Property: driver.LayoutOpacity, Duration: 500 * time.Millisecond},
-	}, t4, false)
+	in := &driver.LayoutTransition{Curve: driver.LayoutLinear, Property: driver.LayoutOpacity, Duration: 500 * time.Millisecond}
 	entering := tr.createNode(driver.KindView, 5)
-	lbIn.created[entering] = true
-	tr.insertNode(entering, root, nil, lbIn)
-	tr.setNodeFrame(entering, rectBounds(0, 0, 50, 50), lbIn, t4)
+	tr.insertNode(entering, root, nil, in, t4)
+	tr.setNodeFrame(entering, rectBounds(0, 0, 50, 50), nil, t4)
 	tr.flushNodeLooks(t4)
 	_ = takeOps(t, &tr)
 
@@ -387,10 +377,8 @@ func TestLeavingGhostScaleDelaySpringAndMidEntrance(t *testing.T) {
 	tr.flushNodeLooks(tMidIn)
 	_ = takeOps(t, &tr)
 
-	lbOut := tr.newLayoutBatch(&driver.LayoutAnimation{
-		Delete: &driver.LayoutTransition{Curve: driver.LayoutLinear, Property: driver.LayoutOpacity, Duration: 200 * time.Millisecond},
-	}, tMidIn, false)
-	if !tr.deleteNode(entering, lbOut, nil, nil) {
+	out := &driver.LayoutTransition{Curve: driver.LayoutLinear, Property: driver.LayoutOpacity, Duration: 200 * time.Millisecond}
+	if !tr.deleteNode(entering, out, tMidIn, nil, nil) {
 		t.Fatal("entering view did not leave")
 	}
 	tr.stepNodes(tMidIn.Add(100*time.Millisecond), nil) // halfway out from 0.4 => 0.2
@@ -412,9 +400,9 @@ func TestImmediateIDReuseDoesNotCollideWithLeavingGhost(t *testing.T) {
 	oldCard := tr.createNode(driver.KindView, 2)
 	oldChild := tr.createNode(driver.KindText, 3)
 	sibling := tr.createNode(driver.KindView, 4)
-	tr.insertNode(oldCard, root, nil, nil)
-	tr.insertNode(oldChild, oldCard, nil, nil)
-	tr.insertNode(sibling, root, nil, nil)
+	tr.insertNode(oldCard, root, nil, nil, t0)
+	tr.insertNode(oldChild, oldCard, nil, nil, t0)
+	tr.insertNode(sibling, root, nil, nil, t0)
 	tr.setRootNode(1)
 	tr.setNodeFrame(root, rectBounds(0, 0, 200, 200), nil, t0)
 	tr.setNodeFrame(oldCard, rectBounds(0, 0, 100, 100), nil, t0)
@@ -430,25 +418,23 @@ func TestImmediateIDReuseDoesNotCollideWithLeavingGhost(t *testing.T) {
 	t1 := t0.Add(time.Second)
 	dur := 400 * time.Millisecond
 	lt := &driver.LayoutTransition{Curve: driver.LayoutLinear, Property: driver.LayoutOpacity, Duration: dur}
-	lb := tr.newLayoutBatch(&driver.LayoutAnimation{Create: lt, Update: lt, Delete: lt}, t1, false)
 
 	retireCalls := map[*watchNode]int{}
 	destroyCalls := map[*watchNode]int{}
 	onRetire := func(n *watchNode) { retireCalls[n]++ }
 	onDestroy := func(n *watchNode) { destroyCalls[n]++ }
 
-	if !tr.deleteNode(oldCard, lb, onRetire, onDestroy) {
+	if !tr.deleteNode(oldCard, lt, t1, onRetire, onDestroy) {
 		t.Fatal("oldCard was not retained as leaving ghost")
 	}
-	if !tr.deleteNode(oldChild, lb, onRetire, onDestroy) {
+	if !tr.deleteNode(oldChild, nil, t1, onRetire, onDestroy) {
 		t.Fatal("oldChild did not retire with oldCard")
 	}
 
 	freshCard := tr.createNode(driver.KindView, 2)
-	lb.created[freshCard] = true
-	tr.insertNode(freshCard, root, sibling, lb)
-	tr.setNodeFrame(freshCard, rectBounds(0, 0, 100, 40), lb, t1)
-	tr.setNodeFrame(sibling, rectBounds(0, 40, 50, 50), lb, t1)
+	tr.insertNode(freshCard, root, sibling, lt, t1)
+	tr.setNodeFrame(freshCard, rectBounds(0, 0, 100, 40), nil, t1)
+	tr.setNodeFrame(sibling, rectBounds(0, 40, 50, 50), lt, t1)
 	tr.flushNodeLooks(t1)
 	ops := takeOps(t, &tr)
 
@@ -485,13 +471,12 @@ func TestImmediateIDReuseDoesNotCollideWithLeavingGhost(t *testing.T) {
 	}
 
 	tr.batch = 3
-	lbDel4 := tr.newLayoutBatch(&driver.LayoutAnimation{Delete: lt}, tMid, false)
-	if !tr.deleteNode(sibling, lbDel4, onRetire, onDestroy) {
+	if !tr.deleteNode(sibling, lt, tMid, onRetire, onDestroy) {
 		t.Fatal("sibling did not leave")
 	}
 	tr.batch = 4
 	fresh4 := tr.createNode(driver.KindView, 4)
-	tr.insertNode(fresh4, root, nil, nil)
+	tr.insertNode(fresh4, root, nil, nil, t0)
 	tr.setNodeFrame(fresh4, rectBounds(0, 60, 50, 50), nil, tMid)
 	if fresh4.hostID == siblingHost || fresh4.hostID == oldCardHost {
 		t.Fatalf("next-batch fresh4 hostID %d collided with active ghosts (%d, %d)", fresh4.hostID, siblingHost, oldCardHost)
@@ -540,13 +525,11 @@ func TestDeleteWithoutLayoutAnimationAndNonEligibleViewsEmitImmediateDelete(t *t
 	hidden := tr.createNode(driver.KindView, 3)
 	culled := tr.createNode(driver.KindView, 4)
 	zero := tr.createNode(driver.KindView, 5)
-	modal := tr.createNode(driver.KindModal, 6)
 	matchedOld := tr.createNode(driver.KindView, 7)
-	reduced := tr.createNode(driver.KindView, 8)
 	instant := tr.createNode(driver.KindView, 9)
 
-	for _, n := range []*watchNode{plain, hidden, culled, zero, modal, matchedOld, reduced, instant} {
-		tr.insertNode(n, root, nil, nil)
+	for _, n := range []*watchNode{plain, hidden, culled, zero, matchedOld, instant} {
+		tr.insertNode(n, root, nil, nil, t0)
 		tr.setNodeFrame(n, rectBounds(0, 0, 40, 40), nil, t0)
 	}
 	tr.setRootNode(1)
@@ -559,44 +542,29 @@ func TestDeleteWithoutLayoutAnimationAndNonEligibleViewsEmitImmediateDelete(t *t
 
 	t1 := t0.Add(time.Second)
 
-	// 1. No layout animation -> immediate opDelete.
-	if tr.deleteNode(plain, nil, nil, nil) {
-		t.Fatal("plain delete without LayoutAnimation retained a ghost")
+	// 1. No transition -> immediate opDelete.
+	if tr.deleteNode(plain, nil, t1, nil, nil) {
+		t.Fatal("plain delete without a transition retained a ghost")
 	}
 	if ops := takeOps(t, &tr); !hasOp(ops, opDelete, plain.hostID) || hasOp(ops, opRetire, plain.hostID) {
 		t.Fatalf("plain delete ops = %+v, want immediate opDelete only", ops)
 	}
 
-	// 2. ReduceMotion -> newLayoutBatch returns nil -> immediate opDelete.
 	lt := &driver.LayoutTransition{Curve: driver.LayoutLinear, Duration: 300 * time.Millisecond}
-	lbReduced := tr.newLayoutBatch(&driver.LayoutAnimation{Delete: lt}, t1, true)
-	if lbReduced != nil {
-		t.Fatal("reduced motion produced non-nil layoutBatch")
-	}
-	if tr.deleteNode(reduced, lbReduced, nil, nil) {
-		t.Fatal("reduced motion retained a ghost")
-	}
-	if ops := takeOps(t, &tr); !hasOp(ops, opDelete, reduced.hostID) {
-		t.Fatalf("reduced motion ops = %+v, want immediate opDelete", ops)
-	}
-
-	// 3. Hidden, culled, zero-size, modal, and matched old views -> immediate opDelete.
-	lb := tr.newLayoutBatch(&driver.LayoutAnimation{Update: lt, Delete: lt}, t1, false)
+	// 2. Hidden, culled, zero-size and matched old views -> immediate opDelete.
 	matchedNew := tr.createNode(driver.KindView, 10)
-	lb.created[matchedNew] = true
-	tr.insertNode(matchedNew, root, nil, lb)
-	tr.setNodeFrame(matchedNew, rectBounds(50, 50, 40, 40), lb, t1)
-	tr.matchNode(matchedNew, matchedOld, lb)
+	tr.insertNode(matchedNew, root, nil, lt, t1)
+	tr.setNodeFrame(matchedNew, rectBounds(50, 50, 40, 40), nil, t1)
+	tr.matchNode(matchedNew, matchedOld, lt, t1)
 	_ = takeOps(t, &tr)
 
 	for name, n := range map[string]*watchNode{
 		"hidden":     hidden,
 		"culled":     culled,
 		"zero":       zero,
-		"modal":      modal,
 		"matchedOld": matchedOld,
 	} {
-		if tr.deleteNode(n, lb, nil, nil) {
+		if tr.deleteNode(n, lt, t1, nil, nil) {
 			t.Fatalf("%s view unexpectedly retained a leaving ghost", name)
 		}
 		if ops := takeOps(t, &tr); !hasOp(ops, opDelete, n.hostID) || hasOp(ops, opRetire, n.hostID) {
@@ -604,9 +572,8 @@ func TestDeleteWithoutLayoutAnimationAndNonEligibleViewsEmitImmediateDelete(t *t
 		}
 	}
 
-	// 4. Zero-duration, zero-delay Delete transition -> immediate opDelete.
-	lbInstant := tr.newLayoutBatch(&driver.LayoutAnimation{Delete: &driver.LayoutTransition{Curve: driver.LayoutLinear}}, t1, false)
-	if tr.deleteNode(instant, lbInstant, nil, nil) {
+	// 3. Zero-duration, zero-delay Delete transition -> immediate opDelete.
+	if tr.deleteNode(instant, &driver.LayoutTransition{Curve: driver.LayoutLinear}, t1, nil, nil) {
 		t.Fatal("zero-duration Delete retained a ghost")
 	}
 	if ops := takeOps(t, &tr); !hasOp(ops, opDelete, instant.hostID) {
@@ -630,9 +597,9 @@ func TestHitTestIgnoresLeavingGhosts(t *testing.T) {
 	overlay.events = 1 << driver.EventPress
 	badge.events = 1 << driver.EventPress
 
-	tr.insertNode(under, root, nil, nil)
-	tr.insertNode(overlay, root, nil, nil)
-	tr.insertNode(badge, overlay, nil, nil)
+	tr.insertNode(under, root, nil, nil, t0)
+	tr.insertNode(overlay, root, nil, nil, t0)
+	tr.insertNode(badge, overlay, nil, nil, t0)
 	tr.setRootNode(1)
 	tr.setNodeFrame(root, rectBounds(0, 0, 200, 200), nil, t0)
 	tr.setNodeFrame(under, rectBounds(0, 0, 100, 100), nil, t0)
@@ -646,10 +613,8 @@ func TestHitTestIgnoresLeavingGhosts(t *testing.T) {
 
 	// Delete overlay + badge with an active layout animation.
 	t1 := t0.Add(time.Second)
-	lb := tr.newLayoutBatch(&driver.LayoutAnimation{
-		Delete: &driver.LayoutTransition{Curve: driver.LayoutLinear, Duration: 500 * time.Millisecond},
-	}, t1, false)
-	if !tr.deleteNode(overlay, lb, nil, nil) || !tr.deleteNode(badge, lb, nil, nil) {
+	lt := &driver.LayoutTransition{Curve: driver.LayoutLinear, Duration: 500 * time.Millisecond}
+	if !tr.deleteNode(overlay, lt, t1, nil, nil) || !tr.deleteNode(badge, nil, t1, nil, nil) {
 		t.Fatal("overlay/badge did not retire as leaving ghost")
 	}
 
@@ -664,7 +629,7 @@ func TestHitTestIgnoresLeavingGhosts(t *testing.T) {
 	// Reusing ID 3 elsewhere still hit-tests only the new view, never the ghost.
 	fresh := tr.createNode(driver.KindView, 3)
 	fresh.events = 1 << driver.EventPress
-	tr.insertNode(fresh, root, nil, nil)
+	tr.insertNode(fresh, root, nil, nil, t0)
 	tr.setNodeFrame(fresh, rectBounds(120, 120, 50, 50), nil, t1)
 	if got := tr.hitNode(root, driver.Point{X: 130, Y: 130}, t1, pressMatch); got != fresh {
 		t.Fatalf("hit on reused ID = %v, want fresh", got)
@@ -685,11 +650,11 @@ func TestAncestorDeletionAndSurfaceTeardownReapGhosts(t *testing.T) {
 	badge := tr.createNode(driver.KindText, 4)
 	other := tr.createNode(driver.KindView, 5)
 	otherChild := tr.createNode(driver.KindText, 6)
-	tr.insertNode(section, root, nil, nil)
-	tr.insertNode(item, section, nil, nil)
-	tr.insertNode(badge, item, nil, nil)
-	tr.insertNode(other, root, nil, nil)
-	tr.insertNode(otherChild, other, nil, nil)
+	tr.insertNode(section, root, nil, nil, t0)
+	tr.insertNode(item, section, nil, nil, t0)
+	tr.insertNode(badge, item, nil, nil, t0)
+	tr.insertNode(other, root, nil, nil, t0)
+	tr.insertNode(otherChild, other, nil, nil, t0)
 	tr.setRootNode(1)
 	tr.setNodeFrame(root, rectBounds(0, 0, 200, 200), nil, t0)
 	tr.setNodeFrame(section, rectBounds(0, 0, 100, 100), nil, t0)
@@ -701,13 +666,11 @@ func TestAncestorDeletionAndSurfaceTeardownReapGhosts(t *testing.T) {
 	_ = takeOps(t, &tr)
 
 	t1 := t0.Add(time.Second)
-	lb := tr.newLayoutBatch(&driver.LayoutAnimation{
-		Delete: &driver.LayoutTransition{Curve: driver.LayoutLinear, Duration: 500 * time.Millisecond},
-	}, t1, false)
-	if !tr.deleteNode(item, lb, nil, nil) || !tr.deleteNode(badge, lb, nil, nil) {
+	lt := &driver.LayoutTransition{Curve: driver.LayoutLinear, Duration: 500 * time.Millisecond}
+	if !tr.deleteNode(item, lt, t1, nil, nil) || !tr.deleteNode(badge, nil, t1, nil, nil) {
 		t.Fatal("item/badge did not retire")
 	}
-	if !tr.deleteNode(other, lb, nil, nil) || !tr.deleteNode(otherChild, lb, nil, nil) {
+	if !tr.deleteNode(other, lt, t1, nil, nil) || !tr.deleteNode(otherChild, nil, t1, nil, nil) {
 		t.Fatal("other/otherChild did not retire")
 	}
 	_ = takeOps(t, &tr)
@@ -715,7 +678,7 @@ func TestAncestorDeletionAndSurfaceTeardownReapGhosts(t *testing.T) {
 	// Deleting ancestor section without layout animation must reap item & badge ghosts too.
 	var destroyed []driver.NodeID
 	onDestroy := func(n *watchNode) { destroyed = append(destroyed, n.hostID) }
-	if tr.deleteNode(section, nil, nil, onDestroy) {
+	if tr.deleteNode(section, nil, t1, nil, onDestroy) {
 		t.Fatal("section deleted without animation should not leave")
 	}
 	ops := takeOps(t, &tr)
@@ -791,14 +754,14 @@ func TestBulkDetachPreservesOrder(t *testing.T) {
 	tr.setRootNode(1)
 	for id := driver.NodeID(2); id <= 8; id++ {
 		n := tr.createNode(driver.KindView, id)
-		tr.insertNode(n, root, nil, nil)
+		tr.insertNode(n, root, nil, nil, t0)
 	}
 	subParent := tr.createNode(driver.KindView, 9)
-	tr.insertNode(subParent, root, nil, nil)
+	tr.insertNode(subParent, root, nil, nil, t0)
 	subChild1 := tr.createNode(driver.KindView, 10)
 	subChild2 := tr.createNode(driver.KindView, 11)
-	tr.insertNode(subChild1, subParent, nil, nil)
-	tr.insertNode(subChild2, subParent, nil, nil)
+	tr.insertNode(subChild1, subParent, nil, nil, t0)
+	tr.insertNode(subChild2, subParent, nil, nil, t0)
 	extra := tr.createNode(driver.KindView, 12)
 	takeOps(t, &tr)
 
@@ -806,14 +769,14 @@ func TestBulkDetachPreservesOrder(t *testing.T) {
 	// deletion, followed by flush before insertNode.
 	var detached driver.DetachBatch[watchNode]
 	tr.removeNodeBatched(tr.node(2), &detached)
-	tr.deleteNodeBatched(tr.node(3), nil, &detached, nil, nil)
-	tr.deleteNodeBatched(tr.node(5), nil, &detached, nil, nil)
+	tr.deleteNodeBatched(tr.node(3), nil, t0, &detached, nil, nil)
+	tr.deleteNodeBatched(tr.node(5), nil, t0, &detached, nil, nil)
 	tr.removeNodeBatched(tr.node(6), &detached)
-	tr.deleteNodeBatched(subChild1, nil, &detached, nil, nil)
-	tr.deleteNodeBatched(subChild2, nil, &detached, nil, nil)
-	tr.deleteNodeBatched(subParent, nil, &detached, nil, nil)
+	tr.deleteNodeBatched(subChild1, nil, t0, &detached, nil, nil)
+	tr.deleteNodeBatched(subChild2, nil, t0, &detached, nil, nil)
+	tr.deleteNodeBatched(subParent, nil, t0, &detached, nil, nil)
 	tr.flushDetaches(&detached)
-	tr.insertNode(extra, root, tr.node(8), nil)
+	tr.insertNode(extra, root, tr.node(8), nil, t0)
 
 	wantIDs := []driver.NodeID{4, 7, 12, 8}
 	gotIDs := make([]driver.NodeID, len(root.children))
@@ -842,11 +805,9 @@ func TestBulkDetachPreservesOrder(t *testing.T) {
 	tr.setNodeFrame(root, rectBounds(0, 0, 100, 100), nil, t0)
 	tr.setNodeFrame(tr.node(4), rectBounds(0, 0, 40, 20), nil, t0)
 	tr.setNodeFrame(tr.node(7), rectBounds(0, 20, 40, 20), nil, t0)
-	lb := tr.newLayoutBatch(&driver.LayoutAnimation{
-		Delete: &driver.LayoutTransition{Duration: 200 * time.Millisecond},
-	}, t0, false)
+	lt := &driver.LayoutTransition{Duration: 200 * time.Millisecond}
 	tr.removeNodeBatched(tr.node(12), &detached)
-	if !tr.deleteNodeBatched(tr.node(4), lb, &detached, nil, nil) {
+	if !tr.deleteNodeBatched(tr.node(4), lt, t0, &detached, nil, nil) {
 		t.Fatal("expected node 4 to retire as leaving ghost under Delete layout animation")
 	}
 	tr.flushDetaches(&detached)
@@ -861,5 +822,46 @@ func TestBulkDetachPreservesOrder(t *testing.T) {
 	}
 	if len(root.leaving) != 1 || root.leaving[0].id != 4 {
 		t.Fatalf("root.leaving = %v, want [4]", root.leaving)
+	}
+}
+
+// TestFrameTransitionMovesView checks that a frame's transition moves the view and ends at the frame.
+func TestFrameTransitionMovesView(t *testing.T) {
+	t0 := time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC)
+	var tr watchTree
+	tr.initTree(t0)
+	root := tr.createNode(driver.KindView, 1)
+	box := tr.createNode(driver.KindView, 2)
+	tr.insertNode(box, root, nil, nil, t0)
+	tr.setRootNode(1)
+	tr.setNodeFrame(root, rectBounds(0, 0, 200, 200), nil, t0)
+	tr.setNodeFrame(box, rectBounds(0, 0, 40, 40), nil, t0)
+
+	tr.setNodeFrame(box, rectBounds(100, 0, 40, 40), &driver.LayoutTransition{Curve: driver.LayoutLinear, Duration: 400 * time.Millisecond}, t0)
+	tr.stepNodes(t0.Add(100*time.Millisecond), nil)
+	if got := box.shownFrame().Origin.X; !nearFloat(float64(got), 25, 1e-3) {
+		t.Fatalf("shown x = %v after 100 ms, want 25", got)
+	}
+	tr.stepNodes(t0.Add(time.Second), nil)
+	if got := box.shownFrame(); got != rectBounds(100, 0, 40, 40) {
+		t.Fatalf("shown %v at the end", got)
+	}
+}
+
+// TestRedirectNodeKeepsMoving checks that a moving node turns toward a new frame on its transition, and that one at rest is left to be placed.
+func TestRedirectNodeKeepsMoving(t *testing.T) {
+	t0 := time.Unix(1000, 0)
+	tr := watchTree{epoch: t0}
+	n := tr.createNode(driver.KindView, 1)
+	tr.setNodeFrame(n, rectBounds(0, 0, 100, 40), nil, t0)
+	if tr.redirectNode(n, rectBounds(0, 50, 100, 40)) {
+		t.Fatal("a node at rest was redirected")
+	}
+	tr.setNodeFrame(n, rectBounds(100, 0, 100, 40), &driver.LayoutTransition{Curve: driver.LayoutLinear, Duration: 400 * time.Millisecond}, t0)
+	if !tr.redirectNode(n, rectBounds(200, 0, 100, 40)) || n.frame != rectBounds(200, 0, 100, 40) {
+		t.Fatal("a moving node was not redirected")
+	}
+	if shown, _ := n.moving.move.Step(200 * time.Millisecond); shown != rectBounds(100, 0, 100, 40) {
+		t.Errorf("halfway it shows at %v", shown)
 	}
 }

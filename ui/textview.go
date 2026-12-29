@@ -1,27 +1,118 @@
 package ui
 
 import (
+	"maps"
+	"slices"
+	"sync"
+
 	"github.com/nsgo-dev/nsgo/base/textview"
 	"github.com/nsgo-dev/nsgo/core"
 )
 
-// TextView is textview.TextView in ui's type and colors: its headings, quotes and alerts, lists, code, tables and links, whose hint is LinkHint unless the app's LinkHint draws it. The app's StyleOf merges over ui's styles, and its Styles over both, as they do in base. Code is colored by the app's Highlighter, such as highlight.New's. What plugins draw in blocks, typeset display formulas and diagrams, sits on the code's background with its padding inside the scroll, so the scroll bar runs along the block's edge as a code block's does.
+const (
+	textViewPartCount        = int(textview.PartSearchSelected) + 1
+	maxTextViewStyleCacheLen = 32
+)
+
+type textViewStyleKey struct {
+	palette Palette
+	dark    bool
+}
+
+type textViewStyleEntry struct {
+	table   [textViewPartCount]core.Style
+	present [textViewPartCount]bool
+	mapOnce sync.Once
+	styles  textview.Styles
+}
+
+func (e *textViewStyleEntry) cloneStyles() textview.Styles {
+	e.mapOnce.Do(func() {
+		count := 0
+		for _, ok := range e.present {
+			if ok {
+				count++
+			}
+		}
+		m := make(textview.Styles, count)
+		for i, ok := range e.present {
+			if ok {
+				m[textview.Part(i)] = e.table[i]
+			}
+		}
+		e.styles = m
+	})
+	out := maps.Clone(e.styles)
+	if act, ok := out[textview.PartCodeBlockAction]; ok && act.Hover != nil {
+		hover := *act.Hover
+		act.Hover = &hover
+		out[textview.PartCodeBlockAction] = act
+	}
+	if tm, ok := out[textview.PartTaskMarker]; ok && len(tm.Shadows) > 0 {
+		tm.Shadows = slices.Clone(tm.Shadows)
+		out[textview.PartTaskMarker] = tm
+	}
+	return out
+}
+
+var (
+	textViewStylesMu    sync.RWMutex
+	textViewStylesCache = map[textViewStyleKey]*textViewStyleEntry{}
+)
+
+func cachedTextViewStyles(cx *core.Scope) *textViewStyleEntry {
+	key := textViewStyleKey{
+		palette: ColorsOf(cx).Now(),
+		dark:    cx.Dark(),
+	}
+	textViewStylesMu.RLock()
+	entry := textViewStylesCache[key]
+	textViewStylesMu.RUnlock()
+	if entry != nil {
+		return entry
+	}
+	built := buildTextViewStyleEntry(key.palette, key.dark)
+	textViewStylesMu.Lock()
+	if existing := textViewStylesCache[key]; existing != nil {
+		textViewStylesMu.Unlock()
+		return existing
+	}
+	if len(textViewStylesCache) >= maxTextViewStyleCacheLen {
+		clear(textViewStylesCache)
+	}
+	textViewStylesCache[key] = built
+	textViewStylesMu.Unlock()
+	return built
+}
+
+// TextView is textview.TextView in ui's type and colors: its headings, quotes and alerts, lists, code, tables, tasks with Checkbox's box and mark unless the app's TaskCheckbox draws the mark, and links, whose hint is LinkHint unless the app's LinkHint draws it. The app's StyleOf merges over ui's styles, and its Styles over both, as they do in base. Code is colored by the app's Highlighter, such as highlight.New's. What plugins draw in blocks, typeset display formulas and diagrams, sits on the code's background with its padding inside the scroll, so the scroll bar runs along the block's edge as a code block's does.
 type TextView textview.TextView
 
 // Render implements core.Node.
 func (v TextView) Render(cx *core.Scope) core.Node {
-	styles := Themed(cx, func() textview.Styles { return TextViewStyles(cx) })
+	styles := core.NewMemo(cx, func() *textViewStyleEntry { return cachedTextViewStyles(cx) })
 	out := textview.TextView(v)
 	if out.LinkHint == nil {
 		out.LinkHint = linkHint
 	}
-	app := v.StyleOf
-	out.StyleOf = func(p textview.Part) core.Style {
-		s := styles()[p]
-		if app != nil {
-			s = s.Merge(app(p))
+	if out.TaskCheckbox == nil {
+		out.TaskCheckbox = taskCheckMark
+	}
+	if app := v.StyleOf; app != nil {
+		out.StyleOf = func(p textview.Part) core.Style {
+			var s core.Style
+			if int(p) < textViewPartCount {
+				s = styles.Get().table[p]
+			}
+			return s.Merge(app(p))
 		}
-		return s
+	} else {
+		out.StyleOf = func(p textview.Part) core.Style {
+			if int(p) < textViewPartCount {
+				return styles.Get().table[p]
+			}
+			return core.Style{}
+		}
 	}
 	return out
 }
@@ -30,7 +121,15 @@ func (v TextView) Render(cx *core.Scope) core.Node {
 // textview.TextView the app styles further. It reads the palette, so
 // read it where Themed does.
 func TextViewStyles(cx *core.Scope) textview.Styles {
-	c := ColorsOf(cx).Now()
+	return cachedTextViewStyles(cx).cloneStyles()
+}
+
+func buildTextViewStyleEntry(c Palette, dark bool) *textViewStyleEntry {
+	e := &textViewStyleEntry{}
+	set := func(p textview.Part, s core.Style) {
+		e.table[p] = s
+		e.present[p] = true
+	}
 	semibold := core.Style{FontWeight: Semibold}
 	code := TypeCode.Merge(core.Style{Background: c.Inset, CornerRadius: RadiusSmall, Color: c.Code})
 	alert := func(color core.Color) core.Style {
@@ -41,86 +140,86 @@ func TextViewStyles(cx *core.Scope) textview.Styles {
 		s.LineHeight += by + by/3
 		return s
 	}
-	return textview.Styles{
-		textview.PartRoot:      TypeBody.Merge(core.Style{Color: c.Text, Gap: 12, SelectionColor: c.Selection}),
-		textview.PartParagraph: {},
-		textview.PartHeading:   semibold.Merge(core.Style{Color: c.Text, Margin: core.Edges{Top: 8}}),
-		textview.PartHeading1:  size(TypeHeading, 4),
-		textview.PartHeading2:  TypeHeading,
-		textview.PartHeading3:  TypeTitle,
-		textview.PartHeading4:  size(TypeLabel, 1).Merge(semibold),
-		textview.PartHeading5:  TypeLabel.Merge(semibold),
-		textview.PartHeading6:  TypeLabel.Merge(semibold).Merge(core.Style{Color: c.Muted}),
 
-		textview.PartBlockquote: {Gap: 8, Padding: core.Edges{Left: 12}, Borders: core.Edges{Left: 3},
-			BorderColors: core.EdgeColors{Left: c.Border}, Color: c.Muted},
-		textview.PartAlert: {Gap: 4, Padding: core.Symmetric(8, 12), Background: c.Inset, Borders: core.Edges{Left: 3},
-			CornerRadii: core.Corners{TopRight: RadiusSmall, BottomRight: RadiusSmall}},
-		textview.PartAlertNote:      alert(c.Info),
-		textview.PartAlertTip:       alert(c.Up),
-		textview.PartAlertImportant: alert(c.Accent),
-		textview.PartAlertWarning:   alert(c.Warn),
-		textview.PartAlertCaution:   alert(c.Danger),
-		textview.PartAlertTitle:     TypeLabel,
-		textview.PartAlertContent:   {Gap: 8},
+	set(textview.PartRoot, TypeBody.Merge(core.Style{Color: c.Text, Gap: 12, SelectionColor: c.Selection}))
+	set(textview.PartParagraph, core.Style{})
+	set(textview.PartHeading, semibold.Merge(core.Style{Color: c.Text, Margin: core.Edges{Top: 8}}))
+	set(textview.PartHeading1, size(TypeHeading, 4))
+	set(textview.PartHeading2, TypeHeading)
+	set(textview.PartHeading3, TypeTitle)
+	set(textview.PartHeading4, size(TypeLabel, 1).Merge(semibold))
+	set(textview.PartHeading5, TypeLabel.Merge(semibold))
+	set(textview.PartHeading6, TypeLabel.Merge(semibold).Merge(core.Style{Color: c.Muted}))
 
-		textview.PartList:       {Gap: 4},
-		textview.PartListItem:   {Direction: core.Row, AlignItems: core.AlignStart, Gap: 8},
-		textview.PartListMarker: {Color: c.Muted, MinWidth: core.Pt(TypeBody.FontSize)},
-		textview.PartTaskMarker: {Width: core.Pt(TypeBody.FontSize), Height: core.Pt(TypeBody.FontSize),
-			Margin: core.Edges{Top: (TypeBody.LineHeight - TypeBody.FontSize) / 2}, CornerRadius: RadiusSmall, BorderWidth: 1,
-			BorderColor: c.FieldBorder, Background: c.Field, AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter,
-			Color: c.OnAccent, FontSize: TypeCaption.FontSize, LineHeight: TypeCaption.FontSize},
-		textview.PartTaskMarkerChecked: {Background: c.AccentFill, BorderColor: c.AccentFill},
-		textview.PartListItemContent:   {Gap: 4, FlexGrow: 1, FlexShrink: core.Shrink(1), MinWidth: core.Pt(0)},
-		textview.PartTaskDone:          {Color: c.Muted, TextDecoration: core.TextDecorationLineThrough},
+	set(textview.PartBlockquote, core.Style{Gap: 8, Padding: core.Edges{Left: 12}, Borders: core.Edges{Left: 3},
+		BorderColors: core.EdgeColors{Left: c.Border}, Color: c.Muted})
+	set(textview.PartAlert, core.Style{Gap: 4, Padding: core.Symmetric(8, 12), Background: c.Inset, Borders: core.Edges{Left: 3},
+		CornerRadii: core.Corners{TopRight: RadiusSmall, BottomRight: RadiusSmall}})
+	set(textview.PartAlertNote, alert(c.Info))
+	set(textview.PartAlertTip, alert(c.Up))
+	set(textview.PartAlertImportant, alert(c.Accent))
+	set(textview.PartAlertWarning, alert(c.Warn))
+	set(textview.PartAlertCaution, alert(c.Danger))
+	set(textview.PartAlertTitle, TypeLabel)
+	set(textview.PartAlertContent, core.Style{Gap: 8})
 
-		textview.PartCodeBlock:       {Background: c.Inset, CornerRadius: RadiusInset, BorderWidth: 1, BorderColor: c.Line},
-		textview.PartCodeBlockHeader: {Direction: core.Row, Gap: 4, Padding: core.All(4), Top: core.Pt(0), Right: core.Pt(0)},
-		textview.PartCodeBlockAction: TypeCaption.Merge(core.Style{Padding: core.Symmetric(2, 8), CornerRadius: RadiusSmall,
-			Background: c.Raised, BorderWidth: 1, BorderColor: c.Border, Color: c.Muted,
-			Hover: &core.Style{Color: c.Text}}),
-		textview.PartCodeBlockScroll: {Padding: core.Symmetric(12, 16)},
-		textview.PartCodeBlockCode:   TypeCode.Merge(core.Style{Color: c.Code}),
-		textview.PartCode:            code,
-		textview.PartKeyboard:        code.Merge(core.Style{Background: c.Raised}),
+	set(textview.PartList, core.Style{Gap: 4})
+	set(textview.PartListItem, core.Style{Direction: core.Row, AlignItems: core.AlignStart, Gap: 8})
+	set(textview.PartListMarker, core.Style{Color: c.Muted, MinWidth: core.Pt(TypeBody.FontSize)})
+	// Its type is the check's where the app draws a textview.TextView in these styles.
+	set(textview.PartTaskMarker, checkboxFaceFor(dark).Merge(core.Style{Margin: core.Edges{Top: (TypeBody.LineHeight - iconSize) / 2},
+		FontSize: TypeCaption.FontSize, LineHeight: TypeCaption.FontSize}))
+	set(textview.PartTaskMarkerChecked, *checkboxOn)
+	set(textview.PartListItemContent, core.Style{Gap: 4, FlexGrow: 1, FlexShrink: core.Shrink(1), MinWidth: core.Pt(0)})
+	set(textview.PartTaskDone, core.Style{Color: c.Muted, TextDecoration: core.TextDecorationLineThrough})
 
-		textview.PartStrong:        semibold,
-		textview.PartEmphasis:      {FontStyle: core.FontStyleItalic},
-		textview.PartStrikethrough: {TextDecoration: core.TextDecorationLineThrough},
-		textview.PartUnderline:     {TextDecoration: core.TextDecorationUnderline},
-		textview.PartMark:          {Background: c.Selection},
-		textview.PartSpoiler:       {Background: c.Muted.Over(c.Surface), CornerRadius: RadiusSmall},
-		// A search's matches, the selected one stronger, as a browser's find marks them.
-		textview.PartSearch:         {Background: c.Warn.Faded(0.3)},
-		textview.PartSearchSelected: {Background: c.Warn.Faded(0.7)},
-		textview.PartSuperscript:    {FontSize: TypeCaption.FontSize, VerticalAlign: core.VerticalAlignSuper},
-		textview.PartSubscript:      {FontSize: TypeCaption.FontSize, VerticalAlign: core.VerticalAlignSub},
-		textview.PartSmall:          {FontSize: TypeCaption.FontSize},
-		textview.PartLink:           {Color: c.Accent, TextDecoration: core.TextDecorationUnderline, TextDecorationColor: c.Accent.Faded(0.4)},
-		textview.PartImage:          {CornerRadius: RadiusControl},
+	set(textview.PartCodeBlock, core.Style{Background: c.Inset, CornerRadius: RadiusInset, BorderWidth: 1, BorderColor: c.Line})
+	set(textview.PartCodeBlockHeader, core.Style{Direction: core.Row, Gap: 4, Padding: core.All(4), Top: core.Pt(0), Right: core.Pt(0)})
+	set(textview.PartCodeBlockAction, TypeCaption.Merge(core.Style{Padding: core.Symmetric(2, 8), CornerRadius: RadiusSmall,
+		Background: c.Raised, BorderWidth: 1, BorderColor: c.Border, Color: c.Muted,
+		Hover: &core.Style{Color: c.Text}}))
+	set(textview.PartCodeBlockScroll, core.Style{Padding: core.Symmetric(12, 16)})
+	set(textview.PartCodeBlockCode, TypeCode.Merge(core.Style{Color: c.Code}))
+	set(textview.PartCode, code)
+	set(textview.PartKeyboard, code.Merge(core.Style{Background: c.Raised}))
 
-		textview.PartTable:           {BorderWidth: 1, BorderColor: c.Border, CornerRadius: RadiusControl, Overflow: core.Hidden},
-		textview.PartTableRow:        {Borders: core.Edges{Top: 1}, BorderColors: core.EdgeColors{Top: c.Line}},
-		textview.PartTableHead:       {Background: c.Inset, Borders: core.Edges{Top: core.Zero}},
-		textview.PartTableCell:       {Padding: core.Symmetric(8, 12)},
-		textview.PartTableHeaderCell: semibold,
-		textview.PartTableActions:    {Direction: core.Row, JustifyContent: core.JustifyEnd, Gap: 4},
+	set(textview.PartStrong, semibold)
+	set(textview.PartEmphasis, core.Style{FontStyle: core.FontStyleItalic})
+	set(textview.PartStrikethrough, core.Style{TextDecoration: core.TextDecorationLineThrough})
+	set(textview.PartUnderline, core.Style{TextDecoration: core.TextDecorationUnderline})
+	set(textview.PartMark, core.Style{Background: c.Selection})
+	set(textview.PartSpoiler, core.Style{Background: c.Muted.Over(c.Surface), CornerRadius: RadiusSmall})
+	// A search's matches, the selected one stronger, as a browser's find marks them.
+	set(textview.PartSearch, core.Style{Background: c.Warn.Faded(0.3)})
+	set(textview.PartSearchSelected, core.Style{Background: c.Warn.Faded(0.7)})
+	set(textview.PartSuperscript, core.Style{FontSize: TypeCaption.FontSize, VerticalAlign: core.VerticalAlignSuper})
+	set(textview.PartSubscript, core.Style{FontSize: TypeCaption.FontSize, VerticalAlign: core.VerticalAlignSub})
+	set(textview.PartSmall, core.Style{FontSize: TypeCaption.FontSize})
+	set(textview.PartLink, core.Style{Color: c.Accent, TextDecoration: core.TextDecorationUnderline, TextDecorationColor: c.Accent.Faded(0.4)})
+	set(textview.PartImage, core.Style{CornerRadius: RadiusControl})
 
-		textview.PartRule:          {Height: core.Pt(1), Background: c.Line, Margin: core.Symmetric(8, 0)},
-		textview.PartMath:          TypeCode,
-		textview.PartMathBlock:     TypeCode.Merge(core.Style{Padding: core.All(12), Background: c.Inset, CornerRadius: RadiusControl}),
-		textview.PartDrawing:       {Background: c.Inset, CornerRadius: RadiusControl},
-		textview.PartDrawingScroll: {Padding: core.All(12)},
+	set(textview.PartTable, core.Style{BorderWidth: 1, BorderColor: c.Border, CornerRadius: RadiusControl, Overflow: core.Hidden})
+	set(textview.PartTableRow, core.Style{Borders: core.Edges{Top: 1}, BorderColors: core.EdgeColors{Top: c.Line}})
+	set(textview.PartTableHead, core.Style{Background: c.Inset, Borders: core.Edges{Top: core.Zero}})
+	set(textview.PartTableCell, core.Style{Padding: core.Symmetric(8, 12)})
+	set(textview.PartTableHeaderCell, semibold)
+	set(textview.PartTableActions, core.Style{Direction: core.Row, JustifyContent: core.JustifyEnd, Gap: 4})
 
-		textview.PartDetails:       {Gap: 8, Padding: core.Symmetric(8, 12), BorderWidth: 1, BorderColor: c.Border, CornerRadius: RadiusControl},
-		textview.PartSummary:       TypeLabel.Merge(core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 8}),
-		textview.PartSummaryMarker: {Color: c.Muted},
+	set(textview.PartRule, core.Style{Height: core.Pt(1), Background: c.Line, Margin: core.Symmetric(8, 0)})
+	set(textview.PartMath, TypeCode)
+	set(textview.PartMathBlock, TypeCode.Merge(core.Style{Padding: core.All(12), Background: c.Inset, CornerRadius: RadiusControl}))
+	set(textview.PartDrawing, core.Style{Background: c.Inset, CornerRadius: RadiusControl})
+	set(textview.PartDrawingScroll, core.Style{Padding: core.All(12)})
 
-		textview.PartFootnotes: TypeCaption.Merge(core.Style{Gap: 4, Padding: core.Edges{Top: 12}, Borders: core.Edges{Top: 1},
-			BorderColors: core.EdgeColors{Top: c.Line}, Color: c.Muted}),
-		textview.PartFootnote:          {Direction: core.Row, Gap: 8},
-		textview.PartFootnoteLabel:     {Color: c.Muted},
-		textview.PartFootnoteReference: {Color: c.Accent, FontSize: TypeCaption.FontSize, VerticalAlign: core.VerticalAlignSuper},
-	}
+	set(textview.PartDetails, core.Style{Gap: 8, Padding: core.Symmetric(8, 12), BorderWidth: 1, BorderColor: c.Border, CornerRadius: RadiusControl})
+	set(textview.PartSummary, TypeLabel.Merge(core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 8}))
+	set(textview.PartSummaryMarker, core.Style{Color: c.Muted})
+
+	set(textview.PartFootnotes, TypeCaption.Merge(core.Style{Gap: 4, Padding: core.Edges{Top: 12}, Borders: core.Edges{Top: 1},
+		BorderColors: core.EdgeColors{Top: c.Line}, Color: c.Muted}))
+	set(textview.PartFootnote, core.Style{Direction: core.Row, Gap: 8})
+	set(textview.PartFootnoteLabel, core.Style{Color: c.Muted})
+	set(textview.PartFootnoteReference, core.Style{Color: c.Accent, FontSize: TypeCaption.FontSize, VerticalAlign: core.VerticalAlignSuper})
+
+	return e
 }

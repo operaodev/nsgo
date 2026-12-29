@@ -111,6 +111,28 @@ final class Accessibility {
         }
     }
 
+    /**
+     * Maps each child node ID to its 0..N-1 rank in treeOrder when treeOrder is a
+     * non-empty permutation of childIds (matching driver.InTreeOrder), or returns
+     * null when treeOrder is empty or no longer names exactly childIds.
+     */
+    static java.util.HashMap<Integer, Integer> treeOrderRanks(int[] childIds, int[] treeOrder) {
+        if (childIds == null || treeOrder == null || treeOrder.length == 0 || treeOrder.length != childIds.length) {
+            return null;
+        }
+        java.util.HashMap<Integer, Integer> ranks = new java.util.HashMap<>(treeOrder.length * 2);
+        for (int i = 0; i < treeOrder.length; i++) {
+            if (ranks.put(treeOrder[i], i) != null) return null;
+        }
+        boolean[] matched = new boolean[treeOrder.length];
+        for (int id : childIds) {
+            Integer r = ranks.get(id);
+            if (r == null || matched[r]) return null;
+            matched[r] = true;
+        }
+        return ranks;
+    }
+
     /** Returns the word Go sent for Protocol.SPOKEN_* index i, or null if unavailable. */
     static String spokenWord(String[] spoken, int index) {
         if (spoken == null || index < 0 || index >= spoken.length) return null;
@@ -134,9 +156,30 @@ final class Accessibility {
         return pattern != null ? pattern.replace("{level}", Integer.toString(level)) : null;
     }
 
+    /** Returns the localized spoken state word for View.AccessibilityCurrent, or null when unset. */
+    static String spokenCurrent(String[] spoken, int current) {
+        switch (current) {
+            case Protocol.CURRENT_TRUE: return spokenWord(spoken, Protocol.SPOKEN_CURRENT);
+            case Protocol.CURRENT_PAGE: return spokenWord(spoken, Protocol.SPOKEN_CURRENT_PAGE);
+            case Protocol.CURRENT_STEP: return spokenWord(spoken, Protocol.SPOKEN_CURRENT_STEP);
+            case Protocol.CURRENT_LOCATION: return spokenWord(spoken, Protocol.SPOKEN_CURRENT_LOCATION);
+            case Protocol.CURRENT_DATE: return spokenWord(spoken, Protocol.SPOKEN_CURRENT_DATE);
+            case Protocol.CURRENT_TIME: return spokenWord(spoken, Protocol.SPOKEN_CURRENT_TIME);
+            default: return null;
+        }
+    }
+
     /** Computes the Android accessibility class, role description, check state and state description for a node; fieldText is the text of the node's input, or null, which valueText is not repeated as, and level is View.AccessibilityLevel (0 for none). */
     static Description describe(int role, boolean isField, String fieldText, boolean checked, boolean mixed,
             boolean pressed, boolean busy, boolean expandable, boolean expanded, int level,
+            String valueText, String[] spoken) {
+        return describe(role, isField, fieldText, checked, mixed, pressed, busy, expandable, expanded, level,
+                Protocol.CURRENT_NONE, valueText, spoken);
+    }
+
+    /** Computes the Android accessibility class, role description, check state and state description for a node, including View.AccessibilityCurrent (Protocol.CURRENT_*). */
+    static Description describe(int role, boolean isField, String fieldText, boolean checked, boolean mixed,
+            boolean pressed, boolean busy, boolean expandable, boolean expanded, int level, int current,
             String valueText, String[] spoken) {
         String className = null;
         int spokenRole = -1;
@@ -221,6 +264,7 @@ final class Accessibility {
         if (busy) {
             appendState(state, spokenWord(spoken, Protocol.SPOKEN_BUSY), spoken);
         }
+        appendState(state, spokenCurrent(spoken, current), spoken);
         if (valueText != null && !valueText.isEmpty() && !valueText.equals(fieldText)) {
             appendState(state, valueText, spoken);
         }

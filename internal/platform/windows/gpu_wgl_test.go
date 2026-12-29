@@ -5,11 +5,15 @@ package windows
 import (
 	"encoding/binary"
 	"errors"
+	"slices"
 	"sync"
+	"syscall"
 	"testing"
 
 	"github.com/nsgo-dev/nsgo/gpu"
 	"github.com/nsgo-dev/nsgo/internal/driver"
+	"github.com/nsgo-dev/nsgo/internal/shader/wgsl"
+	"github.com/nsgo-dev/nsgo/internal/testhost"
 )
 
 // TestWGLComputeCorrectnessAndPipelineCache exercises the Windows WGL OpenGL 4.3+
@@ -245,4 +249,51 @@ func TestWGLRunnerOffscreenPresentAndResize(t *testing.T) {
 	if f2.bgra[0] != 255 || f2.bgra[1] != 0 || f2.bgra[2] != 0 || f2.bgra[3] != 255 {
 		t.Fatalf("frame 2 BGRA[0] = (%d,%d,%d,%d), want (255,0,0,255)", f2.bgra[0], f2.bgra[1], f2.bgra[2], f2.bgra[3])
 	}
+}
+
+// TestWGLRunnerReportsTheSamplesItGot checks that the ready event names the samples a surface of 4 draws with, and that one OpenGL refuses them at a new size says so and draws single sampled, depth buffer included, until a size it can have (#6722).
+func TestWGLRunnerReportsTheSamplesItGot(t *testing.T) {
+	prog, err := wgsl.CompilePipeline(testhost.GPUSurfaceSamplesWGSL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var events []*driver.GPUEvent
+	r, err := newWGLRunner(driver.GPUViewConfig{SampleCount: 4, DepthFormat: driver.GPUFormatDepth24Plus}, 32, 24, func(ev *driver.GPUEvent) { events = append(events, ev) }, nil)
+	if err != nil {
+		t.Skipf("hardware WGL OpenGL 4.3+ unavailable: %v", err)
+	}
+	defer r.Release()
+	ready := r.Ready()
+	if ready.SurfaceSamples != 4 {
+		t.Fatalf("the surface has %d samples, want 4", ready.SurfaceSamples)
+	}
+	r.Submit(driver.GPUFrame{Ops: []driver.GPUResourceOp{testhost.SurfaceSamplesPipeline(driver.GPUShaderStage{IR: prog.IR}, ready.SurfaceFormat, 4)}})
+	draw := func(width, samples int, before ...driver.GPUEventKind) {
+		t.Helper()
+		r.Submit(testhost.SurfaceSamplesFrame(ready.Generation))
+		r.Wait()
+		var kinds []driver.GPUEventKind
+		for _, ev := range events {
+			kinds = append(kinds, ev.Kind)
+		}
+		if want := append(before, driver.GPUEventReadback); !slices.Equal(kinds, want) {
+			t.Fatalf("event kinds %v, want %v", kinds, want)
+		}
+		if err := testhost.CheckSurfaceSamples(events[len(events)-1].Pixels, width, samples); err != nil {
+			t.Error(err)
+		}
+		events = nil
+	}
+	draw(32, 4)
+	var storage uintptr
+	r.work <- func() {
+		storage = r.api.renderbufferStorageMultisample
+		// Giving the renderbuffer no storage leaves its framebuffer incomplete.
+		r.api.renderbufferStorageMultisample = syscall.NewCallback(func(_, _, _, _, _ uintptr) uintptr { return 0 })
+	}
+	r.Resize(40, 28)
+	draw(40, 1, driver.GPUEventResize, driver.GPUEventError)
+	r.work <- func() { r.api.renderbufferStorageMultisample = storage }
+	r.Resize(48, 28)
+	draw(48, 4, driver.GPUEventResize)
 }

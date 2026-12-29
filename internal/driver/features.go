@@ -183,6 +183,11 @@ type MenuIconEnabler interface {
 	EnableMenuIcons()
 }
 
+// ViewMenuIconEnabler is MenuIconEnabler for the menus views open (ItemViewMenu), which iOS alone has: any app may show one, so other backends leave it out to keep their menu icons unlinked.
+type ViewMenuIconEnabler interface {
+	EnableViewMenuIcons()
+}
+
 // DownloadEnabler is implemented by backends whose background download host links on demand.
 type DownloadEnabler interface {
 	EnableDownloads()
@@ -263,6 +268,11 @@ type AwakeEnabler interface {
 	EnableAwake()
 }
 
+// BackgroundTimeEnabler is implemented by backends whose background time holds (ItemHoldBackgroundTime/ItemReleaseBackgroundTime) link on demand.
+type BackgroundTimeEnabler interface {
+	EnableBackgroundTime()
+}
+
 // CustomCursorEnabler is implemented by backends whose custom image cursors (Style.CursorImage) link on demand.
 type CustomCursorEnabler interface {
 	EnableCustomCursors()
@@ -276,6 +286,11 @@ type TrayEnabler interface {
 // AlertEnabler is implemented by backends whose native alert dialog links on demand.
 type AlertEnabler interface {
 	EnableAlerts()
+}
+
+// PopupMenuEnabler is implemented by backends that draw context menus (ItemPopupMenu) themselves, which link on demand.
+type PopupMenuEnabler interface {
+	EnablePopupMenus()
 }
 
 // GPUSubmitter is implemented by backends that run a GPU view's frames off the commit. Core connects it when an app mounts a GPU view, so the frame path links only then.

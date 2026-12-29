@@ -17,6 +17,7 @@ Lệnh này ghi một `.hap` vào `dist/releases` và, khi có `hdc` trong `PATH
 
 - Để dùng `id` của ứng dụng làm tên bundle, đặt `hvigorw` vào `PATH` và trỏ `OHOS_BASE_SDK_HOME` tới SDK OpenHarmony API 26. Không có nó, `build.harmonyos_bundles` bổ sung id mà không cần SDK.
 - `harmonyos.permissions` liệt kê những gì ứng dụng xin, như `MICROPHONE`.
+- `harmonyos.min_sdk` (20 đến 26) nâng phiên bản API tối thiểu của HAP (`compatibleSdkVersion`), và `harmonyos.orientation` đặt hướng khởi chạy của `EntryAbility`, như `landscape` hoặc `auto_rotation_landscape`.
 - [Ghi chú kiến trúc](https://github.com/nsgo-dev/nsgo/blob/main/docs/architecture/harmonyos.md) liệt kê những gì ArkUI vẽ.
 
 ## HAP đã ký

@@ -1,9 +1,65 @@
 package core
 
 import (
+	"sync"
+	"time"
+
 	"github.com/nsgo-dev/nsgo/internal/driver"
 	"github.com/nsgo-dev/nsgo/internal/layout"
 )
+
+type measureBatchScratch struct {
+	reqs []driver.TextMeasureRequest
+	keys []measureBatchEntry
+	seen map[measureBatchKey]struct{}
+}
+
+type layoutBatchScratch struct {
+	boxes []Bounds
+	reqs  []driver.TextLayoutRequest
+}
+
+const maxBatchScratchCap = 1024
+
+var (
+	measureBatchPool = sync.Pool{New: func() any { return &measureBatchScratch{} }}
+	layoutBatchPool  = sync.Pool{New: func() any { return &layoutBatchScratch{} }}
+)
+
+func putMeasureBatchScratch(s *measureBatchScratch) {
+	if cap(s.reqs) > maxBatchScratchCap {
+		s.reqs = nil
+	} else {
+		clear(s.reqs)
+		s.reqs = s.reqs[:0]
+	}
+	if cap(s.keys) > maxBatchScratchCap {
+		s.keys = nil
+	} else {
+		s.keys = s.keys[:0]
+	}
+	if len(s.seen) > maxBatchScratchCap {
+		s.seen = nil
+	} else if s.seen != nil {
+		clear(s.seen)
+	}
+	measureBatchPool.Put(s)
+}
+
+func putLayoutBatchScratch(s *layoutBatchScratch) {
+	if cap(s.boxes) > maxBatchScratchCap {
+		s.boxes = nil
+	} else {
+		s.boxes = s.boxes[:0]
+	}
+	if cap(s.reqs) > maxBatchScratchCap {
+		s.reqs = nil
+	} else {
+		clear(s.reqs)
+		s.reqs = s.reqs[:0]
+	}
+	layoutBatchPool.Put(s)
+}
 
 type measureBatchKey struct {
 	hash  uint64
@@ -25,13 +81,13 @@ func (t *Tree) batchMeasureTexts(root *node, space Size, fill bool) {
 	if t.textBatcher == nil || root == nil {
 		return
 	}
-	var (
-		reqs []driver.TextMeasureRequest
-		keys []measureBatchEntry
-		seen map[measureBatchKey]struct{}
-	)
+	sc := measureBatchPool.Get().(*measureBatchScratch)
+	defer putMeasureBatchScratch(sc)
+	reqs := sc.reqs[:0]
+	keys := sc.keys[:0]
+	seen := sc.seen
 	enqueue := func(tn *textNode, width Points) {
-		if tn.prepared == nil || t.measures.Has(tn.hash, width) {
+		if !tn.resolved || t.measures.Has(tn.hash, width) {
 			return
 		}
 		k := measureBatchKey{hash: tn.hash}
@@ -45,8 +101,12 @@ func (t *Tree) batchMeasureTexts(root *node, space Size, fill bool) {
 		} else if _, dup := seen[k]; dup {
 			return
 		}
+		p := tn.ensurePrepared()
+		if p == nil {
+			return
+		}
 		seen[k] = struct{}{}
-		reqs = append(reqs, driver.TextMeasureRequest{Prepared: tn.prepared, MaxWidth: width})
+		reqs = append(reqs, driver.TextMeasureRequest{Prepared: p, MaxWidth: width})
 		keys = append(keys, measureBatchEntry{hash: tn.hash, width: width})
 	}
 
@@ -260,10 +320,20 @@ func (t *Tree) batchMeasureTexts(root *node, space Size, fill bool) {
 
 	parentHasW := fill || (space.Width > 0 && space.Width < attachmentSpace)
 	collect(root, float32(space.Width), parentHasW, parentHasW, false, false, 0, false)
+	sc.reqs, sc.keys, sc.seen = reqs, keys, seen
 	if len(reqs) <= 1 {
 		return
 	}
-	sizes, completed := t.textBatcher.MeasureBatch(reqs)
+	var sizes []Size
+	var completed int
+	if t.measures.Timing {
+		started := time.Now()
+		sizes, completed = t.textBatcher.MeasureBatch(reqs)
+		t.measures.RecordTypeset(time.Since(started))
+	} else {
+		sizes, completed = t.textBatcher.MeasureBatch(reqs)
+	}
+	t.measures.Measures += uint64(completed)
 	for i := 0; i < completed && i < len(sizes); i++ {
 		t.measures.Put(keys[i].hash, keys[i].width, sizes[i])
 	}
@@ -298,11 +368,12 @@ func (t *Tree) batchLayoutTexts(root *node) {
 	if t.textBatcher == nil || root == nil {
 		return
 	}
-	var (
-		nodes []*node
-		boxes []Bounds
-		reqs  []driver.TextLayoutRequest
-	)
+	sc := layoutBatchPool.Get().(*layoutBatchScratch)
+	defer putLayoutBatchScratch(sc)
+	var nodesBuf [128]*node
+	nodes := nodesBuf[:0]
+	boxes := sc.boxes[:0]
+	reqs := sc.reqs[:0]
 	made := t.views.made
 
 	var collect func(n *node)
@@ -315,13 +386,18 @@ func (t *Tree) batchLayoutTexts(root *node) {
 			if !n.created {
 				made++
 			}
-			if tn := n.text; tn != nil && tn.prepared != nil && tn.pending == nil &&
+			if tn := n.text; tn != nil && tn.resolved && tn.pending == nil &&
 				(tn.resent || tn.box != tn.sentBox) &&
 				!tn.fit && (tn.fitState == nil || tn.fitState.fitted == nil) {
 				if box, ok := t.batchTextBox(tn); ok {
-					nodes = append(nodes, n)
-					boxes = append(boxes, box)
-					reqs = append(reqs, driver.TextLayoutRequest{Prepared: tn.prepared, Size: box.Size})
+					if t.tryReuseSharedLayout(tn, box) {
+						return
+					}
+					if p := tn.ensurePrepared(); p != nil {
+						nodes = append(nodes, n)
+						boxes = append(boxes, box)
+						reqs = append(reqs, driver.TextLayoutRequest{Prepared: p, Size: box.Size})
+					}
 				}
 			}
 		}
@@ -336,6 +412,7 @@ func (t *Tree) batchLayoutTexts(root *node) {
 		}
 	}
 	collect(root)
+	sc.boxes, sc.reqs = boxes, reqs
 	t.applyLayoutBatch(nodes, boxes, reqs)
 }
 
@@ -345,23 +422,32 @@ func (t *Tree) batchLayoutFastTexts(fast []*node) {
 	if t.textBatcher == nil || len(fast) <= 1 {
 		return
 	}
-	nodes := make([]*node, 0, len(fast))
-	boxes := make([]Bounds, 0, len(fast))
-	reqs := make([]driver.TextLayoutRequest, 0, len(fast))
+	sc := layoutBatchPool.Get().(*layoutBatchScratch)
+	defer putLayoutBatchScratch(sc)
+	var nodesBuf [128]*node
+	nodes := nodesBuf[:0]
+	boxes := sc.boxes[:0]
+	reqs := sc.reqs[:0]
 	for _, n := range fast {
 		tn := n.text
-		if tn == nil || tn.prepared == nil || tn.pending != nil || (!tn.resent && tn.box == tn.sentBox) {
+		if tn == nil || !tn.resolved || tn.pending != nil || (!tn.resent && tn.box == tn.sentBox) {
 			continue
 		}
 		if tn.fit || (tn.fitState != nil && tn.fitState.fitted != nil) {
 			continue
 		}
 		if box, ok := t.batchTextBox(tn); ok {
-			nodes = append(nodes, n)
-			boxes = append(boxes, box)
-			reqs = append(reqs, driver.TextLayoutRequest{Prepared: tn.prepared, Size: box.Size})
+			if t.tryReuseSharedLayout(tn, box) {
+				continue
+			}
+			if p := tn.ensurePrepared(); p != nil {
+				nodes = append(nodes, n)
+				boxes = append(boxes, box)
+				reqs = append(reqs, driver.TextLayoutRequest{Prepared: p, Size: box.Size})
+			}
 		}
 	}
+	sc.boxes, sc.reqs = boxes, reqs
 	t.applyLayoutBatch(nodes, boxes, reqs)
 }
 
@@ -388,17 +474,51 @@ func (t *Tree) batchTextBox(tn *textNode) (Bounds, bool) {
 	return box, true
 }
 
+func (t *Tree) tryReuseSharedLayout(tn *textNode, box Bounds) bool {
+	if !t.canShareLayout(tn) {
+		return false
+	}
+	shared := t.measures.LaidOut(tn.hash, box.Size, &tn.text, t.textColorAtDraw)
+	if shared == nil {
+		return false
+	}
+	text := &tn.text
+	tn.noteLaidHit()
+	tn.setLaid(box.Size, shared)
+	tn.pending = &driver.TextContent{
+		Text: text.Text, Layout: shared, Content: box, Style: text.Style, Spans: text.Spans, Shadow: text.Shadow,
+		MaxLines: text.MaxLines, Ellipsize: text.Ellipsize,
+	}
+	return true
+}
+
+func (t *Tree) canShareLayout(tn *textNode) bool {
+	return tn.attachments == 0 && len(tn.text.Attachments) == 0 && !tn.fit && (tn.fitState == nil || tn.fitState.fitted == nil)
+}
+
 func (t *Tree) applyLayoutBatch(nodes []*node, boxes []Bounds, reqs []driver.TextLayoutRequest) {
 	if len(reqs) <= 1 {
 		return
 	}
-	layouts := t.textBatcher.LayoutBatch(reqs)
+	var layouts []driver.TextLayout
+	if t.measures.Timing {
+		started := time.Now()
+		layouts = t.textBatcher.LayoutBatch(reqs)
+		t.measures.RecordTypeset(time.Since(started))
+	} else {
+		layouts = t.textBatcher.LayoutBatch(reqs)
+	}
 	for i, n := range nodes {
 		if i >= len(layouts) || layouts[i] == nil {
 			continue
 		}
 		tn := n.text
 		text := &tn.text
+		if sl, ok := layouts[i].(driver.SharedTextLayout); ok && t.canShareLayout(tn) {
+			tn.noteLaidMiss(false)
+			t.measures.PutLaid(tn.hash, boxes[i].Size, text, sl)
+			tn.setLaid(boxes[i].Size, sl)
+		}
 		tn.pending = &driver.TextContent{
 			Text: text.Text, Layout: layouts[i], Content: boxes[i], Style: text.Style, Spans: text.Spans, Shadow: text.Shadow,
 			MaxLines: text.MaxLines, Ellipsize: text.Ellipsize,

@@ -356,7 +356,7 @@ func runPackage(ctx context.Context, p *project, target, dir string) error {
 		return run(ctx, "xcrun", "devicectl", "device", "process", "launch", "--terminate-existing", "--device", device.UDID, p.ID)
 	case target == "ios_simulator" || target == "tvos_simulator" || target == "watchos_simulator":
 		sys, _, _ := appleOSOf(target)
-		udid, err := bootSimulator(ctx, sys, p.buildDevice)
+		udid, err := bootSimulator(ctx, sys, p.simulatorDevice(sys), p.buildDevice)
 		if err != nil {
 			return err
 		}
@@ -369,16 +369,16 @@ func runPackage(ctx context.Context, p *project, target, dir string) error {
 		if err != nil {
 			return err
 		}
-		if err := d.run(ctx, "install", "-r", filepath.Join(dir, p.Name+".apk")); err != nil {
+		if err := d.run(ctx, "install", "-r", filepath.Join(dir, p.outputStem()+".apk")); err != nil {
 			return err
 		}
 		return d.run(ctx, "shell", "am", "start", "-S", "--activity-clear-task", "-n", p.ID+androidComponent)
 	case p.bundlesSteamLinuxRuntime(target):
 		return startDetached(filepath.Join(dir, steamLinuxLauncher))
 	case strings.HasPrefix(target, "linux_"):
-		return startDetached(filepath.Join(dir, p.Name))
+		return startDetached(filepath.Join(dir, p.outputStem()))
 	case strings.HasPrefix(target, "windows_"):
-		return startDetached(filepath.Join(dir, p.Name+".exe"))
+		return startDetached(filepath.Join(dir, p.outputStem()+".exe"))
 	}
 	return fmt.Errorf("-run cannot run %s here", target)
 }

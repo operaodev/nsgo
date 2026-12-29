@@ -21,10 +21,11 @@ type Pagination struct {
 	OnChange     func(page int)
 	// Label names it for assistive technology, PreviousLabel and NextLabel
 	// its chevrons.
-	Label, PreviousLabel, NextLabel string
-	Children                        []core.Node
-	TestID                          string
-	Style                           core.Style
+	Label, PreviousLabel, NextLabel             string
+	LabelFunc, PreviousLabelFunc, NextLabelFunc func() string
+	Children                                    []core.Node
+	TestID                                      string
+	Style                                       core.Style
 }
 
 // Render implements core.Node.
@@ -40,8 +41,11 @@ func (p Pagination) Render(_ *core.Scope) core.Node {
 		}
 		return core.Text{Content: strconv.Itoa(i.Page), Style: TypeBody}
 	}
+	label, labelFunc := textPair(p.Label, p.LabelFunc)
+	prevLabel, prevLabelFunc := textPair(p.PreviousLabel, p.PreviousLabelFunc)
+	nextLabel, nextLabelFunc := textPair(p.NextLabel, p.NextLabelFunc)
 	return base.Pagination{Page: p.Page, TotalPages: p.TotalPages, VisiblePages: p.VisiblePages, Compact: p.Compact, Disabled: p.Disabled,
-		OnChange: p.OnChange, Label: p.Label, PreviousLabel: p.PreviousLabel, NextLabel: p.NextLabel, RenderItem: item, TestID: p.TestID, Children: p.Children,
+		OnChange: p.OnChange, Label: label, LabelFunc: labelFunc, PreviousLabel: prevLabel, PreviousLabelFunc: prevLabelFunc, NextLabel: nextLabel, NextLabelFunc: nextLabelFunc, RenderItem: item, TestID: p.TestID, Children: p.Children,
 		Style: core.Style{AlignItems: core.AlignCenter, AlignSelf: core.AlignStart, Gap: 2}.Merge(p.Style),
 		ItemStyle: core.Style{MinWidth: core.Pt(ButtonHeight), Height: core.Pt(ButtonHeight), AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter,
 			CornerRadius: RadiusControl, Transition: quick, Disabled: Dimmed(),

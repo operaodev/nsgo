@@ -148,6 +148,54 @@ func (b *d3d11BufferHandle) uavForRange(d3d *comObject, mainByteWidth uint32, of
 	return v
 }
 
+// storageUAV returns the UAV a storage binding of mip level mip and array layer layer writes: the texture's own UAV where that covers no more, else one narrowed from full (d3dStorageUAVDescriptor), which lives as long as the texture. The own UAV of an array or cube texture covers every layer, and Direct3D 11 unbinds it when a UAV of another layer is bound beside it.
+func (t *d3d11TextureHandle) storageUAV(d3d *comObject, full d3d11UAVDesc, mip, layer uint32) *comObject {
+	if t == nil || t.uav == nil {
+		return nil
+	}
+	desc := d3dStorageUAVDescriptor(full, mip, layer)
+	if desc == full {
+		return t.uav
+	}
+	key := uint64(mip)<<32 | uint64(layer)
+	if v := t.subUAVs[key]; v != nil {
+		return v
+	}
+	var v *comObject
+	if failed(d3d.call(d3dCreateUnorderedAccessView, t.tex.ptr(), uintptr(unsafe.Pointer(&desc)), uintptr(unsafe.Pointer(&v)))) || v == nil {
+		return nil
+	}
+	if t.subUAVs == nil {
+		t.subUAVs = map[uint64]*comObject{}
+	}
+	t.subUAVs[key] = v
+	return v
+}
+
+// sampledSRV returns the SRV of t's first levels mip levels, narrowed from full, which lives as long as the texture, or t's own SRV for 0 levels.
+func (t *d3d11TextureHandle) sampledSRV(d3d *comObject, full d3d11SRVDesc, levels uint32) *comObject {
+	if t == nil {
+		return nil
+	}
+	if t.srv == nil || levels == 0 {
+		return t.srv
+	}
+	if v := t.subSRVs[levels]; v != nil {
+		return v
+	}
+	desc := full
+	desc.u0, desc.u1 = 0, levels // MostDetailedMip, MipLevels
+	var v *comObject
+	if failed(d3d.call(d3dCreateShaderResourceView, t.tex.ptr(), uintptr(unsafe.Pointer(&desc)), uintptr(unsafe.Pointer(&v)))) || v == nil {
+		return nil
+	}
+	if t.subSRVs == nil {
+		t.subSRVs = map[uint32]*comObject{}
+	}
+	t.subSRVs[levels] = v
+	return v
+}
+
 // d3dSetConstantBuffer binds cb to register reg on a shader stage, using
 // ID3D11DeviceContext1::*SetConstantBuffers1 when a non-zero 256-byte-aligned
 // static or dynamic offset is active.
@@ -284,21 +332,8 @@ func (n *d3d11NativeOps) ExecuteComputePass(pass driver.GPUPass, lookup *d3dPass
 			dispatched = false
 			return 0, nil
 		}
-		for _, tb := range dirtyDualCBs {
-			bh, _ := tb.handle.(*d3d11BufferHandle)
-			if bh == nil || bh.buf == nil || bh.cb == nil || len(tb.cbShadow) == 0 {
-				continue
-			}
-			nBytes := min(uint64(len(tb.cbShadow)), uint64(tb.mainDesc.byteWidth))
-			if nBytes == 0 {
-				continue
-			}
-			raw, hr, err := d3dReadBufferRegion(g.d3d, ctx, bh.buf, 0, nBytes)
-			if err != nil {
-				return hr, err
-			}
-			copy(tb.cbShadow[:nBytes], raw)
-			ctx.call(ctxUpdateSubresource, bh.cb.ptr(), 0, 0, uintptr(unsafe.Pointer(&tb.cbShadow[0])), 0, 0)
+		if hr, err := d3dSyncDualCBs(g.d3d, ctx, dirtyDualCBs); err != nil {
+			return hr, err
 		}
 		dirtyDualCBs = dirtyDualCBs[:0]
 		dispatched = false
@@ -335,10 +370,12 @@ func (n *d3d11NativeOps) ExecuteComputePass(pass driver.GPUPass, lookup *d3dPass
 				}
 			case shaderir.BindingTexture:
 				if tt := lookup.textures[e.Texture]; tt != nil {
-					if th, _ := tt.handle.(*d3d11TextureHandle); th != nil && th.srv != nil {
-						ptr := th.srv.ptr()
-						ctx.call(ctxCSSetShaderResources, uintptr(rb.Register), 1, uintptr(unsafe.Pointer(&ptr)))
-						maxCSSRV = max(maxCSSRV, rb.Register+1)
+					if th, _ := tt.handle.(*d3d11TextureHandle); th != nil {
+						if srv := th.sampledSRV(g.d3d, tt.srvDesc, d3dStorageMipFloor(activePipe.csRegs, boundGroups, e.Texture)); srv != nil {
+							ptr := srv.ptr()
+							ctx.call(ctxCSSetShaderResources, uintptr(rb.Register), 1, uintptr(unsafe.Pointer(&ptr)))
+							maxCSSRV = max(maxCSSRV, rb.Register+1)
+						}
 					}
 				}
 			case shaderir.BindingStorageBufferRead:
@@ -366,10 +403,12 @@ func (n *d3d11NativeOps) ExecuteComputePass(pass driver.GPUPass, lookup *d3dPass
 				}
 			case shaderir.BindingStorageTexture:
 				if tt := lookup.textures[e.Texture]; tt != nil {
-					if th, _ := tt.handle.(*d3d11TextureHandle); th != nil && th.uav != nil {
-						ptr := th.uav.ptr()
-						ctx.call(ctxCSSetUnorderedAccessViews, uintptr(rb.Register), 1, uintptr(unsafe.Pointer(&ptr)), 0)
-						maxCSUAV = max(maxCSUAV, rb.Register+1)
+					if th, _ := tt.handle.(*d3d11TextureHandle); th != nil {
+						if uav := th.storageUAV(g.d3d, tt.uavDesc, e.MipLevel, e.ArrayLayer); uav != nil {
+							ptr := uav.ptr()
+							ctx.call(ctxCSSetUnorderedAccessViews, uintptr(rb.Register), 1, uintptr(unsafe.Pointer(&ptr)), 0)
+							maxCSUAV = max(maxCSUAV, rb.Register+1)
+						}
 					}
 				}
 			case shaderir.BindingSampler:
@@ -490,6 +529,27 @@ func (n *d3d11NativeOps) ExecuteComputePass(pass driver.GPUPass, lookup *d3dPass
 	unbindViews()
 	if hr, err := syncDirtyDualCBs(); err != nil {
 		return hr, err
+	}
+	return 0, nil
+}
+
+// d3dSyncDualCBs copies written, buffers a shader wrote through a UAV, into the constant buffer each keeps beside its main one.
+func d3dSyncDualCBs(d3d, ctx *comObject, written []*d3dTrackedBuffer) (uint32, error) {
+	for _, tb := range written {
+		bh, _ := tb.handle.(*d3d11BufferHandle)
+		if bh == nil || bh.buf == nil || bh.cb == nil || len(tb.cbShadow) == 0 {
+			continue
+		}
+		nBytes := min(uint64(len(tb.cbShadow)), uint64(tb.mainDesc.byteWidth))
+		if nBytes == 0 {
+			continue
+		}
+		raw, hr, err := d3dReadBufferRegion(d3d, ctx, bh.buf, 0, nBytes)
+		if err != nil {
+			return hr, err
+		}
+		copy(tb.cbShadow[:nBytes], raw)
+		ctx.call(ctxUpdateSubresource, bh.cb.ptr(), 0, 0, uintptr(unsafe.Pointer(&tb.cbShadow[0])), 0, 0)
 	}
 	return 0, nil
 }

@@ -27,6 +27,7 @@ func App(app *core.Scope) {
 - `desktop.SetWindowConstraints` limits the size and turns off resizing, minimizing or maximizing.
 - `desktop.SetWindowFrame` moves and sizes the current window; `Window.SetFrame` moves and sizes any open window handle from another scope, and `desktop.Frame` or `Window.Frame` reads it. Wayland places windows itself, so check `desktop.CanPlaceWindows` inside a window or `desktop.Capabilities(cx).Place` before opening one.
 - `Window.Scope` returns an open window's surface scope, `Window.Mount` mounts, replaces or unmounts its content from any scope while sharing the same reactive graph, `Window.OnClose` runs when the window closes, and `Window.Visible` tracks visibility across `Show`, `Hide`, `Focus`, blur and `Close`.
+- `Window.Focused` tracks which of the app's windows and panels takes the keyboard, so that macOS's one menu bar can act on the window in front. `cx.Env().WindowFocused()` is the same for the window the content is in, as for a title bar drawn as inactive, and works on phones and the web too.
 - `desktop.SetMaximized` maximizes; `nsgo.WindowMaximized()` opens the main window that way, and `desktop.SetMainWindowMaximized` does from the app function, before `nsgo.SetMainView`, with a state the app saved.
 - `desktop.SetWindowLevel` floats a window above others, or with `WindowLevelScreenSaver` above other apps' open menus too, as a screenshot overlay needs; `desktop.SetWindowWorkspaces` keeps it on every workspace, as for a timer.
 - `WindowOptions.Parent` makes a child window that closes with its parent.
@@ -53,7 +54,7 @@ Keep resize handlers quick: a resize waits up to 16 ms for your layout.
 
 ## Title bars
 
-The default title bar takes the color along the top of your content, so it blends in. `desktop.TitleBarSystem` keeps the system's opaque bar.
+The default title bar takes the color along the top of your content, so it blends in, and so does the menu bar below it on Windows and Linux. `desktop.TitleBarSystem` keeps the system's opaque bars.
 
 `desktop.TitleBarHidden` removes the title bar, as a game or immersive app wants; the window controls stay. Mark your own bar with `Desktop.WindowDrag` so the window still moves:
 
@@ -61,9 +62,11 @@ The default title bar takes the color along the top of your content, so it blend
 nsgo.Run(App, nsgo.WindowTitleBar(core.TitleBarHidden, 40))
 ```
 
-`desktop.TitleBar` reads the bar's height and where the window controls sit. Without a menu bar, Alt or F10 opens the application menu on Windows and Linux.
+`desktop.TitleBar` reads the bar's height and where the window controls sit. Without a menu bar, Alt or F10 opens the application menu on Windows and Linux. On Linux, Alt with the first letter of a menu's title opens that menu, with a menu bar or without; of two menus with one letter, the first has it.
 
 On macOS 26 and later, a window with Liquid Glass keeps its glass and title bar looking active even when the window loses focus. Set `NativeInactiveAppearance: true` in `desktop.WindowOptions` or pass `nsgo.WindowNativeInactiveAppearance()` for the main window to let AppKit dim both normally. This does not change other windows or an embedding host's chrome.
+
+On iPadOS 26 and later, a window that does not fill the screen has its close, minimize and resize controls over the app's top leading corner. Pass `nsgo.WindowMinimalControls()` when your app keeps its own controls there, and the system puts the window's above the app instead. This covers every window of the app; an embedded view leaves the choice to its host.
 
 ## Transparent windows
 
@@ -94,9 +97,9 @@ desktop.RegisterHotKey(cx, "alt+space", lookup.Toggle)
 
 - `Transparent` panels show only what you draw, so a card's rounded corners and shadow are all that shows. `FitContent` sizes the panel to its content.
 - `Key` deduplicates open panels by key (returning the existing open panel instead of opening another).
-- `HideOnBlur` hides it when it loses focus; `CloseOnBlur` closes it instead; `NoActivate` leaves the keyboard where it was.
+- `HideOnBlur` hides it when it loses focus; `CloseOnBlur` closes it instead; `NoActivate` leaves the keyboard where it was, except on Wayland, where the compositor focuses a panel as it shows unless it is docked.
 - `Frame` (with `Move: true`) places a panel at exact screen coordinates when `Show`, `Focus` or `Toggle` runs, without clamping into a display's visible frame — so an overlay can cover a whole display, menu bar and Dock included. Calling `desktop.SetWindowFrame` with `Move: true` before `Show` keeps that exact frame as well. `NoAnimation` turns off the platform's show and hide transition (`NSWindowAnimationBehaviorNone` on macOS, DWM transitions disabled on Windows).
-- To let a user drag a panel by a view inside it, handle `View.OnPan` and move the panel from `PanEvent.ScreenPosition` with `desktop.SetWindowFrame`, recording the starting `desktop.Frame` and `ScreenPosition` on `GestureBegan` so moving the window does not feed back into the drag's coordinates.
+- `Floating` opens a free-positioned, always-on-top panel movable with `Window.SetFrame` / `desktop.SetWindowFrame` and views marked `Desktop.WindowDrag` across macOS, Windows and Linux, keeping any user-dragged position across `Hide` and `Show`. On Wayland it uses `gtk4-layer-shell` (`zwlr_layer_shell_v1`) with top-left anchors and dynamic margins, staying hidden and reporting `Window.OnPlacementError` when unavailable (`Dock.Edge` takes precedence over `Floating`). For custom pointer-driven drags on a non-floating panel, handle `View.OnPan` and move the panel from `PanEvent.ScreenPosition` with `desktop.SetWindowFrame`, recording the starting `desktop.Frame` and `ScreenPosition` on `GestureBegan` so moving the window does not feed back into the drag's coordinates.
 - On macOS, a backdrop material frosts the desktop behind a transparent panel:
 
 ```go
@@ -135,7 +138,7 @@ A window, panel or tray belongs to the scope you pass, so passing the app's scop
 
 `desktop.NewTray` adds a menu bar or notification area icon with a `Menu`, an `OnClick` or a `Panel`. `TrayOptions.View` draws a live icon whose `cx.Dark()` and `dark:` classes follow the bar it sits in (menu bar, taskbar or top bar); `Title` shows text beside it on macOS.
 
-macOS hides icons it has no room for. `tray.Visible()` says whether the user can see it, so an app can show its own control instead:
+macOS 26 and earlier hide icons they have no room for; macOS 27 collapses them behind the menu bar's arrow, where they still count as visible. `tray.Visible()` says whether the user can reach the icon, so an app can show its own control instead:
 
 ```go
 tray := desktop.NewTray(app, desktop.TrayOptions{Title: "0:42"})
@@ -173,7 +176,7 @@ None of these work on most Wayland compositors, phones or the web.
 
 ## Full screen
 
-`desktop.CanFullScreen(cx)` reports whether the surface can enter full screen: true on desktop windows and on the web when `document.fullscreenEnabled` allows it. `desktop.SetFullScreen(cx, true, displayID)` fills a display; `false` leaves full screen. On the web, call it from a press, and register `desktop.OnFullScreenError(cx, fn)` to hear refusals (`desktop.ErrFullScreenNotAllowed`, such as no user activation or an iframe without `allow="fullscreen"`) or unsupported browsers (`desktop.ErrFullScreenUnsupported`). `cx.Env().FullScreen()` follows the state. On Windows, F11 toggles full screen in the window that has the keyboard before its views and keymap see the key, except in a panel or a minimized window, or when one of the app's menu items has F11 as its shortcut.
+`desktop.CanFullScreen(cx)` reports whether the surface can enter full screen: true on desktop windows and on the web when `document.fullscreenEnabled` allows it. `desktop.SetFullScreen(cx, true, displayID)` fills a display; `false` leaves full screen. On the web, call it from a press, and register `desktop.OnFullScreenError(cx, fn)` to hear refusals (`desktop.ErrFullScreenNotAllowed`, such as no user activation or an iframe without `allow="fullscreen"`) or unsupported browsers (`desktop.ErrFullScreenUnsupported`). `cx.Env().FullScreen()` follows the state. On Windows and Linux, F11 toggles full screen in the window that has the keyboard before its views and keymap see the key, except in a panel or a minimized window, or when one of the app's menu items has F11 as its shortcut.
 
 ## Displays
 
@@ -183,15 +186,18 @@ None of these work on most Wayland compositors, phones or the web.
 
 Package `screencapture` streams BGRA frames from displays or windows across macOS 14+, Windows, Linux and the web, and records H.264 or HEVC `.mov`/`.mp4` files (`screencapture.Record`) on macOS 14+. Other targets (iOS, tvOS, watchOS, Android, terminal, mini programs, mini games and HarmonyOS) report `screencapture.Supported(cx) == false` and answer `screencapture.ErrUnsupported`.
 
-Use `screencapture.PickFrames` for portable capture across macOS 14+ (`SCContentSharingPicker`), Windows (`GraphicsCapturePicker`), Linux (`org.freedesktop.portal.ScreenCast` + PipeWire/GStreamer, using `cx.Env().PortalParent()` automatically) and the web (`navigator.mediaDevices.getDisplayMedia`):
+Use `screencapture.PickFrames` for portable video capture—or `screencapture.PickStream` with `PickOptions.Audio: true` (checked via `screencapture.AudioSupported(cx)`) to stream interleaved float32 PCM `screencapture.AudioFrame` chunks alongside BGRA frames—across macOS 14+ (`SCContentSharingPicker`), Windows (`GraphicsCapturePicker` + WASAPI loopback), Linux (`org.freedesktop.portal.ScreenCast` + PipeWire/GStreamer, using `cx.Env().PortalParent()` automatically, with portal v4+ `Persist`, `RestoreToken`, `OnRestoreToken`, and aspect-preserving `MaxWidth`/`MaxHeight` bounds) and the web (`navigator.mediaDevices.getDisplayMedia`):
 
 ```go
-stop := screencapture.PickFrames(cx, screencapture.PickOptions{
+stop := screencapture.PickStream(cx, screencapture.PickOptions{
 	Sources: screencapture.SourceAny,
 	FPS:     30,
 	Cursor:  true,
+	Audio:   true,
 }, func(f screencapture.Frame) {
 	// Runs on a capture goroutine; hop with cx.Post before touching signals.
+}, func(a screencapture.AudioFrame) {
+	// Interleaved float32 PCM audio chunks when the source provides audio.
 }, func(err error) {
 	if errors.Is(err, screencapture.ErrCancelled) {
 		// User dismissed the system picker.
@@ -215,4 +221,4 @@ stop := screencapture.Record(cx, "demo.mp4", screencapture.Options{
 })
 ```
 
-In headless tests, configure `app.SetScreenDisplays`, `app.SetScreenWindows`, `app.SetScreenCaptureDenied`, `app.SetScreenCapturePickError`, `app.EmitScreenFrame` and `app.InterruptScreenCapture`, and inspect `app.ScreenCaptureOptions()`, `app.ScreenCapturePickOptions()` and `app.ScreenRecordings()`.
+In headless tests, configure `app.SetScreenDisplays`, `app.SetScreenWindows`, `app.SetScreenCaptureAudioSupported`, `app.SetScreenCaptureDenied`, `app.SetScreenCapturePickError`, `app.EmitScreenFrame`, `app.EmitScreenAudio` and `app.InterruptScreenCapture`, and inspect `app.ScreenCaptureOptions()`, `app.ScreenCapturePickOptions()` and `app.ScreenRecordings()`.

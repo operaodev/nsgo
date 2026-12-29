@@ -1,6 +1,7 @@
 package ios
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
@@ -60,6 +61,18 @@ func TestEditorTraitsAndValue(t *testing.T) {
 	}
 }
 
+// TestRangeWithoutAValueSpeaksNone checks that a range with no current value, such as an indeterminate progress bar, reads no percentage.
+func TestRangeWithoutAValueSpeaksNone(t *testing.T) {
+	p := driver.ViewProps{Role: driver.RoleProgressBar, Value: driver.AccessibilityValue{Max: 1, NoNow: true}}
+	if got := spokenValue(&p); got != "" {
+		t.Errorf("indeterminate: spokenValue = %q, want none", got)
+	}
+	p.Value.NoNow = false
+	if got := spokenValue(&p); got != "0%" {
+		t.Errorf("at 0: spokenValue = %q, want 0%%", got)
+	}
+}
+
 func TestCanvasNodeSpokenValue(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -98,5 +111,64 @@ func TestActiveDescendantAnnouncement(t *testing.T) {
 	}
 	if got := activeDescendantAnnouncement(3, 2, "Alpine", map[string]bool{"Alpha": true}); got != "Alpine" {
 		t.Fatalf("distinct active = %q, want Alpine", got)
+	}
+}
+
+func TestSpokenCurrentStates(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		lang  string
+		props driver.ViewProps
+		want  string
+	}{
+		{"none", "en", driver.ViewProps{Role: driver.RoleLink}, ""},
+		{"true", "en", driver.ViewProps{Role: driver.RoleLink, Current: driver.AccessibilityCurrentTrue}, "current"},
+		{"page", "en", driver.ViewProps{Role: driver.RoleLink, Current: driver.AccessibilityCurrentPage}, "current page"},
+		{"step", "en", driver.ViewProps{Role: driver.RoleButton, Current: driver.AccessibilityCurrentStep}, "current step"},
+		{"location", "en", driver.ViewProps{Role: driver.RoleLink, Current: driver.AccessibilityCurrentLocation}, "current location"},
+		{"date", "en", driver.ViewProps{Role: driver.RoleButton, Current: driver.AccessibilityCurrentDate}, "current date"},
+		{"time", "en", driver.ViewProps{Role: driver.RoleButton, Current: driver.AccessibilityCurrentTime}, "current time"},
+		{"expanded current invalid", "en", driver.ViewProps{Role: driver.RoleButton, Expandable: true, Expanded: true, Current: driver.AccessibilityCurrentPage, Invalid: true}, "expanded, current page, invalid data"},
+		{"zh-Hans page", "zh-Hans", driver.ViewProps{Role: driver.RoleLink, Current: driver.AccessibilityCurrentPage}, "当前页面"},
+		{"zh-Hant step", "zh-TW", driver.ViewProps{Role: driver.RoleButton, Current: driver.AccessibilityCurrentStep}, "目前步驟"},
+		{"ja date", "ja", driver.ViewProps{Role: driver.RoleButton, Current: driver.AccessibilityCurrentDate}, "現在の日付"},
+	} {
+		if got := spokenValueIn(&tc.props, tc.lang); got != tc.want {
+			t.Errorf("%s: spokenValueIn(%q) = %q, want %q", tc.name, tc.lang, got, tc.want)
+		}
+	}
+}
+
+func TestTreeOrderedAccessibilityElements(t *testing.T) {
+	kids := []treeOrderedChild[string]{
+		{nodeID: 20, element: "nonElementWrapperContainer", visible: true},
+		{nodeID: 30, element: "hiddenSpareCell", visible: false},
+		{nodeID: 10, element: "topZIndexButton", visible: true},
+	}
+
+	if got, ok := treeOrderedElements(false, false, nil, kids, nil); ok || got != nil {
+		t.Fatalf("nil order = (%v, %t), want (nil, false)", got, ok)
+	}
+
+	got, ok := treeOrderedElements(false, false, []string{"refreshControl"}, kids, []driver.NodeID{10, 20, 30})
+	if !ok || !slices.Equal(got, []string{"refreshControl", "topZIndexButton", "nonElementWrapperContainer"}) {
+		t.Fatalf("reordered = (%v, %t), want ([refreshControl topZIndexButton nonElementWrapperContainer], true)", got, ok)
+	}
+
+	if got, ok := treeOrderedElements(true, false, nil, kids, []driver.NodeID{10, 20, 30}); ok || got != nil {
+		t.Fatalf("isElement=true returned (%v, %t), want (nil, false)", got, ok)
+	}
+	if got, ok := treeOrderedElements(false, true, nil, kids, []driver.NodeID{10, 20, 30}); ok || got != nil {
+		t.Fatalf("hasCustomNodes=true returned (%v, %t), want (nil, false)", got, ok)
+	}
+
+	for _, bad := range [][]driver.NodeID{
+		{10, 20},
+		{10, 20, 99},
+		{10, 10, 20},
+	} {
+		if got, ok := treeOrderedElements(false, false, nil, kids, bad); ok || got != nil {
+			t.Fatalf("bad order %v returned (%v, %t), want (nil, false)", bad, got, ok)
+		}
 	}
 }

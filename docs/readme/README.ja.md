@@ -1,9 +1,9 @@
-<h1 align="center">
+<p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="../../.github/banner/en-dark.webp">
     <img src="../../.github/banner/en-light.webp" alt="NSGo：あらゆるプラットフォームのネイティブ UI を Go で" width="100%">
   </picture>
-</h1>
+</p>
 
 <p align="center">
   <a href="../../README.md">English</a> | <a href="README.zh-CN.md">简体中文</a> | <a href="README.zh-TW.md">繁體中文</a> | <strong>日本語</strong> | <a href="README.ko.md">한국어</a> | <a href="README.es.md">Español</a> | <a href="README.fr.md">Français</a> | <a href="README.de.md">Deutsch</a> | <a href="README.pt.md">Português</a> | <a href="README.ru.md">Русский</a> | <a href="README.it.md">Italiano</a> | <a href="README.vi.md">Tiếng Việt</a> | <a href="README.id.md">Bahasa Indonesia</a> | <a href="README.tr.md">Türkçe</a>
@@ -57,7 +57,7 @@ func main() { nsgo.Run(Root) }
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="../../docs/assets/screens/desktop-en-dark.jpg">
-    <img src="../../docs/assets/screens/desktop-en-light.jpg" alt="macOS で動くギャラリーの Stocks デモ" width="75%">
+    <img src="../../docs/assets/screens/desktop-en-light.jpg" alt="デスクトップで動くギャラリーのウェルカムページ" width="75%">
   </picture>
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="../../docs/assets/screens/phone-en-dark.jpg">
@@ -96,7 +96,7 @@ func TestClick(t *testing.T) {
 
 ## 現状
 
-NSGo は開発の初期段階にあり、API はまだ安定していません。[Releases](https://github.com/nsgo-dev/nsgo/releases) は各リリースの変更点を、[ロードマップ](../../docs/roadmap.md) はまだ足りないものをまとめています。
+NSGo は開発の初期段階にあり、API はまだ安定していません。[Releases](https://github.com/nsgo-dev/nsgo/releases) は各リリースの変更点を、[issues](https://github.com/nsgo-dev/nsgo/issues) はまだ足りないものをまとめています。
 
 ## ドキュメント
 
@@ -116,7 +116,7 @@ go tool nsgo test                   # すべてのパッケージのテストを
 
 ## コミュニティ
 
-質問やアイデア、NSGo で作ったものは Telegram グループ [@nsgo_dev](https://t.me/nsgo_dev) で歓迎しています。バグの報告や変更の提案は [issues](https://github.com/nsgo-dev/nsgo/issues) へどうぞ。作者を [GitHub](https://github.com/oneo-me)、[ブログ](https://oneo.me)、[X](https://x.com/oneo666) でフォローするか、[GitHub Sponsors](https://github.com/sponsors/oneo-me) でスポンサーになってください。
+質問やアイデア、NSGo で作ったものは Telegram グループ [@nsgo_dev](https://t.me/nsgo_dev) で歓迎しています。バグの報告や変更の提案は [issues](https://github.com/nsgo-dev/nsgo/issues) へどうぞ。公式サイト [nsgo.dev](https://nsgo.dev) をご覧ください。開発への支援は [nsgo.dev/sponsors](https://nsgo.dev/sponsors/) で受け付けています。
 
 ## スポンサー
 

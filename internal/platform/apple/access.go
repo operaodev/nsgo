@@ -11,7 +11,12 @@ import (
 // CollectText collects visible text in native subtree order. text reports
 // whether a managed view is text, including text with an empty label.
 func CollectText(native objc.ID, out *[]string, text func(objc.ID) (string, bool)) {
-	for _, child := range Subviews(native) {
+	CollectTextIn(native, out, Subviews, text)
+}
+
+// CollectTextIn collects visible text in the child order returned by children.
+func CollectTextIn(native objc.ID, out *[]string, children func(objc.ID) []objc.ID, text func(objc.ID) (string, bool)) {
+	for _, child := range children(native) {
 		if objc.Send[bool](child, sel("isHidden")) {
 			continue
 		}
@@ -21,7 +26,7 @@ func CollectText(native objc.ID, out *[]string, text func(objc.ID) (string, bool
 			}
 			continue
 		}
-		CollectText(child, out, text)
+		CollectTextIn(child, out, children, text)
 	}
 }
 

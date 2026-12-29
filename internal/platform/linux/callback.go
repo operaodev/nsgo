@@ -12,6 +12,7 @@ var (
 	cbApply          uintptr
 	cbSyncPopups     uintptr
 	cbPresentPainted uintptr
+	cbRunLate        uintptr
 	cbRun            uintptr
 	cbPangoWork      uintptr
 	cbWindowState    uintptr
@@ -33,6 +34,7 @@ var (
 	cbDragBegin        uintptr
 	cbDragUpdate       uintptr
 	cbDragEnd          uintptr
+	cbDragCancel       uintptr
 	cbZoomChanged      uintptr
 	cbRotateChanged    uintptr
 	cbGestureEnd       uintptr
@@ -51,16 +53,21 @@ var (
 	cbEntryFocusLeave                       uintptr
 	cbControlFocus                          uintptr
 	cbComponentFocusIn, cbComponentFocusOut uintptr
-	cbAlertChosen                           uintptr
+	cbAlertChosen, cbAlertStays             uintptr
 
 	cbWebLoadChanged         uintptr
 	cbWebLoadFailed          uintptr
+	cbWebCertificateRefused  uintptr
 	cbWebProcessTerminated   uintptr
 	cbWebNavigationChanged   uintptr
 	cbWebHistoryChanged      uintptr
+	cbWebFound               uintptr
+	cbWebNotFound            uintptr
 	cbWebResourceStarted     uintptr
 	cbWebPolicy              uintptr
 	cbWebCreate              uintptr
+	cbWebEnterFullScreen     uintptr
+	cbWebLeaveFullScreen     uintptr
 	cbWebPermission          uintptr
 	cbWebMessage             uintptr
 	cbWebMap                 uintptr
@@ -79,6 +86,9 @@ var (
 	cbWebDownloadFinished    uintptr
 	cbWebDownloadFailed      uintptr
 	cbWebScheme              uintptr
+	cbWebPrinter             uintptr
+	cbWebPrintFinished       uintptr
+	cbWebPrintFailed         uintptr
 
 	cbShield               uintptr
 	cbTouch                uintptr
@@ -107,6 +117,12 @@ var (
 	cbCurrentDisplayChanged uintptr
 	cbMenuActivate          uintptr
 	cbMenuIconVisible       uintptr
+	cbFocusWidget           uintptr
+	cbBarMenuShow           uintptr
+	cbBarMenuClosed         uintptr
+	cbBarTitleMotion        uintptr
+	cbBarTitleLeave         uintptr
+	cbFloatingDrag          uintptr
 	cbTick                  uintptr
 	cbTickWatch             uintptr
 	cbDeadline              uintptr
@@ -116,6 +132,7 @@ var (
 	cbNotificationAction    uintptr
 	cbNotificationClosed    uintptr
 	cbNotificationReplied   uintptr
+	cbNotificationToken     uintptr
 	cbGlobalHotKeyResponse  uintptr
 	cbGlobalHotKeyActivated uintptr
 	cbColorPickResponse     uintptr
@@ -141,9 +158,15 @@ var (
 func init() {
 	cbCloseRequest = newCallback(closeRequestCallback)
 	cbMenuIconVisible = newCallback(menuIconVisibleCallback)
+	cbFocusWidget = newCallback(focusWidgetCallback)
+	cbBarMenuShow = newCallback(barMenuShowCallback)
+	cbBarMenuClosed = newCallback(barMenuClosedCallback)
+	cbBarTitleMotion = newCallback(barTitleMotionCallback)
+	cbBarTitleLeave = newCallback(barTitleLeaveCallback)
 	cbApply = newCallback(applyCallback)
 	cbSyncPopups = newCallback(syncPopupsCallback)
 	cbPresentPainted = newCallback(presentPaintedCallback)
+	cbRunLate = newCallback(runLateCallback)
 	cbRun = newCallback(runCallback)
 	cbPangoWork = newCallback(pangoWorkCallback)
 	cbWindowState = newCallback(windowStateCallback)
@@ -159,6 +182,7 @@ func init() {
 	cbDragBegin = newCallback(dragBeginCallback)
 	cbDragUpdate = newCallback(dragUpdateCallback)
 	cbDragEnd = newCallback(dragEndCallback)
+	cbDragCancel = newCallback(dragCancelCallback)
 	cbZoomChanged = newCallback(zoomChangedCallback)
 	cbRotateChanged = newCallback(rotateChangedCallback)
 	cbGestureEnd = newCallback(gestureEndCallback)
@@ -179,6 +203,7 @@ func init() {
 	cbComponentFocusIn = newCallback(componentFocusInCallback)
 	cbComponentFocusOut = newCallback(componentFocusOutCallback)
 	cbAlertChosen = newCallback(alertChosenCallback)
+	cbAlertStays = newCallback(alertStaysCallback)
 
 	cbShield = newCallback(shieldCallback)
 	cbTouch = newCallback(touchCallback)
@@ -198,6 +223,7 @@ func init() {
 	cbDisplaysChanged = newCallback(displaysChangedCallback)
 	cbCurrentDisplayChanged = newCallback(currentDisplayChangedCallback)
 	cbMenuActivate = newCallback(menuActivateCallback)
+	cbFloatingDrag = newCallback(floatingDragCallback)
 	cbTick = newCallback(tickCallback)
 	cbTickWatch = newCallback(tickWatchCallback)
 	cbDeadline = newCallback(deadlineCallback)

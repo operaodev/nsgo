@@ -18,6 +18,15 @@ func call(fn uintptr, args ...uintptr) uintptr {
 	return r
 }
 
+// callSlice calls fn with a pre-built argument slice, avoiding the per-call
+// variadic slice heap allocation that go:uintptrescapes forces on call.
+// Callers must ensure any Go pointers converted to uintptr inside args are
+// already heap-allocated and kept alive until callSlice returns.
+func callSlice(fn uintptr, args []uintptr) uintptr {
+	r, _, _ := purego.SyscallN(fn, args...)
+	return r
+}
+
 func registerFunc(fptr any, addr uintptr) { purego.RegisterFunc(fptr, addr) }
 
 func newCallback(_ string, fn any) uintptr { return purego.NewCallback(fn) }

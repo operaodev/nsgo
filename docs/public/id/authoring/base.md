@@ -77,7 +77,7 @@ base.Slider{
 }
 ```
 
-`Axis` membuatnya vertikal, `Marks` menambahkan tanda, dan `OnChangeEnd` melaporkan saat seret berhenti.
+`Axis` membuatnya vertikal, `Marks` menambahkan tanda, dan `OnChangeEnd` melaporkan saat seret berhenti atau tombol yang ditahan dilepas.
 
 ## Rating
 
@@ -176,3 +176,24 @@ base.EmojiPicker{
 ```
 
 `ui.EmojiPicker` adalah bentuk bertemanya. `base.EmojiByShortcode` menerjemahkan kode singkat bahasa Inggris persis (seperti `:wave:` atau `:wave_tone3:`) menjadi `base.Emoji` yang dilokalkan.
+
+## Dock dan panel yang dapat diubah ukurannya
+
+`dock.Area` (`base/dock`, bertema sebagai `ui.DockArea`) menyusun grup tab dan pemisahan dengan dock opsional di kiri, kanan, dan bawah, sementara `base.ResizablePanelGroup` mengubah ukuran panel di sepanjang satu sumbu:
+
+```go
+dock.Area{
+	Layout:         layout.Get,
+	OnLayoutChange: layout.Set,
+	HandleStyle:    core.Style{Background: core.ColorBorder},
+	HandleStyleOf: func(h dock.Handle) core.Style {
+		if h.State.Active() {
+			return core.Style{Background: core.ColorAccent}
+		}
+		return core.Style{}
+	},
+	RenderPanel: renderPanel,
+}
+```
+
+`HandleStyleOf`, `HandleThumbStyleOf`, `RenderHandle`, dan `OnHandleStateChange` mengikuti `base.ResizeHandleState` setiap pembatas (`HandleIdle`, `HandleHovered`, `HandlePressed`, `HandleDragging`) sehingga pembatas yang diseret tetap disorot di luar pita 3 poinnya, sedangkan `OnDividerDrag` melaporkan ukuran langsung.

@@ -42,7 +42,7 @@ dragdrop.Area{Children: []core.Node{
 
 드래그는 지름길입니다. 같은 동작의 메뉴 항목이나 버튼도 제공하세요. `app.DragTo("id:poster", "id:playlist")`로 테스트합니다([테스트](testing.md)).
 
-다른 앱에서 드롭한 파일은 `OnFileDrop`으로 옵니다.
+다른 앱에서 드롭한 파일은 `OnFileDrop`으로 옵니다. `core.FileFromURL`은 파일의 URL을 `core.File`로 열고, 데스크톱에서는 `core.DirectoryFromURL`이 폴더의 URL을 `core.Directory`로 엽니다. 선택한 폴더와 똑같이 읽을 수 있습니다.
 
 ## 앱 밖으로 파일 보내기
 
@@ -61,6 +61,7 @@ core.View{
 
 - 상대 앱이 파일을 복사하며, `DragFilesMove`로 이동도 허용합니다.
 - `OnDragFilesEnd`는 `core.DragCopied`, `DragMoved`, `DragLinked`, `DragCancelled`를 보고합니다.
-- 휴대폰과 웹에서는 무시됩니다.
+- iOS에서는 뷰를 길게 누른 뒤 움직이면 드래그가 시작되고 상대 앱은 항상 복사하며, `IOS.LoadDragFile`은 상대 앱이 파일을 요청할 때 비로소 파일을 씁니다.
+- Android와 웹에서는 무시됩니다.
 
 `app.DragFilesOut("id:recording", core.DragCopied)`로 테스트합니다.

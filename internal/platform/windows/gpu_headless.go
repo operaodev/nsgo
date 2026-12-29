@@ -36,14 +36,13 @@ func init() { driver.GPUHeadlessHost = headlessHost{} }
 
 type headlessHost struct{}
 
-func (headlessHost) NewGPUHeadless(cfg driver.GPUViewConfig, width, height int, emit func(*driver.GPUEvent)) (driver.GPUHeadless, error) {
-	// For compute-only 1x1 headless sessions without a depth buffer, prefer hardware
-	// Vulkan 1.2+ compute (and VK_KHR_ray_query / VK_KHR_acceleration_structure when
-	// present), falling back cleanly to WGL OpenGL 4.3+ and Direct3D 11 (#4695).
-	if width == 1 && height == 1 && cfg.DepthFormat == driver.GPUFormatUndefined {
-		if vk, err := vkgpu.NewHeadless(cfg, width, height, emit); err == nil {
-			return vk, nil
+func (headlessHost) NewGPUHeadless(cfg driver.GPUViewConfig, width, height int, software bool, emit func(*driver.GPUEvent)) (driver.GPUHeadless, error) {
+	if software {
+		h, err := newWARPHeadless(cfg, width, height, emit)
+		if err != nil {
+			return nil, err
 		}
+		return h, nil
 	}
 	// Prefer hardware OpenGL 4.3+ Core via WGL so large WGSL compute kernels
 	// compile through the vendor's native compiler instead of Direct3D 11's FXC (#4738).
@@ -55,6 +54,14 @@ func (headlessHost) NewGPUHeadless(cfg driver.GPUViewConfig, width, height int, 
 		return nil, err
 	}
 	return h, nil
+}
+
+// NewGPUHeadlessCompute prefers Vulkan 1.2+ compute, with VK_KHR_ray_query and VK_KHR_acceleration_structure where present, and falls back to the device that draws (#4695).
+func (h headlessHost) NewGPUHeadlessCompute(cfg driver.GPUViewConfig, software bool, emit func(*driver.GPUEvent)) (driver.GPUHeadless, error) {
+	if vk, err := vkgpu.NewHeadless(cfg, 1, 1, software, emit); err == nil {
+		return vk, nil
+	}
+	return h.NewGPUHeadless(cfg, 1, 1, software, emit)
 }
 
 var errD3D11SoftwareAdapter = errors.New("the Direct3D 11 adapter is the Microsoft Basic Render Driver (WARP)")
@@ -71,6 +78,18 @@ func newGPUHeadless(cfg driver.GPUViewConfig, width, height int, emit func(*driv
 	return mountGPUHeadless(d3d, cfg, width, height, emit)
 }
 
+// newWARPHeadless is newGPUHeadless on WARP, whether or not the machine has a hardware adapter.
+func newWARPHeadless(cfg driver.GPUViewConfig, width, height int, emit func(*driver.GPUEvent)) (*headlessGPU, error) {
+	if err := d3dCompile.Find(); err != nil {
+		return nil, err
+	}
+	d3d, err := createD3D(d3dDriverWARP)
+	if err != nil {
+		return nil, err
+	}
+	return mountGPUDevice(d3d, cfg, width, height, emit)
+}
+
 // mountGPUHeadless takes ownership of d3d, including on failure.
 func mountGPUHeadless(d3d *comObject, cfg driver.GPUViewConfig, width, height int, emit func(*driver.GPUEvent)) (*headlessGPU, error) {
 	var desc dxgiAdapterDesc
@@ -79,10 +98,15 @@ func mountGPUHeadless(d3d *comObject, cfg driver.GPUViewConfig, width, height in
 		return nil, err
 	}
 	// Even D3D_DRIVER_TYPE_HARDWARE can return WARP on a GPU-less machine.
-	if desc.vendorID == 0x1414 && desc.deviceID == 0x008c {
+	if desc.isWARP() {
 		d3d.release()
 		return nil, errD3D11SoftwareAdapter
 	}
+	return mountGPUDevice(d3d, cfg, width, height, emit)
+}
+
+// mountGPUDevice is mountGPUHeadless on any adapter, WARP included.
+func mountGPUDevice(d3d *comObject, cfg driver.GPUViewConfig, width, height int, emit func(*driver.GPUEvent)) (*headlessGPU, error) {
 	// A device's immediate context takes one caller at a time; the lock below keeps that, and the protection keeps a debugger's or driver's thread out too.
 	if mt := d3d.query(&iidD3D11Multithread); mt != nil {
 		mt.call(multithreadSetProtected, 1)

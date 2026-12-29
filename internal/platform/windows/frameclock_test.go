@@ -124,3 +124,24 @@ func TestFrameClockParksAndCloses(t *testing.T) {
 		idle(1, 2)
 	})
 }
+
+func TestCappedFramePaceClampsToFiniteEnd(t *testing.T) {
+	if got := cappedFramePace(0, 60, 0, false); got != frameDisplay {
+		t.Fatalf("uncapped pace = %v, want frameDisplay", got)
+	}
+	if got := cappedFramePace(60, 60, 0, false); got != frameDisplay {
+		t.Fatalf("at-refresh pace = %v, want frameDisplay", got)
+	}
+	if got, want := cappedFramePace(10, 60, 0, false), 100*time.Millisecond; got != want {
+		t.Fatalf("endless 10 Hz pace = %v, want %v", got, want)
+	}
+	if got, want := cappedFramePace(10, 60, 250*time.Millisecond, true), 100*time.Millisecond; got != want {
+		t.Fatalf("10 Hz with 250ms remaining = %v, want %v", got, want)
+	}
+	if got, want := cappedFramePace(10, 60, 40*time.Millisecond, true), 40*time.Millisecond; got != want {
+		t.Fatalf("10 Hz with 40ms remaining = %v, want %v", got, want)
+	}
+	if got, want := cappedFramePace(10, 60, 500*time.Microsecond, true), minTick; got != want {
+		t.Fatalf("10 Hz with sub-minTick remaining = %v, want %v", got, want)
+	}
+}

@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 	"unicode/utf16"
 )
 
@@ -41,10 +42,7 @@ func Extract(destination string, m Manifest, archive *zip.Reader, progress func(
 	if len(expected) != 0 {
 		return fmt.Errorf("installer payload is missing %d files", len(expected))
 	}
-	if err := os.MkdirAll(destination, 0755); err != nil {
-		return err
-	}
-	root, err := os.OpenRoot(destination)
+	root, err := openDestination(destination)
 	if err != nil {
 		return err
 	}
@@ -163,15 +161,43 @@ func Extract(destination string, m Manifest, archive *zip.Reader, progress func(
 	return nil
 }
 
+var openRoot = os.OpenRoot
+
+// openDestination creates the folder to install into and opens it. The batch an uninstaller leaves outlives the installation lock and tries once a second to remove the emptied folder, so the folder can go between the two steps, which then start again. Once open it stays: Windows removes no folder that is open without FILE_SHARE_DELETE, as os.OpenRoot opens it. A folder just being removed gives the busy errors, which missing permissions give too, so the attempts end after about a second.
+func openDestination(destination string) (*os.Root, error) {
+	for attempt := 1; ; attempt++ {
+		err := os.MkdirAll(destination, 0755)
+		if err == nil {
+			var root *os.Root
+			if root, err = openRoot(destination); err == nil {
+				return root, nil
+			}
+		}
+		if attempt == 20 || !os.IsNotExist(err) && !isBusy(err) {
+			return nil, err
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
 // removeAppData removes only the entries the registered installation opted into. Upgrades and stale uninstallers never call it.
 func removeAppData(appData string, m Manifest) error {
-	if len(m.RemoveOnUninstall) == 0 {
+	return removeUninstallPaths(appData, "APPDATA", "app data", m.ID, m.RemoveOnUninstall, false)
+}
+
+// removeCacheData removes only the cache entries the registered installation opted into, waiting for WebView2's browser processes to let go of their files as the app exits.
+func removeCacheData(localAppData string, m Manifest) error {
+	return removeUninstallPaths(localAppData, "LOCALAPPDATA", "app cache", m.ID, m.RemoveCacheOnUninstall, true)
+}
+
+func removeUninstallPaths(base, env, kind, id string, names []string, wait bool) error {
+	if len(names) == 0 {
 		return nil
 	}
-	if !filepath.IsAbs(appData) {
-		return fmt.Errorf("missing or relative APPDATA")
+	if !filepath.IsAbs(base) {
+		return fmt.Errorf("missing or relative %s", env)
 	}
-	root, err := os.OpenRoot(appData)
+	root, err := os.OpenRoot(base)
 	if os.IsNotExist(err) {
 		return nil
 	}
@@ -179,9 +205,16 @@ func removeAppData(appData string, m Manifest) error {
 		return err
 	}
 	defer root.Close()
-	for _, name := range m.RemoveOnUninstall {
-		if err := removeDataPath(root, m.ID+"/"+name); err != nil {
-			return fmt.Errorf("removing app data %q: %w", name, err)
+	deadline := time.Now().Add(busyTimeout)
+	for _, name := range names {
+		var err error
+		if wait {
+			err = waitWhileBusy(deadline, func() error { return removeDataPath(root, id+"/"+name) })
+		} else {
+			err = removeDataPath(root, id+"/"+name)
+		}
+		if err != nil {
+			return fmt.Errorf("removing %s %q: %w", kind, name, err)
 		}
 	}
 	return nil
@@ -357,8 +390,9 @@ func RemoveInstalled(destination string, m Manifest, recorded InstalledRecord, k
 
 	var first error
 	candidateDirs := map[string]string{}
+	deadline := time.Now().Add(busyTimeout)
 	for _, name := range files {
-		if err := root.Remove(name); err != nil && !os.IsNotExist(err) && first == nil {
+		if err := waitWhileBusy(deadline, func() error { return root.Remove(name) }); err != nil && !os.IsNotExist(err) && first == nil {
 			first = err
 		}
 		collectAncestorDirs(candidateDirs, name)
@@ -392,6 +426,8 @@ func RemoveInstalled(destination string, m Manifest, recorded InstalledRecord, k
 	if first != nil {
 		return first
 	}
+	// Windows removes no folder that is still open.
+	root.Close()
 	_ = os.Remove(destination) // succeeds only when the installation root is empty
 	return nil
 }

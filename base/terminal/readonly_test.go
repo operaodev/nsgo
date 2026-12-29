@@ -56,7 +56,11 @@ func TestReadOnlyKeepsSelectionAndCopy(t *testing.T) {
 	if !selected {
 		t.Fatal("a double click selected nothing in a read-only view")
 	}
-	app.Key("meta+c")
+	copyKey := "meta+c"
+	if foreignKeys(app, ref) {
+		copyKey = "ctrl+shift+c"
+	}
+	app.Key(copyKey)
 	app.Settle()
 	if got := app.Clipboard; got != "hello" {
 		t.Fatalf("copied %q, want hello", got)

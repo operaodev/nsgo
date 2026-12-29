@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"errors"
 	"fmt"
 	"maps"
 	"os"
@@ -12,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/nsgo-dev/nsgo/core"
 	"github.com/nsgo-dev/nsgo/internal/driver"
@@ -33,6 +35,7 @@ func TestAppDirs(t *testing.T) {
 		{"windows", "a:stream", filepath.Join(`C:\r`, "default"), filepath.Join(`C:\l`, "default"), filepath.Join(`C:\l`, "default", "Logs")},
 		{"android", "dev.app", "", "", ""},
 		{"js", "dev.app", "", "", ""},
+		{"wasip1", "dev.app", "", "", ""},
 	} {
 		data, cache, logs := appDirs(c.goos, c.id, get)
 		if data != filepath.FromSlash(c.data) && data != c.data || cache != filepath.FromSlash(c.cache) && cache != c.cache {
@@ -721,9 +724,21 @@ func TestAppConfigDir(t *testing.T) {
 			t.Errorf("%s %v: %q, want %q", c.goos, c.env, got, c.want)
 		}
 	}
-	for _, bad := range []string{"", ".", "..", "../x", "a/b", `a\b`} {
+	for _, bad := range []string{"", ".", "..", "../x", "a/b", `a\b`, "a\x00b", ":", "C:evil", "foo:bar"} {
 		if got := appConfigDir("linux", bad, "/data", func(k string) string { return map[string]string{"HOME": "/h"}[k] }); got != filepath.FromSlash("/h/.config/default") {
 			t.Errorf("an ID naming no directory (%q): %q", bad, got)
+		}
+	}
+}
+
+func TestCoreAppDirsMatchesEngine(t *testing.T) {
+	for _, id := range []string{"dev.app", "io.github.everyx.xtty", "", "..", "C:evil"} {
+		data, cache, logs := AppDirs(id)
+		config := AppConfigDir(id, data)
+		got := core.AppDirs(id)
+		want := core.AppDirectories{Data: data, Cache: cache, Logs: logs, Config: config}
+		if got != want {
+			t.Errorf("core.AppDirs(%q) = %+v, want engine %+v", id, got, want)
 		}
 	}
 }
@@ -843,9 +858,9 @@ func TestFileStorageLogReplaysWholeChanges(t *testing.T) {
 		t.Fatalf("storage.log = %q", log)
 	}
 
-	// A line that is no change ends the replay.
+	// A damaged complete line is skipped, and whole changes after it apply.
 	os.WriteFile(logPath, []byte(`["set","a","3"]`+"\n"+`["set","a"]`+"\n"+`["remove","b"]`+"\n"), 0o600)
-	if got := loadFile(t, dir); len(got) != 2 || got["a"] != "3" || got["b"] != "2" {
+	if got := loadFile(t, dir); len(got) != 1 || got["a"] != "3" {
 		t.Fatalf("entries = %v", got)
 	}
 
@@ -888,6 +903,125 @@ func TestFileStorageKeepsAnotherProcessesAppends(t *testing.T) {
 	}
 }
 
+func TestFileStorageKeepsEachDamagedCopy(t *testing.T) {
+	dir := t.TempDir()
+	path, logPath := filepath.Join(dir, "storage.json"), filepath.Join(dir, "storage.log")
+	const first, second = "{first", "{second"
+	for i, content := range []string{first, second} {
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(logPath, []byte(`["set","k","`+strconv.Itoa(i)+`"]`+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if keys := graphOn(NewStorage(&fileStorage{path: path})).Keys(); len(keys) != 0 {
+			t.Fatalf("run %d: keys = %v", i, keys)
+		}
+	}
+	for _, c := range []struct{ path, want string }{
+		{path + ".corrupt", first},
+		{path + ".corrupt.2", second},
+		{logPath + ".corrupt", `["set","k","0"]` + "\n"},
+		{logPath + ".corrupt.2", `["set","k","1"]` + "\n"},
+	} {
+		if data, err := os.ReadFile(c.path); err != nil || string(data) != c.want {
+			t.Fatalf("%s = %q, %v; want %q", c.path, data, err, c.want)
+		}
+	}
+}
+
+func TestFileStorageDamagedMiddleLogLineKeepsLaterChanges(t *testing.T) {
+	dir := t.TempDir()
+	path, logPath := filepath.Join(dir, "storage.json"), filepath.Join(dir, "storage.log")
+	whole := `["set","a","one"]` + "\n" +
+		`["set","b","two"]` + "\n" +
+		`["set","c","three"]` + "\n" +
+		`["set","d","four"]` + "\n"
+	damaged := []byte(whole)
+	line2 := len(`["set","a","one"]` + "\n")
+	for i := line2; i < line2+16; i++ {
+		damaged[i] = 0
+	}
+	if err := os.WriteFile(logPath, damaged, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	store := NewStorage(&fileStorage{path: path})
+	s := graphOn(store)
+	got := map[string]string{}
+	for _, k := range s.Keys() {
+		v, _ := s.GetItem(k)
+		got[k] = v
+	}
+	want := map[string]string{"a": "one", "c": "three", "d": "four"}
+	if !maps.Equal(got, want) {
+		t.Fatalf("entries = %v, want %v", got, want)
+	}
+	var damagedErr *core.StorageDamagedError
+	if !errors.As(s.Damaged(), &damagedErr) {
+		t.Fatalf("Damaged() = %v, want *core.StorageDamagedError", s.Damaged())
+	}
+	if damagedErr.Path != logPath {
+		t.Fatalf("Path = %q, want %q", damagedErr.Path, logPath)
+	}
+	if data, err := os.ReadFile(damagedErr.Copy); err != nil || string(data) != string(damaged) {
+		t.Fatalf("copy at %s = %q, %v", damagedErr.Copy, data, err)
+	}
+	if err := s.SetItem("e", "five"); err != nil {
+		t.Fatal(err)
+	}
+	want["e"] = "five"
+	if reloaded := loadFile(t, dir); !maps.Equal(reloaded, want) {
+		t.Fatalf("reloaded entries = %v, want %v", reloaded, want)
+	}
+}
+
+func TestFileStorageReportsDamagedCopies(t *testing.T) {
+	dir := t.TempDir()
+	path, logPath := filepath.Join(dir, "storage.json"), filepath.Join(dir, "storage.log")
+	if err := os.WriteFile(path, []byte("{oops"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(logPath, []byte(`["set","a","1"]`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	store := NewStorage(&fileStorage{path: path})
+	s := graphOn(store)
+	if err := s.Err(); err != nil {
+		t.Fatalf("Err() = %v after damaged storage was set aside, want nil", err)
+	}
+	var damagedErr *core.StorageDamagedError
+	if !errors.As(s.Damaged(), &damagedErr) {
+		t.Fatalf("Damaged() = %v, want *core.StorageDamagedError", s.Damaged())
+	}
+	if damagedErr.Path != path || damagedErr.Copy != path+".corrupt" {
+		t.Fatalf("damage = %+v, want path %s and copy %s", damagedErr, path, path+".corrupt")
+	}
+	if data, err := os.ReadFile(damagedErr.Copy); err != nil || string(data) != "{oops" {
+		t.Fatalf("copy at %s = %q, %v", damagedErr.Copy, data, err)
+	}
+	if !strings.Contains(s.Damaged().Error(), logPath+".corrupt") {
+		t.Fatalf("Damaged() = %v, want the log copy path too", s.Damaged())
+	}
+	if !errors.As(store.Damaged(), &damagedErr) {
+		t.Fatalf("Store.Damaged() = %v, want *core.StorageDamagedError", store.Damaged())
+	}
+}
+
+func TestFileStorageCleansStaleTempFiles(t *testing.T) {
+	dir := t.TempDir()
+	stale := filepath.Join(dir, ".storage-123.tmp")
+	if err := os.WriteFile(stale, []byte("stale"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s := graphOn(NewStorage(&fileStorage{path: filepath.Join(dir, "storage.json")}))
+	if err := s.SetItem("a", "1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(stale); !os.IsNotExist(err) {
+		t.Fatalf("stale temp file still exists: %v", err)
+	}
+}
+
 func TestFileStorageSetsADamagedFileAsideWithItsLog(t *testing.T) {
 	dir := t.TempDir()
 	path, logPath := filepath.Join(dir, "storage.json"), filepath.Join(dir, "storage.log")
@@ -908,5 +1042,36 @@ func TestFileStorageSetsADamagedFileAsideWithItsLog(t *testing.T) {
 	}
 	if got := loadFile(t, dir); !maps.Equal(got, map[string]string{"b": "2"}) {
 		t.Fatalf("entries = %v", got)
+	}
+}
+
+// sharedPlatformStorage reports changes made elsewhere.
+type sharedPlatformStorage struct {
+	platformStorageRecorder
+	changed func(keys ...string)
+}
+
+func (b *sharedPlatformStorage) Watch(changed func(keys ...string)) { b.changed = changed }
+
+func (b *sharedPlatformStorage) Read(key string) (string, bool, error) { return "elsewhere", true, nil }
+
+func TestStorageBackendAdaptsReports(t *testing.T) {
+	backend := &sharedPlatformStorage{}
+	s := graphOn(NewStorage(backend))
+	if v, _ := s.GetItem("kept"); v != "old" || backend.changed == nil {
+		t.Fatalf("loaded value = %q, watched = %v", v, backend.changed != nil)
+	}
+	backend.changed("kept")
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
+		if v, _ := s.GetItem("kept"); v == "elsewhere" {
+			break
+		} else if time.Now().After(deadline) {
+			t.Fatalf("kept = %q after the report", v)
+		}
+	}
+
+	// A platform without reports gets no hook.
+	if _, ok := any(storageBackend{&platformStorageRecorder{}}).(core.StorageBackendWithChanges); ok {
+		t.Fatal("a platform that reports nothing is watched")
 	}
 }

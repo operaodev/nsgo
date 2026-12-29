@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -101,13 +102,13 @@ func (a *App) Pan(selector string, translations ...driver.Point) {
 		return
 	}
 	v := a.gestureView(selector, driver.EventPan)
-	at, page := v.center()
+	_, page := v.center()
 	pointer := a.defaultPanPointer()
 	a.gesture(v, driver.EventPan, len(translations), func(ev *driver.Event, i int) {
 		t := translations[i]
 		p := driver.Point{X: page.X + t.X, Y: page.Y + t.Y}
 		ev.Point = t
-		ev.Position = driver.Point{X: at.X + t.X, Y: at.Y + t.Y}
+		ev.Position = v.localPoint(p)
 		ev.PagePosition = p
 		ev.ScreenPosition = a.screenPoint(p)
 		ev.Pointer = pointer
@@ -143,9 +144,10 @@ func (a *App) Pinch(selector string, scales ...float32) {
 func (a *App) Wheel(selector string, delta driver.Point, mods driver.Modifiers) {
 	a.t.Helper()
 	a.step("wheel(%s, %v)", selector, delta)
-	v := a.gestureView(selector, driver.EventWheel)
+	m := a.Find(selector)
+	v := a.wheelView(selector, m)
 	if a.target != nil {
-		page := a.target.reveal(v)
+		page := a.target.reveal(m)
 		// The surface takes the scroll-offset delta, opposite to content movement, matching Scroll.
 		offset := driver.Point{X: -delta.X, Y: -delta.Y}
 		if err := a.target.surface.Wheel(page, offset, mods); errors.Is(err, testhost.ErrNoMouse) {
@@ -157,16 +159,16 @@ func (a *App) Wheel(selector string, delta driver.Point, mods driver.Modifiers) 
 		a.done()
 		return
 	}
-	_, page := v.center()
-	if a.wheelTaker(v, page, driver.Event{Kind: driver.EventWheel, Phase: driver.GestureChanged, Delta: delta, Modifiers: mods}) == nil {
+	_, page := m.center()
+	if a.wheelTaker(v, page, delta, driver.Event{Kind: driver.EventWheel, Phase: driver.GestureChanged, Delta: delta, Modifiers: mods}) == nil {
 		a.wheelScroll(v, delta)
 	}
 }
 
-// wheelTaker asks the views with OnWheel from v out to the first scroll view around it for wheel event ev at page point page, as a platform does, and returns the one that used it, nil when none did: one that declines passes it on. A touchpad's passes over views that take only notches.
-func (a *App) wheelTaker(v *View, page driver.Point, ev driver.Event) *View {
+// wheelTaker asks the views with OnWheel from v out to the first scroll view around it for wheel event ev (with initial movement move) at page point page, as a platform does, and returns the one that used it, nil when none did: one whose WheelActivation does not match or whose handler declines passes it on.
+func (a *App) wheelTaker(v *View, page, move driver.Point, ev driver.Event) *View {
 	for p := v; p != nil && p.Kind != KindScroll; p = p.Parent {
-		if !p.Events.Has(driver.EventWheel) || ev.Precise && p.Props.WheelNotchesOnly {
+		if !p.Events.Has(driver.EventWheel) || !p.Props.WheelActivation.Matches(ev.Precise, float64(move.X), float64(move.Y)) {
 			continue
 		}
 		ev.ID, ev.Point = p.ID, p.localPoint(page)
@@ -208,8 +210,9 @@ func (a *App) wheelScroll(v *View, delta driver.Point) bool {
 // platform's trackpad gesture by the deltas' sum, without momentum.
 func (a *App) TouchpadScroll(selector string, velocity driver.Point, deltas ...driver.Point) {
 	a.t.Helper()
-	v := a.gestureView(selector, driver.EventWheel)
-	_, page := v.center()
+	m := a.Find(selector)
+	v := a.wheelView(selector, m)
+	_, page := m.center()
 	if a.target != nil {
 		// The platform's trackpad gesture, by the deltas' sum, its offset
 		// against the content's way.
@@ -222,8 +225,17 @@ func (a *App) TouchpadScroll(selector string, velocity driver.Point, deltas ...d
 		a.done()
 		return
 	}
+	var firstMove driver.Point
+	firstMoveIdx := 0
+	for i, d := range deltas {
+		if d.X != 0 || d.Y != 0 {
+			firstMove = d
+			firstMoveIdx = i
+			break
+		}
+	}
 	// The gesture's first event decides who takes it, the rest following it.
-	taker := a.wheelTaker(v, page, driver.Event{Kind: driver.EventWheel, Precise: true, Phase: driver.GestureBegan})
+	taker := a.wheelTaker(v, page, firstMove, driver.Event{Kind: driver.EventWheel, Precise: true, Phase: driver.GestureBegan})
 	if taker == nil {
 		var sum driver.Point
 		for _, d := range deltas {
@@ -232,13 +244,40 @@ func (a *App) TouchpadScroll(selector string, velocity driver.Point, deltas ...d
 		a.wheelScroll(v, sum)
 		return
 	}
+	start := 0
+	if taker.Props.WheelActivation.MinHorizontalRatio > 0 {
+		start = firstMoveIdx
+	}
 	ev := driver.Event{Kind: driver.EventWheel, ID: taker.ID, Point: taker.localPoint(page), Precise: true}
-	for _, d := range deltas {
+	for _, d := range deltas[start:] {
 		ev.Phase, ev.Delta = driver.GestureChanged, d
 		a.dispatch(ev)
 	}
 	ev.Phase, ev.Delta, ev.Velocity = driver.GestureEnded, driver.Point{}, velocity
 	a.dispatch(ev)
+}
+
+// wheelView returns the view that handles wheel/touchpad scrolling at m's
+// center: walking up from the frontmost hit view (falling back to m itself if
+// off-screen), an inner KindScroll takes precedence over an enclosing
+// EventWheel, matching platform wheelTargets.
+func (a *App) wheelView(selector string, m *View) *View {
+	a.t.Helper()
+	if m != nil {
+		_, at := m.center()
+		for p := a.viewAt(at, func(*View) bool { return true }); p != nil; p = p.Parent {
+			if p.Kind == KindScroll || p.Events.Has(driver.EventWheel) {
+				return p
+			}
+		}
+		for p := m; p != nil; p = p.Parent {
+			if p.Kind == KindScroll || p.Events.Has(driver.EventWheel) {
+				return p
+			}
+		}
+	}
+	a.t.Fatalf("nsgotest: no wheel view at %q", selector)
+	return nil
 }
 
 // Rotate rotates the view selector matches, or the one around it with a
@@ -290,10 +329,10 @@ func (a *App) gesture(v *View, kind driver.EventKind, n int, step func(*driver.E
 	send(driver.GestureEnded, n-1)
 }
 
-// ChooseMenu chooses the application menu item at path, its labels from the menu bar down, such as "File", "New": of Menu, which on macOS is the one the main window or the app's function sent last, and on other desktops the main window's or else the one the app's function set. Headless, as the desktop platforms do, an editing role goes to the focused field first, its OnSelect running when no field takes it, and an item without OnSelect carries out its standard role: Close, Quit, Minimize, Zoom, Toggle Full Screen and the editing roles; a role the model does not carry out fails the step. Under nsgo test -target an item without OnSelect skips the test.
+// ChooseMenu chooses the application menu item at path, its labels from the menu bar down, such as "File", "New": of Menu, which on macOS is the one a window or the app's function sent last, and on other desktops the main window's or else the one the app's function set; Surface.ChooseMenu chooses from another window's. Headless, as the desktop platforms do, an editing role goes to the focused field first, its OnSelect running when no field takes it, and an item without OnSelect carries out its standard role: Close, Quit, Minimize, Zoom, Toggle Full Screen and the editing roles; a role the model does not carry out fails the step. Under nsgo test -target an item without OnSelect skips the test.
 func (a *App) ChooseMenu(path ...string) {
 	a.t.Helper()
-	items := a.menu
+	items, tree := a.shownMenu()
 	for i, label := range path {
 		var found *driver.MenuEntry
 		for k := range items {
@@ -321,7 +360,7 @@ func (a *App) ChooseMenu(path ...string) {
 				a.done()
 				return
 			}
-			a.chooseMenuEntry(*found)
+			a.chooseMenuEntry(*found, tree)
 			return
 		}
 		items = found.Items
@@ -568,14 +607,14 @@ func (a *App) lookupHotKey(key string) (hotKeyRecord, bool) {
 	return hotKeyRecord{}, false
 }
 
-// OpenLinks asks the app to open links, as the system does with a link of one of its URL schemes (url_schemes), or one a second launch on Windows and Linux names. The first registered desktop.OnOpenLinks or mobile.OnOpenLinks handler takes any waiting links. Runs headless and on iOS and Android targets.
+// OpenLinks asks the app to open links, as the system does with a link of one of its URL schemes (url_schemes), or one a second launch on Windows and Linux names. The first registered desktop.OnOpenLinks or mobile.OnOpenLinks handler takes any waiting links. Runs headless and on macOS, Windows, Linux, iOS and Android targets.
 func (a *App) OpenLinks(links ...string) {
 	a.t.Helper()
 	if a.target != nil {
 		a.step("openLinks(%q)", links)
 		surface, ok := a.target.surface.(testhost.OpenLinksSurface)
 		if !ok {
-			a.t.Skip("nsgotest: OpenLinks runs headless and on iOS and Android targets")
+			a.t.Skip("nsgotest: OpenLinks runs headless and on macOS, Windows, Linux, iOS and Android targets")
 		}
 		surface.OpenLinks(slices.Clone(links))
 		a.done()
@@ -653,8 +692,8 @@ func (a *App) ClosePopup() {
 	}
 	if a.popupID != 0 {
 		a.postTo(a.popupTree, driver.Event{Kind: driver.EventMenuClosed, Count: a.popupID})
-		a.clearPopupMenu()
 	}
+	a.clearPopupMenu()
 	a.Settle()
 }
 
@@ -685,7 +724,7 @@ func (a *App) EditMenuItems() []string {
 	return out
 }
 
-// ChooseEditAction chooses action from the touch edit menu an input opened with Ref.OpenEditMenu and closes the menu: EditPaste pastes the model's clipboard into the input (EventPaste), while EditCut, EditCopy and EditSelectAll report EventEditAction to it.
+// ChooseEditAction chooses action from the touch edit menu an input opened with Ref.OpenEditMenu and closes the menu: EditPaste pastes the model's clipboard into the input (EventPaste), while EditCut, EditCopy and EditSelectAll report EventEditAction to it. On Android it chooses in the system's own menu, with the clipboard's text put on the system's clipboard for EditPaste; the other targets skip there.
 func (a *App) ChooseEditAction(action core.EditAction) {
 	a.t.Helper()
 	a.step("chooseEditAction(%d)", action)
@@ -698,16 +737,28 @@ func (a *App) ChooseEditAction(action core.EditAction) {
 	}
 	v := m.Input
 	a.EditMenu = nil
+	var clip driver.PasteEvent
 	if action == core.EditPaste {
 		hasClip := a.Clipboard != "" || len(a.ClipboardImage) > 0 || len(a.ClipboardFiles) > 0
 		if !hasClip {
 			a.t.Fatalf("nsgotest: edit menu Paste is hidden while clipboard is empty")
 		}
-		p := driver.PasteEvent{Text: a.Clipboard, URIs: slices.Clone(a.ClipboardFiles)}
+		clip = driver.PasteEvent{Text: a.Clipboard, HTML: a.clipboardHTML(), URIs: slices.Clone(a.ClipboardFiles)}
 		if len(a.ClipboardImage) > 0 {
-			p.Files = []driver.PastedFile{{MIME: "image/png", Data: bytes.Clone(a.ClipboardImage)}}
+			clip.Files = []driver.PastedFile{{MIME: "image/png", Data: bytes.Clone(a.ClipboardImage)}}
 		}
-		a.dispatch(driver.Event{Kind: driver.EventPaste, ID: v.ID, Data: &p})
+	}
+	if a.target != nil {
+		s, ok := a.target.surface.(testhost.EditMenuSurface)
+		if !ok {
+			a.t.Skipf("nsgotest: %s: the test cannot choose in the system's edit menu on this platform yet", a.stepName)
+		}
+		a.target.check(s.ChooseEditAction(action, clip))
+		a.done()
+		return
+	}
+	if action == core.EditPaste {
+		a.dispatch(driver.Event{Kind: driver.EventPaste, ID: v.ID, Data: &clip})
 		a.Settle()
 		return
 	}
@@ -726,7 +777,7 @@ func (a *App) CloseEditMenu() {
 func (a *App) CloseWindow() bool {
 	a.t.Helper()
 	a.step("closeWindow()")
-	if a.target == nil && (a.appTree == nil || a.tree == a.appTree) {
+	if app := a.app(); a.target == nil && (app.appTree == nil || a.tree == app.appTree) {
 		a.t.Fatal("nsgotest: no window to close: CloseWindow needs a main window open: a macOS environment, or StartApp with a Windows or Linux one")
 	}
 	w := a.tree
@@ -754,6 +805,30 @@ func (a *App) requestQuit(forced bool) {
 	} else {
 		a.t.Skip("nsgotest: RequestQuit runs headless or on a desktop target")
 	}
+}
+
+// RequestRestart sends a restart request, as desktop.RequestRestart does, to the app's OnQuitRequest handlers. An approved request counts in Quits and Restarts. The step runs headless and on macOS, Windows and Linux.
+func (a *App) RequestRestart() {
+	a.t.Helper()
+	a.step("requestRestart()")
+	a.requestRestart()
+	a.done()
+}
+
+func (a *App) requestRestart() {
+	a.t.Helper()
+	request := a.root.RequestRestart
+	if t := a.target; t != nil {
+		t.mu.Lock()
+		cx := t.appScope
+		t.mu.Unlock()
+		if cx == nil {
+			a.t.Fatal("nsgotest: RequestRestart: the platform has not rendered the app yet")
+		}
+		request = cx.RequestRestart
+	}
+	a.Post(request)
+	a.Settle()
 }
 
 // HeaderBack presses the back button in the system header of the screen
@@ -1148,6 +1223,77 @@ func (a *App) EndWebProcess(selector string) {
 	}
 }
 
+// StartWebDownload simulates a download starting in the web view selector
+// matches in headless tests. When the view has OnDownloadStart, it delivers
+// EventWebDownloadStart and waits for the app's decision: a non-empty path
+// writes body to that destination (staged beside it and atomically renamed)
+// and reports WebDownloadStarted and WebDownloadFinished to OnDownload (when
+// set), while "" cancels without writing. Without OnDownloadStart, when
+// OnDownload is set, it writes body under DownloadDir/<id>/<filename> and
+// reports started and finished; with neither it cancels and writes nothing.
+// It returns the download's ID (req.ID when set, or a generated ID).
+func (a *App) StartWebDownload(selector string, req core.WebDownloadRequest, body []byte) string {
+	a.t.Helper()
+	a.step("startWebDownload(%s, %q)", selector, req.URL)
+	v := a.FindMounted(selector)
+	if v.Kind != KindWeb {
+		a.t.Fatalf("nsgotest: %q is not a web view", selector)
+	}
+	if a.target != nil {
+		a.t.Skipf("nsgotest: the test reports what a platform would (%s): it runs headless only", a.stepName)
+	}
+	if req.ID == "" {
+		a.webDownloadSeq++
+		req.ID = "dl-" + strconv.Itoa(a.webDownloadSeq)
+	}
+	req.SuggestedFilename = driver.SanitizeWebDownloadFilename(req.SuggestedFilename)
+	if req.TotalBytes == 0 && len(body) > 0 {
+		req.TotalBytes = int64(len(body))
+	}
+	if v.Web.DownloadStart {
+		if a.webDownloads == nil {
+			a.webDownloads = map[string]*simWebDownload{}
+		}
+		a.webDownloads[req.ID] = &simWebDownload{viewID: v.ID, req: req, body: slices.Clone(body)}
+		r := req
+		a.dispatch(driver.Event{Kind: driver.EventWebDownloadStart, ID: v.ID, Data: &r})
+		return req.ID
+	}
+	if v.Web.DownloadDir == "" {
+		return req.ID
+	}
+	dest := filepath.Join(v.Web.DownloadDir, req.ID, req.SuggestedFilename)
+	if err := writeSimulatedWebDownload(dest, req.ID, body); err != nil {
+		if v.Events.Has(driver.EventDownload) {
+			dl := core.WebDownload{
+				State:    core.WebDownloadFailed,
+				ID:       req.ID,
+				URL:      req.URL,
+				Filename: req.SuggestedFilename,
+				Path:     dest,
+				Message:  err.Error(),
+			}
+			a.dispatch(driver.Event{Kind: driver.EventDownload, ID: v.ID, Data: &dl})
+		}
+		return req.ID
+	}
+	if v.Events.Has(driver.EventDownload) {
+		started := core.WebDownload{
+			State:    core.WebDownloadStarted,
+			ID:       req.ID,
+			URL:      req.URL,
+			Filename: req.SuggestedFilename,
+			Path:     dest,
+		}
+		finished := started
+		finished.State = core.WebDownloadFinished
+		finished.Bytes = int64(len(body))
+		a.dispatch(driver.Event{Kind: driver.EventDownload, ID: v.ID, Data: &started})
+		a.dispatch(driver.Event{Kind: driver.EventDownload, ID: v.ID, Data: &finished})
+	}
+	return req.ID
+}
+
 // PostMessage reports that the page the web view selector matches loaded posted data, from its top frame: at its Src, its HTML's BaseURL, or about:blank for HTML without one. The web view need only be mounted, as Navigate's.
 func (a *App) PostMessage(selector, data string) {
 	a.t.Helper()
@@ -1326,15 +1472,10 @@ func (a *App) AnswerScript(selector, result, errText string) {
 	v := a.Find(selector)
 	for i := v.answered; i < len(v.WebCommands); i++ {
 		c := v.WebCommands[i]
-		at := strings.Index(c.Value, "nsgo-evaluate:")
-		if c.Command != WebInjectJavaScript || at < 0 {
+		marker, ok := driver.WebEvaluateMarker(c.Value)
+		if c.Command != WebInjectJavaScript || !ok {
 			continue
 		}
-		end := strings.IndexByte(c.Value[at+len("nsgo-evaluate:"):], ':')
-		if end < 0 {
-			continue
-		}
-		marker := c.Value[at : at+len("nsgo-evaluate:")+end+1]
 		v.answered = i + 1
 		answer := map[string]string{"json": result}
 		if errText != "" {

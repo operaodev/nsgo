@@ -77,7 +77,7 @@ base.Slider{
 }
 ```
 
-`Axis` lo pone en vertical, `Marks` añade marcas y `OnChangeEnd` avisa cuando termina un arrastre.
+`Axis` lo pone en vertical, `Marks` añade marcas y `OnChangeEnd` avisa cuando termina un arrastre o se suelta una tecla mantenida.
 
 ## Rating
 
@@ -176,3 +176,24 @@ base.EmojiPicker{
 ```
 
 `ui.EmojiPicker` es la forma con tema. `base.EmojiByShortcode` resuelve un código corto exacto en inglés (como `:wave:` o `:wave_tone3:`) a su `base.Emoji` localizado.
+
+## Dock y paneles redimensionables
+
+`dock.Area` (`base/dock`, con tema como `ui.DockArea`) organiza grupos de pestañas y divisiones con paneles acoplables opcionales a la izquierda, derecha y abajo, y `base.ResizablePanelGroup` redimensiona paneles a lo largo de un eje:
+
+```go
+dock.Area{
+	Layout:         layout.Get,
+	OnLayoutChange: layout.Set,
+	HandleStyle:    core.Style{Background: core.ColorBorder},
+	HandleStyleOf: func(h dock.Handle) core.Style {
+		if h.State.Active() {
+			return core.Style{Background: core.ColorAccent}
+		}
+		return core.Style{}
+	},
+	RenderPanel: renderPanel,
+}
+```
+
+`HandleStyleOf`, `HandleThumbStyleOf`, `RenderHandle` y `OnHandleStateChange` siguen el `base.ResizeHandleState` de cada divisor (`HandleIdle`, `HandleHovered`, `HandlePressed`, `HandleDragging`) para mantener resaltado el divisor arrastrado fuera de su franja de 3 puntos, mientras `OnDividerDrag` informa los tamaños en vivo.

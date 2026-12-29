@@ -38,17 +38,25 @@ func registerPaste() {
 		return
 	}
 	classFieldEditor = register("NsgoFieldEditor", apple.Class("NSTextView"), nil, append(append(editorCursor(), []objc.MethodDef{
+		editorDrawMethod(),
 		{Cmd: sel("resignFirstResponder"), Fn: func(self objc.ID, cmd objc.SEL) bool {
 			pasteInput(self).commitMarked(self)
 			return apple.SendSuper[bool](self, cmd)
 		}},
+		{Cmd: sel("setMarkedText:selectedRange:replacementRange:"), Fn: func(self objc.ID, cmd objc.SEL, str objc.ID, selected, replacement apple.NSRange) {
+			handleSetMarkedText(self, cmd, str, selected, replacement, false)
+		}},
 		{Cmd: selUnmarkText, Fn: func(self objc.ID, cmd objc.SEL) {
+			if in := pasteInput(self); in != nil {
+				in.markedClausesText = ""
+				in.markedClauses = nil
+			}
 			apple.Super(self, cmd)
 			pasteInput(self).compositionChanged()
 		}},
 		{Cmd: selFirstRectForRange, Fn: firstRectForCharacterRange},
 	}...), pasteEditorMethods()...))
-	classFieldCell = register("NsgoFieldCell", apple.Class("NSTextFieldCell"), nil, append(editorAccessMethods(true), objc.MethodDef{
+	classFieldCell = register("NsgoFieldCell", apple.Class("NSTextFieldCell"), nil, append(editorAccessMethods(true), fieldCellDrawMethod(), fieldCellEditorMethod(), objc.MethodDef{
 		Cmd: sel("fieldEditorForView:"),
 		Fn: func(self objc.ID, _ objc.SEL, control objc.ID) objc.ID {
 			v := views[control]
@@ -101,7 +109,12 @@ func registerWindowDelegate() {
 				if s := windowSurface(window); s != nil {
 					s.fullScreenTransition.next = nil
 					s.refresh()
+					hide := s.fullScreenTransition.hide
+					s.fullScreenTransition.hide = false
 					s.finishFullScreenTransition(false)
+					if hide {
+						s.orderWindowOut()
+					}
 				}
 			},
 		}, {

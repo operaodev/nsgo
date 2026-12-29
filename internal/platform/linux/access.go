@@ -11,7 +11,9 @@ import (
 
 	"github.com/ebitengine/purego"
 
+	"github.com/nsgo-dev/nsgo/desktop/locales"
 	"github.com/nsgo-dev/nsgo/internal/driver"
+	"github.com/nsgo-dev/nsgo/internal/platform/viewtree"
 )
 
 // Accessibility goes through GTK's GtkAccessible, which AT-SPI exposes,
@@ -21,7 +23,8 @@ import (
 //
 // GTK keeps a widget's role from its construction, so the views of a
 // batch get theirs as they are made, from the props and events the batch
-// carries (prepareRoles). A canvas's named parts are accessible children:
+// carries (prepareRoles), and a view whose role changes later gets a new
+// widget (syncRoles). A canvas's named parts are accessible children:
 // empty labels of their role at their bounds, which take no pointer.
 // Live regions and ItemAnnounce are announcements
 // (gtk_accessible_announce). GTK has no custom actions, nor grouping.
@@ -120,6 +123,7 @@ var accEnums struct {
 	propLabel       int32
 	propDescription int32
 	propValueText   int32
+	propShortcuts   int32
 	propLevel       int32
 	propMultiSel    int32
 	propValueMin    int32
@@ -138,6 +142,7 @@ func initAccessEnums() {
 	accEnums.propLabel = enumValue("property", "label")
 	accEnums.propDescription = enumValue("property", "description")
 	accEnums.propValueText = enumValue("property", "value-text")
+	accEnums.propShortcuts = enumValue("property", "key-shortcuts")
 	accEnums.propLevel = enumValue("property", "level")
 	accEnums.propMultiSel = enumValue("property", "multi-selectable")
 	accEnums.propValueMin = enumValue("property", "value-min")
@@ -236,14 +241,19 @@ var roleNicks = [...]string{
 	driver.RoleMenuItemCheckbox: "menu-item-checkbox", driver.RoleMenuItemRadio: "menu-item-radio",
 	driver.RoleStatus: "status", driver.RoleSearchField: "search-box",
 	driver.RoleTreeGrid: "tree-grid", driver.RoleRowHeader: "row-header",
+	driver.RoleTabPanel: "tab-panel", driver.RoleList: "list", driver.RoleListItem: "list-item", driver.RoleTimer: "timer",
 }
 
-// roleNick returns the GTK role of a view: its Role's, else a text's
-// label, a pressable view's button, a labelled image's img, another
-// labelled view's group, and generic for the rest.
+// roleNick returns the GTK role of a view: its Role's, else generic for
+// an AccessibleNo view with no role, a text's label, a pressable view's
+// button, a labelled image's img, another labelled view's group, and
+// generic for the rest.
 func roleNick(kind driver.ViewKind, p *driver.ViewProps, pressable bool) string {
 	if int(p.Role) < len(roleNicks) && roleNicks[p.Role] != "" {
 		return roleNicks[p.Role]
+	}
+	if presentational(p) {
+		return "generic"
 	}
 	switch {
 	case kind == driver.KindText:
@@ -254,10 +264,47 @@ func roleNick(kind driver.ViewKind, p *driver.ViewProps, pressable bool) string 
 		return "button"
 	case kind == driver.KindImage && p.Label != "":
 		return "img"
-	case p.Label != "":
+	case p.Label != "" || p.Current != driver.AccessibilityCurrentNone:
 		return "group"
 	}
 	return "generic"
+}
+
+// presentational reports whether p hides a view with no role of its own from
+// assistive technology, keeping what is inside it exposed.
+func presentational(p *driver.ViewProps) bool {
+	return p.Accessible == driver.AccessibleNo && p.Role == driver.RoleNone
+}
+
+// accessLabel returns v's label, or its text when it is a text view.
+func accessLabel(v *view) string {
+	p := v.viewProps()
+	if presentational(p) {
+		return ""
+	}
+	if p.Label != "" {
+		return p.Label
+	}
+	if v.kind == driver.KindText {
+		return v.plain
+	}
+	return ""
+}
+
+// accessDescription combines any localized current-item state word with p's
+// help text for GTK_ACCESSIBLE_PROPERTY_DESCRIPTION, which AT-SPI exposes via
+// GetDescription and Orca speaks across all roles.
+func accessDescription(p *driver.ViewProps, lang string) string {
+	cur := locales.CurrentState(lang, p.Current)
+	help := p.HelpText()
+	switch {
+	case cur == "":
+		return help
+	case help == "":
+		return cur
+	default:
+		return cur + locales.In(lang).SpokenSeparator() + help
+	}
 }
 
 func pressable(m driver.EventMask) bool {
@@ -316,6 +363,51 @@ func (w *window) prepareRoles(b *driver.MountBatch) {
 	}
 }
 
+// syncRoles gives the views b changed new widgets where their role changed, and returns them by ID. Editors and hosted content keep theirs, which cannot change parents undisturbed.
+func (w *window) syncRoles(b *driver.MountBatch) map[driver.NodeID]bool {
+	var replaced map[driver.NodeID]bool
+	for i := range b.Items {
+		it := &b.Items[i]
+		if it.Kind != driver.ItemViewProps && it.Kind != driver.ItemEvents {
+			continue
+		}
+		v := w.view(it.ID)
+		if v == nil || v.deleted || v.widget == 0 {
+			continue
+		}
+		switch v.kind {
+		case driver.KindView, driver.KindText, driver.KindScroll, driver.KindImage, driver.KindCanvas, driver.KindModal:
+		default:
+			continue
+		}
+		role := int32(-1)
+		if nick := roleNick(v.kind, v.viewProps(), pressable(v.events)); nick != "generic" {
+			role = enumValue("role", nick)
+		}
+		if role == v.role {
+			continue
+		}
+		v.role, v.roleSet = role, true
+		w.remakeWidget(v, v.passWidget)
+		w.syncPickTarget(v)
+		w.updateAccess(v)
+		if replaced == nil {
+			replaced = map[driver.NodeID]bool{}
+		}
+		replaced[v.id] = true
+	}
+	return replaced
+}
+
+// refersTo reports whether v's accessible relations name a view of ids.
+func (v *view) refersTo(ids map[driver.NodeID]bool) bool {
+	p := v.viewProps()
+	in := func(l *[]driver.NodeID) bool {
+		return l != nil && slices.ContainsFunc(*l, func(id driver.NodeID) bool { return ids[id] })
+	}
+	return ids[p.ActiveDescendant] || in(p.LabelledBy) || in(p.Controls)
+}
+
 // newAccessibleWidget makes an instance of t with role, unless it is -1.
 func newAccessibleWidget(t uintptr, role int32) uintptr {
 	if role < 0 {
@@ -327,14 +419,14 @@ func newAccessibleWidget(t uintptr, role int32) uintptr {
 // accessState is what was last given to GTK of a view.
 type accessState struct {
 	label, description, valueText string
-	level                         int
+	shortcuts, testID             string
 	position                      driver.AccessibilityPosition
+	level                         int32
+	min, max, now                 float32
 	multiSelectable               bool
 	orientation                   driver.AccessibilityOrientation
-	min, max, now                 float32
-	ranged                        bool
+	ranged, noNow                 bool
 	states                        [8]int8 // disabled, selected, checked, pressed, expanded, hidden, busy, invalid: -1 unset, 0, 1, 2 mixed
-	testID                        string
 	set                           bool
 }
 
@@ -345,14 +437,11 @@ func (w *window) updateAccess(v *view) bool {
 		return false
 	}
 	p := v.viewProps()
-	label := p.Label
-	if label == "" && v.kind == driver.KindText {
-		label = v.plain
-	}
+	label := accessLabel(v)
 	old := v.access
-	n := accessState{label: label, description: p.HelpText(), valueText: p.Value.Text, level: max(p.Level, 0), position: p.Position, multiSelectable: p.MultiSelectable, orientation: p.Orientation, set: true, testID: p.TestID}
+	n := accessState{label: label, description: accessDescription(p, w.language), valueText: p.Value.Text, shortcuts: driver.SpellKeyShortcuts(p.KeyShortcuts, nil), level: int32(max(p.Level, 0)), position: p.Position, multiSelectable: p.MultiSelectable, orientation: p.Orientation, set: true, testID: p.TestID}
 	if p.Value.IsRange() {
-		n.ranged, n.min, n.max, n.now = true, p.Value.Min, p.Value.Max, p.Value.Now
+		n.ranged, n.noNow, n.min, n.max, n.now = true, p.Value.NoNow, p.Value.Min, p.Value.Max, p.Value.Now
 	}
 	n.states = [8]int8{-1, -1, -1, -1, -1, -1, -1, -1}
 	bit := func(b bool) int8 {
@@ -362,8 +451,9 @@ func (w *window) updateAccess(v *view) bool {
 		return 0
 	}
 	n.states[0] = bit(p.Disabled)
-	if p.Selected {
-		n.states[1] = 1
+	// An item of a selectable collection, a tab or an option also says when it is not selected, as it could be.
+	if p.Selected || p.SelectionItem || p.Role == driver.RoleTab || p.Role == driver.RoleOption {
+		n.states[1] = bit(p.Selected)
 	}
 	checkable := p.Role == driver.RoleCheckbox || p.Role == driver.RoleSwitch || p.Role == driver.RoleRadio ||
 		p.Role == driver.RoleMenuItemCheckbox || p.Role == driver.RoleMenuItemRadio
@@ -383,7 +473,7 @@ func (w *window) updateAccess(v *view) bool {
 	if p.Expandable {
 		n.states[4] = bit(p.Expanded)
 	}
-	n.states[5] = bit(p.ElementsHidden || v.viewStyle().Hidden)
+	n.states[5] = bit(v.HidesAccess())
 	n.states[6] = bit(p.Busy)
 	n.states[7] = bit(p.Invalid)
 	if n == old {
@@ -401,13 +491,15 @@ func (w *window) updateAccess(v *view) bool {
 	setString(accEnums.propLabel, n.label, old.label)
 	setString(accEnums.propDescription, n.description, old.description)
 	setString(accEnums.propValueText, n.valueText, old.valueText)
+	// GTK takes ARIA's spelling, and gives AT-SPI its keyshortcuts attribute from 4.18 on.
+	setString(accEnums.propShortcuts, n.shortcuts, old.shortcuts)
 	if n.level != old.level {
 		// GTK_ACCESSIBLE_PROPERTY_LEVEL takes a 1-based int, reset when 0.
 		if prop := accEnums.propLevel; prop >= 0 {
 			if n.level > 0 {
 				var val gValue
 				gValueInit(&val, gTypeInt)
-				gValueSetInt(&val, int32(n.level))
+				gValueSetInt(&val, n.level)
 				gtkAccessibleUpdatePropertyValue(acc, 1, &prop, &val)
 				gValueUnset(&val)
 			} else {
@@ -447,14 +539,14 @@ func (w *window) updateAccess(v *view) bool {
 			}
 		}
 	}
-	if n.ranged != old.ranged || n.min != old.min || n.max != old.max || n.now != old.now {
+	if n.ranged != old.ranged || n.noNow != old.noNow || n.min != old.min || n.max != old.max || n.now != old.now {
 		props := [3]int32{accEnums.propValueMin, accEnums.propValueMax, accEnums.propValueNow}
 		vals := [3]float32{n.min, n.max, n.now}
 		for i, prop := range props {
 			if prop < 0 {
 				continue
 			}
-			if !n.ranged {
+			if !n.ranged || n.noNow && prop == accEnums.propValueNow {
 				gtkAccessibleResetProperty(acc, prop)
 				continue
 			}
@@ -577,7 +669,12 @@ func (w *window) updateLabelRelation(v *view) {
 	if v.deleted || v.widget == 0 {
 		return
 	}
-	w.setAccessibleListRelation(v.widget, enumValue("relation", "labelled-by"), v.viewProps().LabelledBy)
+	p := v.viewProps()
+	var labelledBy *[]driver.NodeID
+	if !presentational(p) {
+		labelledBy = p.LabelledBy
+	}
+	w.setAccessibleListRelation(v.widget, enumValue("relation", "labelled-by"), labelledBy)
 	w.updateActiveAndControlsRelations(v)
 }
 
@@ -656,6 +753,40 @@ func (w *window) clearEditorRelations(v *view) {
 	}
 }
 
+// coverAccess hides the views the newest modal shown covers from assistive technology, whose tree GTK takes hidden widgets and all in them out of, and shows those no modal covers any longer.
+func (w *window) coverAccess() {
+	was := w.accessCovers
+	w.accessCovers = nil
+	if modal := w.focusScope(); modal != nil && modal.kind == driver.KindModal {
+		viewtree.Covered(modal, func(v *view) *view { return v.parent }, func(v *view) []*view { return v.children }, func(v *view) {
+			w.accessCovers = append(w.accessCovers, v)
+		})
+	}
+	for _, v := range was {
+		v.accessCovered = false
+	}
+	for _, v := range w.accessCovers {
+		v.accessCovered = true
+		w.updateAccess(v)
+	}
+	for _, v := range was {
+		if !v.accessCovered && !v.deleted {
+			w.updateAccess(v)
+		}
+	}
+}
+
+// CanvasDrawing implements viewtree.LiveNode.
+func (v *view) CanvasDrawing() *driver.Drawing { return v.drawing }
+
+// AccessParent implements viewtree.LiveNode.
+func (v *view) AccessParent() *view { return v.parent }
+
+// HidesAccess implements viewtree.LiveNode, and is what GTK's hidden state says.
+func (v *view) HidesAccess() bool {
+	return v.viewProps().ElementsHidden || v.viewStyle().Hidden || v.accessCovered
+}
+
 // accessChanged follows a change of what v tells assistive technology:
 // a changed label or text inside a live region is announced.
 func (w *window) accessChanged(v *view) {
@@ -688,7 +819,7 @@ func statusText(v *view) string {
 				parts = append(parts, n.plain)
 			}
 		default:
-			for _, c := range n.children {
+			for _, c := range n.treeChildren() {
 				if !c.viewProps().ElementsHidden && !c.viewStyle().Hidden && !c.deleted {
 					walk(c)
 				}
@@ -821,8 +952,8 @@ func (v *view) canvasPartsEqual(nodes []driver.CanvasNode) bool {
 
 // setCanvasParts reconciles a canvas's named parts as its accessible children
 // in place (keeping existing GTK/AT-SPI widgets alive across value, state,
-// bounds, and sibling updates whenever their role is unchanged) and announces
-// live-region updates.
+// bounds, and sibling updates whenever their role is unchanged). The batch
+// announces their live-region changes once applied (viewtree.AnnounceCanvasLive).
 func (w *window) setCanvasParts(v *view, nodes []driver.CanvasNode) {
 	if v.canvasPartsEqual(nodes) {
 		return
@@ -933,9 +1064,6 @@ func (w *window) setCanvasParts(v *view, nodes []driver.CanvasNode) {
 	}
 	if boundsChanged {
 		w.queueAllocate(v.widget)
-	}
-	for _, a := range driver.CanvasLiveChanges(prev, nodes) {
-		w.announce(a.Text, a.Live == driver.LiveRegionAssertive)
 	}
 }
 

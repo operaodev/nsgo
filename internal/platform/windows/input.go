@@ -27,8 +27,8 @@ import (
 	"cmp"
 	"math"
 	"slices"
-	"strings"
 	"syscall"
+	"time"
 	"unicode"
 	"unicode/utf16"
 	"unsafe"
@@ -44,6 +44,7 @@ var (
 
 	immAssociateContextEx    = imm32.NewProc("ImmAssociateContextEx")
 	immGetContext            = imm32.NewProc("ImmGetContext")
+	immGetVirtualKey         = imm32.NewProc("ImmGetVirtualKey")
 	immReleaseContext        = imm32.NewProc("ImmReleaseContext")
 	immNotifyIME             = imm32.NewProc("ImmNotifyIME")
 	immSetCompositionWindow  = imm32.NewProc("ImmSetCompositionWindow")
@@ -88,6 +89,8 @@ const (
 	vkEnd     = 0x23
 	vkRight   = 0x27
 	vkUp      = 0x26
+	vkPrior   = 0x21 // Page Up
+	vkNext    = 0x22 // Page Down
 	vkDown    = 0x28
 	vkInsert  = 0x2D
 	vkDelete  = 0x2E
@@ -99,6 +102,7 @@ const (
 	tpmReturnCmd     = 0x0100
 	tpmRightButton   = 0x0002
 	tpmRightAlign    = 0x0008
+	tpmVertical      = 0x0040 // moves a menu off tpmParams.exclude up or down before sideways
 	tpmLayoutRTL     = 0x8000
 
 	// caretTimer blinks the focused field's caret.
@@ -182,6 +186,8 @@ type textInput struct {
 	reTried bool
 	// reBaseline is RichEdit's text as last set or reported. RichEdit normalizes a value it is given (CRLF to LF), so comparing with field.State's text would report that as the user's edit.
 	reBaseline string
+	// wait is the key an input method has, and what waits for it.
+	wait keyWait
 }
 
 func newTextInput(w *window, v *view) *textInput {
@@ -201,7 +207,7 @@ func (in *textInput) editable() bool { return !in.config.Readonly && !in.config.
 func (in *textInput) masked() bool { return in.config.Masked && !in.config.Multiline }
 
 func (in *textInput) isComposing() bool {
-	return (in.re != nil && in.re.composing) || in.model.composing()
+	return (in.re != nil && in.re.isComposing()) || in.model.composing()
 }
 
 func (in *textInput) canUndo() bool {
@@ -261,6 +267,20 @@ func (in *textInput) ensureRichEdit() *richEditHost {
 	return re
 }
 
+// replaceRichEdit makes another RichEdit for the field, with its text, selection and focus but no undo steps, as one keeps the text mode it was made in.
+func (in *textInput) replaceRichEdit() {
+	if in.isComposing() {
+		in.w.notifyComposition(cpsComplete)
+		in.re.terminateTSFComposition()
+		in.applyTSFComposition(true)
+	}
+	in.syncFromRichEdit()
+	in.reportRichEditText()
+	in.re.close()
+	in.re, in.reTried = nil, false
+	in.ensureRichEdit()
+}
+
 // syncFromRichEdit mirrors RichEdit's authoritative text, selection, and multiline scroll metrics into in.model so UIA, speech, menus, and tests observe consistent state.
 func (in *textInput) syncFromRichEdit() (textChanged, selChanged bool) {
 	if in == nil || in.re == nil {
@@ -298,6 +318,9 @@ func (in *textInput) reportRichEditText() bool {
 	}
 	if !reportRichEditChange(&in.fs, &in.reBaseline, in.model.text, in.re.isComposing()) {
 		return false
+	}
+	if !in.fs.Composing() {
+		in.endKeyWait() // the key's own edit, not a composition's end ahead of the next key
 	}
 	in.w.uiaValueChanged(in)
 	return true
@@ -485,7 +508,7 @@ func (in *textInput) textLayout() *comObject {
 		in.toLayout, in.fromLayout = nil, nil
 		var units []uint16
 		if in.masked() {
-			for range in.model.text {
+			for range in.model.display() {
 				units = append(units, bullet)
 			}
 		} else if in.multiline() && driver.KeepAllWords(in.config.Style.Font.Language) {
@@ -507,7 +530,8 @@ func (in *textInput) textLayout() *comObject {
 }
 
 // placeholderLayout returns the placeholder laid out in the field's
-// width, trimmed with an ellipsis, or nil.
+// width, trimmed with an ellipsis, or nil. A multiline placeholder wraps
+// over only the lines that fit in the content box and ellipsizes the last.
 func (in *textInput) placeholderLayout() *comObject {
 	if in.hint == nil && in.config.Placeholder != "" {
 		var units []uint16
@@ -517,13 +541,34 @@ func (in *textInput) placeholderLayout() *comObject {
 			units = utf16.Encode([]rune(in.config.Placeholder))
 		}
 		in.hint = in.makeLayout(units, dwAlignment(in.config.Style.Align))
-		if in.hint != nil && !in.multiline() {
-			in.hint.callF(layoutSetMaxWidth, 1, f32(max(in.width, 1)))
-			var sign *comObject
-			dwriteFactory().call(dwCreateEllipsisTrimmingSign, in.hint.ptr(), uintptr(unsafe.Pointer(&sign)))
-			trim := trimming{granularity: dwTrimmingCharacter}
-			in.hint.call(formatSetTrimming, uintptr(unsafe.Pointer(&trim)), sign.ptr())
-			sign.release()
+		if in.hint != nil {
+			trim := func() {
+				var sign *comObject
+				dwriteFactory().call(dwCreateEllipsisTrimmingSign, in.hint.ptr(), uintptr(unsafe.Pointer(&sign)))
+				t := trimming{granularity: dwTrimmingCharacter}
+				in.hint.call(formatSetTrimming, uintptr(unsafe.Pointer(&t)), sign.ptr())
+				sign.release()
+			}
+			if !in.multiline() {
+				in.hint.callF(layoutSetMaxWidth, 1, f32(max(in.width, 1)))
+				trim()
+			} else {
+				// The placeholder wraps over the lines the box shows and ends the last in an ellipsis, rather than showing the top of a line cut by the box.
+				lineH := float32(in.config.Style.LineHeight)
+				if lineH <= 0 {
+					m := metricsOf(in.config.Style.Font)
+					lineH = (m.ascent + m.descent) * float32(in.config.Style.Font.Size)
+				}
+				lines := lineMetricsOf(in.hint)
+				heights := make([]float32, len(lines))
+				for i, l := range lines {
+					heights[i] = l.height
+				}
+				if limit, ok := placeholderTrimHeight(heights, placeholderLines(in.height, lineH)); ok {
+					trim()
+					in.hint.callF(layoutSetMaxHeight, 1, f32(limit))
+				}
+			}
 		}
 	}
 	return in.hint
@@ -909,7 +954,11 @@ func (in *textInput) draw(p *painter, world matrix) {
 			}
 		}
 		re.drawD2D(p, world)
-		if in.focused && in.active && in.caretOn && in.editable() && !in.config.HideCaret && (!in.model.hasSelection() || in.isComposing()) {
+		if re.dropCaretShown {
+			s := float32(re.scale())
+			x, y := cx+float32(re.dropCaret.Left)/s, cy+re.yOffset+float32(re.dropCaret.Top)/s
+			p.fillRect(rectF{x, y, x + caretWidth(), y + float32(re.dropCaret.Bottom-re.dropCaret.Top)/s}, in.caretColor())
+		} else if in.focused && in.active && in.caretOn && in.editable() && !in.config.HideCaret && (!in.model.hasSelection() || in.isComposing()) {
 			if x, y, h, ok := re.caretRect(); ok {
 				snap := func(v float32) float32 { return float32(math.Round(float64(v * p.scale))) }
 				px := snap(cx+x) / p.scale
@@ -1037,15 +1086,22 @@ func (in *textInput) drawScrollBar(p *painter) {
 	}
 }
 
+// toSurface returns the transform from the view to the window the field was drawn with, or before its first paint the one of where it is laid out.
+func (in *textInput) toSurface() matrix {
+	if in.drawn {
+		return in.world
+	}
+	if in.v == nil {
+		return identity
+	}
+	b, _ := in.w.surfaceBounds(in.v)
+	return translation(float64(b.Origin.X), float64(b.Origin.Y))
+}
+
 // local returns client point at in the content box's points, through
 // the transform the view was drawn with.
 func (in *textInput) local(at driver.Point) (x, y float32) {
-	world := in.world
-	if !in.drawn {
-		b, _ := in.w.surfaceBounds(in.v)
-		world = translation(float64(b.Origin.X), float64(b.Origin.Y))
-	}
-	lx, ly := world.invert().apply(float64(at.X), float64(at.Y))
+	lx, ly := in.toSurface().invert().apply(float64(at.X), float64(at.Y))
 	c := in.config.Content.Origin
 	return float32(lx) - float32(c.X), float32(ly) - float32(c.Y)
 }
@@ -1075,11 +1131,20 @@ func (w *window) focusedField() *textInput {
 	if in == nil || !in.v.deleted {
 		return in
 	}
+	// Clear focus and composition state before cancelling IME or losing
+	// RichEdit focus so synchronous WM_IME_ENDCOMPOSITION cannot re-enter
+	// or emit spurious events for the removed field.
+	wasComposing := in.isComposing() || in.model.composition != nil
+	w.focus = nil
+	in.focused = false
+	in.drag = dragNone
+	in.model.composition = nil
+	if wasComposing {
+		w.notifyComposition(cpsCancel)
+	}
 	if in.re != nil {
 		in.re.focusLose()
 	}
-	in.focused = false
-	w.focus = nil
 	w.updateIME()
 	w.updateBlink()
 	return nil
@@ -1087,13 +1152,15 @@ func (w *window) focusedField() *textInput {
 
 // setFocus moves the focus to in, or nowhere, reporting the blur of the
 // field that had it, then the focus of in.
-func (w *window) setFocus(in *textInput) {
+func (w *window) setFocus(in *textInput) { w.focusField(in, true) }
+
+// focusField is setFocus, which shows in's caret when reveal says to: a press puts the caret where it is, in the text as it shows, so showing the old one first would move the text away under it.
+func (w *window) focusField(in *textInput, reveal bool) {
 	w.blurControl()
 	old := w.focusedField()
 	if old == in {
 		return
 	}
-	w.restore = nil
 	if old != nil {
 		// Losing the focus commits what the IME composes, as Windows' own edit controls do. ImmNotifyIME delivers the result while old still has the focus, so its change and the composition's end precede the blur.
 		w.notifyComposition(cpsComplete)
@@ -1116,6 +1183,7 @@ func (w *window) setFocus(in *textInput) {
 		w.report(old.v, driver.Event{Kind: driver.EventBlur, ID: old.v.id})
 	}
 	if in != nil {
+		w.clearSelection() // a text selection's keys are the field's now
 		// Ensure RichEdit exists before updateIME so a synchronous
 		// WM_IME_SETCONTEXT from ImmAssociateContextEx cannot create and
 		// focus it before ImmAssociateContextEx returns.
@@ -1134,7 +1202,9 @@ func (w *window) setFocus(in *textInput) {
 			in.syncFromRichEdit()
 		}
 		in.wakeCaret()
-		in.reveal()
+		if reveal {
+			in.reveal()
+		}
 		w.report(in.v, driver.Event{Kind: driver.EventFocus, ID: in.v.id})
 		w.uiaFocusChanged(in.v)
 		// The scroll views around bring the field into view.
@@ -1164,8 +1234,8 @@ func (w *window) tabTo(in *textInput) {
 }
 
 // tab moves the focus to the next field, or the previous one with Shift,
-// in tree order within the newest modal (and the innermost enclosing
-// FocusScope when focus is inside one), and reports whether there was
+// in tree order within the newest modal and what is above it (or the innermost
+// enclosing FocusScope when focus is inside one), and reports whether there was
 // one.
 func (w *window) tab(back bool) bool {
 	dir := driver.NativeFocusForward
@@ -1183,25 +1253,32 @@ func (w *window) tabFrom(cur *view, back bool, dir driver.NativeFocusDirection) 
 		return false
 	}
 	scope := modalScope
-	if cur != nil && !cur.deleted && isAncestor(modalScope, cur) {
+	// Without a focus, Tab goes on from where a view that had it was.
+	in, start := cur, (*view)(nil)
+	if cur == nil {
+		in, start = w.view(w.focusStartIn), w.view(w.focusStart)
+	}
+	if in != nil && !in.deleted && reaches(modalScope, in) {
 		var found *view
-		for p := cur; p != nil; p = p.parent {
+		for p := in; p != nil; p = p.parent {
 			if p.deleted || p.viewStyle().Hidden {
 				found = nil
 				break
 			}
-			if found == nil && p.viewProps().FocusScope {
+			// One around the modal confines nothing.
+			if found == nil && p.viewProps().FocusScope && (p == modalScope || !isAncestor(p, modalScope)) {
 				found = p
 			}
 			if p == modalScope {
-				if found != nil {
-					scope = found
-				}
 				break
 			}
 		}
+		if found != nil {
+			scope = found
+		}
 	}
 	var stops []*view
+	from := -1 // the stops before start's place
 	var collect func(v *view)
 	collect = func(v *view) {
 		if v.viewStyle().Hidden || (v != scope && v.kind == driver.KindModal) {
@@ -1210,11 +1287,22 @@ func (w *window) tabFrom(cur *view, back bool, dir driver.NativeFocusDirection) 
 		if w.focusableIn(v, modalScope) {
 			stops = append(stops, v)
 		}
+		if v == start {
+			from = len(stops)
+		}
 		for _, c := range v.treeChildren() {
 			collect(c)
 		}
 	}
 	collect(scope)
+	// Tab goes on from the modal's stops to those of what is above it.
+	for p, root := scope, w.view(w.root); scope == modalScope && p != nil && p != root && p.parent != nil; p = p.parent {
+		for _, c := range p.parent.treeChildren() {
+			if above(c, modalScope) {
+				collect(c)
+			}
+		}
+	}
 	if len(stops) == 0 {
 		return scope != modalScope
 	}
@@ -1228,6 +1316,12 @@ func (w *window) tabFrom(cur *view, back bool, dir driver.NativeFocusDirection) 
 		} else {
 			next = (i + 1) % len(stops)
 		}
+	} else if from >= 0 {
+		if back {
+			next = (from + len(stops) - 1) % len(stops)
+		} else {
+			next = from % len(stops)
+		}
 	}
 	if in := stops[next].field; in != nil {
 		w.tabTo(in)
@@ -1239,8 +1333,8 @@ func (w *window) tabFrom(cur *view, back bool, dir driver.NativeFocusDirection) 
 	return true
 }
 
-// focusScope returns where the focus may go: the newest modal shown, else
-// the root.
+// focusScope returns where the focus and drops may go: the newest modal
+// shown, one still fading in from opacity 0 too, else the root.
 func (w *window) focusScope() *view {
 	root := w.view(w.root)
 	if root == nil {
@@ -1249,7 +1343,7 @@ func (w *window) focusScope() *view {
 	scope := root
 	var find func(v *view)
 	find = func(v *view) {
-		if v.viewStyle().Hidden || v.viewStyle().Opacity <= 0 {
+		if v.viewStyle().Hidden {
 			return
 		}
 		if v.kind == driver.KindModal {
@@ -1284,28 +1378,6 @@ func isAncestor(a, v *view) bool {
 		}
 	}
 	return false
-}
-
-// checkFocus runs after each batch: a field that no longer shows loses
-// the focus, one a modal covers gives it up until the modal goes, and
-// then takes it back.
-func (w *window) checkFocus() {
-	in := w.focusedField()
-	scope := w.focusScope()
-	switch {
-	case in != nil && !w.shown(in.v):
-		w.setFocus(nil)
-	case in != nil && scope != nil && !isAncestor(scope, in.v):
-		w.setFocus(nil)
-		w.restore = in
-	case in == nil && w.restore != nil:
-		r := w.restore
-		if r.v.deleted || !r.focusable() {
-			w.restore = nil
-		} else if scope != nil && isAncestor(scope, r.v) && w.shown(r.v) {
-			w.setFocus(r)
-		}
-	}
 }
 
 // revealView scrolls the scroll views around v so that it shows.
@@ -1367,7 +1439,11 @@ func (w *window) windowFocus(focused bool) {
 		}
 	}
 	if focused {
-		w.updateIME()
+		if !w.updateIME() && w.imeState.enabled {
+			w.awaitIME() // attached before the window had the keyboard
+		}
+	} else {
+		w.imeSettled()
 	}
 	if in := w.focusedField(); in != nil {
 		in.active = focused
@@ -1438,6 +1514,7 @@ func (w *window) updateIME() bool {
 	if w.hwnd == 0 {
 		return false
 	}
+	defer w.followRawKeys()
 	in := w.focus
 	want := in != nil && (in.v == nil || !in.v.deleted) && in.editable() && !in.masked()
 	if !w.imeState.sync(want) {
@@ -1450,6 +1527,11 @@ func (w *window) updateIME() bool {
 	// A null context without flags detaches the IME; IACE_DEFAULT
 	// restores the window's own.
 	immAssociateContextEx.Call(w.hwnd, 0, flags)
+	if want {
+		w.awaitIME()
+	} else {
+		w.imeSettled()
+	}
 	return true
 }
 
@@ -1487,11 +1569,7 @@ func (w *window) placeIME() {
 		if x, y, h, ok = in.caretRect(); !ok {
 			return
 		}
-		world := in.world
-		if !in.drawn {
-			b, _ := w.surfaceBounds(in.v)
-			world = translation(float64(b.Origin.X), float64(b.Origin.Y))
-		}
+		world := in.toSurface()
 		c := in.config.Content.Origin
 		px := func(lx, ly float32) point {
 			gx, gy := world.apply(float64(lx)+float64(c.X), float64(ly)+float64(c.Y))
@@ -1781,8 +1859,14 @@ func (in *textInput) insert(text string) {
 		in.syncFromRichEdit()
 		s, e := in.model.selection()
 		if kept, ok, _ := in.fs.Insert(in.model.text, driver.UTF16Len(in.model.text[s:e]), text); ok {
+			startU, _ := re.getSel()
 			re.suppressNotify++
 			re.replaceSel(kept, true)
+			if re.lcid != 0 {
+				if _, endU := re.getSel(); endU > startU {
+					re.setRangeLCID(startU, endU, re.lcid)
+				}
+			}
 			re.suppressNotify--
 			changed, _ := in.syncFromRichEdit()
 			in.afterEdit(changed)
@@ -1799,6 +1883,10 @@ func (in *textInput) insert(text string) {
 
 // selectRange is ItemSelection: start to end in UTF-16 units, clamped.
 func (in *textInput) selectRange(r driver.TextRange) {
+	if in.waitsForKey() {
+		in.wait.selection, in.wait.edits = &r, in.fs.Count
+		return
+	}
 	defer in.uiaSelectionMoved()
 	if re := in.ensureRichEdit(); re != nil {
 		in.syncFromRichEdit()
@@ -1865,6 +1953,7 @@ func (in *textInput) insertText(text string) {
 	if in == nil || !in.editable() {
 		return
 	}
+	in.endKeyWait()
 	in.endComposition(cpsComplete)
 	if re := in.ensureRichEdit(); re != nil {
 		in.syncFromRichEdit()
@@ -1879,6 +1968,11 @@ func (in *textInput) insertText(text string) {
 		}
 		re.stopGroupTyping()
 		re.replaceSel(edit.Text, true)
+		if re.lcid != 0 {
+			if _, endU := re.getSel(); endU > edit.Start {
+				re.setRangeLCID(edit.Start, endU, re.lcid)
+			}
+		}
 		re.stopGroupTyping()
 		re.suppressNotify--
 		changed, _ := in.syncFromRichEdit()
@@ -1949,13 +2043,20 @@ func (in *textInput) insertText(text string) {
 func (in *textInput) compose() {
 	m := &in.model
 	text := ""
+	var sel *driver.TextRange
 	var clauses []driver.CompositionClause
 	if m.composing() {
 		text, clauses = m.composition.text, m.composition.clauses
+		u := driver.UTF16Units(text, m.composition.cursor)
+		r := driver.TextRange{Start: u, End: u}
+		sel = &r
 	}
 	composing := in.isComposing()
-	if value, apply := in.fs.Compose(composing, text, clauses, m.text); apply {
+	if value, apply := in.fs.Compose(composing, text, sel, clauses, m.text); apply {
 		in.setText(value)
+	}
+	if composing {
+		in.endKeyWait()
 	}
 }
 
@@ -2001,12 +2102,24 @@ func (in *textInput) configure(c *driver.InputConfig) {
 		}
 	}
 	releaseAll(&in.hint)
-	// A field that stops taking text, disabled or read-only, first commits what the IME composes in it, while its old config still lets the result in, as the blur below would for an editable field; the browser and AppKit keep that text too.
-	if in.focused && in.editable() && (c.Disabled || c.Readonly) {
-		in.w.notifyComposition(cpsComplete)
+	// A field that stops taking text, disabled or read-only, first commits what the IME composes in it, while its old config still lets the result in, as the blur below would for an editable field; turning a focused composing field masked cancels the composition before detaching IME.
+	becomingMasked := !old.Masked && richEditMasked(*c)
+	if in.focused && (in.editable() && (c.Disabled || c.Readonly) || becomingMasked && (in.isComposing() || in.model.composition != nil)) {
+		action := uintptr(cpsComplete)
+		if becomingMasked {
+			action = cpsCancel
+		}
+		in.w.notifyComposition(action)
 		if in.re != nil {
 			in.re.terminateTSFComposition()
 			in.applyTSFComposition(true)
+		}
+		if becomingMasked {
+			in.model.composition = nil
+			if in.re != nil {
+				in.re.composing = false
+			}
+			in.compose()
 		}
 	}
 	if in.re != nil && in.editable() && (c.Disabled || c.Readonly) {
@@ -2016,7 +2129,9 @@ func (in *textInput) configure(c *driver.InputConfig) {
 	in.config = *c
 	in.fs.Config = *c
 	in.setSize(float32(c.Content.Size.Width), float32(c.Content.Size.Height))
-	if re := in.ensureRichEdit(); re != nil {
+	if in.re != nil && in.re.rich != richEditRich(*c) {
+		in.replaceRichEdit()
+	} else if re := in.ensureRichEdit(); re != nil {
 		re.configure(old, *c)
 	}
 	if in.focused {
@@ -2035,14 +2150,25 @@ func (in *textInput) configure(c *driver.InputConfig) {
 }
 
 // setValue applies the engine's text unless the user edited it after
-// edit count; while the IME composes it waits for the composition's end.
+// edit count; while the IME composes it waits for the composition's end,
+// and while the IME has a key, for what the key does.
 func (in *textInput) setValue(text string, count uint32) {
+	if in.re != nil && in.re.tsfChanged {
+		// The value came ahead of wmTSFComposition: the composition it reports would lose its text to the value.
+		in.applyTSFComposition(false)
+	}
+	if in.waitsForKey() {
+		in.wait.value, in.wait.selection = &waitingValue{text, count}, nil
+		return
+	}
 	if in.fs.Value(text, count) {
 		in.setText(text)
 	}
 }
 
+// setText replaces the text, which empties the undo history except in the field the user types in, where undo takes the app's change back and then what was typed before.
 func (in *textInput) setText(text string) {
+	keep := in.focused && in.editable() && !in.config.Masked && in.model.composition == nil
 	if in.re != nil {
 		if in.model.text == text && in.re.getText() == text {
 			in.reBaseline = text
@@ -2053,7 +2179,12 @@ func (in *textInput) setText(text string) {
 		if open {
 			in.model.composition = &imeText{}
 		}
-		in.re.setText(text)
+		if keep {
+			in.re.replaceText(in.re.getText(), text)
+		}
+		if !keep || in.re.getText() != text {
+			in.re.setText(text)
+		}
 		in.reBaseline = in.re.getText()
 		caretU16 := driver.UTF16Units(text, in.model.caret)
 		in.re.setSel(caretU16, caretU16)
@@ -2073,7 +2204,11 @@ func (in *textInput) setText(text string) {
 	// A composition the IME opened with nothing in it yet stays open (a
 	// click or a return still completes it).
 	open := in.model.composition != nil
-	in.model.setText(text)
+	if keep {
+		in.model.replaceText(text)
+	} else {
+		in.model.setText(text)
+	}
 	if open {
 		in.model.composition = &imeText{}
 	}
@@ -2090,6 +2225,12 @@ func (in *textInput) setText(text string) {
 }
 
 // --- Pointer ---------------------------------------------------------------
+
+// doubleClickInterval is the user's, from the mouse settings.
+func doubleClickInterval() time.Duration {
+	ms, _, _ := getDoubleClickTime.Call()
+	return time.Duration(ms) * time.Millisecond
+}
 
 // countClicks returns how many presses in a row this one at lParam makes,
 // by the system's double-click time and distance.
@@ -2142,14 +2283,35 @@ func (w *window) fieldDown(at driver.Point, clicks int, shift bool) bool {
 		// What is composed is kept, where it was typed.
 		w.notifyComposition(cpsComplete)
 	}
-	w.setFocus(in)
-	if re := in.ensureRichEdit(); re != nil {
+	re := in.ensureRichEdit()
+	var scroll point
+	if re != nil {
+		re.sendMessage(emGetScrollPos, 0, uintptr(unsafe.Pointer(&scroll)))
+	}
+	w.focusField(in, false)
+	if re != nil {
 		wp := uintptr(mkLButton)
 		if shift {
 			wp |= mkShift
 		}
-		lp := re.packLocalPoint(at)
 		re.suppressNotify++
+		// RichEdit scrolled to its old caret as it took the focus.
+		re.sendMessage(emSetScrollPos, 0, uintptr(unsafe.Pointer(&scroll)))
+		px, py, inMargin := re.pressLocalPoint(at)
+		lp := packPointLParam(px, py)
+		if inMargin && !shift && clicks <= 2 {
+			if s, e := re.getSel(); s != e {
+				// Collapse any active selection on the target line before forwarding
+				// the clamped press so RichEdit does not mistake a click in leading
+				// blank space for a drag-grab on an adjacent selected glyph.
+				rc := re.clientRect()
+				pt := point{X: px, Y: min(max(py, rc.Top), max(rc.Bottom-1, rc.Top))}
+				cp, _ := re.sendMessage(emCharFromPos, 0, uintptr(unsafe.Pointer(&pt)))
+				pos := max(int(int32(cp)), 0)
+				re.setSel(pos, pos)
+				re.sendMessage(emSetScrollPos, 0, uintptr(unsafe.Pointer(&scroll)))
+			}
+		}
 		switch {
 		case clicks <= 1:
 			re.sendMessage(wmLButtonDown, wp, lp)
@@ -2238,8 +2400,12 @@ func (w *window) fieldUp(at driver.Point) bool {
 		in.re.suppressNotify++
 		in.re.sendMessage(wmLButtonUp, 0, in.re.packLocalPoint(at))
 		in.re.suppressNotify--
-		in.syncFromRichEdit()
-		in.reportRichEditText()
+		// A press in the selection leaves it until the release, which puts the caret there unless it was dragged.
+		if _, moved := in.syncFromRichEdit(); moved {
+			in.afterEdit(false)
+		} else {
+			in.reportRichEditText()
+		}
 	}
 	in.drag = dragNone
 	w.selecting = nil
@@ -2252,7 +2418,10 @@ func (w *window) fieldCursor() bool {
 	var at point
 	getCursorPos.Call(uintptr(unsafe.Pointer(&at)))
 	screenToClient.Call(w.hwnd, uintptr(unsafe.Pointer(&at)))
-	pt := w.point(at.X, at.Y)
+	return w.fieldCursorAt(w.point(at.X, at.Y))
+}
+
+func (w *window) fieldCursorAt(pt driver.Point) bool {
 	in := w.selecting
 	if in == nil {
 		in = w.fieldAt(pt)
@@ -2263,8 +2432,7 @@ func (w *window) fieldCursor() bool {
 	if in.re != nil && in.re.onSetCursor(pt) {
 		return true
 	}
-	ibeam, _, _ := loadCursorW.Call(0, idcIBeam)
-	setCursor.Call(ibeam)
+	setCursor.Call(systemCursor(driver.CursorText))
 	return true
 }
 
@@ -2306,13 +2474,17 @@ func (w *window) fieldChar(unit uint16) {
 			in.reportRichEditText()
 			return
 		}
+		startU, _ := re.getSel()
 		re.suppressNotify++
 		if whole {
-			for _, u := range units {
-				re.sendMessage(wmChar, uintptr(u), 1)
-			}
+			re.typeText(kept)
 		} else {
 			re.replaceSel(kept, true)
+		}
+		if re.lcid != 0 {
+			if _, endU := re.getSel(); endU > startU {
+				re.setRangeLCID(startU, endU, re.lcid)
+			}
 		}
 		re.suppressNotify--
 		changed, _ := in.syncFromRichEdit()
@@ -2382,6 +2554,16 @@ func (w *window) editKey(vk uintptr, ctrl, shift, alt bool) bool {
 		}
 		in.afterEdit(m.delete(unit, vk == vkDelete))
 		return true
+	case vk == vkEscape:
+		if in.isComposing() || m.composition != nil {
+			w.notifyComposition(cpsCancel)
+			m.composition = nil
+			in.relayout()
+			in.compose()
+			w.invalidate()
+			return true
+		}
+		return false
 	case vk == vkReturn:
 		if m.composing() {
 			// The IME takes the return that commits a composition; one that
@@ -2482,7 +2664,7 @@ func (w *window) richEditKey(in *textInput, re *richEditHost, vk uintptr, ctrl, 
 			to = in.lineHit(vk == vkEnd, 0)
 		}
 		return syncSel(func() { m.moveTo(to, shift) })
-	case (vk == vkUp || vk == vkDown) && in.multiline():
+	case (vk == vkUp || vk == vkDown || vk == vkPrior || vk == vkNext) && in.multiline():
 		return forward(wmKeyDown, vk)
 	case vk == vkBack || vk == vkDelete:
 		if !in.editable() {
@@ -2523,6 +2705,18 @@ func (w *window) richEditKey(in *textInput, re *richEditHost, vk uintptr, ctrl, 
 			return forward(wmKeyDown, vkBack)
 		}
 		return forward(wmKeyDown, vkDelete)
+	case vk == vkEscape:
+		if in.isComposing() || re.isComposing() || m.composition != nil {
+			w.notifyComposition(cpsCancel)
+			re.terminateTSFComposition()
+			in.applyTSFComposition(true)
+			re.composing = false
+			m.composition = nil
+			in.compose()
+			w.invalidate()
+			return true
+		}
+		return false
 	case vk == vkReturn:
 		if in.isComposing() || re.isComposing() {
 			w.notifyComposition(cpsComplete)
@@ -2613,9 +2807,9 @@ func (w *window) paste(in *textInput) {
 	if !w.pasteEvent(in) {
 		return
 	}
-	text := pasted(w.clipboard())
-	if in.multiline() {
-		text = strings.NewReplacer("\r\n", "\n", "\r", "\n").Replace(w.clipboard())
+	text := w.clipboard()
+	if !in.multiline() {
+		text = pasted(text)
 	}
 	if text != "" {
 		in.insert(text)
@@ -2763,22 +2957,81 @@ func (w *window) fieldContextMenu(at *driver.Point) bool {
 			return false
 		}
 		cx, cy, h, _ := in.caretRect()
-		world := in.world
+		// One scrolled out of view opens it at the field's edge.
+		cx, cy = min(max(cx, 0), in.width), min(max(cy, -h), in.height-h)
 		c := in.config.Content.Origin
-		gx, gy := world.apply(float64(cx)+float64(c.X), float64(cy+h)+float64(c.Y))
+		gx, gy := in.toSurface().apply(float64(cx)+float64(c.X), float64(cy+h)+float64(c.Y))
 		x, y = int32(math.Round(gx*w.scale)), int32(math.Round(gy*w.scale))
 		page = driver.Point{X: driver.Points(gx), Y: driver.Points(gy)}
+		w.pressOutside(x, y)
 	}
 	if v := in.v; v != nil && v.events.Has(driver.EventContextMenu) {
 		if w.focusedField() != in {
 			w.setFocus(in)
 		}
-		w.engine.Dispatch(driver.Event{Kind: driver.EventContextMenu, ID: v.id, Point: v.surfacePoint(page), Page: page,
-			Modifiers: modifiers(), Count: uint32(w.fieldEdits(in))})
+		ev := driver.Event{Kind: driver.EventContextMenu, ID: v.id, Point: v.surfacePoint(page), Page: page,
+			Bounds: w.inputSelectionBounds(in), Modifiers: modifiers(), Count: uint32(w.fieldEdits(in)), Keyboard: at == nil}
+		if at != nil {
+			ev.Pointer = mousePointerKind()
+		}
+		w.engine.Dispatch(ev)
 		return true
 	}
 	w.fieldMenu(in, x, y)
 	return true
+}
+
+// inputSelectionBounds returns the surface-coordinate bounding box of in's
+// current selection (or caret line when collapsed) so an input context menu
+// opens beside the selected text rather than over it.
+func (w *window) inputSelectionBounds(in *textInput) driver.Bounds {
+	if in == nil || in.v == nil {
+		return driver.Bounds{}
+	}
+	at, ok := w.surfaceBounds(in.v)
+	if !ok {
+		return driver.Bounds{}
+	}
+	c := in.config.Content.Origin
+	if in.re != nil {
+		s, e := in.re.getSel()
+		if s > e {
+			s, e = e, s
+		}
+		if rects := in.re.rangeRects(s, e); len(rects) > 0 {
+			minX, minY := rects[0].Origin.X, rects[0].Origin.Y
+			maxX, maxY := minX+rects[0].Size.Width, minY+rects[0].Size.Height
+			for _, r := range rects[1:] {
+				minX = min(minX, r.Origin.X)
+				minY = min(minY, r.Origin.Y)
+				maxX = max(maxX, r.Origin.X+r.Size.Width)
+				maxY = max(maxY, r.Origin.Y+r.Size.Height)
+			}
+			if maxY > minY {
+				return driver.Bounds{
+					Origin: driver.Point{X: at.Origin.X + c.X + minX, Y: at.Origin.Y + c.Y + minY},
+					Size:   driver.Size{Width: max(maxX-minX, 1), Height: maxY - minY},
+				}
+			}
+		}
+	}
+	if layout := in.textLayout(); layout != nil {
+		ox, oy := in.origin(layout)
+		masked := in.masked()
+		s := in.layoutPos(in.model.toDisplay(min(in.model.anchor, in.model.caret), masked))
+		e := in.layoutPos(in.model.toDisplay(max(in.model.anchor, in.model.caret), masked))
+		x1, y1, h1 := caretAt(layout, s)
+		x2, y2, h2 := caretAt(layout, e)
+		topY := min(y1, y2)
+		botY := max(y1+h1, y2+h2)
+		if botY > topY {
+			return driver.Bounds{
+				Origin: driver.Point{X: at.Origin.X + c.X + driver.Points(ox+min(x1, x2)), Y: at.Origin.Y + c.Y + driver.Points(oy+topY)},
+				Size:   driver.Size{Width: max(driver.Points(max(x1, x2)-min(x1, x2)), 1), Height: driver.Points(botY - topY)},
+			}
+		}
+	}
+	return driver.Bounds{}
 }
 
 // invalidate has the window drawn again.

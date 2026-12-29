@@ -151,12 +151,24 @@ services:
 help:
   message: "Help"
   description: The title of the menu of the help items.
+file:
+  message: "File"
+  description: The title of the menu of the items that create, open and close documents or windows.
+view:
+  message: "View"
+  description: The title of the menu of the items that change what the window shows.
+speech:
+  message: "Speech"
+  description: The title of the Edit menu's submenu of the Start Speaking and Stop Speaking items.
 roleLink:
   message: "link"
   description: What Android's screen reader announces a link as.
 roleTab:
   message: "tab"
   description: What Android's screen reader announces a tab of a tab list as.
+roleTabPanel:
+  message: "tab panel"
+  description: What Windows' screen readers announce the content a tab shows as, in place of a pane.
 roleSearchBox:
   message: "search box"
   description: What Android's and Windows' screen readers announce a search field as, in place of a text field.
@@ -251,6 +263,24 @@ statePressed:
 stateBusy:
   message: "busy"
   description: What Android's screen reader announces an element that is loading or busy as.
+stateCurrent:
+  message: "current"
+  description: What a screen reader without a native current-item attribute announces a current item of no particular kind as.
+stateCurrentPage:
+  message: "current page"
+  description: What a screen reader without a native current-item attribute announces a current page, such as a pagination item or breadcrumb, as.
+stateCurrentStep:
+  message: "current step"
+  description: What a screen reader without a native current-item attribute announces the current step of a process as.
+stateCurrentLocation:
+  message: "current location"
+  description: What a screen reader without a native current-item attribute announces the current place in a map or flow chart as.
+stateCurrentDate:
+  message: "current date"
+  description: What a screen reader without a native current-item attribute announces a calendar's current date as.
+stateCurrentTime:
+  message: "current time"
+  description: What a screen reader without a native current-item attribute announces a timetable's current time as.
 spokenSeparator:
   message: ", "
   description: The separator Android's screen reader reads between a node's localized state parts.

@@ -151,6 +151,7 @@ func TestItemSpecsExhaustive(t *testing.T) {
 		"Head":             {NewPageHeadItem(&PageHead{Title: "t"}), func(m MountItem) bool { return m.Head() != nil && m.Head().Title == "t" }},
 		"Address":          {NewHistoryItem(1, false, &PageAddress{URL: "/a"}), func(m MountItem) bool { return m.Address() != nil && m.Address().URL == "/a" }},
 		"Transition":       {NewFrameItem(1, Bounds{}, &LayoutTransition{Curve: LayoutLinear}), func(m MountItem) bool { return m.Transition() != nil }},
+		"Continues":        {MountItem{Kind: ItemFrame, ID: 1, Payload: LayoutContinue{}}, func(m MountItem) bool { return m.Continues() }},
 		"Input":            {NewInputItem(1, &InputConfig{Placeholder: "p"}), func(m MountItem) bool { return m.Input() != nil && m.Input().Placeholder == "p" }},
 		"Scroll":           {NewScrollConfigItem(1, &ScrollConfig{Horizontal: true}), func(m MountItem) bool { return m.Scroll() != nil && m.Scroll().Horizontal }},
 		"Image":            {NewImageItem(1, &ImageConfig{Source: ImageSource{URI: "a"}}), func(m MountItem) bool { return m.Image() != nil }},
@@ -167,12 +168,14 @@ func TestItemSpecsExhaustive(t *testing.T) {
 		"Video":            {NewVideoItem(1, &VideoConfig{Source: "v"}), func(m MountItem) bool { return m.Video() != nil }},
 		"Native":           {NewNativeItem(1, &NativeConfig{Component: "c"}), func(m MountItem) bool { return m.Native() != nil }},
 		"Data":             {NewSetClipboardImageItem([]byte{1, 2}), func(m MountItem) bool { b, ok := m.Data().([]byte); return ok && len(b) == 2 }},
+		"HTML":             {MountItem{Kind: ItemSetClipboard, Value: "x", Payload: "<b>x</b>"}, func(m MountItem) bool { return m.HTML() == "<b>x</b>" }},
 		"Animation":        {NewAnimationItem([]AnimationOp{{}}), func(m MountItem) bool { return len(m.Animation()) == 1 }},
 		"Zoom":             {NewZoomToItem(1, &ZoomRequest{Scale: 2}, false), func(m MountItem) bool { return m.Zoom() != nil }},
 		"Sticky":           {NewStickyCellsItem(1, []StickyCell{{Cell: 1}}), func(m MountItem) bool { return len(m.Sticky()) == 1 }},
 		"StatusBar":        {NewStatusBarItem(&StatusBarConfig{}), func(m MountItem) bool { return m.StatusBar() != nil }},
 		"Screen":           {NewScreenItem(1, &ScreenConfig{Title: "s"}), func(m MountItem) bool { return m.Screen() != nil }},
 		"Pick":             {NewPickImagesItem(1, &PickRequest{}), func(m MountItem) bool { return m.Pick() != nil }},
+		"Media":            {NewPickMediaItem(1, &MediaRequest{}), func(m MountItem) bool { return m.Media() != nil }},
 		"Scan":             {NewScanCodeItem(1, &ScanRequest{}), func(m MountItem) bool { return m.Scan() != nil }},
 		"Discovery":        {NewDiscoveryItem(1, &DiscoveryRequest{}), func(m MountItem) bool { return m.Discovery() != nil }},
 		"Sensor":           {NewSensorItem(1, &SensorRequest{}), func(m MountItem) bool { return m.Sensor() != nil }},
@@ -288,6 +291,8 @@ func validSampleFor(k ItemKind) MountItem {
 	case payloadPageAddressOptional:
 		return NewHistoryItem(1, true, &PageAddress{URL: "/"})
 	case payloadLayoutTransitionOptional:
+		return MountItem{Kind: k, ID: 1, Payload: &LayoutTransition{Curve: LayoutLinear}}
+	case payloadFrameMotionOptional:
 		return NewFrameItem(1, Bounds{}, &LayoutTransition{Curve: LayoutLinear})
 	case payloadInputConfig:
 		return NewInputItem(1, &InputConfig{})
@@ -335,6 +340,8 @@ func validSampleFor(k ItemKind) MountItem {
 		return NewScreenItem(1, &ScreenConfig{})
 	case payloadPickRequest:
 		return MountItem{Kind: k, Count: 1, Payload: &PickRequest{}}
+	case payloadMediaRequest:
+		return NewPickMediaItem(1, &MediaRequest{})
 	case payloadScanRequest:
 		return NewScanCodeItem(1, &ScanRequest{})
 	case payloadDiscoveryRequest:
@@ -399,6 +406,8 @@ func validSampleFor(k ItemKind) MountItem {
 		return NewSetClipboardItemsItem(1, []ClipboardItem{{}})
 	case payloadStrings:
 		return NewSetClipboardFilesItem(1, []string{"/tmp/a"})
+	case payloadStringOptional:
+		return MountItem{Kind: ItemSetClipboard, Value: "x", Payload: "<b>x</b>"}
 	case payloadUint32Optional:
 		return NewSavePreflightAnswerItem(1, 2, true, "")
 	default:
@@ -453,6 +462,9 @@ func TestValidateItemAllDeclaredKinds(t *testing.T) {
 		{Kind: ItemWebCommand, ID: 1, WebCommand: WebInjectJavaScript, Value: "1+1"},
 		NewWebSendInputItem(1, &WebInput{Kind: WebInputClick}),
 		NewWebSnapshotItem(1, 7, &WebSnapshot{FullPage: true}),
+		{Kind: ItemWebCommand, ID: 1, WebCommand: WebTrustCertificate, Payload: &WebTrust{Host: "localhost", Certificate: []byte{1}}},
+		NewWebFindItem(1, 8, &WebFind{Text: "word"}),
+		NewWebFindItem(1, 9, &WebFind{}),
 	}
 	for i, it := range optionalValid {
 		if err := ValidateItem(it); err != nil {
@@ -494,6 +506,8 @@ func TestValidateItemRejectsInvalid(t *testing.T) {
 	var nilWebSrc *WebSource
 	var nilWebIn *WebInput
 	var nilWebSnap *WebSnapshot
+	var nilWebFind *WebFind
+	var nilWebDec *WebDownloadDecision
 
 	invalidCases := []struct {
 		name string
@@ -538,6 +552,14 @@ func TestValidateItemRejectsInvalid(t *testing.T) {
 		{"web send input typed-nil payload", MountItem{Kind: ItemWebCommand, ID: 1, WebCommand: WebSendInput, Payload: nilWebIn}},
 		{"web snapshot missing payload", MountItem{Kind: ItemWebCommand, ID: 1, WebCommand: WebSnapshotPage}},
 		{"web snapshot typed-nil payload", MountItem{Kind: ItemWebCommand, ID: 1, WebCommand: WebSnapshotPage, Payload: nilWebSnap}},
+		{"web find missing payload", MountItem{Kind: ItemWebCommand, ID: 1, WebCommand: WebFindText}},
+		{"web find typed-nil payload", MountItem{Kind: ItemWebCommand, ID: 1, WebCommand: WebFindText, Payload: nilWebFind}},
+		{"web decide download missing payload", MountItem{Kind: ItemWebCommand, ID: 1, WebCommand: WebDecideDownload}},
+		{"web trust certificate missing payload", MountItem{Kind: ItemWebCommand, ID: 1, WebCommand: WebTrustCertificate}},
+		{"web decide download typed-nil payload", MountItem{Kind: ItemWebCommand, ID: 1, WebCommand: WebDecideDownload, Payload: nilWebDec}},
+	}
+	if err := ValidateItem(NewWebDownloadDecisionItem(1, &WebDownloadDecision{ID: "dl-1", Path: "/tmp/out.pdf"})); err != nil {
+		t.Errorf("ValidateItem(NewWebDownloadDecisionItem) = %v, want nil", err)
 	}
 	for _, tc := range invalidCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -625,7 +647,7 @@ func TestTypedConstructors(t *testing.T) {
 		NewMenuItem([]MenuEntry{{Label: "File"}}),
 		NewDockMenuItem(nil),
 		NewDockMenuItem([]MenuEntry{{Label: "New"}}),
-		NewPopupMenuItem(1, Point{}, []MenuEntry{{Label: "Copy"}}),
+		NewPopupMenuItem(1, Bounds{}, []MenuEntry{{Label: "Copy"}}),
 		NewTrayItem(&TrayConfig{ID: 1}),
 		NewTrayMenuItem(1, &TrayMenu{Tray: &TrayConfig{ID: 1}}),
 		NewOpenSurfaceItem(&SurfaceConfig{ID: 2}),
@@ -638,6 +660,7 @@ func TestTypedConstructors(t *testing.T) {
 		NewWebLoadItem(1, &WebSource{Src: "https://example.com"}),
 		NewWebSendInputItem(1, &WebInput{Kind: WebInputClick}),
 		NewWebSnapshotItem(1, 1, &WebSnapshot{}),
+		NewWebFindItem(1, 1, &WebFind{}),
 		NewVideoItem(1, &VideoConfig{}),
 		NewNativeItem(1, &NativeConfig{Component: "map"}),
 		NewNativeCommandItem(1, "ping", nil),
@@ -652,6 +675,7 @@ func TestTypedConstructors(t *testing.T) {
 		NewHotKeysItem(nil),
 		NewSystemGesturesItem(&SystemGestureOptions{}),
 		NewPickImagesItem(1, &PickRequest{}),
+		NewPickMediaItem(1, &MediaRequest{}),
 		NewTakePhotoItem(1, &PickRequest{}),
 		NewScanCodeItem(1, &ScanRequest{}),
 		NewPickFilesItem(1, &FilesRequest{}),

@@ -2,6 +2,13 @@ package dev.oneo.nsgo;
 
 import android.content.Context;
 import android.text.InputFilter;
+import android.text.SpannableString;
+import android.text.Spanned;
+import android.text.method.KeyListener;
+import android.text.style.BackgroundColorSpan;
+import android.text.style.ForegroundColorSpan;
+import android.text.style.SuggestionSpan;
+import android.text.style.UnderlineSpan;
 import android.view.KeyEvent;
 import android.view.inputmethod.BaseInputConnection;
 import android.view.inputmethod.EditorInfo;
@@ -28,7 +35,10 @@ public final class InputFieldCheck {
         final InputConnection ic;
         boolean trackSelection;
         boolean trackKeys;
+        boolean detail;
         boolean appMenu;
+        boolean ancestorHearsKeys;
+        boolean consumePassedKeys;
 
         Fixture(boolean notifyWatcherOnClear) {
             field = new InputField(new Context(), new InputField.Listener() {
@@ -55,11 +65,27 @@ public final class InputFieldCheck {
                     }
                 }
 
+                @Override public boolean composesInDetail() { return detail; }
+
+                @Override public void composition(String text, String said, boolean finished) {
+                    events.add(finished ? "comp:end" : "comp:" + text + (said.isEmpty() ? "" : "[" + said + "]"));
+                }
+
                 @Override public void blur() {
                     field.clearFocus();
                 }
 
                 @Override public boolean keyBinding(KeyEvent event) { return false; }
+                @Override public boolean passKey(KeyEvent event) {
+                    if (!ancestorHearsKeys || !field.hasFocus()) return false;
+                    String name = event.getKeyCode() == KeyEvent.KEYCODE_TAB ? "tab"
+                            : event.getKeyCode() == KeyEvent.KEYCODE_F5 ? "f5"
+                            : event.getKeyCode() == KeyEvent.KEYCODE_F13 ? "f13" : "a";
+                    int mods = (event.isCtrlPressed() ? 1 : 0) | (event.isAltPressed() ? 2 : 0) | (event.isShiftPressed() ? 4 : 0);
+                    if (!field.passesKey(name, mods)) return false;
+                    events.add("pass:" + name + ":" + (event.getAction() == KeyEvent.ACTION_UP ? "up" : "down") + ":" + mods);
+                    return consumePassedKeys;
+                }
                 @Override public void caret(float x, float y, float w, float h) {}
                 @Override public void paste(String text, String data) {}
                 @Override public void scroll(float x, float y, float maxY) {}
@@ -120,6 +146,16 @@ public final class InputFieldCheck {
     }
 
     public static void main(String[] args) throws Exception {
+        // Files dragged over a field are the view's around it; text and links are the field's own.
+        {
+            Fixture f = new Fixture(false);
+            for (String type : new String[] {"image/png", "text/plain"}) {
+                boolean takes = f.field.onDragEvent(new android.view.DragEvent(android.view.DragEvent.ACTION_DRAG_STARTED, 0,
+                        new android.content.ClipDescription(type), null));
+                if (takes != type.equals("text/plain")) throw new AssertionError("the field takes a drag of " + type + ": " + takes);
+            }
+        }
+
         // 1. Blur while composing ends composition before View's focus listener reports blur,
         // both when clearComposingText does not notify TextWatchers and when it does.
         for (boolean notify : new boolean[] {false, true}) {
@@ -129,6 +165,49 @@ public final class InputFieldCheck {
             f.field.flushPosted();
             expect("blur-notify=" + notify, f.events, "focus", "comp:ni", "change:ni", "comp:end", "blur");
             expectText("blur-notify=" + notify, f.field, "ni");
+        }
+
+        // 1b. The selection and the clauses of a composition come with it for an engine that reads them, and again as
+        // either changes alone; the framework's own line under the whole text is no clause, nor is a caret outside.
+        {
+            Fixture f = new Fixture(false);
+            f.detail = true;
+            f.field.setValue("x", 0);
+            f.field.setSelection(1);
+            f.events.clear();
+            SpannableString text = new SpannableString("nihon");
+            text.setSpan(new UnderlineSpan(), 0, 5, 0);
+            f.ic.setComposingText(text, 1);
+            f.events.clear();
+            f.field.setSelection(6);
+            f.field.setSelection(3);
+            f.field.setSelection(2, 4);
+            f.field.setSelection(0);
+            expect("detail-selection", f.events, "comp:nihon[5 5]", "comp:nihon[2 2]", "comp:nihon[1 3]", "comp:nihon[-1 -1]");
+            f.field.setSelection(3);
+            f.events.clear();
+            text = new SpannableString("nihon");
+            text.setSpan(new UnderlineSpan(), 0, 5, 0);
+            text.setSpan(new BackgroundColorSpan(0xffc8c8f0), 0, 2, 0);
+            text.setSpan(new ForegroundColorSpan(0xff112233), 0, 2, 0);
+            text.setSpan(new SuggestionSpan(SuggestionSpan.FLAG_AUTO_CORRECTION), 4, 5, 0);
+            text.setSpan(new SuggestionSpan(0), 0, 5, 0);
+            f.ic.setComposingText(text, 1);
+            expect("detail-clauses", f.events, "comp:nihon[2 2 0 2 1 " + 0xff112233 + " " + 0xffc8c8f0 + " 0 2 4 1 0 0 0 4 5 1 0 0 " + 0xff33b5e5 + "]");
+            f.events.clear();
+            text = new SpannableString("nihon");
+            text.setSpan(new BackgroundColorSpan(0xffc8c8f0), 2, 5, 0);
+            f.ic.setComposingText(text, 1);
+            expect("detail-no-line", f.events, "comp:nihon[2 2 0 2 0 0 0 0 2 5 0 0 " + 0xffc8c8f0 + " 0]");
+            f.events.clear();
+            f.ic.finishComposingText();
+            expect("detail-end", f.events, "comp:end");
+
+            // An older engine hears of the text alone.
+            f = new Fixture(false);
+            f.ic.setComposingText("ni", 1);
+            f.field.setSelection(1);
+            expect("no-detail", f.events, "focus", "comp:ni", "change:ni");
         }
 
         // 2. Unreported text edit present at blur reports change before composition end and blur.
@@ -255,37 +334,41 @@ public final class InputFieldCheck {
         {
             Fixture f = new Fixture(false);
             f.configure(false, 20, false, false);
-            if (f.field.getFilters().length != 2) {
-                throw new AssertionError("maxLength=20 filters = " + f.field.getFilters().length + ", want 2");
+            if (f.field.getFilters().length != 3) {
+                throw new AssertionError("maxLength=20 filters = " + f.field.getFilters().length + ", want 3");
             }
             f.configure(false, 50, false, false);
-            if (f.field.getFilters().length != 2
-                    || ((InputFilter.LengthFilter) f.field.getFilters()[1]).max != 50) {
+            if (f.field.getFilters().length != 3
+                    || ((InputFilter.LengthFilter) f.field.getFilters()[2]).max != 50) {
                 throw new AssertionError("maxLength=50 did not replace app LengthFilter");
             }
             f.configure(false, 0, false, false);
-            if (f.field.getFilters().length != 1
-                    || ((InputFilter.LengthFilter) f.field.getFilters()[0]).max != 5000) {
+            if (f.field.getFilters().length != 2
+                    || ((InputFilter.LengthFilter) f.field.getFilters()[1]).max != 5000) {
                 throw new AssertionError("maxLength=0 did not preserve system LengthFilter");
             }
         }
 
         // 9. Focused setValue edits Editable in place inside balanced beginBatchEdit/endBatchEdit
-        // without calling setText, applies getFilters() during replace and restores original
-        // editable filters afterward, updates known, clamps selection to post-filter length(),
+        // without calling setText, without the key listener's filter and MaxLength, which are
+        // for the user's edits, restores the editable's filters afterward, updates known,
         // and emits no EVENT_CHANGE_TEXT.
         {
             Fixture f = new Fixture(false);
             f.field.notifyWatcherOnReplace = true;
             f.field.setValue("12345", f.field.count);
-            f.field.setSelection(4); // not at end (4 < 5), exceeds post-filter length 3
+            f.field.setSelection(4); // not at end (4 < 5)
             f.configure(false, 3, false, false);
 
             final int[] editableFilterCalls = new int[1];
-            InputFilter editableOnly = (source, start, end, dest, dstart, dend) -> {
-                editableFilterCalls[0]++;
-                return "blocked";
-            };
+            class Listener implements KeyListener, InputFilter {
+                @Override public CharSequence filter(CharSequence source, int start, int end, Spanned dest, int dstart, int dend) {
+                    editableFilterCalls[0]++;
+                    return "blocked";
+                }
+            }
+            Listener editableOnly = new Listener();
+            f.field.setKeyListener(editableOnly);
             InputFilter[] originalEditableFilters = new InputFilter[] {editableOnly};
             f.field.getText().setFilters(originalEditableFilters);
 
@@ -316,21 +399,21 @@ public final class InputFieldCheck {
                         + " replaceDepth=" + f.field.lastReplaceBatchDepth);
             }
             if (editableFilterCalls[0] != 0) {
-                throw new AssertionError("focused setValue ran original editable filter during replace");
+                throw new AssertionError("focused setValue ran the key listener's filter during replace");
             }
             if (f.field.getText().getFilters() != originalEditableFilters) {
                 throw new AssertionError("focused setValue did not restore original editable filters");
             }
-            expectText("focused-setValue-filtered", f.field, "abc");
-            if (f.field.getSelectionStart() != 3 || f.field.getSelectionEnd() != 3) {
+            expectText("focused-setValue-whole", f.field, "abcdef");
+            if (f.field.getSelectionStart() != 4 || f.field.getSelectionEnd() != 4) {
                 throw new AssertionError("focused setValue selection = ("
                         + f.field.getSelectionStart() + ", " + f.field.getSelectionEnd()
-                        + "), want (3, 3)");
+                        + "), want (4, 4)");
             }
             if (!f.events.equals(eventsBefore)) {
                 throw new AssertionError("focused setValue emitted unexpected events: " + f.events);
             }
-            // known must match post-filter "abc" (not stale "12345" or unfiltered "abcdef"):
+            // known must be "abcdef" (not stale "12345"):
             // a subsequent watcher notification or blur must not emit EVENT_CHANGE_TEXT.
             f.field.notifyAfterTextChanged();
             if (!f.events.equals(eventsBefore)) {
@@ -344,7 +427,7 @@ public final class InputFieldCheck {
             }
         }
 
-        // 10. Focused setValue with selection at end moves selection to post-filter length(),
+        // 10. Focused setValue with selection at end moves selection to the new end,
         // and restores editable filters and batch-edit balance even if a field filter throws.
         {
             Fixture f = new Fixture(false);
@@ -352,23 +435,22 @@ public final class InputFieldCheck {
             f.configure(false, 4, false, false);
             f.field.setValue("hi", f.field.count); // selection at end (2 == 2)
             f.field.setValue("123456", f.field.count);
-            expectText("focused-setValue-at-end", f.field, "1234");
-            if (f.field.getSelectionStart() != 4 || f.field.getSelectionEnd() != 4) {
+            expectText("focused-setValue-at-end", f.field, "123456");
+            if (f.field.getSelectionStart() != 6 || f.field.getSelectionEnd() != 6) {
                 throw new AssertionError("focused setValue atEnd selection = ("
                         + f.field.getSelectionStart() + ", " + f.field.getSelectionEnd()
-                        + "), want (4, 4)");
+                        + "), want (6, 6)");
             }
             expect("focused-setValue-at-end-events", f.events, "focus");
 
+            boolean[] fails = {true};
             InputFilter[] originalEditableFilters = new InputFilter[] {
-                (source, start, end, dest, dstart, dend) -> null
+                (source, start, end, dest, dstart, dend) -> {
+                    if (fails[0]) throw new IllegalStateException("filter failure");
+                    return null;
+                }
             };
             f.field.getText().setFilters(originalEditableFilters);
-            f.field.setFilters(new InputFilter[] {
-                (source, start, end, dest, dstart, dend) -> {
-                    throw new IllegalStateException("filter failure");
-                }
-            });
             boolean threw = false;
             try {
                 f.field.setValue("boom", f.field.count);
@@ -386,12 +468,13 @@ public final class InputFieldCheck {
                 throw new AssertionError("focused setValue left batch edit unbalanced after exception");
             }
             // applying must be cleared so subsequent user edits still report EVENT_CHANGE_TEXT.
+            fails[0] = false;
             f.ic.commitText("!", 1);
-            expect("after-filter-exception-user-edit", f.events, "focus", "change:1234!");
+            expect("after-filter-exception-user-edit", f.events, "focus", "change:123456!");
         }
 
         // 11. Unfocused setValue still calls setText inside balanced beginBatchEdit/endBatchEdit,
-        // applies field filters, clamps selection to post-filter length(), updates known,
+        // takes the app's text whole whatever maxLength, updates known,
         // and emits no EVENT_CHANGE_TEXT.
         {
             Fixture f = new Fixture(false);
@@ -425,11 +508,11 @@ public final class InputFieldCheck {
                         + " end=" + (f.field.endBatchEditCalls - endBefore)
                         + " depth=" + f.field.batchEditDepth);
             }
-            expectText("unfocused-setValue-filtered", f.field, "abc");
-            if (f.field.getSelectionStart() != 3 || f.field.getSelectionEnd() != 3) {
+            expectText("unfocused-setValue-whole", f.field, "abcdef");
+            if (f.field.getSelectionStart() != 4 || f.field.getSelectionEnd() != 4) {
                 throw new AssertionError("unfocused setValue selection = ("
                         + f.field.getSelectionStart() + ", " + f.field.getSelectionEnd()
-                        + "), want (3, 3)");
+                        + "), want (4, 4)");
             }
             if (!f.events.equals(eventsBefore)) {
                 throw new AssertionError("unfocused setValue emitted unexpected events: " + f.events);
@@ -682,6 +765,83 @@ public final class InputFieldCheck {
             if (f.field.getTextSelectHandleLeft().tint != 0x002563eb) {
                 throw new AssertionError("a transparent color's handles = " + Integer.toHexString(f.field.getTextSelectHandleLeft().tint));
             }
+        }
+
+        // Multiline placeholder line budget matches the box's lines, at least one.
+        {
+            float[][] cases = {
+                {20f, 20f, 1},   // one-line composer: second line ellipsizes, not peeks
+                {39.6f, 20f, 2}, // whole lines in fractional points
+                {30f, 20f, 1},   // half a line more is no line
+                {10f, 20f, 1},   // shorter than a line still shows one
+                {100f, 0f, 1},   // unknown line height
+                {100.2f, 20f, 5},
+            };
+            for (float[] c : cases) {
+                int got = InputField.hintLines(c[0], c[1]);
+                int want = (int) c[2];
+                if (got != want) {
+                    throw new AssertionError("hintLines(" + c[0] + ", " + c[1] + ") = " + got + ", want " + want);
+                }
+            }
+        }
+
+        // Focused EditText passes Tab/Shift+Tab (single-line) and F1..F24 to ancestor listeners,
+        // skipping when no ancestor listens or while BaseInputConnection has an active composing span.
+        {
+            Fixture f = new Fixture(false);
+            f.configure(false, 0, false, false);
+            f.consumePassedKeys = true;
+            f.events.clear();
+            // No ancestor listener: nothing passes.
+            if (f.field.dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_TAB))) {
+                throw new AssertionError("Tab was consumed without an ancestor listener");
+            }
+            expect("no-ancestor", f.events);
+
+            // Single-line with ancestor listener passes Tab, Shift+Tab, F5 and F13, but not Ctrl+Tab.
+            f.ancestorHearsKeys = true;
+            if (!f.field.dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_TAB))) {
+                throw new AssertionError("single-line Tab was not consumed by ancestor");
+            }
+            f.field.dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_TAB, KeyEvent.META_SHIFT_ON));
+            if (f.field.dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_TAB, KeyEvent.META_CTRL_ON))) {
+                throw new AssertionError("Ctrl+Tab should not pass");
+            }
+            f.field.dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_F13));
+            expect("single-line-pass", f.events, "pass:tab:down:0", "pass:tab:down:4", "pass:f13:down:0");
+
+            // Active IME composition (both setComposingText and setComposingRegion without TextWatcher) blocks passthrough.
+            f.ic.setComposingText("ni", 1);
+            f.events.clear();
+            if (f.field.dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_TAB))
+                    || f.field.dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_F5))) {
+                throw new AssertionError("composing field passed Tab or F5");
+            }
+            expect("composing-blocked", f.events);
+            f.ic.commitText("你", 1);
+            f.field.getText().setComposingSpan(0, 1); // raw composing span before watcher
+            f.events.clear();
+            if (f.field.dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_F5))) {
+                throw new AssertionError("raw composing span passed F5");
+            }
+            f.field.getText().clearComposingSpan();
+            if (!f.field.dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_F5))) {
+                throw new AssertionError("F5 did not resume after composing span cleared");
+            }
+            expect("after-composing", f.events, "pass:f5:down:0");
+
+            // Multiline field rejects Tab/Shift+Tab but passes F5 and F13.
+            f.configure(true, 0, false, false);
+            f.events.clear();
+            if (f.field.dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_TAB))
+                    || f.field.dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_TAB, KeyEvent.META_SHIFT_ON))) {
+                throw new AssertionError("multiline field passed Tab");
+            }
+            if (!f.field.dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_F13, KeyEvent.META_CTRL_ON))) {
+                throw new AssertionError("multiline field did not pass Ctrl+F13");
+            }
+            expect("multiline-pass", f.events, "pass:f13:down:1");
         }
     }
 }

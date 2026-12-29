@@ -56,7 +56,7 @@ func (s *surface) setSticky(v *view, cells []driver.StickyCell) {
 			continue
 		}
 		delete(sc.tracks, id)
-		cell.unstick()
+		s.unstick(cell)
 	}
 	if sc.tracks == nil {
 		sc.tracks = map[driver.NodeID]*view{}
@@ -75,7 +75,12 @@ func (s *surface) setSticky(v *view, cells []driver.StickyCell) {
 				delete(s.layoutMotions, cell)
 				cell.layoutMotion = nil
 			}
+			if cell.stackZ != 0 {
+				cell.el.Get("style").Call("setProperty", cssName("z-index"), "")
+				cell.stackZ = 0
+			}
 			track := s.element("div")
+			track.Set("nsgoTrackID", int(cell.id))
 			if r.Pinned {
 				track.Get("classList").Call("add", "nsgo-pin-track")
 				cell.pinnedTrack = true
@@ -94,9 +99,12 @@ func (s *surface) setSticky(v *view, cells []driver.StickyCell) {
 				}
 				host.Call("insertBefore", track, cell.el)
 			}
-			track.Call("appendChild", cell.el)
+			s.placeChild(track, cell.el, js.Null())
 			cell.track = track
 			sc.tracks[id] = cell
+			if cell.parent != nil && (cell.parent.stacked || len(s.treeOrders[cell.parent]) > 0) {
+				s.markOrder(cell.parent)
+			}
 		}
 		cell.stickyIn, cell.sticky = v, r
 		if r.Node != 0 {
@@ -131,21 +139,25 @@ func (s *surface) replaceBound() {
 }
 
 // unstick puts a sticky cell back among its list's cells at its frame.
-func (v *view) unstick() {
+func (s *surface) unstick(v *view) {
 	track := v.track
 	owner := v.stickyIn
 	pinned := v.pinnedTrack
-	v.track, v.stickyIn, v.pinnedTrack = js.Undefined(), nil, false
+	v.track, v.stickyIn, v.pinnedTrack, v.stackZ = js.Undefined(), nil, false, 0
 	setStyle(v.el, map[string]string{"bottom": "", "right": "", "flex-shrink": "", "margin-right": ""})
 	if pinned {
 		if v.el.Get("parentNode").Equal(track) && owner != nil && owner.content.Truthy() {
-			owner.content.Call("appendChild", v.el)
+			s.placeChild(owner.content, v.el, js.Null())
 		}
 		track.Call("remove")
-	} else if track.Get("parentNode").Truthy() && v.el.Get("parentNode").Equal(track) {
-		track.Call("replaceWith", v.el)
+	} else if parent := track.Get("parentNode"); parent.Truthy() && v.el.Get("parentNode").Equal(track) {
+		s.placeChild(parent, v.el, track)
+		track.Call("remove")
 	} else {
 		track.Call("remove")
+	}
+	if v.parent != nil && (v.parent.stacked || len(s.treeOrders[v.parent]) > 0 || pinned) {
+		s.markOrder(v.parent)
 	}
 	v.placedOK = false
 	v.place(v.frame)
@@ -196,9 +208,9 @@ func (s *surface) placeTrack(cell *view) {
 		return
 	}
 	horizontal := list.sc.config.Horizontal
-	at, size, content := f.Origin.Y, f.Size.Height, list.scroll.Height
+	at, size, content := f.Origin.Y, f.Size.Height, list.scroll.Height-list.border.Bottom
 	if horizontal {
-		at, size, content = f.Origin.X, f.Size.Width, list.scroll.Width
+		at, size, content = f.Origin.X, f.Size.Width, list.scroll.Width-list.border.Right
 	}
 	var origin driver.Points
 	travel := r.End - r.Start

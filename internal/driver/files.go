@@ -39,6 +39,55 @@ type FilesRequest struct {
 	Types []string
 }
 
+// MediaKind selects which media types a photo-library pick offers.
+type MediaKind uint8
+
+const (
+	// MediaAll offers both images and videos.
+	MediaAll MediaKind = iota
+	// MediaImages offers only images.
+	MediaImages
+	// MediaVideos offers only videos.
+	MediaVideos
+)
+
+// MediaRequest is a disk-backed photo-library pick (images, videos, or both)
+// as the platform carries it out. The platform answers with EventFiles.
+type MediaRequest struct {
+	// Limit is the most media items the user picks: 1 for a single pick, at
+	// most MaxPicked.
+	Limit int
+	// Kind selects whether images, videos, or both are offered.
+	Kind MediaKind
+	// Title is the dialog's title or message where the target has one.
+	Title string
+	// Button is the dialog's accept button label where the target has one.
+	Button string
+	// Start is the folder the dialog opens in where the target uses a file dialog.
+	Start string
+}
+
+// FilesRequest returns the equivalent file-picker request for platforms
+// without a separate photo-library picker (desktops, web, Android).
+func (r MediaRequest) FilesRequest() FilesRequest {
+	var types []string
+	switch r.Kind {
+	case MediaImages:
+		types = []string{"image/*"}
+	case MediaVideos:
+		types = []string{"video/*"}
+	default:
+		types = []string{"image/*", "video/*"}
+	}
+	return FilesRequest{
+		Limit:  r.Limit,
+		Title:  r.Title,
+		Button: r.Button,
+		Start:  r.Start,
+		Types:  types,
+	}
+}
+
 // File is a file the user picked.
 type File struct {
 	// Name is its name as the user saw it.
@@ -87,8 +136,7 @@ type DirectoriesRequest struct {
 	Write bool
 }
 
-// Directory is a folder the user picked, which reads what it holds as
-// an fs.FS: names are slash-separated inside it, "." for itself.
+// Directory is a folder the user picked, which reads what it holds as an fs.FS: names are slash-separated inside it, "." for itself. The Size of a file is -1 when the platform does not know it, as on Android for a document whose provider does not say; reading the file to its end tells.
 type Directory struct {
 	// Name is its name as the user saw it.
 	Name string
@@ -304,23 +352,75 @@ const NoDirectoryPicker = "this platform has no folder picker"
 const NoDirectoryPersistence = "this platform does not persist directory access"
 
 // SaveRequest is a save as the platform carries it out: the file the
-// dialog suggests and what goes in it, the file at Path or else Data.
+// dialog suggests and what goes in it, from SourceURI, Path, Opener, or Data.
 type SaveRequest struct {
 	// Photo adds the image to the device's photo library instead of
 	// asking where to save it (mobile.SavePhoto).
 	Photo bool
+	// Video adds the video to the device's photo or video library instead of
+	// asking where to save it (mobile.SaveVideo).
+	Video bool
 	// Name is a file name without directories, never empty.
 	Name string
 	MIME string
 	// Start is the absolute starting directory, or empty for the system's.
 	Start string
-	Path  string
-	Data  []byte
+	// SourceURI is an Android content:// URI streamed directly to the
+	// destination without staging a local copy.
+	SourceURI string
+	Path      string
+	// Opener opens a streaming source on demand off the engine goroutine.
+	Opener func() (io.ReadCloser, error)
+	Data   []byte
 	// Preflight asks the platform to report the destination before writing.
 	Preflight bool
 	// ChooseOnly answers the chosen destination without writing to it, on
 	// platforms whose save dialog returns a file path.
 	ChooseOnly bool
+	// Types and TypesName filter the save dialog on desktops.
+	Types     []string
+	TypesName string
+	// Filters are the entries of the dialog's type menu, instead of the one Types and TypesName make. Types then holds the types of them all, for a dialog without a menu.
+	Filters []SaveFilter
+	// Title and Button are the dialog's title and the label of the button that saves, "" for the system's own.
+	Title  string
+	Button string
+}
+
+// SaveFilter is an entry of a save dialog's type menu.
+type SaveFilter struct {
+	// Name is what the menu shows; "" shows the English "Files", or "All files" where Types is empty.
+	Name string
+	// Types are the entry's files, as PickFilesOptions.Types names them; none stands for every file.
+	Types []string
+}
+
+// SaveFilters are the entries of the type menu of r's dialog, the first of them chosen: Filters, or else the one of SaveFilterTypes, each with its name, then every file where no entry offers it. A request that names no type has none.
+func (r SaveRequest) SaveFilters() []SaveFilter {
+	filters := slices.Clone(r.Filters)
+	if len(filters) == 0 {
+		types := r.SaveFilterTypes()
+		if len(types) == 0 {
+			return nil
+		}
+		filters = []SaveFilter{{Name: r.TypesName, Types: types}}
+	}
+	every := false
+	for i, f := range filters {
+		if len(f.Types) == 0 {
+			every = true
+		}
+		if f.Name == "" {
+			filters[i].Name = "Files"
+			if len(f.Types) == 0 {
+				filters[i].Name = "All files"
+			}
+		}
+	}
+	if !every {
+		filters = append(filters, SaveFilter{Name: "All files"})
+	}
+	return filters
 }
 
 const (
@@ -331,10 +431,35 @@ const (
 	NoSavePreflight       = "this platform cannot check a destination before saving"
 )
 
+// SaveFilterTypes returns r.Types when set, else the lower-case extension
+// of r.Name when it has one.
+func (r SaveRequest) SaveFilterTypes() []string {
+	if len(r.Types) > 0 {
+		return r.Types
+	}
+	if ext := strings.ToLower(filepath.Ext(r.Name)); ext != "" && ext != "." {
+		return []string{ext}
+	}
+	return nil
+}
+
 // Open opens what r saves.
 func (r SaveRequest) Open() (io.ReadCloser, error) {
+	if r.SourceURI != "" {
+		return nil, errors.New("core: save source URI cannot be opened as a local file")
+	}
 	if r.Path != "" {
 		return os.Open(r.Path)
+	}
+	if r.Opener != nil {
+		rc, err := r.Opener()
+		if err != nil {
+			return nil, err
+		}
+		if rc == nil {
+			return nil, errors.New("core: save opener returned nil reader")
+		}
+		return rc, nil
 	}
 	return io.NopCloser(bytes.NewReader(r.Data)), nil
 }
@@ -569,6 +694,28 @@ func (r FilesRequest) MIMETypes() (types []string, any bool) {
 		}
 		if !slices.Contains(types, t) {
 			types = append(types, t)
+		}
+	}
+	return types, len(types) == 0
+}
+
+// MIMETypesWithExtensions returns r's types as MIMETypes does, each followed by the extensions it stands for, with their dots, for a platform whose own table names files' types: Android calls a .csv text/comma-separated-values, and other versions of it other names. A family has none, as every type in it matches.
+func (r FilesRequest) MIMETypesWithExtensions() (types []string, any bool) {
+	for _, t := range r.Types {
+		named, any := FilesRequest{Types: []string{t}}.MIMETypes()
+		if any {
+			return nil, true
+		}
+		types = append(types, named...)
+		if strings.HasPrefix(t, ".") {
+			types = append(types, strings.ToLower(t))
+			continue
+		}
+		if strings.HasSuffix(t, "/*") {
+			continue
+		}
+		for _, ext := range mimeinfo.Extensions(t) {
+			types = append(types, "."+ext)
 		}
 	}
 	return types, len(types) == 0

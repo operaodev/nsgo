@@ -56,6 +56,8 @@ const (
 	htTransparent           = ^uintptr(0) // HTTRANSPARENT (-1)
 	wmNCDestroy             = 0x0082
 	wmNCRButtonDown         = 0x00A4
+	wmNCMButtonDown         = 0x00A7
+	wmNCXButtonDown         = 0x00AB
 	wmExitSizeMove          = 0x0232
 	swShowNoActivate        = 4
 )
@@ -441,6 +443,7 @@ func (p *overlayPopup) draw(g *gfx) bool {
 	pt.setTransform(identity)
 	clear := colorF{}
 	dc.call(rtClear, uintptr(unsafe.Pointer(&clear)))
+	pt.pushClipRect(rectF{0, 0, float32(p.swap.width) / scale, float32(p.swap.height) / scale}) // for clipBounds
 	pt.draw(p.v, identity, x, y)
 	pt.release()
 	hr := dc.call(rtEndDraw, 0, 0)
@@ -449,7 +452,7 @@ func (p *overlayPopup) draw(g *gfx) bool {
 		p.handleDrawFailure(uint32(hr), isDeviceLostHR(hr))
 		return false
 	}
-	if hr := p.swap.present(nil, true); failed(hr) {
+	if hr := p.swap.present(nil, true, driver.GPUPresentVSync); failed(hr) {
 		p.handleDrawFailure(uint32(hr), isDeviceLostHR(hr))
 		return false
 	}
@@ -595,7 +598,7 @@ func setPopupCrossing(hwnd uintptr, crossing bool) {
 }
 
 // pressBeyond reports a press beyond the window's client area and its
-// popups, on its frame or in another app, as outside each overlay that
+// popups, in another window or app, as outside each overlay that
 // watches presses.
 func (w *window) pressBeyond() {
 	if len(w.overlayPopups) == 0 || w.engine == nil {
@@ -625,13 +628,18 @@ func (w *window) overPopup() bool {
 }
 
 // popupMessage follows what the window's message changes of its popups:
-// a press on its frame is beyond its overlays, and as it moves, shows,
+// a press on its frame is outside its overlays, and as it moves, shows,
 // hides or changes display they follow it, once the message is handled
 // and a drag by hand settles.
-func (w *window) popupMessage(message uint32) {
+func (w *window) popupMessage(message uint32, wParam, lParam uintptr) {
 	switch message {
-	case wmNCLButtonDown, wmNCRButtonDown, wmNCLButtonDblClk:
-		w.pressBeyond()
+	case wmNCLButtonDown, wmNCRButtonDown, wmNCMButtonDown, wmNCXButtonDown, wmNCLButtonDblClk:
+		if message == wmNCXButtonDown && wParam>>16&0xffff != xButtonForward {
+			return // DefWindowProc makes it a back, which closes a layer itself.
+		}
+		at := point{int32(int16(lParam & 0xffff)), int32(int16(lParam >> 16 & 0xffff))}
+		screenToClient.Call(w.hwnd, uintptr(unsafe.Pointer(&at)))
+		w.pressOutside(at.X, at.Y)
 	case wmExitSizeMove:
 		w.sizeMoving = false
 		w.post(w.syncPopups)
@@ -686,14 +694,14 @@ func popupProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 		return r
 	case wmLButtonDown, wmRButtonDown, wmMButtonDown, wmXButtonDown, wmLButtonDblClk:
 		p.pressed = true
-		r := wndProc(w.hwnd, message, wParam, mapped())
+		// Before the window hears the press, which would capture the mouse itself (captureButtons).
 		if c, _, _ := getCapture.Call(); c == 0 {
 			setCapture.Call(hwnd)
 		}
-		return r
+		return wndProc(w.hwnd, message, wParam, mapped())
 	case wmLButtonUp, wmRButtonUp, wmMButtonUp, wmXButtonUp:
 		r := wndProc(w.hwnd, message, wParam, mapped())
-		if wParam&(mkLButton|mkRButton|mkMButton|mkXButton1|mkXButton2) == 0 {
+		if wParam&anyMouseButton == 0 {
 			p.pressed = false
 			if c, _, _ := getCapture.Call(); c == hwnd {
 				releaseCapture.Call()

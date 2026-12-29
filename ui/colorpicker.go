@@ -66,16 +66,17 @@ func (p ColorPicker) Render(cx *core.Scope) core.Node {
 			// The thumb is a ring on the plane's own color.
 			ThumbStyle: core.Style{Width: core.Pt(colorKnob), Height: core.Pt(colorKnob), CornerRadius: colorKnob / 2, BorderWidth: 2, BorderColor: 0xffffffff,
 				OutlineWidth: 1, OutlineColor: Black(0.4), Transition: motion, Data: []core.DataStyle{{Name: "dragging", Style: grown(1.15)}}},
-			Label: locales.ColorSaturationBrightness(cx)},
-		base.ColorSlider{Style: slider, ColorSpace: base.ColorHSB, Channel: base.ChannelHue, TrackStyle: track, ThumbStyle: knob, ThumbStyleFunc: thumb, Label: locales.ColorHue(cx)},
+			LabelFunc: func() string { return locales.ColorSaturationBrightness(cx) }},
+		base.ColorSlider{Style: slider, ColorSpace: base.ColorHSB, Channel: base.ChannelHue, TrackStyle: track, ThumbStyle: knob, ThumbStyleFunc: thumb, LabelFunc: func() string { return locales.ColorHue(cx) }},
 	}
 	if !p.NoAlpha {
 		checked := track.Merge(core.Style{Background: 0xffffffff})
-		children = append(children, base.ColorSlider{Style: slider, Channel: base.ChannelAlpha, TrackStyle: checked, ThumbStyle: knob, ThumbStyleFunc: thumb, Label: locales.ColorAlpha(cx),
+		children = append(children, base.ColorSlider{Style: slider, Channel: base.ChannelAlpha, TrackStyle: checked, ThumbStyle: knob, ThumbStyleFunc: thumb, LabelFunc: func() string { return locales.ColorAlpha(cx) },
 			CheckerboardColor: colorCheckers, CheckerboardSize: colorChecks})
 	}
 	number := func(in base.NumberInput) core.Node {
-		return NumberInput{HideSteppers: true, Style: colorShare(1)}.look(cx, in)
+		// The picker fades as a whole while disabled, and a fade of the field's own would show it at half of that.
+		return NumberInput{HideSteppers: true, Style: colorShare(1).Merge(core.Style{Disabled: &core.Style{}})}.look(cx, in)
 	}
 	last := []core.Node{colorHexField(cx)}
 	if !p.NoAlpha {
@@ -114,7 +115,7 @@ func colorTools(cx *core.Scope) core.Node {
 		}},
 		core.View{Style: core.Style{FlexGrow: 1}},
 		core.Show{When: env.CanPickScreenColor, Then: func(cx *core.Scope) core.Node {
-			return base.ColorEyeDropper{Label: locales.ColorEyeDropper(cx),
+			return base.ColorEyeDropper{LabelFunc: func() string { return locales.ColorEyeDropper(cx) },
 				Style: core.Style{Width: core.Pt(colorTool), Height: core.Pt(colorTool), AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter,
 					CornerRadius: RadiusControl, Hover: &core.Style{Background: core.ColorSurfaceHover}, Active: &core.Style{Background: core.ColorSurfacePressed},
 					FocusVisible: FocusRing(-2), Disabled: Dimmed()},
@@ -128,15 +129,31 @@ func colorTools(cx *core.Scope) core.Node {
 
 // colorHexField is the color's hex digits after a # that is no control.
 func colorHexField(cx *core.Scope) core.Node {
-	return core.View{Style: colorShare(2).Merge(core.Style{Direction: core.Row, AlignItems: core.AlignStretch, Height: core.Pt(ButtonHeight), CornerRadius: RadiusControl,
-		BorderWidth: 1, Overflow: core.Hidden, Transition: quick,
-		BorderColor: ColorFieldBorder, Background: ColorField,
-		Hover:       &core.Style{BorderColor: Mix(ColorFieldBorder, core.ColorText, 0.25)},
-		FocusWithin: &core.Style{BorderColor: core.ColorAccent}}),
+	focused := core.NewSignal(cx, false)
+	return core.View{
+		Style: colorShare(2).Merge(core.Style{Direction: core.Row, AlignItems: core.AlignStretch, Height: core.Pt(ButtonHeight), CornerRadius: RadiusControl,
+			BorderWidth: 1, Overflow: core.Hidden, Transition: quick,
+			BorderColor: ColorFieldBorder, Background: ColorField,
+			Hover: &core.Style{BorderColor: Mix(ColorFieldBorder, core.ColorText, 0.25)},
+			Focus: &core.Style{BorderColor: core.ColorAccent}}),
+		PartStates: func() core.PartStates { return core.PartStates{Focused: focused.Get()} },
 		Children: []core.Node{
 			core.View{Style: core.Style{AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter, MinWidth: core.Pt(ButtonHeight - 6), Padding: core.Edges{Left: 8}},
 				Children: []core.Node{core.Text{Content: "#", MaxLines: 1, Style: TypeLabel.Merge(core.Style{Color: core.ColorTextMuted})}}},
-			base.ColorField{Digits: true, Label: locales.ColorHex(cx), Field: func(in core.Input) core.Node {
+			base.ColorField{Digits: true, LabelFunc: func() string { return locales.ColorHex(cx) }, Field: func(in core.Input) core.Node {
+				onFocus, onBlur := in.OnFocus, in.OnBlur
+				in.OnFocus = func() {
+					focused.Set(true)
+					if onFocus != nil {
+						onFocus()
+					}
+				}
+				in.OnBlur = func() {
+					focused.Set(false)
+					if onBlur != nil {
+						onBlur()
+					}
+				}
 				in.Style = TypeBody.Merge(core.Style{FlexGrow: 1, FlexShrink: core.Shrink(1), MinWidth: core.Pt(32), Padding: core.Edges{Left: 4, Right: 10},
 					Color: core.ColorText, PlaceholderColor: ColorFaint, SelectionColor: core.ColorSelection, CaretColor: core.ColorAccent})
 				return in
@@ -153,8 +170,9 @@ type ColorWell struct {
 	Open         func() bool
 	OnOpenChange func(open bool, reason base.Reason)
 	// Label names the well for assistive technology.
-	Label  string
-	TestID string
+	Label     string
+	LabelFunc func() string
+	TestID    string
 }
 
 // Render implements core.Node.
@@ -170,7 +188,8 @@ func (w ColorWell) Render(cx *core.Scope) core.Node {
 			onChange(c, formatted)
 		}
 	}
-	return base.Popover{Open: w.Open, OnOpenChange: w.OnOpenChange, Offset: 4, Margin: 8, Label: w.Label, TestID: w.TestID,
+	label, labelFunc := textPair(w.Label, w.LabelFunc)
+	return base.Popover{Open: w.Open, OnOpenChange: w.OnOpenChange, Offset: 4, Margin: 8, Label: label, LabelFunc: labelFunc, TestID: w.TestID,
 		Style: core.Style{Width: core.Pt(48), Height: core.Pt(32), AlignSelf: core.AlignStart, Padding: core.All(4), CornerRadius: RadiusControl / 2, BorderWidth: 1,
 			BorderColor: core.ColorBorder, FocusVisible: FocusRing(2)},
 		Trigger: core.View{Style: core.Style{FlexGrow: 1, CornerRadius: RadiusControl / 2, OverflowX: core.Hidden, OverflowY: core.Hidden, Background: 0xffffffff}, Children: []core.Node{

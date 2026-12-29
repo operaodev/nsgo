@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"image"
 	"image/png"
+	"math"
 	"os"
 	"runtime"
 	"slices"
@@ -924,7 +925,186 @@ func TestTextWrapsWhereItMeasures(t *testing.T) {
 	}
 }
 
-// TestEmptyLineAfterHangingPunctuation lays out a paragraph whose last character, a CJK full stop, CoreText hangs past the frame's edge, then an empty line: the framesetter takes both breaks into the hanging line unless the empty line holds a character. At the paragraph's own width, as a text sized to its content is laid, and at the widths around it, the empty line stays a line of its own that the caret reaches, and spans and selections across it keep the text's offsets.
+// TestWrapSlackDoesNotShiftAlignment checks that wrapSlack preserves line
+// wrapping without shifting centered or end-aligned text and inline
+// attachments right by 0.25pt / 0.5pt.
+func TestWrapSlackDoesNotShiftAlignment(t *testing.T) {
+	t.Run("centered-attachment", func(t *testing.T) {
+		const boxW, attW, attH driver.Points = 720, 556, 352
+		at := &driver.AttributedText{
+			Text: string(driver.AttachmentRune),
+			Style: driver.TextStyle{
+				Font:  driver.Font{Size: 16},
+				Color: driver.RGB(0),
+				Align: driver.TextAlignCenter,
+			},
+			Attachments: []driver.TextAttachment{{
+				Offset: 0,
+				Size:   driver.Size{Width: attW, Height: attH},
+			}},
+		}
+		p := TextEngine{}.Prepare(at)
+		defer p.Release()
+		size := p.Measure(boxW)
+		l := p.Layout(driver.Size{Width: boxW, Height: size.Height}).(*Layout)
+		defer l.Release()
+
+		wantX := (boxW - attW) / 2 // 82.0pt, not 82.25pt
+		attBox, ok := l.Attachment(0)
+		if !ok {
+			t.Fatal("attachment not placed")
+		}
+		if math.Abs(float64(attBox.Origin.X-wantX)) > 1e-3 {
+			t.Errorf("Attachment(0).Origin.X = %v, want %v", attBox.Origin.X, wantX)
+		}
+		lines := l.TextLines()
+		if len(lines) != 1 || math.Abs(float64(lines[0].Bounds.Origin.X-wantX)) > 1e-3 {
+			t.Errorf("TextLines()[0].Bounds.Origin.X = %+v, want %v", lines, wantX)
+		}
+		if rects := l.RangeRects(0, 1, nil); len(rects) != 1 || math.Abs(float64(rects[0].Origin.X-wantX)) > 1e-3 {
+			t.Errorf("RangeRects(0, 1) = %+v, want Origin.X=%v", rects, wantX)
+		}
+	})
+
+	t.Run("aligned-text-oneLine-and-frame", func(t *testing.T) {
+		defer func() { oneLineFast = true }()
+		const boxW driver.Points = 300
+		cases := []struct {
+			name  string
+			align driver.TextAlign
+			rtl   bool
+			flush float64
+		}{
+			{"start-ltr", driver.TextAlignStart, false, 0},
+			{"center-ltr", driver.TextAlignCenter, false, 0.5},
+			{"center-rtl", driver.TextAlignCenter, true, 0.5},
+			{"end-ltr", driver.TextAlignEnd, false, 1},
+			{"start-rtl", driver.TextAlignStart, true, 1},
+			{"end-rtl", driver.TextAlignEnd, true, 0},
+		}
+		for _, tc := range cases {
+			for _, fast := range []bool{false, true} {
+				oneLineFast = fast
+				at := &driver.AttributedText{
+					Text: "Formula 123",
+					Style: driver.TextStyle{
+						Font:  driver.Font{Size: 16},
+						Color: driver.RGB(0),
+						Align: tc.align,
+						RTL:   tc.rtl,
+					},
+				}
+				p := TextEngine{}.Prepare(at)
+				size := p.Measure(boxW)
+				l := p.Layout(driver.Size{Width: boxW, Height: size.Height}).(*Layout)
+				lines := l.TextLines()
+				if len(lines) != 1 {
+					l.Release()
+					p.Release()
+					t.Fatalf("%s fast=%v: got %d lines, want 1", tc.name, fast, len(lines))
+				}
+				wantX := tc.flush * (float64(boxW) - float64(lines[0].Bounds.Size.Width))
+				if math.Abs(float64(lines[0].Bounds.Origin.X)-wantX) > 1e-2 {
+					t.Errorf("%s fast=%v: origin.X = %v, want %v (line width %v in box %v)", tc.name, fast, lines[0].Bounds.Origin.X, wantX, lines[0].Bounds.Size.Width, boxW)
+				}
+				l.Release()
+				p.Release()
+			}
+		}
+	})
+
+	t.Run("maxlines-aligned-consistently", func(t *testing.T) {
+		const boxW driver.Points = 140
+		for _, mode := range []driver.EllipsizeMode{driver.EllipsizeTail, driver.EllipsizeClip} {
+			at := &driver.AttributedText{
+				Text:      "Short\nEarth Science Weekly Magazine",
+				MaxLines:  2,
+				Ellipsize: mode,
+				Style: driver.TextStyle{
+					Font:  driver.Font{Size: 13},
+					Color: driver.RGB(0),
+					Align: driver.TextAlignCenter,
+				},
+			}
+			p := TextEngine{}.Prepare(at)
+			size := p.Measure(boxW)
+			l := p.Layout(driver.Size{Width: boxW, Height: size.Height}).(*Layout)
+			lines := l.TextLines()
+			if len(lines) != 2 {
+				l.Release()
+				p.Release()
+				t.Fatalf("mode=%v: got %d lines, want 2", mode, len(lines))
+			}
+			want0 := 0.5 * (float64(boxW) - float64(lines[0].Bounds.Size.Width))
+			if math.Abs(float64(lines[0].Bounds.Origin.X)-want0) > 1e-2 {
+				t.Errorf("mode=%v line 0 origin.X = %v, want %v", mode, lines[0].Bounds.Origin.X, want0)
+			}
+			l.Release()
+			p.Release()
+		}
+	})
+
+	t.Run("low-lines-tall-frame", func(t *testing.T) {
+		const boxW driver.Points = 200
+		for _, tc := range []struct {
+			name  string
+			align driver.TextAlign
+			flush float64
+		}{
+			{"center", driver.TextAlignCenter, 0.5},
+			{"end", driver.TextAlignEnd, 1},
+		} {
+			at := &driver.AttributedText{
+				Text: "bg\nbg",
+				Style: driver.TextStyle{
+					Font:       driver.Font{Size: 24},
+					LineHeight: 14,
+					Color:      driver.RGB(0),
+					Align:      tc.align,
+				},
+			}
+			p := TextEngine{}.Prepare(at)
+			size := p.Measure(boxW)
+			l := p.Layout(driver.Size{Width: boxW, Height: size.Height}).(*Layout)
+			lines := l.TextLines()
+			if len(lines) != 2 {
+				l.Release()
+				p.Release()
+				t.Fatalf("%s: got %d lines, want 2", tc.name, len(lines))
+			}
+			for i, line := range lines {
+				wantX := tc.flush * (float64(boxW) - float64(line.Bounds.Size.Width))
+				if math.Abs(float64(line.Bounds.Origin.X)-wantX) > 1e-2 {
+					t.Errorf("%s line %d origin.X = %v, want %v (line width %v in box %v)", tc.name, i, line.Bounds.Origin.X, wantX, line.Bounds.Size.Width, boxW)
+				}
+			}
+			l.Release()
+			p.Release()
+		}
+	})
+
+	t.Run("centered-wrap-preserved-within-slack", func(t *testing.T) {
+		at := &driver.AttributedText{
+			Text: "Earth Science Weekly",
+			Style: driver.TextStyle{
+				Font:  driver.Font{Size: 13},
+				Color: driver.RGB(0),
+				Align: driver.TextAlignCenter,
+			},
+		}
+		p := TextEngine{}.Prepare(at)
+		defer p.Release()
+		width := p.Measure(driver.Auto).Width - 0.25
+		size := p.Measure(width)
+		l := p.Layout(driver.Size{Width: width, Height: size.Height}).(*Layout)
+		defer l.Release()
+		if lines := l.TextLines(); len(lines) != 1 {
+			t.Errorf("centered text within wrapSlack wrapped to %d lines, want 1", len(lines))
+		}
+	})
+}
+
+// TestEmptyLineAfterHangingPunctuation lays out a paragraph whose last character, a CJK full stop, CoreText hangs past the frame's edge, then an empty line: the framesetter takes both breaks into the hanging line unless the empty line holds a character. Below the width the whole text measures, CoreText may wrap the paragraph's end instead of hanging it, as macOS 26.7.1 on x86_64 does. At the paragraph's own width and at the widths around it, the empty line stays a line of its own that the caret reaches, and spans and selections across it keep the text's offsets.
 func TestEmptyLineAfterHangingPunctuation(t *testing.T) {
 	const first = "今天天气很好，我们在公园里散步，还顺路去街角书店买了几本新书。"
 	const second = "晚上回家以后泡了一壶热茶，坐在窗边慢慢翻看。"
@@ -935,8 +1115,11 @@ func TestEmptyLineAfterHangingPunctuation(t *testing.T) {
 	units := len(utf16.Encode([]rune(first)))
 	for _, sep := range []string{"\n", "\r\n", "\u2029"} {
 		sepUnits := len(utf16.Encode([]rune(sep)))
+		text := first + sep + sep + second
+		p := TextEngine{}.Prepare(&driver.AttributedText{Text: text, Style: style})
+		own := p.Measure(driver.Auto).Width
+		p.Release()
 		for _, extra := range []driver.Points{0, 0.5, 3, 7, 20} {
-			text := first + sep + sep + second
 			p := TextEngine{}.Prepare(&driver.AttributedText{Text: text, Style: style})
 			size := p.Measure(fits + extra)
 			// A box sized to its content gets no wider than the width it had.
@@ -949,20 +1132,22 @@ func TestEmptyLineAfterHangingPunctuation(t *testing.T) {
 				}
 			}
 			name := fmt.Sprintf("%q at %v+%v points", sep, fits, extra)
-			if blank != 1 || lines[len(lines)-1].End != len(text) {
-				t.Errorf("%s: lines %+v of %d bytes, want the empty line second and the text to its end", name, lines, len(text))
+			after := len(first) + len(sep) // where the empty line starts
+			wraps := blank == 2 && fits+extra < own
+			if blank != 1 && !wraps || lines[blank].Start != after || len(lines) != blank+2 || lines[blank+1].Start != after+len(sep) || lines[blank+1].End != len(text) {
+				t.Errorf("%s: lines %+v of %d bytes, want the empty line between the paragraphs and the text to its end", name, lines, len(text))
 			} else if want := driver.Points(23.2 * float64(len(lines))); size.Height < want-1 {
 				t.Errorf("%s: %d lines measure %v points tall, want %v", name, len(lines), size.Height, want)
 			} else {
-				b := lines[1].Bounds
+				b := lines[blank].Bounds
 				// The empty line's break is at the text's UTF-16 offset past the paragraph and its break.
 				if c := l.HitTest(driver.Point{X: b.Origin.X + 40, Y: b.Origin.Y + b.Size.Height/2}); c.Offset != units+sepUnits {
 					t.Errorf("%s: a press on the empty line puts the caret at %+v, want offset %d", name, c, units+sepUnits)
 				}
-				// A selection crossing the empty line covers all three lines with the text's UTF-16 offsets.
+				// A selection crossing the empty line covers it and the lines beside it with the text's UTF-16 offsets.
 				rects := l.RangeRects(units-1, units+2*sepUnits+1, nil)
-				if len(rects) < 3 || rects[len(rects)-1].Origin.Y < lines[2].Bounds.Origin.Y-1 || rects[len(rects)-1].Size.Width <= 0 {
-					t.Errorf("%s: selection across the empty line gave rects %+v, want rects covering line 2 at y=%v", name, rects, lines[2].Bounds.Origin.Y)
+				if len(rects) < 3 || rects[len(rects)-1].Origin.Y < lines[blank+1].Bounds.Origin.Y-1 || rects[len(rects)-1].Size.Width <= 0 {
+					t.Errorf("%s: selection across the empty line gave rects %+v, want rects covering line %d at y=%v", name, rects, blank+1, lines[blank+1].Bounds.Origin.Y)
 				}
 			}
 			l.Release()
@@ -986,15 +1171,72 @@ func TestEmptyLineAfterHangingPunctuation(t *testing.T) {
 	lines := l.TextLines()
 	var onSecond bool
 	for _, u := range l.under {
-		if len(lines) >= 3 && u.rect.Origin.Y >= float64(lines[2].Bounds.Origin.Y)-1 && u.rect.Size.Width > 0 {
+		if len(lines) >= 3 && u.rect.Origin.Y >= float64(lines[len(lines)-1].Bounds.Origin.Y)-1 && u.rect.Size.Width > 0 {
 			onSecond = true
 		}
 	}
 	if !onSecond {
-		t.Errorf("span across the empty line placed no background on line 2 (lines=%d, under=%+v)", len(lines), l.under)
+		t.Errorf("span across the empty line placed no background on the second paragraph (lines=%d, under=%+v)", len(lines), l.under)
 	}
 	l.Release()
 	p.Release()
+}
+
+func TestEllipsisStyle(t *testing.T) {
+	const lead, body, end = "Tag ", "a long description with more words than fit", " End"
+	base := driver.TextStyle{Font: driver.Font{Size: 16}, Color: driver.RGB(0)}
+	label := driver.TextStyle{Font: driver.Font{Size: 16, Weight: 700}, Color: driver.RGB(0xff0000)}
+	detail := driver.TextStyle{Font: driver.Font{Size: 16, Weight: 400}, Color: driver.RGB(0x777777)}
+	for _, tc := range []struct {
+		name   string
+		mode   driver.EllipsizeMode
+		hidden bool
+		want   driver.TextStyle
+	}{
+		{"tail", driver.EllipsizeTail, false, detail},
+		{"middle", driver.EllipsizeMiddle, false, detail},
+		{"head", driver.EllipsizeHead, false, label},
+		{"hidden", driver.EllipsizeTail, true, base},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			at := &driver.AttributedText{
+				Text: lead + body + end, Style: base, MaxLines: 1, Ellipsize: tc.mode,
+				Spans: []driver.TextSpan{
+					{End: len(lead), Style: label},
+					{Start: len(lead), End: len(lead + body), Style: detail, Hidden: tc.hidden},
+					{Start: len(lead + body), End: len(lead + body + end), Style: label},
+				},
+			}
+			img, l := render(t, at, driver.Size{Width: 160, Height: 28})
+			if l.truncated == 0 {
+				t.Fatal("missing truncated line")
+			}
+			ensureAtlas()
+			want := spanAttributes(tc.want)
+			defer Release(want)
+			runs := ctLineGetGlyphRuns(l.truncated)
+			for i := range cfArrayGetCount(runs) {
+				run := cfArrayGetValueAtIndex(runs, i)
+				attrs := ctRunGetAttributes(run)
+				if cfDictionaryGetValue(attrs, attrTruncToken) == 0 {
+					continue
+				}
+				if !cfEqual(cfDictionaryGetValue(attrs, attrColor), cfDictionaryGetValue(want, attrColor)) {
+					t.Errorf("ellipsis color does not match %v", tc.want.Color)
+				}
+				if !cfEqual(cfDictionaryGetValue(attrs, attrFont), cfDictionaryGetValue(want, attrFont)) {
+					t.Errorf("ellipsis font does not match weight %v", tc.want.Font.Weight)
+				}
+				if tc.mode == driver.EllipsizeTail {
+					if dark, red := inked(img, image.Rect(120, 0, 160, 28)); dark == 0 || red != 0 {
+						t.Errorf("tail has %d inked pixels, %d red, want visible ink without the label's red", dark, red)
+					}
+				}
+				return
+			}
+			t.Fatal("missing ellipsis")
+		})
+	}
 }
 
 func TestTruncatedLineDecorations(t *testing.T) {
@@ -1674,5 +1916,44 @@ func TestCloseInterRunGap(t *testing.T) {
 	closeInterRunGap(bidiPrev, cfRange{Location: 0, Length: 2}, bidiCur, cfRange{Location: 2, Length: 2})
 	if bidiCur[0].Left != 31 || bidiPrev[0].Right != 29 {
 		t.Fatalf("BiDi boundary bridged: prev=%+v cur=%+v", bidiPrev, bidiCur)
+	}
+}
+
+func TestPrepareBatchMatchesSequentialPrepare(t *testing.T) {
+	eng := TextEngine{}
+	texts := make([]*driver.AttributedText, 64)
+	for i := range texts {
+		texts[i] = &driver.AttributedText{
+			Text: fmt.Sprintf("CoreText concurrent batch item #%02d — hello world", i),
+			Style: driver.TextStyle{
+				Font: driver.Font{Size: driver.Points(12 + i%5)},
+			},
+		}
+	}
+	batch := eng.PrepareBatch(texts)
+	if len(batch) != len(texts) {
+		t.Fatalf("PrepareBatch len = %d, want %d", len(batch), len(texts))
+	}
+	for i, pt := range batch {
+		seq := eng.Prepare(texts[i])
+		gotM := pt.Measure(200)
+		wantM := seq.Measure(200)
+		if gotM != wantM {
+			t.Fatalf("item %d Measure(200) = %v, want %v", i, gotM, wantM)
+		}
+		gotL := pt.Layout(gotM)
+		wantL := seq.Layout(wantM)
+		if gotL == nil || wantL == nil {
+			t.Fatalf("item %d Layout nil: got=%v want=%v", i, gotL, wantL)
+		}
+		// Verify Retained shared layout releases cleanly.
+		if sl, ok := gotL.(driver.SharedTextLayout); ok {
+			sl.Retain()
+			sl.Release()
+		}
+		gotL.Release()
+		wantL.Release()
+		pt.Release()
+		seq.Release()
 	}
 }

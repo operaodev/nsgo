@@ -42,7 +42,7 @@ dragdrop.Area{Children: []core.Node{
 
 Menyeret adalah jalan pintas: sediakan item menu atau tombol untuk aksi yang sama. Uji dengan `app.DragTo("id:poster", "id:playlist")` ([pengujian](testing.md)).
 
-File yang dilepas dari aplikasi lain tiba lewat `OnFileDrop`.
+File yang dilepas dari aplikasi lain tiba lewat `OnFileDrop`. `core.FileFromURL` membuka URL sebuah file sebagai `core.File`, dan di desktop `core.DirectoryFromURL` membuka URL sebuah folder sebagai `core.Directory`, yang dibaca seperti folder yang dipilih.
 
 ## File keluar dari aplikasi
 
@@ -61,6 +61,7 @@ core.View{
 
 - Aplikasi lain menyalin file; `DragFilesMove` memungkinkannya memindahkan file.
 - `OnDragFilesEnd` melaporkan `core.DragCopied`, `DragMoved`, `DragLinked`, atau `DragCancelled`.
-- Ponsel dan web mengabaikannya.
+- Di iOS penyeretan dimulai setelah view ditahan lalu digerakkan; aplikasi lain selalu menyalin, dan `IOS.LoadDragFile` baru menulis file ketika aplikasi itu memintanya.
+- Android dan web mengabaikannya.
 
 Uji dengan `app.DragFilesOut("id:recording", core.DragCopied)`.

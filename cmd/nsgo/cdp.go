@@ -84,7 +84,12 @@ func findBrowser() (string, error) {
 	return "", errors.New("the web target needs Chrome, Chromium or Edge: install one, or set NSGO_BROWSER to its executable")
 }
 
-func browserArgs(goos, profile string) []string {
+// webGPUArgs give the browser a WebGPU adapter on the CPU, its own SwiftShader, which headless Chrome, Chromium and Edge carry on every system but offer to no page by default. A machine's GPU comes to a headless browser only some of the time, and draws its own way.
+var webGPUArgs = []string{"--enable-unsafe-webgpu", "--use-webgpu-adapter=swiftshader",
+	// Composite on the same SwiftShader through Vulkan: otherwise no canvas has a texture WebGPU can draw to, and asking for one loses the device.
+	"--use-angle=swiftshader", "--use-vulkan=swiftshader", "--enable-features=Vulkan"}
+
+func browserArgs(goos, profile string, extra ...string) []string {
 	args := []string{"--headless=new", "--remote-debugging-pipe", "--user-data-dir=" + profile,
 		// Match the browser's device scale to the emulated test viewport: mismatched scales halve DOM wheel deltas while native scrolling still moves the full requested CSS distance.
 		fmt.Sprintf("--force-device-scale-factor=%d", webTestScale),
@@ -100,7 +105,7 @@ func browserArgs(goos, profile string) []string {
 		// Chrome's code-signature clone persists unless the browser exits cleanly.
 		args = append(args, "--disable-features=MacAppCodeSignClone")
 	}
-	return append(args, "about:blank")
+	return append(append(args, extra...), "about:blank")
 }
 
 func newPipeCDP(r io.ReadCloser, w io.WriteCloser) *cdp {
@@ -115,8 +120,8 @@ func newPipeCDP(r io.ReadCloser, w io.WriteCloser) *cdp {
 }
 
 // startBrowser starts a headless browser with a profile of its own and
-// connects to it over --remote-debugging-pipe.
-func startBrowser(ctx context.Context) (*cdp, error) {
+// connects to it over --remote-debugging-pipe, with extra added to its flags.
+func startBrowser(ctx context.Context, extra ...string) (*cdp, error) {
 	path, err := findBrowser()
 	if err != nil {
 		return nil, err
@@ -153,7 +158,7 @@ func startBrowser(ctx context.Context) (*cdp, error) {
 		out:    fromBrowserW,
 		parent: []*os.File{toBrowserW, fromBrowserR},
 	}
-	proc, err := startBrowserProcess(path, browserArgs(runtime.GOOS, profile), log, pipes)
+	proc, err := startBrowserProcess(path, browserArgs(runtime.GOOS, profile, extra...), log, pipes)
 	log.Close()
 	if err != nil {
 		toBrowserW.Close()

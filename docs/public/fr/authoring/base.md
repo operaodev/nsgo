@@ -77,7 +77,7 @@ base.Slider{
 }
 ```
 
-`Axis` le met à la verticale, `Marks` ajoute des graduations, et `OnChangeEnd` signale la fin d'un glissement.
+`Axis` le met à la verticale, `Marks` ajoute des graduations, et `OnChangeEnd` signale la fin d'un glissement ou le relâchement d'une touche maintenue.
 
 ## Rating
 
@@ -176,3 +176,24 @@ base.EmojiPicker{
 ```
 
 `ui.EmojiPicker` est la forme thématisée. `base.EmojiByShortcode` résout un code court anglais exact (comme `:wave:` ou `:wave_tone3:`) vers son `base.Emoji` localisé.
+
+## Dock et panneaux redimensionnables
+
+`dock.Area` (`base/dock`, thématisé sous `ui.DockArea`) organise des groupes d'onglets et des divisions avec des docks optionnels à gauche, à droite et en bas, et `base.ResizablePanelGroup` redimensionne des panneaux le long d'un axe :
+
+```go
+dock.Area{
+	Layout:         layout.Get,
+	OnLayoutChange: layout.Set,
+	HandleStyle:    core.Style{Background: core.ColorBorder},
+	HandleStyleOf: func(h dock.Handle) core.Style {
+		if h.State.Active() {
+			return core.Style{Background: core.ColorAccent}
+		}
+		return core.Style{}
+	},
+	RenderPanel: renderPanel,
+}
+```
+
+`HandleStyleOf`, `HandleThumbStyleOf`, `RenderHandle` et `OnHandleStateChange` suivent le `base.ResizeHandleState` de chaque séparateur (`HandleIdle`, `HandleHovered`, `HandlePressed`, `HandleDragging`) afin que le séparateur glissé reste mis en évidence hors de sa bande de 3 points, tandis que `OnDividerDrag` rapporte les tailles en direct.

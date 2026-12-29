@@ -41,6 +41,8 @@ type Options struct {
 	Fonts []string
 	// Appearance is the appearance the app starts in.
 	Appearance driver.Appearance
+	// OnError hears the failures the app does not catch (nsgo.OnError).
+	OnError func(error)
 }
 
 // view is the Go side of one node of the host's tree.
@@ -73,9 +75,10 @@ func viewOf(n *watchNode) *view {
 type surface struct {
 	commitPool apple.CommitPool
 	watchTree
-	sensors apple.Sensors
-	auths   authSessions
-	perms   watchPermissions
+	sensors     apple.Sensors
+	accessCover accessCover
+	auths       authSessions
+	perms       watchPermissions
 
 	opts        Options
 	test        *testOpen
@@ -88,6 +91,7 @@ type surface struct {
 	envPin      func(driver.Environment) driver.Environment
 	started     bool
 	size        driver.Size
+	language    string
 
 	animator *driver.Animator
 	// frameWanted is set while the app waits for a display frame, by the
@@ -100,10 +104,11 @@ type surface struct {
 	// focused is the field the system's text input edits.
 	focused *view
 
-	touch   touchState
-	fingers responderTouches
-	crown   crownRouter
-	blocked []*view // the scroll views a touch responder locked (ItemBlockNative)
+	touch     touchState
+	fingers   responderTouches
+	crown     crownRouter
+	blockView *view   // the touch responder blocking scroll views and enclosing pans (ItemBlockNative)
+	blocked   []*view // the scroll views a touch responder locked (ItemBlockNative)
 }
 
 func init() {
@@ -233,8 +238,8 @@ var hostReady chan struct{}
 // start starts the engine at the surface's size; test, when set, is what
 // a test host opens it with.
 func (s *surface) start(test *testOpen) {
-	opts := engine.Options{ReadAsset: imageload.ReadAsset, ReadAssetProgress: imageload.ReadAssetProgress, Size: s.size, Environment: s.env, NetworkWatcher: apple.NetworkWatcher{}, Thread: apple.RaiseThread, Appearance: s.opts.Appearance,
-		Secrets: apple.Keychain{}}
+	opts := engine.Options{ReadAsset: imageload.ReadAsset, ReadAssetProgress: imageload.ReadAssetProgress, OpenAsset: imageload.OpenAsset, Size: s.size, Environment: s.env, NetworkWatcher: apple.NetworkWatcher{}, Thread: apple.RaiseThread, Appearance: s.opts.Appearance,
+		Host: engine.HostOptions{OnError: s.opts.OnError}, Secrets: apple.Keychain{}}
 	opts.SetDirs(engine.AppDirs(s.opts.ID))
 	s.test = test
 	if test != nil {
@@ -449,19 +454,15 @@ func (s *surface) apply(b *driver.MountBatch) {
 	defer func() { s.devGeometry.End(); s.reportGeometry() }()
 	s.batch++
 	now := time.Now()
-	lb := s.newLayoutBatch(b.LayoutAnimation, now, s.motionReduced())
 	var detached driver.DetachBatch[watchNode]
 	for i := range b.Items {
 		it := &b.Items[i]
-		if it.Kind != driver.ItemRemove && (it.Kind != driver.ItemDelete || lb != nil && lb.anim.Delete != nil) {
+		if it.Kind != driver.ItemRemove && (it.Kind != driver.ItemDelete || it.Transition() != nil) {
 			s.flushDetaches(&detached)
 		}
 		switch it.Kind {
 		case driver.ItemCreate:
-			v := s.create(it.View, it.ID)
-			if lb != nil {
-				lb.created[v.watchNode] = true
-			}
+			s.create(it.View, it.ID)
 			continue
 		case driver.ItemAnimation:
 			s.animator.Apply(it.Animation())
@@ -535,6 +536,16 @@ func (s *surface) apply(b *driver.MountBatch) {
 		case driver.ItemReleaseOffscreen:
 			apple.ReleaseOffscreen(it.OffscreenID)
 			continue
+		case driver.ItemDirection:
+			if it.Language != s.language {
+				s.language = it.Language
+				for _, n := range s.views {
+					if v := viewOf(n); v != nil && v.viewProps().Current != driver.AccessibilityCurrentNone {
+						s.sendAccess(v)
+					}
+				}
+			}
+			continue
 		case driver.ItemInstallPackage:
 			s.engine.Dispatch(driver.NoPackageInstaller(it.Count))
 			continue
@@ -542,8 +553,8 @@ func (s *surface) apply(b *driver.MountBatch) {
 			s.engine.Dispatch(driver.Event{Kind: driver.EventFiles, Count: it.Count, Text: driver.NoCapture})
 			continue
 		case driver.ItemWebCommand:
-			if it.WebCommand == driver.WebSnapshotPage {
-				s.engine.Dispatch(driver.Event{Kind: driver.EventFiles, Count: it.Count, Text: driver.NoWebSnapshot})
+			if ev, ok := driver.NoWebAnswer(it); ok {
+				s.engine.Dispatch(ev)
 			}
 			continue
 		case driver.ItemOpenDirectory, driver.ItemReleaseDirectory:
@@ -561,7 +572,7 @@ func (s *surface) apply(b *driver.MountBatch) {
 				s.engine.Dispatch(driver.Event{Kind: driver.EventClipboard, Count: it.Count, Data: driver.ClipboardResult{Err: errors.New(errUnsupported)}})
 			}
 			continue
-		case driver.ItemReadClipboard, driver.ItemPickImages, driver.ItemTakePhoto, driver.ItemPickFiles,
+		case driver.ItemReadClipboard, driver.ItemPickImages, driver.ItemPickMedia, driver.ItemTakePhoto, driver.ItemPickFiles,
 			driver.ItemPickDirectories, driver.ItemOpenFile, driver.ItemRevealFile, driver.ItemTrashFile, driver.ItemShare, driver.ItemSaveFile:
 			s.unsupported(it)
 			continue
@@ -577,7 +588,7 @@ func (s *surface) apply(b *driver.MountBatch) {
 		case driver.ItemDelete:
 			isModal := v.kind == driver.KindModal
 			id := v.id
-			s.deleteView(v, lb, &detached)
+			s.deleteView(v, it.Transition(), now, &detached)
 			if isModal {
 				s.engine.Dispatch(driver.Event{Kind: driver.EventModalDismissed, ID: id})
 			}
@@ -592,7 +603,7 @@ func (s *surface) apply(b *driver.MountBatch) {
 			if it.Before != 0 {
 				before = s.node(it.Before)
 			}
-			s.insertNode(v.watchNode, p.watchNode, before, lb)
+			s.insertNode(v.watchNode, p.watchNode, before, it.Transition(), now)
 			if v.kind == driver.KindModal && !v.presented {
 				v.presented = true
 				s.engine.Dispatch(driver.Event{Kind: driver.EventModalShown, ID: v.id})
@@ -600,9 +611,9 @@ func (s *surface) apply(b *driver.MountBatch) {
 		case driver.ItemOverflow:
 			v.overflow, v.transformedKids = it.Frame, it.Transformed
 		case driver.ItemMatch:
-			s.matchNode(v.watchNode, s.node(it.Before), lb)
+			s.matchNode(v.watchNode, s.node(it.Before), it.Transition(), now)
 		case driver.ItemFrame:
-			s.setFrame(v, it.Frame, lb, now)
+			s.setFrame(v, it, now)
 		case driver.ItemViewStyle:
 			s.setNodeStyle(v.watchNode, it.ViewStyle, now, s.motionReduced())
 		case driver.ItemViewProps:
@@ -691,6 +702,7 @@ func (s *surface) apply(b *driver.MountBatch) {
 	}
 	s.flushDetaches(&detached)
 	s.setRootNode(b.Root)
+	s.coverAccess()
 	for _, n := range s.views {
 		if v := viewOf(n); v != nil && v.image != nil {
 			v.image.Start(float64(s.env.PixelRatio))
@@ -767,8 +779,8 @@ func (s *surface) destroyPayload(n *watchNode) {
 	v.frozenOps = nil
 }
 
-func (s *surface) deleteView(v *view, lb *layoutBatch, detached *driver.DetachBatch[watchNode]) {
-	if s.deleteNodeBatched(v.watchNode, lb, detached, s.retirePayload, s.destroyPayload) {
+func (s *surface) deleteView(v *view, tr *driver.LayoutTransition, now time.Time, detached *driver.DetachBatch[watchNode]) {
+	if s.deleteNodeBatched(v.watchNode, tr, now, detached, s.retirePayload, s.destroyPayload) {
 		s.tick(true)
 	}
 }
@@ -945,6 +957,10 @@ func hostDraw(id uint32, ctx uintptr, w, h float64) {
 		case v.layout != nil:
 			box := v.box
 			r := apple.Rect(float64(box.Origin.X), float64(box.Origin.Y), float64(box.Size.Width), float64(box.Size.Height))
+			if st := n.shownStyle(); st.Effects != nil && st.Effects.BackgroundClipText {
+				apple.PaintClippedBackground(ctx, v.layout, r, st.Background, st.Effects.Gradients,
+					float64(f.Size.Width), float64(f.Size.Height))
+			}
 			v.layout.DrawBackgrounds(ctx, apple.Rect(float64(box.Origin.X), float64(box.Origin.Y), 0, 0))
 			v.layout.Draw(ctx, float64(f.Size.Height), r, baseUp)
 		case v.drawing != nil:
@@ -978,10 +994,29 @@ func (s *surface) sendScroll(v *view) {
 	s.w.f64(float64(bar.Top), float64(bar.Left), float64(bar.Bottom), float64(bar.Right))
 }
 
+// coverAccess hides what the newest modal shown covers from VoiceOver, and shows what no modal covers any longer.
+func (s *surface) coverAccess() {
+	was := s.accessCover
+	s.accessCover = accessCoverOf(s.node(s.root))
+	if len(was.covered) == 0 && !was.topped && len(s.accessCover.covered) == 0 && !s.accessCover.topped {
+		return
+	}
+	for _, n := range s.views {
+		if v := viewOf(n); v != nil {
+			s.sendAccess(v)
+		}
+	}
+}
+
 // sendAccess sends v's accessibility state to the host when it changes.
 func (s *surface) sendAccess(v *view) {
 	inputDisabled := v.field != nil && v.field.Config.Disabled
-	a := watchAccessOf(v.kind, v.viewProps(), v.events, v.plain, inputDisabled)
+	lang := s.language
+	if lang == "" {
+		lang = s.env.Locale
+	}
+	a := watchAccessOfIn(v.kind, v.viewProps(), v.events, v.plain, inputDisabled, lang)
+	a.flags = s.accessCover.flags(v.watchNode, a.flags)
 	if a == v.sentAccess {
 		return
 	}

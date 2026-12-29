@@ -27,8 +27,11 @@ const (
 	copyRows  = 100_000
 	copyCols  = 10_000
 	copyCells = 1_000_000
-	// moveSlop is how far a title's drag goes before it moves its column.
-	moveSlop = 4
+	// moveSlop is how far a mouse drags a title before moving its column,
+	// and touchMoveSlop a finger's: a finger wobbles more in a press, and
+	// touch scrolling starts at 10.
+	moveSlop      = 4
+	touchMoveSlop = 8
 	// handleDoublePress is the longest between two presses of a resize
 	// handle that fit its column.
 	handleDoublePress = 400 * time.Millisecond
@@ -598,11 +601,15 @@ type dataTable struct {
 	// layoutRev counts changes of the columns, their widths and order;
 	// dataRev of what is drawn over the data (selection, marks).
 	layoutRev, dataRev *core.Signal[int]
-	scrollX, scrollY   *core.Signal[core.Points]
-	originX, originY   *core.Signal[float64]
-	viewport           *core.Signal[core.Size]
-	hover              *core.Signal[int]
-	focused            *core.Signal[bool]
+	// scrollX is how far the columns scrolled from their start, which right
+	// to left is the scroll view's right end (nativeX).
+	scrollX, scrollY *core.Signal[core.Points]
+	// rtl is whether the table lays out right to left.
+	rtl              *core.Signal[bool]
+	originX, originY *core.Signal[float64]
+	viewport         *core.Signal[core.Size]
+	hover            *core.Signal[int]
+	focused          *core.Signal[bool]
 	// tabEdges reports whether Tab ([0]) and Shift+Tab ([1]) have no cell to
 	// move to (tableNav.tab), so they are left unbound and focus leaves the
 	// table.
@@ -617,7 +624,10 @@ type dataTable struct {
 	tipStop func() bool
 	// sizes is the geometry without the offsets, so what reads only sizes
 	// does not run again at each scroll.
-	sizes            *core.Memo[tableGeo]
+	sizes *core.Memo[tableGeo]
+	// looks memoizes StylesFunc so cells share one *Styles per change
+	// instead of heap-allocating a Styles struct on every cell StyleFunc.
+	looks            *core.Memo[*Styles]
 	vscroll, hscroll *core.Ref
 	stripRef         *core.Ref
 	colsWin          *window.Rows
@@ -653,14 +663,21 @@ func newDataTable(cx *core.Scope, p DataTable) *dataTable {
 		originX: core.NewSignal(cx, 0.0), originY: core.NewSignal(cx, 0.0),
 		viewport: core.NewSignal(cx, core.Size{}), hover: core.NewSignal(cx, -1), tip: core.NewSignal(cx, noHit), tipAt: noHit, focused: core.NewSignal(cx, false), tabEdges: core.NewSignal(cx, [2]bool{true, true}), focusRef: &core.Ref{},
 		drag: core.NewSignal(cx, tableDrag{from: -1}), vscroll: &core.Ref{}, hscroll: &core.Ref{},
-		stripRef: &core.Ref{},
-		colsWin:  window.New(1, 3), resizing: -1, handleTap: -1}
+		stripRef: &core.Ref{}, rtl: core.NewSignal(cx, core.Untracked(cx, cx.Env().RTL)),
+		colsWin: window.New(1, 3), resizing: -1, handleTap: -1}
+	if p.StylesFunc != nil {
+		t.looks = core.NewMemoFunc(cx, func() *Styles {
+			s := p.StylesFunc()
+			return &s
+		}, nil)
+	}
 	if p.Ref != nil {
 		p.Ref.t = t
 	}
 	t.syncColumns()
 	t.sizes = core.NewMemo(cx, t.measureSizes)
 	t.syncOrigins()
+	t.syncDirection()
 	t.follow = newTableFollow(cx, t)
 	t.syncSelection()
 	t.report()
@@ -669,8 +686,12 @@ func newDataTable(cx *core.Scope, p DataTable) *dataTable {
 
 // styles are the parts' styles, read where they are applied.
 func (t *dataTable) styles() *Styles {
+	if t.looks != nil {
+		return t.looks.Get()
+	}
 	if t.p.StylesFunc != nil {
-		return new(t.p.StylesFunc())
+		s := t.p.StylesFunc()
+		return &s
 	}
 	return &t.p.Styles
 }
@@ -689,7 +710,7 @@ func (t *dataTable) syncColumns() {
 		t.cx.Untrack(func() {
 			st := t.st
 			old := st.defs
-			index := map[string]int{}
+			index := make(map[string]int, len(old))
 			for i, d := range old {
 				index[d.Key] = i
 			}
@@ -874,16 +895,79 @@ func (t *dataTable) cellText(row, def int) string {
 // cellSign is +1 for a rise, -1 for a fall and 0 otherwise: the text's
 // sign, or the number's.
 func cellSign(text string) int {
-	text = strings.TrimSpace(text)
-	switch {
-	case text == "":
+	// Fast ASCII whitespace trim.
+	start, end := 0, len(text)
+	for start < end && (text[start] == ' ' || text[start] == '\t' || text[start] == '\n' || text[start] == '\r') {
+		start++
+	}
+	for end > start && (text[end-1] == ' ' || text[end-1] == '\t' || text[end-1] == '\n' || text[end-1] == '\r') {
+		end--
+	}
+	if start == end {
 		return 0
+	}
+	if text[start] >= 0x80 || text[end-1] >= 0x80 {
+		text = strings.TrimSpace(text[start:end])
+		if text == "" {
+			return 0
+		}
+	} else {
+		text = text[start:end]
+	}
+	switch {
 	case text[0] == '+':
 		return 1
 	case text[0] == '-' || strings.HasPrefix(text, "−"):
 		return -1
 	}
-	if v, err := strconv.ParseFloat(strings.ReplaceAll(strings.TrimSuffix(text, "%"), ",", ""), 64); err == nil {
+	c0 := text[0]
+	isInf := len(text) >= 3 && (c0 == 'i' || c0 == 'I') && (text[1] == 'n' || text[1] == 'N') && (text[2] == 'f' || text[2] == 'F')
+	if !((c0 >= '0' && c0 <= '9') || c0 == '.' || isInf) {
+		return 0
+	}
+	s := strings.TrimSuffix(text, "%")
+	if len(s) == 0 {
+		return 0
+	}
+	// Fast zero-alloc check for plain decimal numbers (with optional commas)
+	// up to 64 bytes; scientific notation, Inf/Infinity, and very long inputs
+	// fall back to strconv.ParseFloat for exact parity.
+	if len(s) <= 64 && !isInf {
+		sawDigit, sawDot, nonZero, fallback := false, false, false, false
+		for i := range len(s) {
+			c := s[i]
+			switch {
+			case c >= '1' && c <= '9':
+				sawDigit = true
+				nonZero = true
+			case c == '0':
+				sawDigit = true
+			case c == ',':
+			case c == '.':
+				if sawDot {
+					return 0
+				}
+				sawDot = true
+			case c == 'e' || c == 'E':
+				fallback = true
+			default:
+				return 0
+			}
+			if fallback {
+				break
+			}
+		}
+		if !fallback {
+			if sawDigit && nonZero {
+				return 1
+			}
+			return 0
+		}
+	}
+	if strings.IndexByte(s, ',') >= 0 {
+		s = strings.ReplaceAll(s, ",", "")
+	}
+	if v, err := strconv.ParseFloat(s, 64); err == nil {
 		switch {
 		case v > 0:
 			return 1
@@ -934,13 +1018,20 @@ func (t *dataTable) font() core.Font {
 	return core.Font{Family: t.p.FontFamily, Size: size}
 }
 
+// laidOutFont is font at the user's text size (tracked), which the cells' texts are laid out in.
+func (t *dataTable) laidOutFont() core.Font {
+	font := t.font()
+	font.Size *= core.Points(t.cx.Env().FontScale())
+	return font
+}
+
 // leadWidth is the row numbers' width (tracked): enough for the largest.
 func (t *dataTable) leadWidth() float32 {
 	if !t.rowHeaderShown() {
 		return 0
 	}
 	digits := len(strconv.Itoa(max(t.rowCount(), 1)))
-	font := t.font()
+	font := t.laidOutFont()
 	if t.st.digit == 0 || !t.st.digitFont.Equal(font) {
 		t.st.digitFont, t.st.digit = font, t.cx.MeasureText("0000000000", font).Width/10
 	}
@@ -961,6 +1052,74 @@ func (t *dataTable) syncOrigins() {
 			}
 		})
 	})
+}
+
+// syncDirection keeps the horizontal scroll views at the columns' place
+// while the table lays out right to left, whose start is their right end:
+// that end moves as the columns or the viewport change size.
+func (t *dataTable) syncDirection() {
+	t.cx.WatchDirection(func() *core.Ref { return t.focusRef }, t.rtl.Set)
+	mirrored := false
+	t.cx.Effect(func() {
+		t.nativeX(0) // follows the direction and the sizes
+		if !t.rtl.Get() && !mirrored {
+			return
+		}
+		mirrored = t.rtl.Get()
+		t.cx.Untrack(func() { t.showScrollX(float64(t.scrollX.Get()), false) })
+	})
+}
+
+// nativeX is the offset of the horizontal scroll view that shows the
+// columns scrolled by x from their start (tracked), and the reverse: an
+// offset counts from the content's left, where right to left the columns
+// end.
+func (t *dataTable) nativeX(x core.Points) core.Points {
+	if !t.rtl.Get() {
+		return x
+	}
+	g := t.sizes.Get()
+	return core.Points(math.Max(g.x.windowExtent()-g.x.viewport, 0)) - x
+}
+
+// nativeBy is a move of the columns by d from their start as the scroll
+// view's offset has it (untracked).
+func (t *dataTable) nativeBy(d core.Points) core.Points {
+	if t.rtl.GetUntracked() {
+		return -d
+	}
+	return d
+}
+
+// stripX is nativeX for the strip, whose content is scaled.
+func (t *dataTable) stripX(x core.Points) core.Points {
+	if !t.rtl.Get() {
+		return x
+	}
+	g := t.sizes.Get()
+	return core.Points(math.Max(g.x.extent()-g.x.viewport, 0)) - x
+}
+
+// showScrollX scrolls the horizontal scroll view, and the strip unless it
+// leads, to show the columns scrolled by scroll from their start in the
+// window at originX.
+func (t *dataTable) showScrollX(scroll float64, animated bool) {
+	t.cx.Untrack(func() {
+		g := t.sizes.Get()
+		t.hscroll.ScrollTo(core.Point{X: t.nativeX(core.Points(scroll))}, animated)
+		if t.hlead.take(false) {
+			t.stripRef.ScrollTo(core.Point{X: t.stripX(core.Points(g.x.scrollPoints(g.x.contentAt(t.originX.Get(), scroll))))}, false)
+		}
+	})
+}
+
+// inward is x along a width that counts from its left, counted from its
+// start (untracked).
+func (t *dataTable) inward(x, width core.Points) core.Points {
+	if t.rtl.GetUntracked() {
+		return width - x
+	}
+	return x
 }
 
 // geo is the sizes and offsets now (tracked).
@@ -1186,8 +1345,24 @@ func (t *dataTable) nav() tableNav {
 		page: max(int(g.y.viewport/float64(g.rowHeight)), 1), wrap: !t.p.NoLoopSelection}
 }
 
+// sideways is an arrow key's move among the columns, which right to left
+// run the other way.
+func (t *dataTable) sideways(m tableMove) tableMove {
+	if !t.rtl.GetUntracked() {
+		return m
+	}
+	switch m {
+	case moveLeft:
+		return moveRight
+	case moveRight:
+		return moveLeft
+	}
+	return m
+}
+
 // keyMove moves the selection by a key.
 func (t *dataTable) keyMove(m tableMove) {
+	m = t.sideways(m)
 	if t.multiRows() {
 		t.keyMoveRows(m, false)
 		return
@@ -1202,6 +1377,7 @@ func (t *dataTable) keyMove(m tableMove) {
 // its start, or moves as the key alone does without a cell or a range
 // selected.
 func (t *dataTable) keyExtend(m tableMove) {
+	m = t.sideways(m)
 	next, ok := t.nav().extend(t.st.sel, m)
 	if !ok {
 		t.keyMove(m)
@@ -1438,10 +1614,7 @@ func (t *dataTable) scrollToContentX(target float64, animated bool) {
 			t.scrollX.Set(core.Points(scroll))
 		})
 	}
-	t.hscroll.ScrollTo(core.Point{X: core.Points(scroll)}, animated)
-	if t.hlead.take(false) {
-		t.stripRef.ScrollTo(core.Point{X: core.Points(g.x.scrollPoints(g.x.contentAt(nextOrigin, scroll)))}, false)
-	}
+	t.showScrollX(scroll, animated)
 }
 
 func (t *dataTable) revealRow(row int) {
@@ -1522,17 +1695,18 @@ func (t *dataTable) clicksOn(hit tableHit, clicks int) int {
 // hitAt is what is at p in the hit layer's scrolled content.
 func (t *dataTable) hitAt(p core.Point) tableHit {
 	g := t.untrackedGeo()
-	vx := float64(p.X - t.scrollX.GetUntracked())
+	vx := p.X
+	t.cx.Untrack(func() { vx = t.inward(p.X-t.nativeX(t.scrollX.Get()), t.viewport.Get().Width) })
 	vy := float64(p.Y - t.scrollY.GetUntracked())
 	h := tableHit{row: -1, col: -1}
 	if at := math.Floor((g.cy + vy) / float64(g.rowHeight)); at >= 0 && int(at) < core.Untracked(t.cx, t.rowCount) {
 		h.row = int(at)
 	}
-	if vx < float64(g.lead) {
+	if vx < core.Points(g.lead) {
 		h.lead = true
 		return h
 	}
-	if d := t.st.columns.displayAt(vx-float64(g.lead), g.cx, g.x.viewport); d >= 0 {
+	if d := t.st.columns.displayAt(float64(vx)-float64(g.lead), g.cx, g.x.viewport); d >= 0 {
 		h.col = t.st.columns.def(d)
 	}
 	return h
@@ -1770,7 +1944,7 @@ func (t *dataTable) fit(def int) float32 {
 	if def < 0 || def >= len(t.st.defs) {
 		return 0
 	}
-	font := t.font()
+	font := t.laidOutFont()
 	rows := core.Untracked(t.cx, t.rowCount)
 	var vs, ve int
 	t.cx.Untrack(func() { vs, ve = t.visibleRows() })
@@ -1800,8 +1974,8 @@ func (t *dataTable) moveStart(display int) {
 	t.drag.Set(tableDrag{from: display, to: display})
 }
 
-// moveTo has a title's drag at x in the table's viewport, travelled
-// points from where it went down.
+// moveTo has a title's drag at x from the start of the table's viewport,
+// travelled points from where it went down.
 func (t *dataTable) moveTo(x, travelled float32) {
 	d := t.drag.GetUntracked()
 	if d.from < 0 {
@@ -1857,17 +2031,63 @@ func (t *dataTable) dump(start, end int) Dump {
 	if end < 0 || end > rows {
 		end = rows
 	}
+	start = max(start, 0)
 	var out Dump
 	t.cx.Untrack(func() {
-		for _, def := range t.st.columns.order {
-			out.Headers = append(out.Headers, t.title(def))
+		order := t.st.columns.order
+		nCols := len(order)
+		out.Headers = make([]string, nCols)
+		for i, def := range order {
+			out.Headers[i] = t.title(def)
 		}
-		for row := max(start, 0); row < end; row++ {
-			cells := make([]string, 0, len(t.st.columns.order))
-			for _, def := range t.st.columns.order {
-				cells = append(cells, t.cellText(row, def))
+		if start >= end {
+			return
+		}
+		nRows := end - start
+		out.Rows = make([][]string, nRows)
+		flat := make([]string, nRows*nCols)
+		if t.p.Data != nil && t.p.Text == nil {
+			data := t.p.Data()
+			if data == nil {
+				for i := range nRows {
+					out.Rows[i] = flat[i*nCols : (i+1)*nCols : (i+1)*nCols]
+				}
+				return
 			}
-			out.Rows = append(out.Rows, cells)
+			ds := t.dataStart()
+			dataLen := data.len
+			cols := make([]rowColumn, nCols)
+			for j, def := range order {
+				if def >= 0 && def < len(t.st.defs) {
+					cols[j] = data.columns[t.st.defs[def].Key]
+				}
+			}
+			for i := range nRows {
+				row := start + i
+				cells := flat[i*nCols : (i+1)*nCols : (i+1)*nCols]
+				dr := row - ds
+				if dr >= 0 && dr < dataLen {
+					for j := range nCols {
+						cells[j] = cols[j].text(dr)
+					}
+				}
+				out.Rows[i] = cells
+			}
+			return
+		}
+		textFn := t.p.Text
+		nDefs := len(t.st.defs)
+		for i := range nRows {
+			row := start + i
+			cells := flat[i*nCols : (i+1)*nCols : (i+1)*nCols]
+			if textFn != nil {
+				for j, def := range order {
+					if def >= 0 && def < nDefs {
+						cells[j] = textFn(row, def)
+					}
+				}
+			}
+			out.Rows[i] = cells
 		}
 	})
 	return out
@@ -1881,10 +2101,63 @@ func (t *dataTable) selectionText() (string, bool) {
 	hasMulti := t.multiRows() && t.st.selectedRows.len() > 0
 	var b strings.Builder
 	t.cx.Untrack(func() {
+		useData := t.p.Data != nil && t.p.Text == nil
+		var data *Rows
+		var ds, dataLen int
+		if useData {
+			data = t.p.Data()
+			if data != nil {
+				ds = t.dataStart()
+				dataLen = data.len
+			}
+		}
+		textFn := t.p.Text
+		nDefs := len(t.st.defs)
+		var numBuf [64]byte
+
+		resolveCols := func(cols []int) []rowColumn {
+			if data == nil {
+				return nil
+			}
+			out := make([]rowColumn, len(cols))
+			for j, def := range cols {
+				if def >= 0 && def < nDefs {
+					out[j] = data.columns[t.st.defs[def].Key]
+				}
+			}
+			return out
+		}
+
+		writeRow := func(row int, cols []int, rcols []rowColumn) {
+			if useData {
+				dr := row - ds
+				valid := data != nil && dr >= 0 && dr < dataLen
+				for j := range cols {
+					if j > 0 {
+						b.WriteByte('\t')
+					}
+					if valid {
+						rcols[j].writeTo(&b, dr, numBuf[:0])
+					}
+				}
+				return
+			}
+			for j, def := range cols {
+				if j > 0 {
+					b.WriteByte('\t')
+				}
+				if textFn != nil && row >= 0 && def >= 0 && def < nDefs {
+					b.WriteString(textFn(row, def))
+				}
+			}
+		}
+
 		switch {
 		case hasMulti:
 			nRows, nCols := copyLimit(t.st.selectedRows.len(), len(t.st.columns.order))
 			cols := t.st.columns.order[:nCols]
+			rcols := resolveCols(cols)
+			b.Grow(nRows * max(nCols*2, 1))
 			remaining := nRows
 			first := true
 			for _, sp := range t.st.selectedRows.spans {
@@ -1894,12 +2167,7 @@ func (t *dataTable) selectionText() (string, bool) {
 						b.WriteByte('\n')
 					}
 					first = false
-					for j, def := range cols {
-						if j > 0 {
-							b.WriteByte('\t')
-						}
-						b.WriteString(t.cellText(row, def))
-					}
+					writeRow(row, cols, rcols)
 				}
 				remaining -= take
 				if remaining == 0 {
@@ -1911,32 +2179,48 @@ func (t *dataTable) selectionText() (string, bool) {
 		case s.kind == selRange:
 			cols := t.rangeColumns(s)
 			nRows, nCols := copyLimit(max(s.r0, s.r1)-min(s.r0, s.r1)+1, len(cols))
+			cols = cols[:nCols]
+			rcols := resolveCols(cols)
+			b.Grow(nRows * max(nCols*2, 1))
+			baseRow := min(s.r0, s.r1)
 			for i := range nRows {
 				if i > 0 {
 					b.WriteByte('\n')
 				}
-				for j, def := range cols[:nCols] {
-					if j > 0 {
-						b.WriteByte('\t')
-					}
-					b.WriteString(t.cellText(min(s.r0, s.r1)+i, def))
-				}
+				writeRow(baseRow+i, cols, rcols)
 			}
 		case s.kind == selRow:
 			_, nCols := copyLimit(1, len(t.st.columns.order))
-			for i, def := range t.st.columns.order[:nCols] {
-				if i > 0 {
-					b.WriteByte('\t')
-				}
-				b.WriteString(t.cellText(s.row, def))
-			}
+			cols := t.st.columns.order[:nCols]
+			rcols := resolveCols(cols)
+			b.Grow(nCols * 2)
+			writeRow(s.row, cols, rcols)
 		case s.kind == selColumn:
 			nRows, _ := copyLimit(t.rowCount(), 1)
-			for row := range nRows {
-				if row > 0 {
-					b.WriteByte('\n')
+			b.Grow(nRows * 2)
+			if useData {
+				var col rowColumn
+				if data != nil && s.col >= 0 && s.col < nDefs {
+					col = data.columns[t.st.defs[s.col].Key]
 				}
-				b.WriteString(t.cellText(row, s.col))
+				for row := range nRows {
+					if row > 0 {
+						b.WriteByte('\n')
+					}
+					dr := row - ds
+					if data != nil && dr >= 0 && dr < dataLen {
+						col.writeTo(&b, dr, numBuf[:0])
+					}
+				}
+			} else {
+				for row := range nRows {
+					if row > 0 {
+						b.WriteByte('\n')
+					}
+					if textFn != nil && s.col >= 0 && s.col < nDefs {
+						b.WriteString(textFn(row, s.col))
+					}
+				}
 			}
 		}
 	})

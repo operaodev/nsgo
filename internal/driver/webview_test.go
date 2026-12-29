@@ -2,8 +2,10 @@ package driver
 
 import (
 	"errors"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestWebOrigin(t *testing.T) {
@@ -88,9 +90,19 @@ func TestResolveWebSource(t *testing.T) {
 // A backend that has no page to run an Evaluate in answers it itself, from the script's marker.
 func TestWebEvaluateMarker(t *testing.T) {
 	for _, marker := range []string{"nsgo-evaluate:0123abcd:", `odd "quoted\" marker`} {
-		got, ok := WebEvaluateMarker(WebEvaluateScript(`"nsgo-evaluate:ffff:" + 1`, marker))
+		scripts := WebEvaluateScripts(`"nsgo-evaluate:ffff:" + 1`, marker)
+		got, ok := WebEvaluateMarker(scripts[0])
 		if !ok || got != marker {
 			t.Errorf("the marker of a script after %q is %q, %v", marker, got, ok)
+		}
+		if WebEvaluateFollows(scripts[0]) {
+			t.Error("the first script follows itself")
+		}
+		// One answer is enough: the others are known, and have no marker to answer.
+		for _, script := range scripts[1:] {
+			if _, ok := WebEvaluateMarker(script); ok || !WebEvaluateFollows(script) {
+				t.Errorf("%q has a marker (%v) or does not follow the first", script, ok)
+			}
 		}
 		if _, err := WebEvaluateAnswer(WebEvaluateFailure(marker, "no page")[len(marker):]); err == nil || err.Error() != "no page" {
 			t.Errorf("a failure answers %v", err)
@@ -102,6 +114,40 @@ func TestWebEvaluateMarker(t *testing.T) {
 	for _, script := range []string{`window.nsgo.postMessage("nsgo-evaluate:ffff:")`, "", WebMessageScript("x")} {
 		if marker, ok := WebEvaluateMarker(script); ok {
 			t.Errorf("%q has a marker, %q", script, marker)
+		}
+	}
+}
+
+// A page's Content Security Policy may refuse eval, so the script is source in a script of its own, which a comment at its end, a semicolon or invalid UTF-8 leaves whole.
+func TestWebEvaluateScriptsHoldSource(t *testing.T) {
+	for script, want := range map[string]string{
+		"1 // one":          "(() => (\n1 // one\n));",
+		" document.title; ": "(() => (\n document.title\n));",
+		"\"</script>\xff\"": "(() => (\n\"</script>\uFFFD\"\n));",
+	} {
+		scripts := WebEvaluateScripts(script, "m:")
+		if !strings.HasSuffix(scripts[1], want) {
+			t.Errorf("%q runs in %q, want its end %q", script, scripts[1], want)
+		}
+		for _, s := range scripts {
+			if strings.Contains(s, "eval)") || strings.Contains(s, "eval(") {
+				t.Errorf("%q calls eval", s)
+			}
+		}
+	}
+}
+
+// A page picks its message's length, which must leave a dialog's buttons on the screen.
+func TestWebDialogTextIsCutShort(t *testing.T) {
+	for _, c := range []struct{ text, want string }{
+		{"", ""},
+		{"Delete the file?\nIt is gone for good.", "Delete the file?\nIt is gone for good."},
+		{strings.Repeat("é", 1000), strings.Repeat("é", 1000)},
+		{strings.Repeat("é", 1001), strings.Repeat("é", 1000) + "…"},
+		{strings.Repeat("a\n", 30), strings.TrimSuffix(strings.Repeat("a\n", 20), "\n") + "…"},
+	} {
+		if got := WebDialogText(c.text); got != c.want {
+			t.Errorf("WebDialogText(%q) = %q, want %q", c.text, got, c.want)
 		}
 	}
 }
@@ -140,6 +186,38 @@ func TestNavigableHoldsPageSchemes(t *testing.T) {
 	var open WebConfig
 	if !open.Navigable("data:text/html,x") || !open.SourceNavigable("https://evil.io/") {
 		t.Error("an unrestricted view refuses a navigation")
+	}
+}
+
+// TestRefusedSource checks both what the app's own load names, its Src or its HTML's BaseURL, failing closed on what does not parse.
+func TestRefusedSource(t *testing.T) {
+	held := WebConfig{Restricted: true, Hosts: "ok.com *.ok.com"}
+	for _, c := range []struct {
+		src  WebSource
+		want string
+	}{
+		{WebSource{}, ""},
+		{WebSource{Src: "https://ok.com/"}, ""},
+		{WebSource{Src: "https://a.ok.com/"}, ""},
+		{WebSource{Src: "about:blank"}, ""},
+		{WebSource{Src: "data:text/html,x"}, ""},
+		{WebSource{HTML: "<p>x</p>"}, ""},
+		{WebSource{HTML: "<p>x</p>", BaseURL: "https://ok.com/dir/"}, ""},
+		{WebSource{HTML: "<p>x</p>", BaseURL: "about:blank"}, ""},
+		{WebSource{Src: "https://evil.io/"}, "https://evil.io/"},
+		{WebSource{Src: `https://evil.io\@ok.com/`}, `https://evil.io\@ok.com/`},
+		{WebSource{Src: " https://ok.com/"}, " https://ok.com/"},
+		{WebSource{Src: "//ok.com/"}, "//ok.com/"},
+		{WebSource{Src: "file:///etc/hosts"}, "file:///etc/hosts"},
+		{WebSource{HTML: "<p>x</p>", BaseURL: "https://evil.io/"}, "https://evil.io/"},
+		{WebSource{HTML: "<p>x</p>", BaseURL: "file:///android_asset/"}, "file:///android_asset/"},
+	} {
+		if got := held.RefusedSource(c.src); got != c.want {
+			t.Errorf("RefusedSource(%+v) = %q, want %q", c.src, got, c.want)
+		}
+		if got := (&WebConfig{}).RefusedSource(c.src); got != "" {
+			t.Errorf("an unrestricted view refuses %+v: %q", c.src, got)
+		}
 	}
 }
 
@@ -200,5 +278,95 @@ func TestWebProcessGoneEvent(t *testing.T) {
 	}
 	if ev := WebProcessGoneEvent("", "", 0, ""); ev.Text != ErrWebProcessGone.Error() {
 		t.Fatalf("text %q without a reason", ev.Text)
+	}
+}
+
+func TestSanitizeWebDownloadFilename(t *testing.T) {
+	for raw, want := range map[string]string{
+		"":                                 "download",
+		".":                                "download",
+		"..":                               "download",
+		"/":                                "download",
+		`\`:                                "download",
+		`C:\`:                              "download",
+		"C:":                               "download",
+		"/etc/passwd":                      "passwd",
+		"../a/b.txt":                       "b.txt",
+		`C:\Users\me\Downloads\report.pdf`: "report.pdf",
+		`..\..\secret.txt`:                 "secret.txt",
+		"my report.pdf":                    "my report.pdf",
+		"bad\x00name.txt":                  "download",
+	} {
+		if got := SanitizeWebDownloadFilename(raw); got != want {
+			t.Errorf("SanitizeWebDownloadFilename(%q) = %q, want %q", raw, got, want)
+		}
+	}
+}
+
+func TestWebDownloadStagePath(t *testing.T) {
+	dest := filepath.Join(t.TempDir(), "report.pdf")
+	stage := WebDownloadStagePath(dest, "dl-1")
+	if filepath.Dir(stage) != filepath.Dir(dest) {
+		t.Fatalf("stage dir = %q, want %q", filepath.Dir(stage), filepath.Dir(dest))
+	}
+	if stage == dest || !strings.HasPrefix(filepath.Base(stage), ".") || !strings.HasSuffix(stage, ".part") {
+		t.Fatalf("stage path = %q, want hidden sibling .part file", stage)
+	}
+}
+
+func TestWebDownloadDecisions(t *testing.T) {
+	var d WebDownloadDecisions
+	gotPath, ok := d.Wait("dl-1", time.Second, func() {
+		go func() {
+			d.Answer(WebDownloadDecision{ID: "dl-1", Path: "/tmp/out.pdf"})
+			// Second answer for the same ID is a safe no-op.
+			d.Answer(WebDownloadDecision{ID: "dl-1", Path: "/tmp/other.pdf"})
+		}()
+	})
+	if !ok || gotPath != "/tmp/out.pdf" {
+		t.Fatalf("Wait = (%q, %v), want (/tmp/out.pdf, true)", gotPath, ok)
+	}
+
+	gotPath, ok = d.Wait("dl-timeout", 20*time.Millisecond, func() {})
+	if ok || gotPath != "" {
+		t.Fatalf("Wait timeout = (%q, %v), want (\"\", false)", gotPath, ok)
+	}
+	// Late answer after timeout must not block.
+	d.Answer(WebDownloadDecision{ID: "dl-timeout", Path: "/tmp/late.pdf"})
+}
+
+func TestHostCoversRefusesEmptySubdomainLabels(t *testing.T) {
+	for _, c := range []struct {
+		pattern, host string
+		want          bool
+	}{
+		{"*.shop.example", "a.shop.example", true},
+		{"*.shop.example", "a.b.shop.example", true},
+		{"*.shop.example", "shop.example", false},
+		{"*.shop.example", "evilshop.example", false},
+		{"*.shop.example", ".shop.example", false},
+		{"*.shop.example", "..shop.example", false},
+		{"*.shop.example", "a..shop.example", false},
+		{"*.shop.example", ".a.shop.example", false},
+		{"*.shop.example", "a.b..shop.example", false},
+		{"*.shop.example", "*.shop.example", true},
+		{"*", "anything.example", true},
+		{"shop.example", "shop.example", true},
+	} {
+		if got := HostCovers(c.pattern, c.host); got != c.want {
+			t.Errorf("HostCovers(%q, %q) = %v, want %v", c.pattern, c.host, got, c.want)
+		}
+	}
+	for _, bad := range []string{".shop.example", "..shop.example", "a..shop.example", ".a.shop.example"} {
+		if AllowsHost([]string{"*.shop.example"}, bad) {
+			t.Errorf("AllowsHost([*.shop.example], %q) = true, want false", bad)
+		}
+	}
+	if !AllowsHost([]string{"*.shop.example"}, "a.b.shop.example.") {
+		t.Error("AllowsHost should accept valid trailing-dot subdomain")
+	}
+	rules := (&WebSubresources{Hosts: []string{"*.shop.example"}}).ContentRules()
+	if !strings.Contains(rules, `([^./:@]+\\.)+shop\\.example`) {
+		t.Errorf("ContentRules wildcard pattern should require non-empty labels, got %s", rules)
 	}
 }

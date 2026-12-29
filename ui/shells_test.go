@@ -316,6 +316,24 @@ func TestSidebarShellInset(t *testing.T) {
 	}
 }
 
+// TestSidebarShellContentBackdrop draws ContentBackdrop behind the whole
+// content, whose header has no fill of its own over it.
+func TestSidebarShellContentBackdrop(t *testing.T) {
+	for _, v := range []SidebarShellVariant{SidebarShellPlain, SidebarShellInset} {
+		app, _ := shell(t, windowEnv, func(cx *core.Scope) core.Node {
+			return SidebarShell{TestID: "shell", Variant: v, Header: []core.Node{core.Text{Content: "Inbox"}},
+				Content: []core.Node{core.Text{Content: "Body"}}, ContentBackdrop: []core.Node{core.View{TestID: "art", Style: FillRest}}}
+		})
+		art, content := app.Find("art").Frame.Size, app.Find("content").Frame.Size
+		if art != content || art.Height <= HeaderHeight {
+			t.Errorf("variant %d: the backdrop is %v, want the content's %v", v, art, content)
+		}
+		if got := app.Find("content-header").Style.Background; got != 0 {
+			t.Errorf("variant %d: the header hides the backdrop under %x", v, got)
+		}
+	}
+}
+
 // TestSidebarShellTitleSlides slides the inset variant's title with the
 // content, as the card's window controls and title bar follow it a frame
 // at a time, until it meets the toggle, where it stays, both ways: the
@@ -1710,5 +1728,64 @@ func TestTabShellSidebarFooter(t *testing.T) {
 	app.Find("Count 1")
 	if builds != 1 {
 		t.Fatalf("section rebuilt %d times across form switches, want 1", builds)
+	}
+}
+
+// A tab's IconColor reaches the system bar's items, and colors its icon alone in the drawn bar and the sidebar, selected or not, until it returns zero.
+func TestTabShellIconColor(t *testing.T) {
+	orange := core.RGB(0xff9500)
+	for _, tc := range []struct {
+		name string
+		env  core.Environment
+		form TabShellForm
+	}{
+		{"system", phoneEnv, TabShellBar},
+		{"drawn", desktopEnv, TabShellBar},
+		{"sidebar", desktopEnv, TabShellSidebar},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var set func(core.Color)
+			var choose func(int)
+			app, _ := shell(t, tc.env, func(cx *core.Scope) core.Node {
+				color, selected := core.NewSignal(cx, orange), core.NewSignal(cx, 0)
+				set, choose = color.Set, selected.Set
+				return TabShell{Form: tc.form, Selected: selected.Get, OnChange: selected.Set, Tabs: []ShellTab{
+					{Text: "Server", Icon: lucide.Server, IconColor: color.Get, TestID: "server"},
+					{Text: "Settings", Icon: lucide.Settings, TestID: "settings"},
+				}}
+			})
+			// painted says which tabs draw something in orange, their text included.
+			painted := func() (tabs [2]bool) {
+				if tc.name == "system" {
+					for i, it := range app.FindMounted("id:tab-bar").NativeProps["items"].([]any) {
+						tabs[i] = it.(map[string]any)["iconColor"] == float64(orange)
+					}
+					return tabs
+				}
+				for i, id := range []string{"server", "settings"} {
+					var walk func(v *nsgotest.View)
+					walk = func(v *nsgotest.View) {
+						if v.Text != "" && v.TextStyle.Color == orange {
+							t.Errorf("the text %q took the icon's color", v.Text)
+						}
+						tabs[i] = tabs[i] || v.Style.TintColor == orange || slices.ContainsFunc(v.Ops, func(op driver.DrawOp) bool { return op.Color == orange })
+						for _, c := range v.Children {
+							walk(c)
+						}
+					}
+					walk(app.Find("id:" + id))
+				}
+				return tabs
+			}
+			for selected := range 2 {
+				for _, c := range []core.Color{orange, 0} {
+					app.Post(func() { choose(selected); set(c) })
+					app.Settle()
+					if got, want := painted(), ([2]bool{c != 0, false}); got != want {
+						t.Errorf("tab %d selected, color %#x: icons in orange %v, want %v", selected, c, got, want)
+					}
+				}
+			}
+		})
 	}
 }

@@ -305,3 +305,16 @@ func FloatingCursorForTest(testID string, from apple.CGPoint, to ...apple.CGPoin
 		}
 	})
 }
+
+// InputKeyboardAppearanceForTest is the UIKeyboardAppearance of input testID's UIKit editor; ok is false while the input has not mounted.
+func InputKeyboardAppearanceForTest(testID string) (appearance int, ok bool) {
+	onMainSync(func() {
+		for _, v := range runner.views {
+			if v != nil && v.input != nil && v.props.TestID == testID {
+				appearance, ok = objc.Send[int](v.input.field, sel("keyboardAppearance")), true
+				return
+			}
+		}
+	})
+	return appearance, ok
+}

@@ -12,12 +12,15 @@ import (
 // word, triple click a whole text, Shift-click to extend. While it holds
 // a selection, Ctrl+C copies it, Ctrl+A selects the area and Escape
 // clears it; a press anywhere else clears it, so the window shows one.
-// The model is driven in surface points.
+// The model is driven in the points the layout gives the surface; a press
+// or drag goes there through the plane of the text drawn under it.
 
 // areaAt returns the selection area a press at p goes to, unless a field,
-// a page, a pressable view or a pan inside it keeps the press, and
-// whether the press is on a text with links, which it goes on to too.
-func (w *window) areaAt(p driver.Point) (area *view, onLink bool) {
+// a page or a pan inside it keeps the press, and whether the press is on a
+// press target, which it goes on to too: as on macOS, a text's link or a
+// pressable view inside the area, or around a selectable text on its own,
+// still presses on a click, and a drag from it selects.
+func (w *window) areaAt(p driver.Point) (area *view, onPress bool) {
 	root := w.view(w.root)
 	if root == nil {
 		return nil, false
@@ -26,17 +29,14 @@ func (w *window) areaAt(p driver.Point) (area *view, onLink bool) {
 	for v := pick(root, p); v != nil; v = v.parent {
 		under = append(under, v)
 	}
-	area, _ = textselect.AreaAt(under, func(v *view) textselect.Taker {
+	area, ok := textselect.AreaAt(under, func(v *view) textselect.Taker {
 		switch {
-		case v.kind == driver.KindInput || v.kind == driver.KindWeb || v.kind == driver.KindNative:
-			return textselect.Keeps
 		case v.linkText():
 			if v.viewProps().Selectable == driver.SelectableOn {
 				return textselect.SelectableText
 			}
 			return textselect.Passes
-		case v.events.Has(driver.EventPress) || v.events.Has(driver.EventLongPress) ||
-			v.events.Has(driver.EventPressDown) || v.events.Has(driver.EventPan) || v.dragsFiles():
+		case v.keepsPress():
 			return textselect.Keeps
 		case v.viewProps().SelectionArea:
 			return textselect.Area
@@ -45,14 +45,50 @@ func (w *window) areaAt(p driver.Point) (area *view, onLink bool) {
 		}
 		return textselect.Passes
 	})
-	return area, area != nil && len(under) > 0 && under[0].linkAt(p)
+	if !ok {
+		return nil, false
+	}
+	for _, v := range under {
+		if v.pressesAt(p) {
+			return area, true
+		}
+		if v == area && v.viewProps().SelectionArea {
+			break
+		}
+	}
+	return area, false
+}
+
+// presses reports whether v takes presses, as a button or a row does.
+func (v *view) presses() bool {
+	return v.events.Has(driver.EventPress) || v.events.Has(driver.EventLongPress) ||
+		v.events.Has(driver.EventPressDown) || v.events.Has(driver.EventPressUp)
+}
+
+// pressesAt reports whether a press at p, in surface points, goes to v: a
+// link of its text, or v itself when it takes presses, unless it is a text
+// with links pressed outside them.
+func (v *view) pressesAt(p driver.Point) bool {
+	if v.linkText() {
+		return v.linkAt(p)
+	}
+	return v.presses()
 }
 
 // linkText reports whether v is a text whose presses are its links', with
 // no gesture of its own that keeps a press from selecting.
 func (v *view) linkText() bool {
 	return v.kind == driver.KindText && textselect.LinkText(v.spans) &&
-		!v.events.Has(driver.EventPan) && !v.dragsFiles()
+		!v.viewProps().TouchResponder && !v.events.Has(driver.EventPan) && !v.dragsFiles()
+}
+
+// keepsPress reports whether v takes a press itself, so that it never
+// selects: a field, a page, a pan, a file drag, or a touch responder. A
+// pressable view passes (areaAt).
+func (v *view) keepsPress() bool {
+	return v.kind == driver.KindInput || v.kind == driver.KindWeb || v.kind == driver.KindNative ||
+		v.viewProps().TouchResponder || v.events.Has(driver.EventPan) ||
+		v.dragsFiles()
 }
 
 // linkAt reports whether p, in surface points, lands on a link span of v.
@@ -68,18 +104,16 @@ func (v *view) linkAt(p driver.Point) bool {
 	return driver.PressesAt(v.spans, l.indexAt(float32(local.X-v.content.Origin.X), float32(local.Y-v.content.Origin.Y)))
 }
 
-// selects reports whether a press on text v selects, as areaAt finds:
-// it is in an area, or selectable on its own, with no pressable or pan
-// ancestor between.
+// selects reports whether text v shows the I-beam, as on macOS: it is in
+// an area, or selectable on its own, with no pressable or pan ancestor
+// between. A drag from under a pressable ancestor still selects (areaAt).
 func (v *view) selects() bool {
 	if v.kind != driver.KindText || v.viewProps().Selectable == driver.SelectableOff ||
-		v.events.Has(driver.EventPan) || v.dragsFiles() {
+		v.viewProps().TouchResponder || v.events.Has(driver.EventPan) || v.dragsFiles() {
 		return false
 	}
 	for n := v.parent; n != nil; n = n.parent {
-		if n.kind == driver.KindInput || n.kind == driver.KindWeb || n.kind == driver.KindNative ||
-			n.events.Has(driver.EventPress) || n.events.Has(driver.EventLongPress) ||
-			n.events.Has(driver.EventPressDown) || n.events.Has(driver.EventPan) || n.dragsFiles() {
+		if n.keepsPress() || n.presses() {
 			return false
 		}
 		if n.viewProps().SelectionArea {
@@ -89,13 +123,20 @@ func (v *view) selects() bool {
 	return v.viewProps().Selectable == driver.SelectableOn
 }
 
+// selectionPlane returns the plane view v draws its texts in.
+func (w *window) selectionPlane(v *view) *textselect.Plane {
+	b, _ := w.surfaceBounds(v)
+	return &textselect.Plane{Origin: b.Origin, Into: v.surfacePoint, Out: v.outOfView}
+}
+
 // listSelection finds the area's texts again, in document order, with
-// their content boxes in the surface.
+// their content boxes where the layout puts them in the surface and the
+// planes they are drawn in.
 func (w *window) listSelection() {
 	sl := w.textSelection
 	sl.Texts = sl.Texts[:0]
-	var walk func(v *view)
-	walk = func(v *view) {
+	var walk func(v *view, plane *textselect.Plane)
+	walk = func(v *view, plane *textselect.Plane) {
 		if v.viewStyle().Hidden {
 			return
 		}
@@ -105,17 +146,30 @@ func (w *window) listSelection() {
 				box := v.content
 				box.Origin.X += b.Origin.X
 				box.Origin.Y += b.Origin.Y
-				sl.Texts = append(sl.Texts, textselect.Text{ID: v.id, Content: v.plain, Spans: v.spans, Box: box, Layout: l, Continues: v.viewProps().ContinuesText})
+				sl.Texts = append(sl.Texts, textselect.Text{ID: v.id, Content: v.plain, Spans: v.spans, Box: box, Layout: l, Continues: v.viewProps().ContinuesText, Plane: plane})
 			}
 			return
 		}
 		for _, c := range v.children {
-			walk(c)
+			in := plane
+			if c.drawnAway() {
+				in = w.selectionPlane(c)
+			}
+			walk(c, in)
 		}
 	}
-	if area := w.view(sl.Area); area != nil {
-		walk(area)
+	area := w.view(sl.Area)
+	if area == nil {
+		return
 	}
+	var plane *textselect.Plane
+	for v := area; v != nil; v = v.parent {
+		if v.drawnAway() {
+			plane = w.selectionPlane(area)
+			break
+		}
+	}
+	walk(area, plane)
 }
 
 // showSelection has each text draw its part of the selection.
@@ -123,6 +177,9 @@ func (w *window) showSelection() {
 	ranges := map[driver.NodeID]driver.SelectionRange{}
 	if w.textSelection != nil {
 		ranges = w.textSelection.Ranges()
+		if w.focus != nil && w.textSelection.Dragging && len(ranges) != 0 {
+			w.setFocus(nil)
+		}
 		w.tellSelection(w.textSelection, false)
 	}
 	for _, v := range w.selected {
@@ -157,10 +214,10 @@ func (w *window) tellSelection(sl *textselect.Selection, cleared bool) {
 
 // selectPress starts or extends a selection on a left press at p, or
 // clears the selection a press elsewhere leaves. took reports whether it
-// took the press; onLink that it started a selection on a link, which the
-// press goes on to as well.
-func (w *window) selectPress(p driver.Point, clicks int, shift bool) (took, onLink bool) {
-	area, onLink := w.areaAt(p)
+// took the press; onPress that it started a selection on a press target,
+// which the press goes on to as well.
+func (w *window) selectPress(p driver.Point, clicks int, shift bool) (took, onPress bool) {
+	area, onPress := w.areaAt(p)
 	if area == nil {
 		w.clearSelection()
 		return false, false
@@ -170,16 +227,16 @@ func (w *window) selectPress(p driver.Point, clicks int, shift bool) (took, onLi
 		w.textSelection = &textselect.Selection{Area: area.id}
 	}
 	w.listSelection()
-	w.textSelection.Press(p, clicks, shift, onLink)
+	w.textSelection.Press(p, clicks, shift, onPress)
 	w.selectionAutoScroll = &selectionAutoScroll{source: pick(w.view(w.root), p), point: p}
 	w.showSelection()
 	setCapture.Call(w.hwnd)
-	return !w.textSelection.OnLink, w.textSelection.OnLink
+	return !w.textSelection.OnPress, w.textSelection.OnPress
 }
 
 // selectDrag follows the drag of the press that started a selection. A
-// drag from a link that passes the slop selects, and the link's press is
-// no press.
+// drag from a press target that passes the slop selects, and the target's
+// press is no press.
 func (w *window) selectDrag(p driver.Point) bool {
 	sl := w.textSelection
 	if sl == nil || !sl.Dragging {
@@ -200,15 +257,15 @@ func (w *window) selectDrag(p driver.Point) bool {
 }
 
 // selectUp ends a selection's drag, reporting whether it took the
-// release: that of a press on a link that never dragged goes on to the
-// link.
+// release: that of a press on a press target that never dragged goes on
+// to it.
 func (w *window) selectUp() bool {
 	if w.textSelection == nil || !w.textSelection.Dragging {
 		return false
 	}
 	took := w.textSelection.Release()
 	w.selectionAutoScroll = nil
-	releaseCapture.Call()
+	w.releaseButtons(w.held) // not ReleaseCapture, whose WM_CAPTURECHANGED would cancel the link's press
 	return took
 }
 

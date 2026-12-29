@@ -22,6 +22,7 @@ cx.PickImages(core.PickOptions{Limit: 1, MaxDimension: 2048}, func(files []core.
 - `cx.PickFiles` memilih file, `cx.PickDirectories` memilih folder, dan `cx.SaveFile` menampilkan dialog simpan. `SaveOptions.Accept` bisa menolak tujuan sebelum menulis.
 - `PickDirectoriesOptions.Persist` mempertahankan akses ke folder antar-peluncuran: simpan `Token`-nya, lalu buka lagi dengan `cx.OpenDirectory`.
 - `PickDirectoriesOptions.Write` memungkinkan aplikasi menulis ke folder dengan `Create`, `Mkdir`, `Rename`, dan `Remove` milik `Directory`, juga di Android, tempat folder tidak punya `Path`; di sana, panggil di luar goroutine aplikasi dan ganti nama hanya di dalam satu folder. Tanpa `Write` semuanya gagal dengan `fs.ErrPermission`, dan web tidak bisa menulis ke folder.
+- Di Android, folder bisa berisi file yang ukurannya tidak disebutkan penyedianya, misalnya sebagian file di cloud: `Size()` dari `fs.FileInfo`-nya adalah -1, dan 0 hanya untuk file kosong. Jangan hitung file seperti itu dalam total, atau tampilkan progresnya tanpa total.
 - `cx.PickScreenColor` mengambil warna dari mana pun di layar.
 
 Tes menjawab pemilih menggantikan antarmuka sistem, lewat `app.PickImages`, `app.PickFiles`, dan sejenisnya.

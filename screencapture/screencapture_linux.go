@@ -8,6 +8,7 @@ import (
 	"image"
 	"runtime"
 	"strconv"
+	"structs"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -42,7 +43,17 @@ const (
 	gstMsgError     = uint32(1 << 1)
 )
 
+type linuxVideoCropMeta struct {
+	_         structs.HostLayout
+	metaFlags uint32
+	metaInfo  uintptr
+	x, y      uint32
+	width     uint32
+	height    uint32
+}
+
 type linuxVideoPlane struct {
+	_                                        structs.HostLayout
 	metaFlags                                uint32
 	metaInfo, buffer                         uintptr
 	flags, format, id, width, height, planes uint32
@@ -53,11 +64,14 @@ type linuxVideoPlane struct {
 var linuxTokenSeq atomic.Uint64
 
 var linuxLibs struct {
-	once          sync.Once
-	loaded        bool
-	portalVersion uint32
-	cursorModes   uint32
-	hasVideoScale bool
+	once            sync.Once
+	loaded          bool
+	sourceTypes     uint32
+	hasVideoRate    bool
+	cropMetaAPIType uintptr
+	portalVersion   uint32
+	cursorModes     uint32
+	hasVideoScale   bool
 
 	// GLib
 	gFree                   func(uintptr)
@@ -105,27 +119,29 @@ var linuxLibs struct {
 	gUnixFDListGet          func(uintptr, int32, *uintptr) int32
 
 	// GStreamer
-	gstInitCheck         func(uintptr, uintptr, uintptr) int32
-	gstFactoryFind       func(*byte) uintptr
-	gstFactoryMake       func(*byte, *byte) uintptr
-	gstPipelineNew       func(*byte) uintptr
-	gstBinAdd            func(uintptr, uintptr) int32
-	gstElementLink       func(uintptr, uintptr) int32
-	gstElementSetState   func(uintptr, int32) int32
-	gstElementGetBus     func(uintptr) uintptr
-	gstBusPopFiltered    func(uintptr, uint32) uintptr
-	gstObjectUnref       func(uintptr)
-	gstMiniObjectUnref   func(uintptr)
-	gstCapsFromString    func(*byte) uintptr
-	gstSampleGetCaps     func(uintptr) uintptr
-	gstSampleGetBuffer   func(uintptr) uintptr
-	gstCapsGetStructure  func(uintptr, uint32) uintptr
-	gstStructureGetInt   func(uintptr, *byte, *int32) int32
-	gstBufferExtractDup  func(uintptr, uintptr, uintptr, *uintptr, *uintptr)
-	gstAppSinkSetCaps    func(uintptr, uintptr)
-	gstAppSinkPullSample func(uintptr, uint64) uintptr
-	gstAppSinkIsEOS      func(uintptr) int32
-	gstBufferGetVideoMet func(uintptr) uintptr
+	gstInitCheck               func(uintptr, uintptr, uintptr) int32
+	gstFactoryFind             func(*byte) uintptr
+	gstFactoryMake             func(*byte, *byte) uintptr
+	gstPipelineNew             func(*byte) uintptr
+	gstBinAdd                  func(uintptr, uintptr) int32
+	gstElementLink             func(uintptr, uintptr) int32
+	gstElementSetState         func(uintptr, int32) int32
+	gstElementGetBus           func(uintptr) uintptr
+	gstBusPopFiltered          func(uintptr, uint32) uintptr
+	gstObjectUnref             func(uintptr)
+	gstMiniObjectUnref         func(uintptr)
+	gstCapsFromString          func(*byte) uintptr
+	gstSampleGetCaps           func(uintptr) uintptr
+	gstSampleGetBuffer         func(uintptr) uintptr
+	gstCapsGetStructure        func(uintptr, uint32) uintptr
+	gstStructureGetInt         func(uintptr, *byte, *int32) int32
+	gstBufferGetMeta           func(uintptr, uintptr) uintptr
+	gstVideoCropMetaAPIGetType func() uintptr
+	gstBufferExtractDup        func(uintptr, uintptr, uintptr, *uintptr, *uintptr)
+	gstAppSinkSetCaps          func(uintptr, uintptr)
+	gstAppSinkPullSample       func(uintptr, uint64) uintptr
+	gstAppSinkIsEOS            func(uintptr) int32
+	gstBufferGetVideoMet       func(uintptr) uintptr
 
 	signalCB uintptr
 }
@@ -269,6 +285,7 @@ func loadLinuxCapture() bool {
 			"gst_sample_get_buffer":    &linuxLibs.gstSampleGetBuffer,
 			"gst_caps_get_structure":   &linuxLibs.gstCapsGetStructure,
 			"gst_structure_get_int":    &linuxLibs.gstStructureGetInt,
+			"gst_buffer_get_meta":      &linuxLibs.gstBufferGetMeta,
 			"gst_buffer_extract_dup":   &linuxLibs.gstBufferExtractDup,
 		}) {
 			return
@@ -283,6 +300,9 @@ func loadLinuxCapture() bool {
 		}
 
 		if gstvid, err := linuxDlopenFirst("libgstvideo-1.0.so.0", "libgstvideo-1.0.so"); err == nil {
+			if sym, err := purego.Dlsym(gstvid, "gst_video_crop_meta_api_get_type"); err == nil {
+				purego.RegisterFunc(&linuxLibs.gstVideoCropMetaAPIGetType, sym)
+			}
 			if sym, err := purego.Dlsym(gstvid, "gst_buffer_get_video_meta"); err == nil {
 				purego.RegisterFunc(&linuxLibs.gstBufferGetVideoMet, sym)
 			}
@@ -296,6 +316,10 @@ func loadLinuxCapture() bool {
 				return
 			}
 		}
+		if linuxLibs.gstVideoCropMetaAPIGetType != nil {
+			linuxLibs.cropMetaAPIType = linuxLibs.gstVideoCropMetaAPIGetType()
+		}
+		linuxLibs.hasVideoRate = linuxHasGSTFactory("videorate")
 		linuxLibs.hasVideoScale = linuxHasGSTFactory("videoscale")
 
 		// Probe org.freedesktop.portal.ScreenCast on the session bus.
@@ -313,6 +337,7 @@ func loadLinuxCapture() bool {
 		if !ok || ver < 1 {
 			return
 		}
+		linuxLibs.sourceTypes, _ = linuxQueryPortalUint32(bus, "AvailableSourceTypes")
 		linuxLibs.portalVersion = ver
 		if modes, ok := linuxQueryPortalUint32(bus, "AvailableCursorModes"); ok {
 			linuxLibs.cursorModes = modes
@@ -762,6 +787,8 @@ func platformSupported() bool {
 	return loadLinuxCapture()
 }
 
+func platformAudioSupported() bool { return loadLinuxAudioCapture() }
+
 func platformDisplays(done func([]Display, error)) {
 	done(nil, ErrUnsupported)
 }
@@ -780,7 +807,7 @@ func platformRecord(_ string, _ Options, done func(Recording, error)) (stop func
 	return func() {}
 }
 
-func platformPickFrames(cx *core.Scope, o PickOptions, frame func(Frame), done func(error)) (stop func()) {
+func platformPickFrames(cx *core.Scope, o PickOptions, frame func(Frame), audio func(AudioFrame), done func(error)) (stop func()) {
 	if !loadLinuxCapture() {
 		done(ErrUnsupported)
 		return func() {}
@@ -900,16 +927,28 @@ func platformPickFrames(cx *core.Scope, o PickOptions, frame func(Frame), done f
 		}()
 
 		// 2. SelectSources
+		types := linuxPortalSourceTypes(o.Sources)
+		if supported := types & linuxLibs.sourceTypes; supported != 0 {
+			types = supported
+		}
 		selectToken := linuxNextToken("select")
 		code, results, err = linuxWaitPortalRequest(bus, mainCtx, sender, selectToken, func(tok string) (string, error) {
 			dict := map[string]uintptr{
 				"handle_token": linuxLibs.gVariantNewString(linuxCStr(tok)),
-				"types":        linuxLibs.gVariantNewUint32(linuxPortalSourceTypes(o.Sources)),
+				"types":        linuxLibs.gVariantNewUint32(types),
 				"multiple":     linuxLibs.gVariantNewBoolean(0),
 			}
 			if linuxLibs.portalVersion >= 2 {
 				if mode, ok := linuxPortalCursorMode(o.Cursor, linuxLibs.cursorModes); ok {
 					dict["cursor_mode"] = linuxLibs.gVariantNewUint32(mode)
+				}
+			}
+			if linuxLibs.portalVersion >= 4 {
+				if o.Persist != PersistNone {
+					dict["persist_mode"] = linuxLibs.gVariantNewUint32(uint32(o.Persist))
+				}
+				if o.RestoreToken != "" {
+					dict["restore_token"] = linuxLibs.gVariantNewString(linuxCStr(o.RestoreToken))
 				}
 			}
 			return linuxPortalCallStringReply(bus, "SelectSources",
@@ -981,6 +1020,12 @@ func platformPickFrames(cx *core.Scope, o PickOptions, frame func(Frame), done f
 			done(fmt.Errorf("%w: Start failed with response %d", ErrDenied, code))
 			return
 		}
+		if linuxLibs.portalVersion >= 4 && o.OnRestoreToken != nil {
+			restoreToken := linuxLookupString(results, "restore_token")
+			if restoreToken != "" || o.RestoreToken != "" {
+				deliver(cx, func() { o.OnRestoreToken(restoreToken) })
+			}
+		}
 		nodeID, ok := linuxExtractFirstStreamNodeID(results)
 		if results != 0 {
 			linuxLibs.gVariantUnref(results)
@@ -997,8 +1042,16 @@ func platformPickFrames(cx *core.Scope, o PickOptions, frame func(Frame), done f
 			return
 		}
 
-		// 5. Run GStreamer PipeWire pipeline and extract BGRA frames.
+		// 5. Run GStreamer PipeWire pipeline and optional system audio capture.
+		var audioDone <-chan struct{}
+		if o.Audio && audio != nil {
+			audioDone = startLinuxSystemAudio(o.ExcludeSelf, audio, stopCh, sessionClosedCh)
+		}
 		runErr := runLinuxPipeWireStream(pwFD, nodeID, o, mainCtx, frame, stopCh, sessionClosedCh)
+		if audioDone != nil {
+			stop()
+			<-audioDone
+		}
 		_ = syscall.Close(int(pwFD))
 		done(runErr)
 	}()
@@ -1049,42 +1102,41 @@ func runLinuxPipeWireStream(
 	linuxLibs.gObjectSetU32(sink, linuxCStr("max-buffers"), 2, 0)
 	linuxLibs.gObjectSetInt(sink, linuxCStr("sync"), 0, 0)
 
-	var scaleElem uintptr
-	useGSTScale := o.Width > 0 && o.Height > 0 && linuxLibs.hasVideoScale
-	if useGSTScale {
+	var rateElem, scaleElem uintptr
+	if linuxLibs.hasVideoRate && o.FPS > 0 {
+		rateElem = linuxLibs.gstFactoryMake(linuxCStr("videorate"), linuxCStr("rate"))
+		if rateElem != 0 {
+			linuxLibs.gObjectSetInt(rateElem, linuxCStr("max-rate"), int32(o.FPS), 0)
+		}
+	}
+	bounded := o.MaxWidth > 0 || o.MaxHeight > 0
+	if linuxLibs.hasVideoScale && ((o.Width > 0 && o.Height > 0) || bounded) {
 		scaleElem = linuxLibs.gstFactoryMake(linuxCStr("videoscale"), linuxCStr("scale"))
-		if scaleElem == 0 {
-			useGSTScale = false
+		if scaleElem != 0 && bounded {
+			linuxLibs.gObjectSetInt(scaleElem, linuxCStr("add-borders"), 0, 0)
 		}
 	}
-
-	capsStr := "video/x-raw,format=BGRA"
-	if useGSTScale {
-		capsStr = fmt.Sprintf("video/x-raw,format=BGRA,width=%d,height=%d", o.Width, o.Height)
-	}
-	caps := linuxLibs.gstCapsFromString(linuxCStr(capsStr))
-	if caps != 0 {
-		linuxLibs.gstAppSinkSetCaps(sink, caps)
-		linuxLibs.gstMiniObjectUnref(caps)
-	}
-
-	linuxLibs.gstBinAdd(pipeline, src)
-	linuxLibs.gstBinAdd(pipeline, conv)
-	if useGSTScale {
-		linuxLibs.gstBinAdd(pipeline, scaleElem)
-	}
-	linuxLibs.gstBinAdd(pipeline, sink)
-
-	linked := linuxLibs.gstElementLink(src, conv) != 0
-	if linked {
-		if useGSTScale {
-			linked = linuxLibs.gstElementLink(conv, scaleElem) != 0 && linuxLibs.gstElementLink(scaleElem, sink) != 0
-		} else {
-			linked = linuxLibs.gstElementLink(conv, sink) != 0
+	elements := []uintptr{src, rateElem, conv, scaleElem, sink}
+	for _, elem := range elements {
+		if elem != 0 {
+			linuxLibs.gstBinAdd(pipeline, elem)
 		}
 	}
-	if !linked {
-		return errors.New("screencapture: failed to link PipeWire GStreamer pipeline")
+	caps := linuxLibs.gstCapsFromString(linuxCStr(linuxVideoSinkCaps(o, scaleElem != 0, rateElem != 0)))
+	if caps == 0 {
+		return errors.New("screencapture: invalid GStreamer video caps")
+	}
+	linuxLibs.gstAppSinkSetCaps(sink, caps)
+	linuxLibs.gstMiniObjectUnref(caps)
+	var prev uintptr
+	for _, elem := range elements {
+		if elem == 0 {
+			continue
+		}
+		if prev != 0 && linuxLibs.gstElementLink(prev, elem) == 0 {
+			return errors.New("screencapture: failed to link PipeWire GStreamer pipeline")
+		}
+		prev = elem
 	}
 
 	bus := linuxLibs.gstElementGetBus(pipeline)
@@ -1143,7 +1195,7 @@ func runLinuxPipeWireStream(
 			continue
 		}
 
-		f, ok := extractLinuxSampleFrame(sample, o, useGSTScale, &startTime, now)
+		f, ok := extractLinuxSampleFrame(sample, o, scaleElem != 0, &startTime, now)
 		linuxLibs.gstMiniObjectUnref(sample)
 		if !ok {
 			continue
@@ -1151,6 +1203,54 @@ func runLinuxPipeWireStream(
 		lastEmitTime = now
 		onFrame(f)
 	}
+}
+
+func linuxVideoSinkCaps(o PickOptions, useGSTScale, useGSTRate bool) string {
+	caps := "video/x-raw,format=BGRA"
+	if useGSTScale && o.Width > 0 && o.Height > 0 {
+		caps += fmt.Sprintf(",width=%d,height=%d", o.Width, o.Height)
+	} else if useGSTScale && (o.MaxWidth > 0 || o.MaxHeight > 0) {
+		if o.MaxWidth > 0 {
+			caps += fmt.Sprintf(",width=[1,%d]", o.MaxWidth)
+		}
+		if o.MaxHeight > 0 {
+			caps += fmt.Sprintf(",height=[1,%d]", o.MaxHeight)
+		}
+		caps += ",pixel-aspect-ratio=1/1"
+	}
+	if useGSTRate && o.FPS > 0 {
+		caps += fmt.Sprintf(",framerate=[0/1,%d/1]", o.FPS)
+	}
+	return caps
+}
+
+func linuxCropRect(x, y, w, h uint32, frameW, frameH int) image.Rectangle {
+	if w == 0 || h == 0 {
+		return image.Rectangle{}
+	}
+	return image.Rect(int(x), int(y), int(x)+int(w), int(y)+int(h)).Intersect(image.Rect(0, 0, frameW, frameH))
+}
+
+func linuxFallbackSize(srcW, srcH int, o PickOptions, gstScaled bool) (int, int) {
+	if gstScaled {
+		return 0, 0
+	}
+	if o.Width > 0 && o.Height > 0 {
+		return o.Width, o.Height
+	}
+	w, h := srcW, srcH
+	if o.MaxWidth > 0 && w > o.MaxWidth {
+		w = o.MaxWidth
+		h = max(1, srcH*w/srcW)
+	}
+	if o.MaxHeight > 0 && h > o.MaxHeight {
+		h = o.MaxHeight
+		w = max(1, srcW*h/srcH)
+	}
+	if w == srcW && h == srcH {
+		return 0, 0
+	}
+	return w, h
 }
 
 func extractLinuxSampleFrame(sample uintptr, o PickOptions, gstScaled bool, startTime *time.Time, now time.Time) (Frame, bool) {
@@ -1193,11 +1293,19 @@ func extractLinuxSampleFrame(sample uintptr, o PickOptions, gstScaled bool, star
 	}
 
 	raw := unsafe.Slice((*byte)(linuxCPtr(ptr)), int(copied))
-	dstW, dstH := 0, 0
-	if !gstScaled && o.Width > 0 && o.Height > 0 {
-		dstW, dstH = o.Width, o.Height
+	var crop image.Rectangle
+	srcW, srcH := int(w), int(h)
+	if linuxLibs.cropMetaAPIType != 0 {
+		if meta := linuxLibs.gstBufferGetMeta(buf, linuxLibs.cropMetaAPIType); meta != 0 {
+			m := (*linuxVideoCropMeta)(linuxCPtr(meta))
+			crop = linuxCropRect(m.x, m.y, m.width, m.height, srcW, srcH)
+			if !crop.Empty() {
+				srcW, srcH = crop.Dx(), crop.Dy()
+			}
+		}
 	}
-	pixels, outStride, fw, fh := copyAndScaleBGRA(raw, int(stride), int(w), int(h), image.Rectangle{}, dstW, dstH)
+	dstW, dstH := linuxFallbackSize(srcW, srcH, o, gstScaled && crop.Empty())
+	pixels, outStride, fw, fh := copyAndScaleBGRA(raw, int(stride), int(w), int(h), crop, dstW, dstH)
 	if len(pixels) == 0 {
 		return Frame{}, false
 	}

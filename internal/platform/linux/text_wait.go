@@ -327,9 +327,10 @@ type textWaitRequest struct {
 
 const (
 	// defaultTextBatchMaxOps bounds the number of independent Pango operations
-	// executed in a single GTK main-thread dispatch slice so large text updates
-	// yield regularly to input events and frame clock ticks.
-	defaultTextBatchMaxOps = 16
+	// executed in a single GTK main-thread dispatch slice; defaultTextBatchTimeBudget
+	// still yields early at 2 ms for slow paragraphs while letting fast table cells
+	// complete without 10+ main-loop round-trips per commit.
+	defaultTextBatchMaxOps = 128
 
 	// defaultTextBatchTimeBudget caps wall-clock execution time per GTK
 	// main-thread batch slice so slow/long paragraphs yield promptly without

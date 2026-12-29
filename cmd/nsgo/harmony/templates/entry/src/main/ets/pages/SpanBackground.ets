@@ -29,6 +29,31 @@ export interface SpanRectangle {
   bottom: number;
 }
 
+export interface SpanPoint {
+  x: number;
+  y: number;
+}
+
+export interface SpanQuadSegment {
+  cx: number;
+  cy: number;
+  x: number;
+  y: number;
+}
+
+export interface SpanDashPattern {
+  dash: number;
+  gap: number;
+}
+
+// internal/driver's TextDecorationStyle values.
+export const DEC_STYLE_SOLID: number = 1;
+export const DEC_STYLE_DOUBLE: number = 2;
+export const DEC_STYLE_DOTTED: number = 3;
+export const DEC_STYLE_DASHED: number = 4;
+export const DEC_STYLE_WAVY: number = 5;
+export const DEC_STYLE_ZIGZAG: number = 6;
+
 // One native line may contain several font runs, including emoji fallback. Join touching boxes before rounding so their internal edges stay square.
 export function joinSpanBoxes(rects: SpanRectangle[]): SpanRectangle[] {
   const sorted = rects.slice().sort((a: SpanRectangle, b: SpanRectangle) => a.left - b.left);
@@ -72,4 +97,106 @@ export function backgroundBand(left: number, top: number, right: number, bottom:
   }
   return { x: left, y: top + topInset, width: width, height: height,
     radius: Math.max(0, Math.min(paint.r ?? 0, width / 2, height / 2)), color: paint.c };
+}
+
+export function decorationThickness(explicitThickness: number, fontSize: number): number {
+  return explicitThickness > 0 ? explicitThickness : Math.max(fontSize / 14, 1);
+}
+
+// underlineTopOffset matches driver.TextStyle.UnderlineTop: an explicit offset
+// wins; otherwise leave clearance below descenders including double lines and
+// wave/zigzag peaks.
+export function underlineTopOffset(fontSize: number, thickness: number, descent: number,
+  style: number, explicitOffset: number | undefined): number {
+  if (explicitOffset !== undefined) {
+    return explicitOffset;
+  }
+  const fontTop = fontSize * 0.1;
+  if (!(descent > 0)) {
+    return fontTop;
+  }
+  let clearance = Math.max(thickness, 1);
+  if (style === DEC_STYLE_DOUBLE) {
+    clearance += thickness;
+  } else if (style === DEC_STYLE_WAVY || style === DEC_STYLE_ZIGZAG) {
+    clearance += Math.max(thickness, 1);
+  }
+  return Math.max(fontTop, descent + clearance);
+}
+
+// zigzagPoints returns the vertices of a 45° triangular zigzag polyline from
+// x0 to x1 centered on y with stroke thickness, linearly interpolated at x1 so
+// the stroke never overshoots (matching driver.DecorationZigzagPoints).
+export function zigzagPoints(x0: number, x1: number, y: number, thickness: number): SpanPoint[] {
+  const pts: SpanPoint[] = [];
+  if (x1 <= x0) {
+    return pts;
+  }
+  const t = thickness > 0 ? thickness : 1;
+  const amp = Math.max(t, 1);
+  const step = 2 * amp;
+  pts.push({ x: x0, y: y });
+  let cx = x0;
+  let cy = y;
+  for (let i = 0; ; i++) {
+    const nx = x0 + amp + i * step;
+    const ny = (i % 2 === 0) ? (y - amp) : (y + amp);
+    if (nx >= x1) {
+      const f = (x1 - cx) / (nx - cx);
+      pts.push({ x: x1, y: cy + f * (ny - cy) });
+      return pts;
+    }
+    pts.push({ x: nx, y: ny });
+    cx = nx;
+    cy = ny;
+  }
+}
+
+// wavySegments returns the quadratic Bézier segments of a wavy decoration line
+// from x0 to x1 centered on y, subdivided at x1 by de Casteljau's algorithm
+// (matching driver.DecorationWavySegments).
+export function wavySegments(x0: number, x1: number, y: number, thickness: number): SpanQuadSegment[] {
+  const segs: SpanQuadSegment[] = [];
+  if (x1 <= x0) {
+    return segs;
+  }
+  const t = thickness > 0 ? thickness : 1;
+  const amp = Math.max(t, 1);
+  const step = 3 * amp;
+  let up = true;
+  for (let i = 0; ; i++) {
+    const x = x0 + i * step;
+    if (x >= x1 || (i > 0 && x1 - x <= 1e-9)) {
+      break;
+    }
+    const nx = Math.min(x + step, x1);
+    const u = (nx - x) / step;
+    const dy = up ? -amp : amp;
+    segs.push({
+      cx: x + u * step / 2,
+      cy: y + 2 * u * dy,
+      x: nx,
+      y: y + 4 * u * (1 - u) * dy
+    });
+    up = !up;
+  }
+  return segs;
+}
+
+// decorationDashes fits complete three-thickness dashes to both ends, matching driver.DecorationDashes.
+export function decorationDashes(width: number, thickness: number): SpanDashPattern {
+  const dash = 3 * thickness;
+  if (!(dash > 0 && width > 2 * dash)) {
+    return { dash: Math.max(width, 0), gap: 0 };
+  }
+  const ideal = 2 * thickness;
+  const n = Math.floor((width + ideal) / (dash + ideal));
+  const narrow = (width - (n + 1) * dash) / n;
+  if (n > 1) {
+    const wide = (width - n * dash) / (n - 1);
+    if (narrow <= 0 || Math.abs(wide - ideal) < Math.abs(narrow - ideal)) {
+      return { dash: dash, gap: wide };
+    }
+  }
+  return { dash: dash, gap: narrow };
 }

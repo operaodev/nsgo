@@ -265,6 +265,19 @@ func (pf *parsePrefix) settle(text string, opts Options, ext []Extension, open b
 		}
 	}
 
+	// Fast path for a strict GFM pipe table checkpointed at the tail:
+	// when every committed row is inline-clean and all newly appended lines
+	// start with '|', neither mayDefine nor full-table streaming repair/TeX
+	// scans are needed on earlier rows.
+	if pf.table != nil && pf.table.fastSafe && !(first && opts.Frontmatter) {
+		if tbl, ok := pf.table.appendFast(tail, opts, ext); ok {
+			if open {
+				return []Block{tbl}, nil, true
+			}
+			return nil, nil, true
+		}
+	}
+
 	// If a line in the tail looks like a link/footnote definition, skip the
 	// tail parse and parse whole from the start.
 	if !first && mayDefine(tail) {
@@ -384,6 +397,9 @@ func (pf *parsePrefix) settle(text string, opts Options, ext []Extension, open b
 		}
 		if open {
 			if tbl, cache, ok := parseTablePrefix(source, opts, ext); ok {
+				if repairClean && source == rawRest {
+					cache.fastSafe = tableSourceClean(cache.source)
+				}
 				pf.table = cache
 				return []Block{tbl}, nil, true
 			}
@@ -447,6 +463,9 @@ func (pf *parsePrefix) settle(text string, opts Options, ext []Extension, open b
 			if tbl, ok := after[0].(Table); ok && count < len(rawBlocks) {
 				toOff := lineStarts[rawBlocks[count].startLine]
 				if cache, ok := tablePrefixFromRead(source[toOff:], tbl); ok {
+					if repairClean && source == rawRest && toOff == 0 {
+						cache.fastSafe = tableSourceClean(cache.source)
+					}
 					pf.table = cache
 				}
 			}
@@ -919,11 +938,31 @@ func withCodeContent(tmpl Block, content string) (Block, bool) {
 // body rows starting with '|' are cached, and only newly appended rows are
 // parsed on each update.
 type tablePrefix struct {
-	source    string
+	source    []byte
 	headerEnd int
+	fastSafe  bool
 	align     []ColumnAlign
 	head      []TableCell
 	rows      [][]TableCell
+}
+
+func tableSourceClean(src []byte) bool {
+	s := string(src)
+	for at := 0; at < len(s); {
+		nl := strings.IndexByte(s[at:], '\n')
+		var line string
+		if nl < 0 {
+			line = s[at:]
+			at = len(s)
+		} else {
+			line = s[at : at+nl]
+			at += nl + 1
+		}
+		if !isTableLineClean(line) {
+			return false
+		}
+	}
+	return true
 }
 
 func parseTablePrefix(source string, opts Options, ext []Extension) (Table, *tablePrefix, bool) {
@@ -953,7 +992,7 @@ func parseTablePrefix(source string, opts Options, ext []Extension) (Table, *tab
 		return Table{}, nil, false
 	}
 	cache := &tablePrefix{
-		source:    source[:headerEnd+completeBytes],
+		source:    []byte(source[:headerEnd+completeBytes]),
 		headerEnd: headerEnd,
 		align:     align,
 		head:      head,
@@ -975,7 +1014,7 @@ func tablePrefixFromRead(source string, tbl Table) (*tablePrefix, bool) {
 	body := source[headerEnd:]
 	complete, completeBytes := countCompleteLines(body)
 	return &tablePrefix{
-		source:    source[:headerEnd+completeBytes],
+		source:    []byte(source[:headerEnd+completeBytes]),
 		headerEnd: headerEnd,
 		align:     slices.Clone(tbl.Align),
 		head:      slices.Clone(tbl.Head),
@@ -983,11 +1022,82 @@ func tablePrefixFromRead(source string, tbl Table) (*tablePrefix, bool) {
 	}, true
 }
 
-func (tp *tablePrefix) append(source string, opts Options, ext []Extension) (Table, bool) {
-	suffix, ok := strings.CutPrefix(source, tp.source)
-	if !ok {
+// appendFast updates an inline-clean strict pipe table checkpoint directly
+// from the raw tail on append-only growth, avoiding O(N) rescans of earlier
+// rows in mayDefine, repairTail, and rewriteTeX.
+func (tp *tablePrefix) appendFast(tail string, opts Options, ext []Extension) (Table, bool) {
+	if !tp.fastSafe || len(tail) < len(tp.source) || tail[:len(tp.source)] != string(tp.source) {
 		return Table{}, false
 	}
+	suffix := tail[len(tp.source):]
+	if !opts.NoMath && strings.IndexByte(suffix, '\\') >= 0 && (strings.Contains(suffix, `\(`) || strings.Contains(suffix, `\[`)) {
+		return Table{}, false
+	}
+	// Verify every line in suffix starts with '|' and every complete line stays
+	// inline-clean.
+	completeBytes := 0
+	for at := 0; at < len(suffix); {
+		nl := strings.IndexByte(suffix[at:], '\n')
+		if nl < 0 {
+			if !strings.HasPrefix(suffix[at:], "|") {
+				return Table{}, false
+			}
+			break
+		}
+		line := suffix[at : at+nl]
+		if !strings.HasPrefix(line, "|") || !isTableLineClean(line) {
+			return Table{}, false
+		}
+		at += nl + 1
+		completeBytes = at
+	}
+	partial := suffix[completeBytes:]
+	if opts.Streaming && partial != "" {
+		repaired := repairInline(partial)
+		if strings.IndexByte(repaired, '\n') >= 0 || !strings.HasPrefix(repaired, "|") {
+			return Table{}, false
+		}
+		partial = repaired
+	}
+	p := newMDParser(opts, ext)
+	if completeBytes > 0 {
+		compRows, _, _ := parseTableRows(p, suffix[:completeBytes], len(tp.align))
+		tp.rows = append(tp.rows, compRows...)
+		tp.source = append(tp.source, suffix[:completeBytes]...)
+	}
+	var tailRow []TableCell
+	hasTail := partial != ""
+	if hasTail {
+		rows, _, _ := parseTableRows(p, partial, len(tp.align))
+		if len(rows) != 1 {
+			return Table{}, false
+		}
+		tailRow = rows[0]
+	}
+	total := len(tp.rows)
+	if hasTail {
+		total++
+	}
+	var outRows [][]TableCell
+	if total > 0 {
+		outRows = make([][]TableCell, total)
+		copy(outRows, tp.rows)
+		if hasTail {
+			outRows[len(tp.rows)] = tailRow
+		}
+	}
+	return Table{
+		Align: slices.Clone(tp.align),
+		Head:  slices.Clone(tp.head),
+		Rows:  outRows,
+	}, true
+}
+
+func (tp *tablePrefix) append(source string, opts Options, ext []Extension) (Table, bool) {
+	if len(source) < len(tp.source) || source[:len(tp.source)] != string(tp.source) {
+		return Table{}, false
+	}
+	suffix := source[len(tp.source):]
 	// Every remaining line must start with '|' (strict table body row).
 	for at := 0; at < len(suffix); {
 		nl := strings.IndexByte(suffix[at:], '\n')
@@ -1007,7 +1117,8 @@ func (tp *tablePrefix) append(source string, opts Options, ext []Extension) (Tab
 	parsedRows, complete, completeBytes := parseTableRows(p, suffix, len(tp.align))
 	if complete > 0 {
 		tp.rows = append(tp.rows, parsedRows[:complete]...)
-		tp.source += suffix[:completeBytes]
+		tp.source = append(tp.source, suffix[:completeBytes]...)
+		tp.fastSafe = false
 	}
 	var outRows [][]TableCell
 	if total := len(tp.rows) + len(parsedRows) - complete; total > 0 {
@@ -1450,9 +1561,12 @@ func (e *editState) apply(text string, opts Options, ext []Extension) (parsedDoc
 	for _, h := range e.headings[:keptHeadings] {
 		p.slugs.slug(h)
 	}
-	for i, id := range e.fnOrder {
-		p.fnOrder = append(p.fnOrder, id)
-		p.fnIndex[id] = i + 1
+	if len(e.fnOrder) > 0 {
+		p.fnIndex = make(map[string]int, len(e.fnOrder))
+		for i, id := range e.fnOrder {
+			p.fnOrder = append(p.fnOrder, id)
+			p.fnIndex[id] = i + 1
+		}
 	}
 
 	var tracedHeadings, tracedNotes []string

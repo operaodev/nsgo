@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/nsgo-dev/nsgo/core"
 	"github.com/nsgo-dev/nsgo/internal/driver"
@@ -75,14 +76,83 @@ func TestSelectionAreaSelectsAcrossTexts(t *testing.T) {
 		scale = float64(dpi) / 96
 	}
 	px := func(p driver.Points) int32 { return int32(float64(p) * scale) }
-	if c, ok := waitForPixel(t, hwnd, px(red.X), px(red.Y), 0xff0000, 3*time.Second); !ok {
-		t.Errorf("pixel under the highlight = %06x, want red", c)
+	// An opaque selection color is drawn as a tint at the platform's highlight opacity, 0.3 (driver.HighlightTint).
+	if c, ok := waitForPixel(t, hwnd, px(red.X), px(red.Y), 0xffb2b2, 3*time.Second); !ok {
+		t.Errorf("pixel under the highlight = %06x, want ffb2b2", c)
 	}
 	onMain(t, hwnd, func(w *window) {
 		w.selectKey(vkEscape)
 		if w.textSelection != nil {
 			t.Error("Escape left the selection")
 		}
+	})
+}
+
+// TestSelectionCopyAfterFieldFocus copies from a field, then from a word
+// and a drag selection without explicitly blurring the field.
+func TestSelectionCopyAfterFieldFocus(t *testing.T) {
+	if testing.Short() {
+		t.Skip("opens a window")
+	}
+	const title = "nsgo-selection-copy"
+	hwnd := startApp(t, title, func(cx *core.Scope) core.Node {
+		line := core.Style{FontSize: 16, Height: driver.Pt(32)}
+		return core.View{Children: []core.Node{
+			core.Text{Content: "Hello world", Selectable: core.SelectableOn, Style: line},
+			core.Text{Content: "More text", Selectable: core.SelectableOn, Style: line, OnPress: func(core.PressEvent) {}},
+			core.Input{Multiline: true, AutoFocus: true, DefaultValue: "draft", Style: core.Style{Height: driver.Pt(60)},
+				OnFocus: func() { cx.SetTitle(title + "|focused") }},
+		}}
+	}, 320, 200)
+	waitForTitle(t, hwnd, title+"|focused", 5*time.Second)
+	onMain(t, hwnd, func(w *window) {
+		at := driver.Point{X: 10, Y: 8}
+		w.selectPress(at, 1, false)
+		w.selectUp()
+		in := w.focusedField()
+		if in == nil {
+			t.Error("single click on text blurred the field")
+			return
+		}
+
+		keyboardState := func(proc string, state *[256]byte) bool {
+			t.Helper()
+			if ok, _, err := user32.NewProc(proc).Call(uintptr(unsafe.Pointer(state))); ok == 0 {
+				t.Error(err)
+				return false
+			}
+			return true
+		}
+		checkCopy := func(want string) {
+			t.Helper()
+			var saved [256]byte
+			if !keyboardState("GetKeyboardState", &saved) || !keyboardState("SetKeyboardState", &[256]byte{vkControl: 0x80}) {
+				return
+			}
+			defer keyboardState("SetKeyboardState", &saved)
+			sendMessage.Call(hwnd, wmKeyDown, 'C', 1)
+			if got := w.clipboard(); got != want {
+				t.Errorf("Ctrl+C copied %q, want %q", got, want)
+			}
+		}
+
+		in.selectAll()
+		checkCopy("draft")
+		in.selectRange(driver.TextRange{})
+		w.selectPress(at, 2, false)
+		w.selectUp()
+		checkCopy("Hello")
+
+		w.setFocus(in)
+		start := driver.Point{X: 1, Y: 40}
+		w.selectPress(start, 1, false)
+		if w.selectUp() || w.focusedField() != in {
+			t.Error("single click on a press target took the press or blurred the field")
+		}
+		w.selectPress(start, 1, false)
+		w.selectDrag(driver.Point{X: start.X, Y: 80})
+		w.selectUp()
+		checkCopy("More text")
 	})
 }
 
@@ -117,7 +187,8 @@ func TestLinkTextSelects(t *testing.T) {
 		for _, v := range w.views {
 			if v != nil && v.kind == driver.KindText && v.plain == "link and more text" {
 				b, _ := w.surfaceBounds(v)
-				at = driver.Point{X: b.Origin.X + 2, Y: b.Origin.Y + b.Size.Height/2}
+				// Within the first half of the narrow "l", where a drag starts before it.
+				at = driver.Point{X: b.Origin.X + 1, Y: b.Origin.Y + b.Size.Height/2}
 				width = b.Size.Width
 			}
 		}

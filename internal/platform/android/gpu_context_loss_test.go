@@ -17,6 +17,26 @@ import (
 // notifies every sibling GpuView with EVENT_DEVICE_LOST -> EVENT_DEVICE_READY on the bumped
 // shared context generation, and allows all views and ShaderNode to resume rendering cleanly.
 func TestAndroidSharedEGLContextLossFanOut(t *testing.T) {
+	runGPUJavaCheck(t, "dev.oneo.nsgo.GpuContextLossCheck")
+}
+
+// TestAndroidGPUFrameDoneWaitsForFence runs GpuView.java against the same harness, whose fence syncs signal only when the check says the GPU finished, to verify that a frame's done token is answered only after the fence placed after it signals, in order, and at once for a frame that never runs or whose surface goes (#6017).
+func TestAndroidGPUFrameDoneWaitsForFence(t *testing.T) {
+	runGPUJavaCheck(t, "dev.oneo.nsgo.GpuFrameDoneCheck")
+}
+
+// TestAndroidGPUImageLevelProbe runs GpuView.java against OpenGL drivers that bind the mip level of a storage texture and one that keeps the first, as ANGLE did up to Android 14 (#6023).
+func TestAndroidGPUImageLevelProbe(t *testing.T) {
+	runGPUJavaCheck(t, "dev.oneo.nsgo.GpuImageLevelCheck")
+}
+
+// TestAndroidGPUSurfaceSamples runs GpuView.java against the harness to check the 4x buffers of a view that asks for them, through resizes and a lost context, and that its ready event reports 1 sample where it cannot have or present them (#5285).
+func TestAndroidGPUSurfaceSamples(t *testing.T) {
+	runGPUJavaCheck(t, "dev.oneo.nsgo.GpuSurfaceSamplesCheck")
+}
+
+// runGPUJavaCheck compiles ShaderNode.java, GpuView.java, Protocol.java and Exif.java with the testdata/gpuloss harness and runs class's main.
+func runGPUJavaCheck(t *testing.T, class string) {
 	javac, java := androidJDK(t)
 	classes := t.TempDir()
 	args := []string{
@@ -24,6 +44,7 @@ func TestAndroidSharedEGLContextLossFanOut(t *testing.T) {
 		"java/dev/oneo/nsgo/ShaderNode.java",
 		"java/dev/oneo/nsgo/GpuView.java",
 		"java/dev/oneo/nsgo/Protocol.java",
+		"java/dev/oneo/nsgo/Exif.java",
 	}
 	if err := filepath.WalkDir("testdata/gpuloss", func(path string, entry fs.DirEntry, err error) error {
 		if err == nil && !entry.IsDir() && strings.HasSuffix(path, ".java") {
@@ -36,8 +57,7 @@ func TestAndroidSharedEGLContextLossFanOut(t *testing.T) {
 	if out, err := exec.CommandContext(t.Context(), javac, args...).CombinedOutput(); err != nil {
 		t.Fatalf("javac: %v\n%s", err, out)
 	}
-	if out, err := exec.CommandContext(t.Context(), java, "-Xmx64m", "-cp", classes,
-		"dev.oneo.nsgo.GpuContextLossCheck").CombinedOutput(); err != nil {
-		t.Fatalf("GpuContextLossCheck: %v\n%s", err, out)
+	if out, err := exec.CommandContext(t.Context(), java, "-Xmx64m", "-cp", classes, class).CombinedOutput(); err != nil {
+		t.Fatalf("%s: %v\n%s", class, err, out)
 	}
 }

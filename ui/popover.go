@@ -40,14 +40,20 @@ type Popover struct {
 func (p Popover) Render(cx *core.Scope) core.Node {
 	style, focus, face := p.Trigger.parts(cx)
 	label, labelFunc := triggerLabel(p.Label, p.LabelFunc, p.Trigger)
+	hasStyle := !p.Style.IsZero()
+	popupStyleFunc := func() core.Style {
+		s := FinOf(cx).Menu().Over(core.Style{CornerRadius: RadiusCard, BorderWidth: 1, Color: core.ColorText})
+		if hasStyle {
+			return s.Merge(p.Style)
+		}
+		return s
+	}
 	return base.Popover{Open: p.Open, OnOpenChange: p.OnOpenChange, OnCancel: p.OnCancel, NoCloseOnPressOutside: p.NoCloseOnPressOutside, Disabled: p.Trigger.Disabled, OnPress: p.OnPress,
 		Placement: p.Placement, Align: p.Align, Offset: 4, Margin: 8,
 		Style: style, StyleFunc: focus, Trigger: face,
-		PopupStyle: core.Style{Padding: core.All(12), Gap: 8, MinWidth: core.Pt(200), MaxWidth: core.Pt(360), Transition: popupPop},
-		PopupStyleFunc: func() core.Style {
-			return FinOf(cx).Menu().Over(core.Style{CornerRadius: RadiusCard, BorderWidth: 1, Color: core.ColorText}).Merge(p.Style)
-		},
-		StartingStyle: popoverStarting, EndingStyle: popupFaded,
+		PopupStyle:     core.Style{Padding: core.All(12), Gap: 8, MinWidth: core.Pt(200), MaxWidth: core.Pt(360), Transition: popupPop},
+		PopupStyleFunc: popupStyleFunc,
+		StartingStyle:  popoverStarting, EndingStyle: popupFaded,
 		Children: p.Children, Label: label, LabelFunc: labelFunc, TestID: p.TestID}
 }
 

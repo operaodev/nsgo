@@ -14,10 +14,14 @@ import (
 // block, which has the available size; out-of-flow boxes with no positioned
 // ancestor are positioned against it.
 func Compute(root Node, available Size[AvailableSpace]) {
+	ComputeIn(root, available, root.Style().Direction)
+}
+
+// ComputeIn is [Compute] with an initial containing block that reads in direction, which an out-of-flow root is placed by, rather than in the root's own.
+func ComputeIn(root Node, available Size[AvailableSpace], direction Direction) {
 	passes.Add(1)
 	style := root.Style()
 	position := style.Position
-	direction := style.Direction
 
 	icb := spacesOpts(available)
 
@@ -98,10 +102,11 @@ func Compute(root Node, available Size[AvailableSpace]) {
 // ignoring n's own size styles and leaving laid-out frames unchanged.
 func MaxContentSize(n Node) Size[float32] {
 	return computeChildLayout(n, layoutInput{
-		availableSpace: maxContentSpaces,
-		sizingMode:     contentSize,
-		axis:           requestBoth,
-		runMode:        computeSize,
+		availableSpace:        maxContentSpaces,
+		sizingMode:            contentSize,
+		axis:                  requestBoth,
+		runMode:               computeSize,
+		ignoreSizeConstraints: true,
 	}).size
 }
 
@@ -128,7 +133,7 @@ func computeInFlowRootLayout(root Node, available Size[AvailableSpace], rootIsCa
 		minSize := optsAddF(optsAspectRatio(sizeMaybeResolve(style.MinSize, parentSize), aspectRatio), boxSizingAdjustment)
 		maxSize := optsAddF(optsAspectRatio(sizeMaybeResolve(style.MaxSize, parentSize), aspectRatio), boxSizingAdjustment)
 		clampedStyleSize := optsClamp(
-			optsAddF(optsAspectRatio(sizeMaybeResolve(style.Size, parentSize), aspectRatio), boxSizingAdjustment),
+			optsAddF(resolveSize(style.Size, style.MinSize, style.MaxSize, parentSize, aspectRatio), boxSizingAdjustment),
 			minSize, maxSize)
 
 		// If both min and max on an axis are set and max <= min then they
@@ -139,6 +144,15 @@ func computeInFlowRootLayout(root Node, available Size[AvailableSpace], rootIsCa
 		availableBased := Size[Opt]{Width: rootAvailable.Width.intoOption()}
 
 		known = optsMaxF(optsOr(optsOr(optsOr(known, minMaxDefinite), clampedStyleSize), availableBased), paddingBorder)
+	} else if style.Size.Width.isSizingKeyword() {
+		// As a flex item, the root takes the width its keyword asks for first and is laid out at it, so its children's percentages are of that width.
+		known.Width = Some(computeChildLayout(root, layoutInput{
+			parentSize:     parentSize,
+			availableSpace: rootAvailable,
+			sizingMode:     inherentSize,
+			axis:           requestHorizontal,
+			runMode:        computeSize,
+		}).size.Width)
 	}
 
 	in := layoutInput{
@@ -150,9 +164,21 @@ func computeInFlowRootLayout(root Node, available Size[AvailableSpace], rootIsCa
 		axis:                       requestBoth,
 		runMode:                    performLayout,
 	}
-	*rootIsCached = root.LayoutState().cache.hasFinalFor(&in)
+	st := root.LayoutState()
+	cacheMode := cacheModeOf(&in)
+	key := newCacheKey(&in)
+	*rootIsCached = st.cache.mode == cacheMode && st.cache.matchesFinal(key)
 
-	output := computeChildLayout(root, in)
+	var output layoutOutput
+	if *rootIsCached && (st.extra == nil || st.extra.beginWork == nil) {
+		if stats := root.LayoutStats(); stats != nil {
+			stats.Lookups++
+		}
+		output = st.cache.final.clone()
+		st.lastIn, st.hasLast = in, true
+	} else {
+		output = computeChildLayout(root, in)
+	}
 
 	padding := rectResolveOrZero(style.padding(), availableWidth)
 	border := rectResolveOrZero(style.border(), availableWidth)
@@ -214,6 +240,13 @@ func minMaxDefiniteSize(min, max Size[Opt]) Size[Opt] {
 	return s
 }
 
+// hasSizeConstraints reports whether a node's style sets any min or max
+// size.
+func hasSizeConstraints(style *Style) bool {
+	return !style.MinSize.Width.IsAuto() || !style.MinSize.Height.IsAuto() ||
+		!style.MaxSize.Width.IsAuto() || !style.MaxSize.Height.IsAuto()
+}
+
 // hasFinalFor reports whether the cache holds the final layout for in.
 func (c *cache) hasFinalFor(in *layoutInput) bool {
 	return in.runMode == performLayout && c.mode == cacheModeOf(in) && c.matchesFinal(newCacheKey(in))
@@ -229,8 +262,8 @@ func computeChildLayout(n Node, in layoutInput) layoutOutput {
 // its parent's block formatting context when bctx is set.
 func computeNodeLayout(n Node, in layoutInput, bctx *blockContext) layoutOutput {
 	st := n.LayoutState()
-	if begin := st.beginWork(); begin != nil {
-		if end := begin(); end != nil {
+	if st.extra != nil && st.extra.beginWork != nil {
+		if end := st.extra.beginWork(); end != nil {
 			defer end()
 		}
 	}
@@ -240,10 +273,34 @@ func computeNodeLayout(n Node, in layoutInput, bctx *blockContext) layoutOutput 
 		st.cache.final.oofCandidates = nil
 		return computeHiddenLayout(n)
 	}
+	childCount := -1
+	var style *Style
+	// Ignoring size constraints only changes a leaf with min or max sizes, so
+	// share cache entries with the clamped measurement everywhere else.
+	if in.ignoreSizeConstraints {
+		childCount = n.ChildCount()
+		if childCount != 0 {
+			in.ignoreSizeConstraints = false
+		} else {
+			style = n.Style()
+			if !hasSizeConstraints(style) {
+				in.ignoreSizeConstraints = false
+			}
+		}
+	}
 
-	out, ok := st.cache.get(&in)
+	stats := n.LayoutStats()
+	if stats != nil {
+		stats.Lookups++
+	}
+	cacheMode := cacheModeOf(&in)
+	key := newCacheKey(&in)
+	out, ok := st.cache.getKey(in.runMode, cacheMode, key)
 	if !ok {
-		out = computeUncachedLayout(n, st, in, bctx)
+		if stats != nil {
+			stats.Computed++
+		}
+		out = computeUncachedLayout(n, st, style, childCount, in, bctx, cacheMode, key)
 		if in.runMode == performLayout {
 			st.performed = passes.Load()
 		}
@@ -255,13 +312,19 @@ func computeNodeLayout(n Node, in layoutInput, bctx *blockContext) layoutOutput 
 }
 
 // computeUncachedLayout is computeNodeLayout on a cache miss.
-func computeUncachedLayout(n Node, st *State, in layoutInput, bctx *blockContext) layoutOutput {
-	style := n.Style()
+func computeUncachedLayout(n Node, st *State, style *Style, childCount int, in layoutInput, bctx *blockContext,
+	cacheMode uint8, key cacheKey) layoutOutput {
+	if style == nil {
+		style = n.Style()
+	}
+	if childCount < 0 && style.Display != DisplayNone {
+		childCount = n.ChildCount()
+	}
 	var out layoutOutput
 	switch {
 	case style.Display == DisplayNone:
 		out = computeHiddenLayout(n)
-	case n.ChildCount() == 0:
+	case childCount == 0:
 		out = computeLeafLayout(in, style, n)
 		st.ask(&in, &out)
 	case style.Display == DisplayBlock:
@@ -286,7 +349,7 @@ func computeUncachedLayout(n Node, st *State, in layoutInput, bctx *blockContext
 	ignoresParentHeight := !style.Size.Height.usesPercentage() &&
 		!style.MinSize.Height.usesPercentage() &&
 		!style.MaxSize.Height.usesPercentage()
-	st.cache.store(&in, &out, ignoresParentHeight)
+	st.cache.storeKey(in.runMode, cacheMode, key, &out, ignoresParentHeight)
 	return out
 }
 
@@ -306,6 +369,18 @@ func computeHiddenLayout(n Node) layoutOutput {
 // measureChildSize returns a child's size on one axis.
 func measureChildSize(n Node, known, parentSize Size[Opt], available Size[AvailableSpace], mode sizingMode,
 	axis AbsoluteAxis, collapsible Line[bool]) float32 {
+	return measureChildSizeWith(n, known, parentSize, available, mode, axis, collapsible, false)
+}
+
+// measureChildSizeIgnoringConstraints is measureChildSize ignoring the
+// node's min and max sizes, for a flex item's flex base size.
+func measureChildSizeIgnoringConstraints(n Node, known, parentSize Size[Opt], available Size[AvailableSpace],
+	axis AbsoluteAxis, collapsible Line[bool]) float32 {
+	return measureChildSizeWith(n, known, parentSize, available, contentSize, axis, collapsible, true)
+}
+
+func measureChildSizeWith(n Node, known, parentSize Size[Opt], available Size[AvailableSpace], mode sizingMode,
+	axis AbsoluteAxis, collapsible Line[bool], ignoreSizeConstraints bool) float32 {
 	out := computeChildLayout(n, layoutInput{
 		knownDimensions:               known,
 		knownDimensionsAreDefinite:    Size[bool]{true, true},
@@ -315,6 +390,7 @@ func measureChildSize(n Node, known, parentSize Size[Opt], available Size[Availa
 		axis:                          requestAxis(axis),
 		runMode:                       computeSize,
 		verticalMarginsAreCollapsible: collapsible,
+		ignoreSizeConstraints:         ignoreSizeConstraints,
 	})
 	return out.size.get(axis)
 }
@@ -374,7 +450,16 @@ func pixel(v float32, ratio float64) float64 {
 // of device pixels apart, as a box scrolled by whole pixels is
 // (pixel(x+k) is pixel(x)+k).
 func sameSnap(a, b Point[float32], ratio float64) bool {
-	return a == b || frac(a.X, ratio) == frac(b.X, ratio) && frac(a.Y, ratio) == frac(b.Y, ratio)
+	return a == b || wholePixels(a.X, b.X, ratio) && wholePixels(a.Y, b.Y, ratio)
+}
+
+// wholePixels reports whether v and w are an exact whole number of device
+// pixels apart. A move shorter than that can cross a pixel boundary for a
+// child whose own offset is fractional, so it cannot keep the children's
+// rounding.
+func wholePixels(v, w float32, ratio float64) bool {
+	d := (float64(w) - float64(v)) * ratio
+	return d == math.Trunc(d)
 }
 
 // exactSums reports whether the edges under a box at x, y with layout u are float32 sums whose rounding error stays far below the 64th of a pixel pixel snaps to, so that moving the box by whole pixels moves them by the same pixels, as sameSnap assumes. Below 2^14 pixels from the root a float32 step is at most a 512th of a pixel; past that the steps grow until a box 3,000,000 points tall, a DataTable's scroll extent, has its far edge on quarter points, which a move of whole pixels can round to another pixel (#809).
@@ -383,12 +468,6 @@ func exactSums(x, y float32, u *Layout, ratio float64) bool {
 	bottom := max(u.Size.Height, u.ScrollableOverflow.Bottom)
 	far := max(abs32(x)+abs32(right), abs32(y)+abs32(bottom))
 	return float64(far)*ratio < 1<<14
-}
-
-// frac is where in its device pixel v falls, in 64ths.
-func frac(v float32, ratio float64) float64 {
-	p := math.Round(float64(v) * ratio * 64)
-	return p - 64*math.Floor(p/64)
 }
 
 // passes counts layout passes (Compute, Relayout) across the process'
@@ -402,8 +481,8 @@ func roundLayout(n Node, cumulativeX, cumulativeY float32, parentPX, parentPY, r
 			defer end()
 		}
 	}
-	u := st.Unrounded
-	l := u
+	u := &st.Unrounded
+	l := *u
 
 	cumulativeX += u.Location.X
 	cumulativeY += u.Location.Y
@@ -483,7 +562,7 @@ func roundLayout(n Node, cumulativeX, cumulativeY float32, parentPX, parentPY, r
 	origin := Point[float32]{cumulativeX, cumulativeY}
 	ratio32 := float32(ratio)
 	if st.kidsRounded && st.kidsPerformed == st.performed && st.kidsRatio == ratio32 &&
-		sameSnap(st.kidsOrigin, origin, ratio) && exactSums(x, y, &u, ratio) {
+		sameSnap(st.kidsOrigin, origin, ratio) && exactSums(x, y, u, ratio) {
 		return
 	}
 	st.kidsRounded, st.kidsPerformed, st.kidsOrigin, st.kidsRatio = true, st.performed, origin, ratio32

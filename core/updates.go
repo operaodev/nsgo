@@ -204,6 +204,9 @@ func (cx *Scope) setUpdaterProgress(phase UpdatePhase, loaded, total int64) {
 	cx.rt.updater.Set(state)
 }
 
+// ErrUpdateGone is package updater's ErrGone.
+var ErrUpdateGone = driver.ErrUpdateGone
+
 // DownloadUpdate stages an update through the platform's HTTP client.
 func DownloadUpdate(ctx context.Context, update UpdateCheck, dir string, progress func(UpdateDownloadProgress)) (string, error) {
 	if driver.UpdateDownload == nil {
@@ -266,7 +269,7 @@ func StagedUpdate(cx *Scope) (UpdateCheck, string, bool) {
 // DiscardStagedUpdate forgets the staged update, if any, and any install on quit, as when a check finds the app up to date (package updater); it leaves its file to the caller.
 func DiscardStagedUpdate(cx *Scope) {
 	rt := cx.rt
-	rt.updateOnQuit = nil
+	rt.updateOnQuit, rt.updateOnQuitWhen = nil, nil
 	if rt.updateStaged == nil {
 		return
 	}
@@ -276,7 +279,17 @@ func DiscardStagedUpdate(cx *Scope) {
 	}
 }
 
-// DownloadUpdateInBackground is the core's part of updater.Download: off the graph's goroutine it streams and verifies update's package into dir (DownloadUpdate), cancelling only if no bytes arrive for updateDownloadStallTimeout, reporting download progress to UpdaterStatus and SetTaskProgress, and stages it, replacing any staged before, for InstallStagedUpdate, with UpdaterStatus's Phase UpdateReady. An update the platform prepared itself (UpdateCheck.Restart) stages at once, with no package. The work belongs to the app's root scope rather than cx, so it finishes though the scope that asked is disposed meanwhile; done runs on the graph's goroutine under the root scope, which it is given, with the package's path and what failed.
+// ChooseUpdate is part of package updater. It keeps what the user chose while an update downloads, for whoever started the download to run once it ended (TakeChosenUpdate). A new download forgets it.
+func ChooseUpdate(cx *Scope, chosen func(app *Scope)) { cx.rt.updateChosen = chosen }
+
+// TakeChosenUpdate is part of package updater. It returns what ChooseUpdate kept, or nil, and forgets it.
+func TakeChosenUpdate(cx *Scope) func(app *Scope) {
+	chosen := cx.rt.updateChosen
+	cx.rt.updateChosen = nil
+	return chosen
+}
+
+// DownloadUpdateInBackground is the core's part of updater.Download: off the graph's goroutine it streams and verifies update's package into dir (DownloadUpdate, or what RootOptions.UpdateDownload answers), cancelling only if no bytes arrive for updateDownloadStallTimeout, reporting download progress to UpdaterStatus and SetTaskProgress, and stages it, replacing any staged before, for InstallStagedUpdate, with UpdaterStatus's Phase UpdateReady. An update the platform prepared itself (UpdateCheck.Restart) stages at once, with no package. The work belongs to the app's root scope rather than cx, so it finishes though the scope that asked is disposed meanwhile; done runs on the graph's goroutine under the root scope, which it is given, with the package's path and what failed.
 func DownloadUpdateInBackground(cx *Scope, update UpdateCheck, dir string, done func(app *Scope, path string, err error)) {
 	app := cx.rt.root
 	rt := app.rt
@@ -287,11 +300,17 @@ func DownloadUpdateInBackground(cx *Scope, update UpdateCheck, dir string, done 
 		return
 	}
 	rt.updateActive.Store(true)
-	rt.updateStaged, rt.updateOnQuit = nil, nil
+	rt.updateStaged, rt.updateOnQuit, rt.updateOnQuitWhen, rt.updateChosen = nil, nil, nil, nil
 	initialTotal := max(update.Size, 0)
 	app.setUpdaterProgress(UpdateDownloading, 0, initialTotal)
 	app.SetTaskProgress(TaskProgress{State: TaskProgressIndeterminate})
 	stallTimeout := getUpdateDownloadStallTimeout()
+	download := DownloadUpdate
+	if rt.updateDownload != nil {
+		if d := rt.updateDownload(); d != nil {
+			download = d
+		}
+	}
 
 	go func() {
 		ctx, cancel := context.WithCancelCause(context.Background())
@@ -353,7 +372,7 @@ func DownloadUpdateInBackground(cx *Scope, update UpdateCheck, dir string, done 
 			})
 		}
 
-		path, err := DownloadUpdate(ctx, update, dir, onProgress)
+		path, err := download(ctx, update, dir, onProgress)
 		timer.Stop()
 
 		mu.Lock()
@@ -398,7 +417,7 @@ func InstallStagedUpdate(cx *Scope, done func(app *Scope, update UpdateCheck, pa
 		done(app, UpdateCheck{}, "", errors.New("core: no update is ready to install"))
 		return
 	case s.path == "":
-		rt.updateStaged, rt.updateOnQuit = nil, nil
+		rt.updateStaged, rt.updateOnQuit, rt.updateOnQuitWhen = nil, nil, nil
 		app.setUpdaterProgress(UpdateIdle, 0, 0)
 		done(app, s.update, "", nil)
 		return
@@ -414,7 +433,7 @@ func InstallStagedUpdate(cx *Scope, done func(app *Scope, update UpdateCheck, pa
 			app.setUpdaterProgress(UpdateReady, state.Loaded, state.Total)
 		} else {
 			if rt.updateStaged == s {
-				rt.updateStaged, rt.updateOnQuit = nil, nil
+				rt.updateStaged, rt.updateOnQuit, rt.updateOnQuitWhen = nil, nil, nil
 			}
 			app.setUpdaterProgress(UpdateIdle, 0, 0)
 		}
@@ -425,16 +444,27 @@ func InstallStagedUpdate(cx *Scope, done func(app *Scope, update UpdateCheck, pa
 // InstallStagedUpdateOnQuit is the core's part of updater.InstallOnQuit: once every OnQuitRequest handler approved a quit the user or the system asks for, or RequestQuit or RequestRestart, but before the app quits, it installs the staged update (InstallStagedUpdate) and done hears the result; the app quits either way. A forced quit, as at logout, and Quit, which asks no handler, leave it staged. A new download or DiscardStagedUpdate cancels it, as does nil done.
 func InstallStagedUpdateOnQuit(cx *Scope, done func(app *Scope, update UpdateCheck, path string, err error)) {
 	cx.rt.updateOnQuit = done
+	cx.rt.updateOnQuitWhen = nil
+}
+
+// InstallStagedUpdateOnQuitWhen is InstallStagedUpdateOnQuit, but before an approved quit installs the staged update it asks when on the app's graph whether the request still applies; when false, the app quits without installing and leaves the update staged. An earlier InstallStagedUpdateOnQuit stays.
+func InstallStagedUpdateOnQuitWhen(cx *Scope, when func(app *Scope) bool, done func(app *Scope, update UpdateCheck, path string, err error)) {
+	if cx.rt.updateOnQuit != nil && cx.rt.updateOnQuitWhen == nil {
+		return
+	}
+	cx.rt.updateOnQuit = done
+	cx.rt.updateOnQuitWhen = when
 }
 
 // installOnQuit installs the staged update for an approved quit, then replies; without one it replies at once.
 func (rt *runtime) installOnQuit(reply func(bool)) {
 	done := rt.updateOnQuit
-	if done == nil || rt.updateStaged == nil || rt.root == nil {
+	when := rt.updateOnQuitWhen
+	if done == nil || rt.updateStaged == nil || rt.root == nil || when != nil && !when(rt.root) {
 		reply(true)
 		return
 	}
-	rt.updateOnQuit = nil
+	rt.updateOnQuit, rt.updateOnQuitWhen = nil, nil
 	InstallStagedUpdate(rt.root, func(app *Scope, update UpdateCheck, path string, err error) {
 		done(app, update, path, err)
 		reply(true)

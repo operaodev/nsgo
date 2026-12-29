@@ -9,7 +9,6 @@ import (
 	"unsafe"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
-	"github.com/nsgo-dev/nsgo/internal/platform/scrollbar"
 )
 
 var emptyEffects driver.Effects
@@ -51,6 +50,7 @@ func (w *window) snapshotView(v *view, snap uintptr) {
 	if s.BackfaceHidden && v.parent != nil && facingAway(v.placement(0, 0)) {
 		return
 	}
+	s = s.SnapBorders(float64(w.env.PixelRatio))
 	size := v.shownFrame().Size
 	width, height := float32(size.Width), float32(size.Height)
 	if v.drawKeyframe() {
@@ -79,14 +79,16 @@ func (w *window) snapshotView(v *view, snap uintptr) {
 	if e == nil {
 		e = &emptyEffects
 	}
-	pops += pushFilters(snap, e.Filters)
+	// So does the mask.
 	if e.Mask != nil {
 		gtkSnapshotPushMask(snap, maskAlpha)
 		appendGradient(snap, e.Mask, width, height)
 		gtkSnapshotPop(snap)
 		pops++
 	}
+	pops += pushFilters(snap, e.Filters)
 	sh := newShape(s, width, height)
+	sh.scale = w.displayScale()
 	filled := s.Background&0xff != 0 || len(e.Gradients) > 0
 	shadowed := s.ShadowColor&0xff != 0 && (s.ShadowRadius > 0 || s.ShadowOffset != driver.Point{})
 	// A shadow takes the box's shape when the view fills it, else the
@@ -120,17 +122,23 @@ func (w *window) snapshotView(v *view, snap uintptr) {
 			}
 		}
 		if len(e.BackdropFilters) > 0 {
-			w.snapshotBackdrop(v, cur, &sh, e.BackdropFilters)
+			if w.skipsPopupMaterialBackdrop(v, s) {
+				w.releaseBackdrop(v)
+			} else {
+				w.snapshotBackdrop(v, cur, &sh, e.BackdropFilters)
+			}
 		}
 		if rim, inset, ok := s.Rim(); ok {
-			sh.fillRim(cur, s.Background, inset)
+			if !e.BackgroundClipText {
+				sh.fillRim(cur, s.Background, inset)
+			}
 			rimmed := *s
 			rimmed.BorderColor = rim
 			s = &rimmed
-		} else if s.Background&0xff != 0 {
+		} else if s.Background&0xff != 0 && !e.BackgroundClipText {
 			sh.fill(cur, s.Background)
 		}
-		if len(e.Gradients) > 0 {
+		if len(e.Gradients) > 0 && !e.BackgroundClipText {
 			sh.pushClip(cur)
 			for i := len(e.Gradients) - 1; i >= 0; i-- {
 				appendGradient(cur, &e.Gradients[i], width, height)
@@ -152,6 +160,7 @@ func (w *window) snapshotView(v *view, snap uintptr) {
 	if sh := shaders.Load(); sh != nil {
 		drawn = sh.snapshotEffect(w, v, cur)
 	}
+	subtreeDone := false
 	if !drawn {
 		w.beginOverlaySnapshot(v)
 		fadeMask := fadingEdgeMask(v)
@@ -165,12 +174,15 @@ func (w *window) snapshotView(v *view, snap uintptr) {
 		var pinnedWidgets []uintptr
 		switch {
 		case v.scrollContent != 0 && !blends:
-			pinnedWidgets = w.snapshotScrollLayerChildren(v, cur, fadeMask != nil)
+			pinnedWidgets, subtreeDone = w.snapshotScrollLayerChildren(v, cur, fadeMask != nil)
 		case v.plainChildren() && !blends:
 			for _, child := range v.children {
-				if w.backdropStop != nil && child == w.backdropStop {
-					w.backdropStopped = true
-					break
+				if hit, done := w.hitBackdropStop(v, child); hit {
+					if done {
+						subtreeDone = true
+						break
+					}
+					continue
 				}
 				c := child.widget
 				if c == 0 {
@@ -185,22 +197,29 @@ func (w *window) snapshotView(v *view, snap uintptr) {
 					pinnedWidgets = append(pinnedWidgets, c)
 					continue
 				}
+				wasAnc := w.isBackdropAncestor(child)
 				w.snapshotChildWidget(v, c, cur)
-				if w.backdropStopped {
+				if w.backdropStopped || (wasAnc && w.backdropTargets != nil && !w.isBackdropAncestor(v)) {
+					subtreeDone = true
 					break
 				}
 			}
 		default:
 			for c := gtkWidgetGetFirstChild(v.widget); c != 0; c = gtkWidgetGetNextSibling(c) {
-				if w.backdropStop != nil && c == w.backdropStop.widget {
-					w.backdropStopped = true
-					break
+				if hit, done := w.hitBackdropStopWidget(v, c); hit {
+					if done {
+						subtreeDone = true
+						break
+					}
+					continue
 				}
 				if c == v.fxArea {
 					continue // drawn only while its effect shows
 				}
 				// A view inserted since the last layout has no allocation until the next frame's; a snapshot taken between skips it, unless it draws a tray icon.
+				var childView *view
 				if r, ok := lookupWidget(c); ok && r.v != nil && !r.scrollContent {
+					childView = r.v
 					if !w.trayWalk && !r.v.allocated &&
 						r.v.frame.Size.Width >= 1 && r.v.frame.Size.Height >= 1 &&
 						gtkWidgetGetWidth(c) == 0 && gtkWidgetGetHeight(c) == 0 {
@@ -211,12 +230,14 @@ func (w *window) snapshotView(v *view, snap uintptr) {
 						continue
 					}
 				}
+				wasAnc := childView != nil && w.isBackdropAncestor(childView)
 				if blends {
 					cur = w.snapshotChild(v, c, cur, clip, &sh)
 				} else {
 					w.snapshotChildWidget(v, c, cur)
 				}
-				if w.backdropStopped {
+				if w.backdropStopped || (wasAnc && w.backdropTargets != nil && !w.isBackdropAncestor(v)) {
+					subtreeDone = true
 					break
 				}
 			}
@@ -224,28 +245,46 @@ func (w *window) snapshotView(v *view, snap uintptr) {
 		if fadeMask != nil {
 			gtkSnapshotPop(cur)
 			for _, c := range pinnedWidgets {
-				if w.backdropStopped {
+				if w.backdropStopped || subtreeDone {
 					break
 				}
+				var childView *view
+				if w.backdropTargets != nil {
+					if r, ok := lookupWidget(c); ok && r.v != nil && !r.scrollContent {
+						childView = r.v
+						if hit, done := w.hitBackdropStop(v, childView); hit {
+							if done {
+								subtreeDone = true
+								break
+							}
+							continue
+						}
+					}
+				}
+				wasAnc := childView != nil && w.isBackdropAncestor(childView)
 				if blends {
 					cur = w.snapshotChild(v, c, cur, clip, &sh)
 				} else {
 					w.snapshotChildWidget(v, c, cur)
 				}
+				if w.backdropStopped || (wasAnc && w.backdropTargets != nil && !w.isBackdropAncestor(v)) {
+					subtreeDone = true
+					break
+				}
 			}
 		}
 	}
-	if !w.backdropStopped && v.kind == driver.KindScroll {
+	if !w.backdropStopped && !subtreeDone && v.kind == driver.KindScroll {
 		snapshotEdges(v, cur)
 		snapshotSpinner(v, cur, time.Now())
 		if w.showsBar(v) {
-			snapshotIndicator(v, cur)
+			w.snapshotIndicator(v, cur)
 		}
 	}
 	if clip {
 		gtkSnapshotPop(cur)
 	}
-	if !w.backdropStopped {
+	if !w.backdropStopped && !subtreeDone {
 		snapshotBorder(cur, &sh, s)
 		if o := s.Outline; o.Visible() && width > 0 && height > 0 {
 			sh.stroke(cur, -(o.Offset + o.Width/2), o.Width, o.Color, o.Style)
@@ -296,18 +335,19 @@ func blendingChild(v *view) bool {
 // v.widget. Tray walks and backdrop passes targeting a descendant walk the
 // child list directly so they stop at backdropStop without reusing the cached
 // subtree node.
-func (w *window) snapshotScrollLayerChildren(v *view, cur uintptr, deferPinned bool) []uintptr {
+func (w *window) snapshotScrollLayerChildren(v *view, cur uintptr, deferPinned bool) ([]uintptr, bool) {
 	if w.trayWalk {
 		for _, child := range v.children {
 			if child.widget != 0 {
 				w.walkChild(v, child, cur)
 			}
 		}
-		return nil
+		return nil, false
 	}
 	var pinned []uintptr
 	limit := min(v.scrollContentSplit, len(v.children))
-	if next := w.backdropPath[v]; next != nil {
+	if w.isBackdropAncestor(v) {
+		subtreeDone := false
 		ox, oy := float32(math.Round(float64(v.offset.X))), float32(math.Round(float64(v.offset.Y)))
 		gtkSnapshotSave(cur)
 		if z := v.zoomScale(); z != 1 {
@@ -322,11 +362,14 @@ func (w *window) snapshotScrollLayerChildren(v *view, cur uintptr, deferPinned b
 		}
 		for i := range limit {
 			child := v.children[i]
-			if child == w.backdropStop {
-				w.backdropStopped = true
-				break
+			if hit, done := w.hitBackdropStop(v, child); hit {
+				if done {
+					subtreeDone = true
+					break
+				}
+				continue
 			}
-			if child == next {
+			if w.isBackdropAncestor(child) {
 				gtkSnapshotSave(cur)
 				if t := gskMatrixTransform(0, child.placedMatrix(0, 0)); t != 0 {
 					gtkSnapshotTransform(cur, t)
@@ -334,7 +377,8 @@ func (w *window) snapshotScrollLayerChildren(v *view, cur uintptr, deferPinned b
 				}
 				w.snapshotView(child, cur)
 				gtkSnapshotRestore(cur)
-				if w.backdropStopped {
+				if w.backdropStopped || (w.backdropTargets != nil && !w.isBackdropAncestor(v)) {
+					subtreeDone = true
 					break
 				}
 				continue
@@ -350,14 +394,17 @@ func (w *window) snapshotScrollLayerChildren(v *view, cur uintptr, deferPinned b
 			gtkWidgetSnapshotChild(v.scrollContent, c, cur)
 		}
 		gtkSnapshotRestore(cur)
-		if w.backdropStopped {
-			return nil
+		if w.backdropStopped || subtreeDone {
+			return nil, subtreeDone
 		}
 		for i := limit; i < len(v.children); i++ {
 			child := v.children[i]
-			if child == w.backdropStop {
-				w.backdropStopped = true
-				break
+			if hit, done := w.hitBackdropStop(v, child); hit {
+				if done {
+					subtreeDone = true
+					break
+				}
+				continue
 			}
 			c := child.widget
 			if c == 0 || gtkWidgetGetParent(c) != v.widget {
@@ -371,12 +418,14 @@ func (w *window) snapshotScrollLayerChildren(v *view, cur uintptr, deferPinned b
 				pinned = append(pinned, c)
 				continue
 			}
+			wasAnc := w.isBackdropAncestor(child)
 			w.snapshotChildWidget(v, c, cur)
-			if w.backdropStopped {
+			if w.backdropStopped || (wasAnc && w.backdropTargets != nil && !w.isBackdropAncestor(v)) {
+				subtreeDone = true
 				break
 			}
 		}
-		return pinned
+		return pinned, subtreeDone
 	}
 	if w.scrollPerf != nil && w.scrollPerf.target == v && w.backdropStop == nil {
 		w.scrollPerf.snaps++
@@ -408,7 +457,7 @@ func (w *window) snapshotScrollLayerChildren(v *view, cur uintptr, deferPinned b
 			}
 		}
 	}
-	return pinned
+	return pinned, false
 }
 
 // snapshotScrollContent draws the children hosted inside v.scrollContent.
@@ -504,7 +553,15 @@ func (w *window) snapshotChildWidget(v *view, c, snap uintptr) {
 		}
 		return
 	}
-	if next := w.backdropPath[v]; next != nil && next.widget == c {
+	var next *view
+	if w.backdropTargets != nil {
+		if r, ok := lookupWidget(c); ok && r.v != nil && !r.scrollContent && w.isBackdropAncestor(r.v) {
+			next = r.v
+		}
+	} else if p := w.backdropPath[v]; p != nil && p.widget == c {
+		next = p
+	}
+	if next != nil {
 		ox, oy := float32(math.Round(float64(v.offset.X))), float32(math.Round(float64(v.offset.Y)))
 		gtkSnapshotSave(snap)
 		if t := gskMatrixTransform(0, next.placedMatrix(ox, oy)); t != 0 {
@@ -515,9 +572,12 @@ func (w *window) snapshotChildWidget(v *view, c, snap uintptr) {
 		gtkSnapshotRestore(snap)
 		return
 	}
-	if (c == v.entry || c == v.hint) && pangoFontMapReloadFont != nil {
-		w.snapshotEditor(v.widget, c, snap)
-		return
+	if c == v.entry || c == v.hint {
+		spaceEditorAsText(v)
+		if pangoFontMapReloadFont != nil {
+			w.snapshotEditor(v.widget, c, snap)
+			return
+		}
 	}
 	if w.scrollPerf != nil && w.scrollPerf.target == v && w.backdropStop == nil {
 		w.scrollPerf.snaps++
@@ -577,6 +637,9 @@ func (w *window) snapshotContent(v *view, s *driver.ViewStyle, snap uintptr) {
 		if tinted {
 			tint = &a.TextColor
 		}
+		if e := s.Effects; e != nil && e.BackgroundClipText {
+			l.snapshotClippedBackground(snap, v.content.Origin.X, v.content.Origin.Y, float32(size.Width), float32(size.Height), s.Background, e.Gradients)
+		}
 		l.snapshotBackgrounds(snap, v.content.Origin.X, v.content.Origin.Y, tint)
 		snapshotSelection(w, v, l, snap, v.content.Origin.X, v.content.Origin.Y)
 		if sh := l.shadow; sh.Color != 0 {
@@ -594,10 +657,10 @@ func (w *window) snapshotContent(v *view, s *driver.ViewStyle, snap uintptr) {
 			mat[15] = c.a
 			vec[0], vec[1], vec[2] = c.r, c.g, c.b
 			gtkSnapshotPushColorMatrix(snap, unsafe.Pointer(&mat[0]), unsafe.Pointer(&vec[0]))
-			l.snapshot(snap, v.content.Origin.X, v.content.Origin.Y)
+			l.snapshot(snap, v.content.Origin.X, v.content.Origin.Y, w.displayScale())
 			gtkSnapshotPop(snap)
 		} else {
-			l.snapshot(snap, v.content.Origin.X, v.content.Origin.Y)
+			l.snapshot(snap, v.content.Origin.X, v.content.Origin.Y, w.displayScale())
 		}
 		if l.shadow.Color != 0 {
 			gtkSnapshotPop(snap)
@@ -619,53 +682,69 @@ func fillRounded(snap uintptr, r *gskRoundedRect, c driver.Color) {
 
 // snapshotBorder draws the border inside the box, with a width and color
 // per side when ViewStyle.Borders sets them; GSK meets the sides on the
-// diagonals, as CSS does. Dashes, dots and continuous corners are a
-// stroked path, in the widest side's width and the top's color.
+// diagonals, as CSS does. Dashes, dots and continuous corners are paths:
+// a stroke around the box where the sides are the same, else each side cut
+// to its part.
 func snapshotBorder(snap uintptr, sh *shape, s *driver.ViewStyle) {
 	if sh.w <= 0 || sh.h <= 0 {
 		return
 	}
-	var widths [4]float32
-	var colors [4]gdkRGBA
-	widest, top := s.BorderWidth, s.BorderColor
-	if s.Borders == (driver.Edges{}) {
-		if s.BorderWidth <= 0 || s.BorderColor&0xff == 0 {
-			return
-		}
-		c := rgba(s.BorderColor)
-		b := float32(s.BorderWidth)
-		widths, colors = [4]float32{b, b, b, b}, [4]gdkRGBA{c, c, c, c}
-	} else {
-		width := func(points driver.Points, col driver.Color) float32 {
-			if points <= 0 || col&0xff == 0 {
-				return 0
-			}
-			return float32(math.Max(float64(points), 1))
-		}
-		b, c := s.Borders, s.BorderColors
-		widths = [4]float32{width(b.Top, c.Top), width(b.Right, c.Right), width(b.Bottom, c.Bottom), width(b.Left, c.Left)}
-		if widths == ([4]float32{}) {
-			return
-		}
-		colors = [4]gdkRGBA{rgba(c.Top), rgba(c.Right), rgba(c.Bottom), rgba(c.Left)}
-		widest, top = max(b.Top, b.Right, b.Bottom, b.Left), c.Top
+	b, c := s.BorderWidths(), driver.AllColors(s.BorderColor)
+	if s.Borders != (driver.Edges{}) {
+		c = s.BorderColors
 	}
-	if s.BorderStyle == driver.BorderDashed || s.BorderStyle == driver.BorderDotted || sh.continuous {
-		sh.stroke(snap, widest/2, widest, top, s.BorderStyle)
+	width := func(points driver.Points, col driver.Color) float32 {
+		if points <= 0 || col&0xff == 0 {
+			return 0
+		}
+		return float32(points)
+	}
+	widths := [4]float32{width(b.Top, c.Top), width(b.Right, c.Right), width(b.Bottom, c.Bottom), width(b.Left, c.Left)}
+	if widths == ([4]float32{}) {
 		return
 	}
-	gtkSnapshotAppendBorder(snap, &sh.rect, &widths, &colors)
+	dashed := s.BorderStyle.Dashed()
+	switch {
+	case !dashed && !sh.continuous:
+		colors := [4]gdkRGBA{rgba(c.Top), rgba(c.Right), rgba(c.Bottom), rgba(c.Left)}
+		gtkSnapshotAppendBorder(snap, &sh.rect, &widths, &colors)
+	case b == driver.All(b.Top) && c == driver.AllColors(c.Top):
+		sh.stroke(snap, b.Top/2, b.Top, c.Top, s.BorderStyle)
+	case dashed:
+		size := driver.Size{Width: driver.Points(sh.w), Height: driver.Points(sh.h)}
+		for i, side := range s.DashedSides(size) {
+			if side.Line != nil {
+				sh.paintSide(snap, i, b, side.Part, side.Line, strokeOf(side.Width, s.BorderStyle), side.Color)
+			}
+		}
+	default:
+		ring := s.BorderRing(driver.Size{Width: driver.Points(sh.w), Height: driver.Points(sh.h)})
+		colors := [4]driver.Color{c.Top, c.Right, c.Bottom, c.Left}
+		for i, part := range driver.BorderParts(float64(sh.w), float64(sh.h), b) {
+			if widths[i] > 0 {
+				sh.paintSide(snap, i, b, part, ring, maskStroke{}, colors[i])
+			}
+		}
+	}
 }
 
-// snapshotIndicator draws a scroll bar's thumb while the pointer is over
-// the scroll view or drags the thumb.
-func snapshotIndicator(v *view, snap uintptr) {
-	thumb, ok := v.bar().Thumb()
-	if !ok {
+// snapshotIndicator draws v's overlay scroll indicator at its current opacity.
+func (w *window) snapshotIndicator(v *view, snap uintptr) {
+	thumb, _, ok := v.bar().Indicator()
+	if !ok || v.barAlpha <= 0 {
 		return
 	}
-	r := roundedRect(float32(thumb.Origin.X), float32(thumb.Origin.Y), float32(thumb.Size.Width), float32(thumb.Size.Height), float32(scrollbar.Thickness)/2)
-	fillRounded(snap, &r, driver.RGBA(0x000000, indicatorAlpha))
+	r := roundedRect(float32(thumb.Origin.X), float32(thumb.Origin.Y), float32(thumb.Size.Width), float32(thumb.Size.Height),
+		min(float32(thumb.Size.Width), float32(thumb.Size.Height))/2)
+	fillRounded(snap, &r, scrollIndicatorColor(w.shownDark(), v.barAlpha))
+}
+
+// scrollIndicatorColor is the overlay indicator's color at opacity alpha.
+func scrollIndicatorColor(dark bool, alpha float32) driver.Color {
+	if dark {
+		return driver.RGBA(0xffffff, 0.55*alpha)
+	}
+	return driver.RGBA(0x000000, 0.45*alpha)
 }
 
 // paint draws the surface as GTK shows it, natives included, into cr:

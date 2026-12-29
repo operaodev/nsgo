@@ -4,6 +4,7 @@ import (
 	"math"
 	"slices"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
@@ -54,6 +55,8 @@ type screenPainter struct {
 	waiting []driver.NodeID
 	// mat is the context's transform as the painter has moved it, which shadows need to place what they draw.
 	mat affine
+	// now is the monotonic time this paint pass evaluates animations at.
+	now time.Duration
 	// gl, set in a mini game built with shaders, draws shader views, GPU views and effects; without it the painter leaves them out.
 	gl screenGL
 	// segment is the run of 2D drawing this walk draws where gl is set: what comes after that many GL items and before the next, item. The game walks the views once per segment, drawing GL's item between them, so GL's pictures stay in their place among the views (minigame_gl.go).
@@ -113,6 +116,7 @@ func (muted) beginLayer(affine) bool { return false }
 func (p *screenPainter) paint(size driver.Size, background driver.Color) {
 	p.animating = false
 	p.waiting = p.waiting[:0]
+	p.now = p.m.currentTime()
 	ratio := p.ratio
 	if ratio <= 0 {
 		ratio = 1
@@ -157,11 +161,11 @@ func (p *screenPainter) view(v *view, alpha float64) {
 	saved := p.mat
 	defer func() { p.mat = saved }()
 	p.translate(float64(f.Origin.X), float64(f.Origin.Y))
+	own := p.presented(v, w, h)
+	own *= p.keyframe(v, &st, w, h)
 	if a, b, cc, d, e, ff, ok := st.Matrix(f.Size).Affine(); ok && (a != 1 || b != 0 || cc != 0 || d != 1 || e != 0 || ff != 0) {
 		p.transform(affine{a, b, cc, d, e, ff})
 	}
-	own := p.presented(v, w, h)
-	own *= p.keyframe(v, &st, w, h)
 	own *= math.Min(math.Max(float64(st.Opacity), 0), 1)
 	alpha *= own
 	if alpha <= 0 {
@@ -428,7 +432,7 @@ func (p *screenPainter) presented(v *view, w, h float64) float64 {
 	p.animating = true
 	t := 0.0
 	if pr.started && pr.dur > 0 {
-		t = math.Min(math.Max(1-float64(pr.end-p.m.now)/float64(pr.dur), 0), 1)
+		t = math.Min(math.Max(1-float64(pr.end-p.now)/float64(pr.dur), 0), 1)
 	}
 	anim := v.modal
 	if anim == driver.ModalSlide && p.m.reduce {
@@ -448,7 +452,7 @@ func (p *screenPainter) keyframe(v *view, st *driver.ViewStyle, w, h float64) fl
 	if d, _ := a.Cycle(); d <= 0 || p.m.reduce {
 		return 1
 	}
-	k, running := a.At(p.m.now - v.animationStart)
+	k, running := a.At(p.now - v.animationStart)
 	if running {
 		p.animating = true
 	}
@@ -479,7 +483,7 @@ func (p *screenPainter) refreshIndicator(v *view, w float64) {
 	start, sweep := -math.Pi/2, 2*math.Pi*math.Min(gap/refreshPull, 1)*0.85
 	if v.refreshing {
 		p.animating = true
-		start += 2 * math.Pi * math.Mod(p.m.now.Seconds(), 1)
+		start += 2 * math.Pi * math.Mod(p.now.Seconds(), 1)
 	}
 	c.call("save")
 	c.call("beginPath")
@@ -665,19 +669,87 @@ func (p *screenPainter) text(v *view) {
 			continue
 		}
 		width := c.textWidth(r.text)
+		if width <= 0 {
+			continue
+		}
 		col := pt.decorationColor
 		if col == 0 {
 			col = pt.color
 		}
 		size := float64(pt.size)
-		thick := math.Max(1, size/14)
-		c.set("fillStyle", webstyle.Color(col))
+		defaultThick := math.Max(1, size/14)
+		thick := float64(pt.decorationThickness)
+		if thick <= 0 {
+			thick = defaultThick
+		}
 		if pt.decoration&driver.TextDecorationUnderline != 0 {
-			c.call("fillRect", x, base+size*0.1, width, thick)
+			p.textDecorationLine(x, base+float64(pt.underlineTop), width, thick, col, pt.decorationStyle)
 		}
 		if pt.decoration&driver.TextDecorationLineThrough != 0 {
-			c.call("fillRect", x, base-size*0.3, width, thick)
+			p.textDecorationLine(x, base-size*0.3+defaultThick/2-thick/2, width, thick, col, pt.decorationStyle)
 		}
+	}
+}
+
+// textDecorationLine draws one underline or strikethrough of width and thick
+// with its nominal top edge at top, matching Tier 1 backends across styles.
+func (p *screenPainter) textDecorationLine(x, top, width, thick float64, col driver.Color, style driver.TextDecorationStyle) {
+	c := p.ctx
+	color := webstyle.Color(col)
+	switch style {
+	case driver.DecorationDouble:
+		c.set("fillStyle", color)
+		c.call("fillRect", x, top-thick, width, thick)
+		c.call("fillRect", x, top+thick, width, thick)
+	case driver.DecorationDotted, driver.DecorationDashed:
+		c.set("fillStyle", color)
+		on, step := thick, 2*thick
+		if style == driver.DecorationDashed {
+			dash, gap := driver.DecorationDashes(width, thick)
+			if gap <= 0 {
+				c.call("fillRect", x, top, width, thick)
+				return
+			}
+			on, step = dash, dash+gap
+		}
+		for a := x; a < x+width-1e-6; a += step {
+			c.call("fillRect", a, top, min(on, x+width-a), thick)
+		}
+	case driver.DecorationWavy:
+		mid := top + thick/2
+		segs := driver.DecorationWavySegments(x, x+width, mid, thick)
+		if len(segs) == 0 {
+			return
+		}
+		c.set("strokeStyle", color)
+		c.set("lineWidth", thick)
+		c.set("lineCap", "butt")
+		c.set("lineJoin", "miter")
+		c.call("beginPath")
+		c.call("moveTo", x, mid)
+		for _, s := range segs {
+			c.call("quadraticCurveTo", s.CX, s.CY, s.X, s.Y)
+		}
+		c.call("stroke")
+	case driver.DecorationZigzag:
+		mid := top + thick/2
+		pts := driver.DecorationZigzagPoints(x, x+width, mid, thick)
+		if len(pts) < 2 {
+			return
+		}
+		c.set("strokeStyle", color)
+		c.set("lineWidth", thick)
+		c.set("lineCap", "butt")
+		c.set("lineJoin", "miter")
+		c.call("beginPath")
+		c.call("moveTo", pts[0][0], pts[0][1])
+		for _, pt := range pts[1:] {
+			c.call("lineTo", pt[0], pt[1])
+		}
+		c.call("stroke")
+	default:
+		c.set("fillStyle", color)
+		c.call("fillRect", x, top, width, thick)
 	}
 }
 

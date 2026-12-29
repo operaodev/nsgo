@@ -2,6 +2,8 @@ package base
 
 import (
 	"cmp"
+	"math"
+	"reflect"
 	"slices"
 	"strings"
 
@@ -11,15 +13,14 @@ import (
 // CommandItem is a command of a Command.
 type CommandItem struct {
 	ID, Label string
-	// Description says more of it, for the app's row to draw. Queries do
-	// not match it.
+	// Description says more of it, for the app's row to draw and a screen reader to read after the Label. Queries do not match it.
 	Description string
 	// Keywords are found as its Label is, without showing.
 	Keywords []string
 	// Group is the section it is in: the items of one group show together
 	// under one header, wherever they are among the items.
 	Group string
-	// Shortcut shows as what it is pressed with: "mod+n". The app binds it.
+	// Shortcut shows as what it is pressed with: "mod+n", and is the row's KeyShortcuts for assistive technology. The app binds it.
 	Shortcut string
 	// Icon is the glyph for the app's row to draw, and Leading content to
 	// draw in its place. Trailing is content for the row's end. Queries
@@ -84,7 +85,8 @@ func (r *CommandRef) MatchedCount() int {
 // list under their sections' headers, a section showing where its best
 // match ranks. The first enabled match is highlighted while
 // the field keeps the keyboard focus, so Up, Down, Page Up and Down move
-// it, Return chooses and Escape clears the query, then reports OnCancel.
+// it, Return chooses and Escape clears the query, then reports OnCancel, or
+// without one goes on to what is around it, such as a dialog.
 // Without a search field, Home, End, Space and letters by typeahead work
 // too. The rows' Focused and Checked styles are the app's: it has no look.
 type Command struct {
@@ -171,10 +173,12 @@ type Command struct {
 	OnQueryChange     func(query string)
 	OnCancel          func()
 	Label             string
+	LabelFunc         func() string
 	TestID            string
-	// OnLayout and Tooltip are its view's, as a core.View's.
-	OnLayout func(core.Bounds)
-	Tooltip  core.Node
+	// OnLayout, OnFocusIn, OnFocusOut and Tooltip are its view's, as a core.View's.
+	OnLayout              func(core.Bounds)
+	OnFocusIn, OnFocusOut func()
+	Tooltip               core.Node
 }
 
 // FilterCommands is the items the query's words all match, ignoring case,
@@ -195,23 +199,259 @@ func FilterCommands(items []CommandItem, query string) []CommandItem {
 type commandIndex struct {
 	items []CommandItem
 	// folded is what queries match, its first labels[i] bytes the label,
-	// section each item's group's first item, and ids each ID's first item.
-	folded  []string
-	labels  []int
-	section []int
-	ids     map[string]int
+	// section each item's dense group index into groupFirst, groupFirst each
+	// group's first item index, and ids each ID's first item.
+	folded     []string
+	labels     []int
+	section    []int32
+	groupFirst []int
+	ids        map[string]int
+	// idKeys, headerKeys and sepKeys cache boxed List.Key values lazily on
+	// first newCommandShown call so keystrokes do not re-box item IDs or
+	// section keys into interfaces.
+	idKeys     []any
+	headerKeys []any
+	sepKeys    []any
 }
 
 func newCommandIndex(items []CommandItem) *commandIndex {
-	x := &commandIndex{items: items, folded: make([]string, len(items)), labels: make([]int, len(items)), section: make([]int, len(items)), ids: make(map[string]int, len(items))}
-	groups := make(map[string]int)
-	for i, item := range items {
-		start, ok := groups[item.Group]
-		if !ok {
-			start = i
-			groups[item.Group] = i
+	x := &commandIndex{
+		items: items,
+	}
+	if len(items) == 0 {
+		return x
+	}
+	x.section = make([]int32, len(items))
+	const linearGroupCap = 8
+	var groups map[string]int32
+	var lastGroup string
+	var lastG int32
+	for i := range items {
+		group := items[i].Group
+		if i > 0 && group == lastGroup {
+			x.section[i] = lastG
+			continue
 		}
-		x.section[i] = start
+		var g int32
+		found := false
+		if groups != nil {
+			g, found = groups[group]
+		} else {
+			for j, start := range x.groupFirst {
+				if items[start].Group == group {
+					g = int32(j)
+					found = true
+					break
+				}
+			}
+		}
+		if !found {
+			g = int32(len(x.groupFirst))
+			x.groupFirst = append(x.groupFirst, i)
+			if groups != nil {
+				groups[group] = g
+			} else if len(x.groupFirst) > linearGroupCap {
+				groups = make(map[string]int32, linearGroupCap*2)
+				for j, start := range x.groupFirst {
+					groups[items[start].Group] = int32(j)
+				}
+			}
+		}
+		lastGroup, lastG = group, g
+		x.section[i] = g
+	}
+	return x
+}
+
+func (x *commandIndex) lookupID(id string) (int, bool) {
+	if x.ids == nil && len(x.items) > 0 {
+		x.ids = make(map[string]int, len(x.items))
+		for i := range x.items {
+			if _, ok := x.ids[x.items[i].ID]; !ok {
+				x.ids[x.items[i].ID] = i
+			}
+		}
+	}
+	i, ok := x.ids[id]
+	return i, ok
+}
+
+const commandIndexCacheSize = 4
+
+// commandIndexCache retains a small MRU set of recent commandIndex instances
+// keyed by immutable snapshots of their items, so alternating between item
+// lists (e.g. empty-query triage vs. full command list) reuses the built
+// index, folded strings, and boxed keys without returning stale entries if
+// the caller mutates a slice in place.
+type commandIndexCache struct {
+	entries [commandIndexCacheSize]*commandIndex
+	n       int
+}
+
+func (c *commandIndexCache) get(items []CommandItem) *commandIndex {
+	for i := range c.n {
+		x := c.entries[i]
+		if sameCommandItems(x.items, items) {
+			if i > 0 {
+				copy(c.entries[1:i+1], c.entries[0:i])
+				c.entries[0] = x
+			}
+			return x
+		}
+	}
+	x := newCommandIndex(cloneCommandItems(items))
+	if c.n < len(c.entries) {
+		copy(c.entries[1:c.n+1], c.entries[0:c.n])
+		c.n++
+	} else {
+		copy(c.entries[1:], c.entries[0:len(c.entries)-1])
+	}
+	c.entries[0] = x
+	return x
+}
+
+func cloneCommandItems(items []CommandItem) []CommandItem {
+	if len(items) == 0 {
+		return nil
+	}
+	out := make([]CommandItem, len(items))
+	copy(out, items)
+	totalKW := 0
+	for i := range items {
+		totalKW += len(items[i].Keywords)
+	}
+	if totalKW > 0 {
+		kw := make([]string, totalKW)
+		off := 0
+		for i := range out {
+			if n := len(out[i].Keywords); n > 0 {
+				copy(kw[off:off+n], out[i].Keywords)
+				out[i].Keywords = kw[off : off+n : off+n]
+				off += n
+			}
+		}
+	}
+	return out
+}
+
+func sameCommandItems(a, b []CommandItem) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		ai, bi := &a[i], &b[i]
+		if ai.ID != bi.ID ||
+			ai.Label != bi.Label ||
+			ai.Description != bi.Description ||
+			ai.Group != bi.Group ||
+			ai.Shortcut != bi.Shortcut ||
+			ai.Icon != bi.Icon ||
+			ai.Disabled != bi.Disabled ||
+			ai.Checked != bi.Checked ||
+			!slices.Equal(ai.Keywords, bi.Keywords) ||
+			!sameCommandNode(ai.Leading, bi.Leading) ||
+			!sameCommandNode(ai.Trailing, bi.Trailing) {
+			return false
+		}
+	}
+	return true
+}
+
+func sameCommandNode(a, b core.Node) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return sameReflectValue(reflect.ValueOf(a), reflect.ValueOf(b), 0)
+}
+
+func sameReflectValue(a, b reflect.Value, depth int) bool {
+	if depth > 16 {
+		return false
+	}
+	if !a.IsValid() || !b.IsValid() {
+		return a.IsValid() == b.IsValid()
+	}
+	if a.Type() != b.Type() {
+		return false
+	}
+	switch a.Kind() {
+	case reflect.Bool:
+		return a.Bool() == b.Bool()
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		return a.Int() == b.Int()
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+		return a.Uint() == b.Uint()
+	case reflect.Float32, reflect.Float64:
+		return math.Float64bits(a.Float()) == math.Float64bits(b.Float())
+	case reflect.Complex64, reflect.Complex128:
+		ca, cb := a.Complex(), b.Complex()
+		return math.Float64bits(real(ca)) == math.Float64bits(real(cb)) &&
+			math.Float64bits(imag(ca)) == math.Float64bits(imag(cb))
+	case reflect.String:
+		return a.String() == b.String()
+	case reflect.Pointer, reflect.Chan, reflect.Map, reflect.Func, reflect.UnsafePointer:
+		return a.Pointer() == b.Pointer()
+	case reflect.Interface:
+		if a.IsNil() || b.IsNil() {
+			return a.IsNil() == b.IsNil()
+		}
+		return sameReflectValue(a.Elem(), b.Elem(), depth+1)
+	case reflect.Slice:
+		if a.IsNil() != b.IsNil() || a.Len() != b.Len() {
+			return false
+		}
+		for i := range a.Len() {
+			if !sameReflectValue(a.Index(i), b.Index(i), depth+1) {
+				return false
+			}
+		}
+		return true
+	case reflect.Array:
+		for i := range a.Len() {
+			if !sameReflectValue(a.Index(i), b.Index(i), depth+1) {
+				return false
+			}
+		}
+		return true
+	case reflect.Struct:
+		for i := range a.NumField() {
+			if !sameReflectValue(a.Field(i), b.Field(i), depth+1) {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+func (x *commandIndex) ensureKeys(separators bool) {
+	if x.idKeys == nil {
+		x.idKeys = make([]any, len(x.items))
+		x.headerKeys = make([]any, len(x.groupFirst))
+	}
+	if separators && x.sepKeys == nil {
+		x.sepKeys = make([]any, len(x.groupFirst))
+	}
+}
+
+// ensureFolded lazily lowercases item labels and keywords on first use so
+// commands with NoFilter, a custom Filter, or empty queries do not allocate
+// folded strings unnecessarily.
+func (x *commandIndex) ensureFolded() {
+	if x.folded != nil {
+		return
+	}
+	x.folded = make([]string, len(x.items))
+	x.labels = make([]int, len(x.items))
+	for i := range x.items {
+		item := &x.items[i]
+		if len(item.Keywords) == 0 {
+			l := strings.ToLower(item.Label)
+			x.folded[i] = l
+			x.labels[i] = len(l)
+			continue
+		}
 		var text strings.Builder
 		text.WriteString(strings.ToLower(item.Label))
 		x.labels[i] = text.Len()
@@ -220,11 +460,7 @@ func newCommandIndex(items []CommandItem) *commandIndex {
 			text.WriteString(strings.ToLower(k))
 		}
 		x.folded[i] = text.String()
-		if _, ok := x.ids[item.ID]; !ok {
-			x.ids[item.ID] = i
-		}
 	}
-	return x
 }
 
 // matching are the items query's words all match, best first, among among
@@ -240,6 +476,7 @@ func (x *commandIndex) matching(query string, among []int) []int {
 	if len(terms) == 0 {
 		return among
 	}
+	x.ensureFolded()
 	type match struct{ item, score int }
 	found := make([]match, 0, len(among))
 	for _, i := range among {
@@ -279,9 +516,9 @@ func (x *commandIndex) score(i int, terms []string) (int, bool) {
 // picked is the indices of what a Filter gave back, in its order.
 func (x *commandIndex) picked(items []CommandItem) []int {
 	out := make([]int, 0, len(items))
-	for _, item := range items {
-		if i, ok := x.ids[item.ID]; ok {
-			out = append(out, i)
+	for i := range items {
+		if idx, ok := x.lookupID(items[i].ID); ok {
+			out = append(out, idx)
 		}
 	}
 	return out
@@ -310,58 +547,155 @@ type commandShown struct {
 	rows           []commandShownRow
 	items, enabled []rowItem
 	keys           []any
-	// at is each shown item's row.
-	at map[int]int
+	// at maps item index to row index + 1 (0 means not shown).
+	at []int32
 }
 
 func newCommandShown(x *commandIndex, matches []int, separators bool) *commandShown {
-	s := &commandShown{rows: make([]commandShownRow, 0, len(matches)), at: make(map[int]int, len(matches))}
-	// The sections in the order of their best matches, each whole.
-	var sections []int
-	buckets := make(map[int][]int)
-	for _, i := range matches {
-		start := x.section[i]
-		if _, ok := buckets[start]; !ok {
-			sections = append(sections, start)
-		}
-		buckets[start] = append(buckets[start], i)
+	if len(matches) == 0 {
+		return &commandShown{}
 	}
-	for n, start := range sections {
+	x.ensureKeys(separators)
+	numGroups := len(x.groupFirst)
+
+	const stackGroups = 32
+	var (
+		stackCounts        [stackGroups]int
+		stackEnabledCounts [stackGroups]int
+		stackOrder         [stackGroups]int
+		stackRowPos        [stackGroups]int
+		stackItemPos       [stackGroups]int
+		stackEnabledPos    [stackGroups]int
+		counts             []int
+		enabledCounts      []int
+		order              []int
+		rowPos             []int
+		itemPos            []int
+		enabledPos         []int
+	)
+	if numGroups <= stackGroups {
+		counts = stackCounts[:numGroups]
+		enabledCounts = stackEnabledCounts[:numGroups]
+		order = stackOrder[:0]
+		rowPos = stackRowPos[:numGroups]
+		itemPos = stackItemPos[:numGroups]
+		enabledPos = stackEnabledPos[:numGroups]
+	} else {
+		slab := make([]int, numGroups*6)
+		counts = slab[0:numGroups]
+		enabledCounts = slab[numGroups : numGroups*2]
+		order = slab[numGroups*2 : numGroups*2 : numGroups*3]
+		rowPos = slab[numGroups*3 : numGroups*4]
+		itemPos = slab[numGroups*4 : numGroups*5]
+		enabledPos = slab[numGroups*5 : numGroups*6]
+	}
+
+	// Pass 1: record section order (by best match) and per-section counts.
+	maxItem := 0
+	for _, i := range matches {
+		if i > maxItem {
+			maxItem = i
+		}
+		g := x.section[i]
+		if counts[g] == 0 {
+			order = append(order, int(g))
+		}
+		counts[g]++
+		if !x.items[i].Disabled {
+			enabledCounts[g]++
+		}
+	}
+
+	totalRows := len(matches)
+	totalEnabled := 0
+	for n, g := range order {
+		if separators && n > 0 {
+			totalRows++
+		}
+		if x.items[x.groupFirst[g]].Group != "" {
+			totalRows++
+		}
+		totalEnabled += enabledCounts[g]
+	}
+
+	s := &commandShown{
+		rows:  make([]commandShownRow, totalRows),
+		keys:  make([]any, totalRows),
+		items: make([]rowItem, len(matches)),
+		at:    make([]int32, maxItem+1),
+	}
+	if totalEnabled > 0 {
+		s.enabled = make([]rowItem, totalEnabled)
+	}
+
+	rowCursor, itemCursor, enabledCursor := 0, 0, 0
+	for n, g := range order {
+		start := x.groupFirst[g]
 		// A separator only once a section was shown before this one:
 		// never leading, trailing or doubled.
 		if separators && n > 0 {
-			s.keys = append(s.keys, commandSeparatorKey{start})
-			s.rows = append(s.rows, commandShownRow{kind: commandSeparatorRow, item: -1})
+			k := x.sepKeys[g]
+			if k == nil {
+				k = commandSeparatorKey{start}
+				x.sepKeys[g] = k
+			}
+			s.keys[rowCursor] = k
+			s.rows[rowCursor] = commandShownRow{kind: commandSeparatorRow, item: -1}
+			rowCursor++
 		}
 		if group := x.items[start].Group; group != "" {
-			s.keys = append(s.keys, listHeaderKey{group, start})
-			s.rows = append(s.rows, commandShownRow{kind: commandHeaderRow, heading: group, first: start, item: -1})
-		}
-		for _, i := range buckets[start] {
-			item := &x.items[i]
-			at := rowItem{len(s.rows), i}
-			s.at[i] = at.row
-			s.rows = append(s.rows, commandShownRow{item: i})
-			s.keys = append(s.keys, item.ID)
-			s.items = append(s.items, at)
-			if !item.Disabled {
-				s.enabled = append(s.enabled, at)
+			k := x.headerKeys[g]
+			if k == nil {
+				k = listHeaderKey{group, start}
+				x.headerKeys[g] = k
 			}
+			s.keys[rowCursor] = k
+			s.rows[rowCursor] = commandShownRow{kind: commandHeaderRow, heading: group, first: start, item: -1}
+			rowCursor++
+		}
+		rowPos[g] = rowCursor
+		itemPos[g] = itemCursor
+		enabledPos[g] = enabledCursor
+		rowCursor += counts[g]
+		itemCursor += counts[g]
+		enabledCursor += enabledCounts[g]
+	}
+
+	// Pass 2: scatter each matched item directly into its section's slots.
+	for _, i := range matches {
+		g := x.section[i]
+		r := rowPos[g]
+		rowPos[g] = r + 1
+		at := rowItem{r, i}
+		s.at[i] = int32(r + 1)
+		s.rows[r] = commandShownRow{item: i}
+		k := x.idKeys[i]
+		if k == nil {
+			k = x.items[i].ID
+			x.idKeys[i] = k
+		}
+		s.keys[r] = k
+		ic := itemPos[g]
+		itemPos[g] = ic + 1
+		s.items[ic] = at
+		if !x.items[i].Disabled {
+			ec := enabledPos[g]
+			enabledPos[g] = ec + 1
+			s.enabled[ec] = at
 		}
 	}
 	return s
 }
 
 func (s *commandShown) rowOf(item int) int {
-	if row, ok := s.at[item]; ok {
-		return row
+	if item < 0 || item >= len(s.at) {
+		return -1
 	}
-	return -1
+	return int(s.at[item]) - 1
 }
 
 func (s *commandShown) isEnabled(x *commandIndex, item int) bool {
-	_, ok := s.at[item]
-	return ok && !x.items[item].Disabled
+	return s.rowOf(item) >= 0 && item < len(x.items) && !x.items[item].Disabled
 }
 
 // palette is a Command's state.
@@ -375,15 +709,16 @@ type palette struct {
 	// highlighted is the highlighted item's ID.
 	highlighted *string
 	first, last int
-	known       bool
-	reveal      int
-	list        *core.Ref
-	listboxRef  *core.Ref
-	rowRefs     map[int]*core.Ref
-	rowRefsRev  *core.Signal[int]
-	pointer     *core.Point
-	ahead       typeahead
-	a11y        *core.Signal[int]
+	// known: rows show whole, first to last; placed: the list said so.
+	known, placed bool
+	reveal        int
+	list          *core.Ref
+	listboxRef    *core.Ref
+	rowRefs       map[int]*core.Ref
+	rowRefsRev    *core.Signal[int]
+	pointer       *core.Point
+	ahead         typeahead
+	a11y          *core.Signal[int]
 }
 
 func (p *palette) registerRow(item int, ref *core.Ref) {
@@ -456,7 +791,7 @@ func (p *palette) follow(reset, initial bool) {
 	s, x := p.shown.GetUntracked(), p.index.GetUntracked()
 	next := -1
 	if !reset && p.highlighted != nil {
-		if i, ok := x.ids[*p.highlighted]; ok && s.isEnabled(x, i) {
+		if i, ok := x.lookupID(*p.highlighted); ok && s.isEnabled(x, i) {
 			next = i
 		}
 	}
@@ -475,34 +810,34 @@ func (p *palette) page() int {
 
 func (p *palette) revealItem(item int) {
 	row := p.shown.GetUntracked().rowOf(item)
-	switch {
-	case row < 0:
-	case p.known:
-		p.scrollTo(row)
-	default:
+	if row < 0 {
+		return
+	}
+	if !p.placed {
+		// The list may not be placed yet: again once it shows rows.
 		p.reveal = row
 	}
+	p.scrollTo(row)
 }
 
+// scrollTo scrolls the least that shows row whole, or its start when it
+// is taller than the list, with its group's heading when it is the
+// first of its group.
 func (p *palette) scrollTo(row int) {
-	switch {
-	case row >= p.first && row <= p.last:
-	case row < p.first:
-		if rows := p.shown.GetUntracked().rows; row > 0 && rows[row-1].kind == commandHeaderRow {
-			row--
-		}
-		p.list.ScrollToIndexAt(row, 0, 0, false)
-	default:
-		p.list.ScrollToIndexAt(row, 1, 0, false)
+	if p.known && row >= p.first && row <= p.last {
+		return
 	}
+	if rows := p.shown.GetUntracked().rows; row > 0 && rows[row-1].kind == commandHeaderRow {
+		p.list.RevealIndex(row-1, false)
+	}
+	p.list.RevealIndex(row, false)
 }
 
 func (p *palette) viewable(v core.ViewableItems) {
-	p.known = len(v.Viewable) > 0
-	if !p.known {
-		return
+	p.placed = true
+	if p.known = len(v.Viewable) > 0; p.known {
+		p.first, p.last = v.Viewable[0].Index, v.Viewable[len(v.Viewable)-1].Index
 	}
-	p.first, p.last = v.Viewable[0].Index, v.Viewable[len(v.Viewable)-1].Index
 	if r := p.reveal; r >= 0 {
 		p.reveal = -1
 		p.scrollTo(r)
@@ -534,7 +869,9 @@ func (p *palette) hovered(item int, at core.Point) {
 func (p *palette) typeAhead(r rune) {
 	s := p.shown.GetUntracked()
 	typed := p.ahead.push(r, p.cx.Now())
-	if next := findTyped(s.enabled, s.rowOf(p.highlight.GetUntracked()), p.index.GetUntracked().folded, typed); next >= 0 {
+	x := p.index.GetUntracked()
+	x.ensureFolded()
+	if next := findTyped(s.enabled, s.rowOf(p.highlight.GetUntracked()), x.folded, typed); next >= 0 {
 		p.setHighlight(next, true)
 	}
 }
@@ -576,7 +913,8 @@ func (c Command) Render(cx *core.Scope) core.Node {
 		return ""
 	}
 	pending := func() bool { return c.Pending != nil && is(c.Loading) }
-	p.index = core.NewMemoFunc(cx, func() *commandIndex { return newCommandIndex(c.Items()) }, func(a, b *commandIndex) bool { return a == b })
+	var indexCache commandIndexCache
+	p.index = core.NewMemoFunc(cx, func() *commandIndex { return indexCache.get(c.Items()) }, func(a, b *commandIndex) bool { return a == b })
 	var lastIndex *commandIndex
 	var lastQuery string
 	var lastMatches []int
@@ -649,16 +987,19 @@ func (c Command) Render(cx *core.Scope) core.Node {
 		if c.NoSearch {
 			bind("space", core.KeyNotEditing, false, p.accept)
 		}
-		// Escape clears a query, and with none it is OnCancel: a focused
-		// text field would only leave the field otherwise.
-		bind("escape", core.KeyAlways, false, func() {
-			if !c.NoSearch && core.Untracked(cx, query) != "" {
-				edited("")
-			} else if c.OnCancel != nil {
-				c.OnCancel()
-			}
-		})
-		return nil
+		// Escape clears a query, and with none it is OnCancel's, or without
+		// one goes on to what is around the menu, such as a dialog.
+		clears := func() bool { return !c.NoSearch && query() != "" }
+		return core.Show{When: func() bool { return c.OnCancel != nil || clears() }, Then: func(cx *core.Scope) core.Node {
+			cx.OnKeyWith("escape", core.KeyOptions{When: core.KeyAlways}, func() {
+				if core.Untracked(cx, clears) {
+					edited("")
+				} else if c.OnCancel != nil {
+					c.OnCancel()
+				}
+			})
+			return nil
+		}}
 	}}
 	typed := typeaheadKeys(func() bool { return c.NoSearch && focused() }, p.typeAhead)
 	if c.Ref != nil {
@@ -670,8 +1011,9 @@ func (c Command) Render(cx *core.Scope) core.Node {
 			}
 		}
 		c.Ref.highlight = func(id string) bool {
-			i, ok := p.index.GetUntracked().ids[id]
-			if !ok || !p.shown.GetUntracked().isEnabled(p.index.GetUntracked(), i) {
+			x := p.index.GetUntracked()
+			i, ok := x.lookupID(id)
+			if !ok || !p.shown.GetUntracked().isEnabled(x, i) {
 				return false
 			}
 			p.setHighlight(i, true)
@@ -689,14 +1031,21 @@ func (c Command) Render(cx *core.Scope) core.Node {
 			bar = append(bar, c.SearchPrefix)
 		}
 		label, labelFunc := c.SearchLabel, c.SearchLabelFunc
-		if labelFunc != nil {
+		switch {
+		case labelFunc != nil:
 			read := labelFunc
 			label = ""
 			labelFunc = func() string {
-				return cmp.Or(read(), c.Label)
+				if s := read(); s != "" {
+					return s
+				}
+				if c.LabelFunc != nil {
+					return c.LabelFunc()
+				}
+				return c.Label
 			}
-		} else if label == "" {
-			label = c.Label
+		case label == "":
+			label, labelFunc = c.Label, c.LabelFunc
 		}
 		bar = append(bar, drawnField(c.SearchField, core.Input{Ref: field, Value: query, Placeholder: c.Placeholder, PlaceholderFunc: c.PlaceholderFunc, AutoFocus: c.AutoFocus, Label: label, LabelFunc: labelFunc,
 			ActiveDescendantFunc: p.activeDescendant, Controls: []*core.Ref{p.listboxRef},
@@ -728,7 +1077,7 @@ func (c Command) Render(cx *core.Scope) core.Node {
 		Row:                   p.row,
 		ViewabilityConfig:     core.ViewabilityConfig{ItemVisiblePercentThreshold: listInView},
 		OnViewableItemsChange: p.viewable}
-	children = append(children, core.Scroll{Ref: p.listboxRef, Role: core.RoleListbox, Label: c.Label, Busy: c.Loading, Class: c.ListClass,
+	children = append(children, core.Scroll{Ref: p.listboxRef, Role: core.RoleListbox, Label: c.Label, LabelFunc: c.LabelFunc, Busy: c.Loading, Class: c.ListClass,
 		Style: core.Style{FlexShrink: core.Shrink(1), MinHeight: core.Pt(0)}.Merge(c.ListStyle),
 		StyleFunc: func() core.Style {
 			if len(p.shown.Get().rows) == 0 {
@@ -781,7 +1130,7 @@ func (c Command) Render(cx *core.Scope) core.Node {
 		rootActive = p.activeDescendant
 		rootControls = []*core.Ref{p.listboxRef}
 	}
-	return core.View{Ref: root, ClassFunc: class, Style: c.Style, StyleFunc: style, TestID: c.TestID, OnLayout: c.OnLayout, Tooltip: c.Tooltip,
+	return core.View{Ref: root, ClassFunc: class, Style: c.Style, StyleFunc: style, TestID: c.TestID, OnLayout: c.OnLayout, OnFocusIn: c.OnFocusIn, OnFocusOut: c.OnFocusOut, Tooltip: c.Tooltip,
 		ActiveDescendantFunc: rootActive, Controls: rootControls,
 		Focusable: func() bool { return c.NoSearch }, OnFocus: func() { rootFocused.Set(true) }, OnBlur: func() { rootFocused.Set(false) },
 		Children: children}
@@ -821,6 +1170,14 @@ func (p *palette) row(cx *core.Scope, r core.ListRow) core.Node {
 	}
 }
 
+// commandKeyShortcuts is an item's Shortcut as its row's KeyShortcuts, or "" for a sequence, whose strokes KeyShortcuts would read as alternatives.
+func commandKeyShortcuts(shortcut string) string {
+	if strings.Contains(core.NormalizeShortcut(shortcut, false), " ") {
+		return ""
+	}
+	return shortcut
+}
+
 // commandEntry is item as RenderItem draws it.
 func commandEntry(cx *core.Scope, item CommandItem) CommandEntry {
 	e := CommandEntry{ID: item.ID, Label: item.Label, Description: item.Description, Keywords: item.Keywords, Group: item.Group, Shortcut: item.Shortcut,
@@ -844,6 +1201,8 @@ func (p *palette) itemRow(cx *core.Scope, r core.ListRow, row *core.Memo[command
 	disabled := core.NewMemo(cx, func() bool { it, _ := item(); return it.Disabled })
 	checked := core.NewMemo(cx, func() bool { it, _ := item(); return it.Checked })
 	label := core.NewMemo(cx, func() string { it, _ := item(); return it.Label })
+	description := core.NewMemo(cx, func() string { it, _ := item(); return it.Description })
+	shortcut := core.NewMemo(cx, func() string { it, _ := item(); return commandKeyShortcuts(it.Shortcut) })
 	highlighted := core.NewMemo(cx, func() bool { i := index(); return i >= 0 && p.lit[i%listLit].Get() == i })
 	me := new(core.Ref)
 	regItem := -1
@@ -903,7 +1262,7 @@ func (p *palette) itemRow(cx *core.Scope, r core.ListRow, row *core.Memo[command
 	default:
 		content = core.Text{ContentFunc: label.Get}
 	}
-	return core.View{Ref: me, Role: core.RoleOption, NoFocus: true, Disabled: disabled.Get, Checked: checked.Get, LabelFunc: label.Get,
+	return core.View{Ref: me, Role: core.RoleOption, NoFocus: true, Disabled: disabled.Get, Checked: checked.Get, LabelFunc: label.Get, AccessibilityDescriptionFunc: description.Get, KeyShortcutsFunc: shortcut.Get,
 		PartStates: func() core.PartStates { return core.PartStates{Focused: highlighted.Get()} },
 		Class:      c.ItemClass, Style: c.ItemStyle, StyleFunc: c.ItemStyleFunc,
 		OnMouseMove: func(e core.MouseEvent) {

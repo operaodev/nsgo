@@ -3,6 +3,7 @@
 package voice
 
 import (
+	"errors"
 	"fmt"
 	"runtime"
 	"slices"
@@ -16,6 +17,7 @@ import (
 	"github.com/ebitengine/purego"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
+	"github.com/nsgo-dev/nsgo/internal/syswait"
 )
 
 const (
@@ -49,6 +51,8 @@ const (
 	gstStateReady   = 2
 	gstStatePaused  = 3
 	gstStatePlaying = 4
+
+	gstMessageError = 1 << 1
 )
 
 type paSampleSpec struct {
@@ -164,6 +168,28 @@ func goString(p *byte) string {
 	return string(unsafe.Slice(p, n))
 }
 
+// wrapPulseMainloopLock pins the calling goroutine to its OS thread while it
+// holds PulseAudio's pthread_mutex_t, unlocking the OS thread only after
+// pa_threaded_mainloop_unlock returns.
+func wrapPulseMainloopLock(rawLock, rawUnlock func(uintptr)) (lock, unlock func(uintptr)) {
+	lock = func(ml uintptr) {
+		runtime.LockOSThread()
+		ok := false
+		defer func() {
+			if !ok {
+				runtime.UnlockOSThread()
+			}
+		}()
+		rawLock(ml)
+		ok = true
+	}
+	unlock = func(ml uintptr) {
+		defer runtime.UnlockOSThread()
+		rawUnlock(ml)
+	}
+	return lock, unlock
+}
+
 func loadPulseVoice() bool {
 	pulseVoice.once.Do(func() {
 		lib, err := purego.Dlopen("libpulse.so.0", purego.RTLD_NOW|purego.RTLD_LOCAL)
@@ -171,12 +197,13 @@ func loadPulseVoice() bool {
 			return
 		}
 		o := &pulseVoice.ops
+		var rawLock, rawUnlock func(m uintptr)
 		ok := regSym(lib, &o.mainloopNew, "pa_threaded_mainloop_new") &&
 			regSym(lib, &o.mainloopFree, "pa_threaded_mainloop_free") &&
 			regSym(lib, &o.mainloopStart, "pa_threaded_mainloop_start") &&
 			regSym(lib, &o.mainloopStop, "pa_threaded_mainloop_stop") &&
-			regSym(lib, &o.mainloopLock, "pa_threaded_mainloop_lock") &&
-			regSym(lib, &o.mainloopUnlock, "pa_threaded_mainloop_unlock") &&
+			regSym(lib, &rawLock, "pa_threaded_mainloop_lock") &&
+			regSym(lib, &rawUnlock, "pa_threaded_mainloop_unlock") &&
 			regSym(lib, &o.mainloopWait, "pa_threaded_mainloop_wait") &&
 			regSym(lib, &o.mainloopSignal, "pa_threaded_mainloop_signal") &&
 			regSym(lib, &o.mainloopGetAPI, "pa_threaded_mainloop_get_api") &&
@@ -209,6 +236,9 @@ func loadPulseVoice() bool {
 		if !ok {
 			return
 		}
+		// pa_threaded_mainloop_lock acquires a POSIX pthread_mutex_t owned by the
+		// calling OS thread; pin the goroutine until mainloopUnlock releases it.
+		o.mainloopLock, o.mainloopUnlock = wrapPulseMainloopLock(rawLock, rawUnlock)
 		o.notifyCB = purego.NewCallback(func(_, ml uintptr) {
 			pulseVoice.ops.mainloopSignal(ml, 0)
 		})
@@ -252,10 +282,13 @@ var gstVoice struct {
 	once           sync.Once
 	ok             bool
 	hasWebRTC3A    bool
+	hasPulse       bool
 	initCheck      func(argc, argv, gerr uintptr) int32
 	findFactory    func(name *byte) uintptr
 	parseLaunch    func(desc *byte, gerr *uintptr) uintptr
 	binGetByName   func(bin uintptr, name *byte) uintptr
+	elemGetBus     func(elem uintptr) uintptr
+	busPopFiltered func(bus uintptr, types uint32) uintptr
 	setState       func(elem uintptr, state int32) int32
 	getState       func(elem uintptr, state, pending *int32, timeout uint64) int32
 	objectUnref    func(obj uintptr)
@@ -288,6 +321,8 @@ func loadGstVoice() bool {
 			regSym(gstLib, &gstVoice.findFactory, "gst_element_factory_find") &&
 			regSym(gstLib, &gstVoice.parseLaunch, "gst_parse_launch") &&
 			regSym(gstLib, &gstVoice.binGetByName, "gst_bin_get_by_name") &&
+			regSym(gstLib, &gstVoice.elemGetBus, "gst_element_get_bus") &&
+			regSym(gstLib, &gstVoice.busPopFiltered, "gst_bus_pop_filtered") &&
 			regSym(gstLib, &gstVoice.setState, "gst_element_set_state") &&
 			regSym(gstLib, &gstVoice.getState, "gst_element_get_state") &&
 			regSym(gstLib, &gstVoice.objectUnref, "gst_object_unref") &&
@@ -316,6 +351,16 @@ func loadGstVoice() bool {
 			gstVoice.objectUnref(probe)
 		}
 		gstVoice.hasWebRTC3A = dsp != 0 && probe != 0
+
+		psrc := gstVoice.findFactory(cstr("pulsesrc"))
+		psink := gstVoice.findFactory(cstr("pulsesink"))
+		if psrc != 0 {
+			gstVoice.objectUnref(psrc)
+		}
+		if psink != 0 {
+			gstVoice.objectUnref(psink)
+		}
+		gstVoice.hasPulse = psrc != 0 && psink != 0
 	})
 	return gstVoice.ok
 }
@@ -324,7 +369,27 @@ func platformSupported() bool {
 	return loadPulseVoice() || loadGstVoice()
 }
 
+// openWait bounds how long a session may take to open, checking its devices included. It is what an output gets (OpenWait in internal/platform/pcmoutput), as both ends can be the same sleeping Bluetooth headset.
+const openWait = 8 * time.Second
+
+// platformOpen opens the session, or fails with ErrUnavailable once openWait has passed or the app is to end. A session that opens after that is closed at once.
 func platformOpen(cfg Config, onInterrupt func(error), onRouteChange func(driver.AudioRouteChange)) (voiceBackend, error) {
+	return openWithin(openWait, syswait.Quitting(), func() (voiceBackend, error) { return openLinux(cfg, onInterrupt, onRouteChange) })
+}
+
+func openWithin(limit time.Duration, quitting <-chan struct{}, open func() (voiceBackend, error)) (voiceBackend, error) {
+	s, err := syswait.Within("the sound server", limit, quitting, open, func(s voiceBackend, err error) {
+		if err == nil {
+			s.Close()
+		}
+	})
+	if errors.Is(err, syswait.ErrNoAnswer) || errors.Is(err, syswait.ErrQuitting) {
+		err = fmt.Errorf("%w: %w", ErrUnavailable, err)
+	}
+	return s, err
+}
+
+func openLinux(cfg Config, onInterrupt func(error), onRouteChange func(driver.AudioRouteChange)) (voiceBackend, error) {
 	// Validate explicit input/output device names against PulseAudio when set.
 	if (cfg.InputDevice != "" || cfg.OutputDevice != "") && loadPulseVoice() {
 		if err := validatePulseDevices(cfg.InputDevice, cfg.OutputDevice); err != nil {
@@ -426,6 +491,7 @@ type gstVoiceSession struct {
 	onRouteChange func(driver.AudioRouteChange)
 
 	pipeline uintptr
+	bus      uintptr
 	appsrc   uintptr
 	appsink  uintptr
 
@@ -442,35 +508,67 @@ func quoteGstProp(s string) string {
 	return `"` + strings.ReplaceAll(strings.ReplaceAll(s, `\`, `\\`), `"`, `\"`) + `"`
 }
 
-func openGstVoiceSession(cfg Config, onInterrupt func(error), onRouteChange func(driver.AudioRouteChange)) (voiceBackend, error) {
+func gstWebRTCRate(rate int) int {
+	switch {
+	case rate >= 40000:
+		return 48000
+	case rate >= 24000:
+		return 32000
+	case rate >= 12000:
+		return 16000
+	default:
+		return 8000
+	}
+}
+
+func gstVoicePipelineDesc(cfg Config, hasPulse bool) string {
 	req := cfg.requestedProcessing()
 	srcElem := "autoaudiosrc"
 	if cfg.InputDevice != "" {
-		srcElem = "pulsesrc device=" + quoteGstProp(cfg.InputDevice)
+		srcElem = "pulsesrc buffer-time=40000 latency-time=10000 device=" + quoteGstProp(cfg.InputDevice)
+	} else if hasPulse {
+		srcElem = "pulsesrc buffer-time=40000 latency-time=10000"
 	}
 	sinkElem := "autoaudiosink"
 	if cfg.OutputDevice != "" {
-		sinkElem = "pulsesink device=" + quoteGstProp(cfg.OutputDevice)
+		sinkElem = "pulsesink buffer-time=40000 latency-time=10000 device=" + quoteGstProp(cfg.OutputDevice)
+	} else if hasPulse {
+		sinkElem = "pulsesink buffer-time=40000 latency-time=10000"
 	}
-	caps := fmt.Sprintf("audio/x-raw,format=F32LE,layout=interleaved,rate=%d,channels=%d", cfg.SampleRate, cfg.Channels)
-	desc := fmt.Sprintf(
-		`appsrc name=nsgo_src is-live=true format=time do-timestamp=true caps="%s" ! audioconvert ! audioresample ! webrtcechoprobe name=nsgo_probe ! %s  %s ! audioconvert ! audioresample ! webrtcdsp probe=nsgo_probe echo-cancel=%t noise-suppression=%t gain-control=%t ! %s ! appsink name=nsgo_sink emit-signals=false sync=false max-buffers=8 drop=true`,
-		caps, sinkElem, srcElem,
+	appCaps := fmt.Sprintf("audio/x-raw,format=F32LE,layout=interleaved,rate=%d,channels=%d", cfg.SampleRate, cfg.Channels)
+	dspCaps := fmt.Sprintf("audio/x-raw,format=S16LE,layout=interleaved,rate=%d,channels=%d", gstWebRTCRate(cfg.SampleRate), cfg.Channels)
+	return fmt.Sprintf(
+		`appsrc name=nsgo_src is-live=true format=time do-timestamp=true caps="%s" ! audioconvert ! audioresample ! %s ! webrtcechoprobe name=nsgo_probe ! audioconvert ! audioresample ! %s  %s ! audioconvert ! audioresample ! %s ! webrtcdsp probe=nsgo_probe echo-cancel=%t noise-suppression=%t noise-suppression-level=high gain-control=%t ! audioconvert ! audioresample ! %s ! appsink name=nsgo_sink emit-signals=false sync=false max-buffers=8 drop=true`,
+		appCaps, dspCaps, sinkElem, srcElem, dspCaps,
 		req.EchoCancellation, req.NoiseSuppression, req.AutoGainControl,
-		caps,
+		appCaps,
 	)
+}
+
+func openGstVoiceSession(cfg Config, onInterrupt func(error), onRouteChange func(driver.AudioRouteChange)) (voiceBackend, error) {
+	req := cfg.requestedProcessing()
+	desc := gstVoicePipelineDesc(cfg, gstVoice.hasPulse)
 
 	var gerr uintptr
 	pipe := gstVoice.parseLaunch(cstr(desc), &gerr)
 	if gerr != 0 {
 		gstVoice.errorFree(gerr)
+		if pipe != 0 {
+			gstVoice.setState(pipe, gstStateNull)
+			gstVoice.objectUnref(pipe)
+		}
+		return nil, fmt.Errorf("%w: GStreamer webrtcdsp pipeline unavailable", ErrUnavailable)
 	}
 	if pipe == 0 {
 		return nil, fmt.Errorf("%w: GStreamer webrtcdsp pipeline unavailable", ErrUnavailable)
 	}
 	appsrc := gstVoice.binGetByName(pipe, cstr("nsgo_src"))
 	appsink := gstVoice.binGetByName(pipe, cstr("nsgo_sink"))
+	bus := gstVoice.elemGetBus(pipe)
 	if appsrc == 0 || appsink == 0 {
+		if bus != 0 {
+			gstVoice.objectUnref(bus)
+		}
 		if appsrc != 0 {
 			gstVoice.objectUnref(appsrc)
 		}
@@ -483,6 +581,9 @@ func openGstVoiceSession(cfg Config, onInterrupt func(error), onRouteChange func
 	}
 
 	if gstVoice.setState(pipe, gstStateReady) == 0 {
+		if bus != 0 {
+			gstVoice.objectUnref(bus)
+		}
 		gstVoice.objectUnref(appsrc)
 		gstVoice.objectUnref(appsink)
 		gstVoice.setState(pipe, gstStateNull)
@@ -496,6 +597,7 @@ func openGstVoiceSession(cfg Config, onInterrupt func(error), onRouteChange func
 		onInterrupt:   onInterrupt,
 		onRouteChange: onRouteChange,
 		pipeline:      pipe,
+		bus:           bus,
 		appsrc:        appsrc,
 		appsink:       appsink,
 		fmt: Format{
@@ -581,6 +683,15 @@ func (s *gstVoiceSession) captureLoop(stopCh <-chan struct{}) {
 		}
 		sample := gstVoice.appSinkTryPull(s.appsink, pullTimeout)
 		if sample == 0 {
+			if s.bus != 0 {
+				if msg := gstVoice.busPopFiltered(s.bus, gstMessageError); msg != 0 {
+					gstVoice.miniObjUnref(msg)
+					if s.onInterrupt != nil {
+						go s.onInterrupt(fmt.Errorf("%w: GStreamer voice pipeline error", ErrUnavailable))
+					}
+					return
+				}
+			}
 			continue
 		}
 		buf := gstVoice.sampleGetBuf(sample)
@@ -641,12 +752,15 @@ func (s *gstVoiceSession) Close() {
 		}
 	}
 	s.wg.Wait()
-	pipe, src, sink := s.pipeline, s.appsrc, s.appsink
-	s.pipeline, s.appsrc, s.appsink = 0, 0, 0
+	pipe, bus, src, sink := s.pipeline, s.bus, s.appsrc, s.appsink
+	s.pipeline, s.bus, s.appsrc, s.appsink = 0, 0, 0, 0
 	s.mu.Unlock()
 
 	if pipe != 0 {
 		gstVoice.setState(pipe, gstStateNull)
+	}
+	if bus != 0 {
+		gstVoice.objectUnref(bus)
 	}
 	if src != 0 {
 		gstVoice.objectUnref(src)

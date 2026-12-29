@@ -60,6 +60,20 @@ core.Suspense{
 }
 ```
 
+## Proxy sistem
+
+`net/http` hanya membaca proxy dari environment, yang jarang dimiliki aplikasi yang dibuka lewat ikon. `systemproxy.ForRequest` dari `github.com/nsgo-dev/nsgo/systemproxy` memberikan proxy dari pengaturan sistem di macOS, iOS, Windows, Linux, dan Android:
+
+```go
+transport := http.DefaultTransport.(*http.Transport).Clone()
+transport.Proxy = systemproxy.ForRequest
+client := &http.Client{Transport: transport}
+```
+
+- Pengecualian dalam pengaturan, host yang diberi `DIRECT` oleh berkas PAC, dan alamat loopback dihubungi langsung.
+- Perubahan pengaturan berlaku mulai permintaan berikutnya.
+- Di desktop, `HTTPS_PROXY` dan `HTTP_PROXY` diutamakan jika diatur. Di web, browser memakai proxy-nya sendiri.
+
 ## Status jaringan
 
 `cx.Env().Network()` memberi tahu apakah perangkat `Online` dan apakah koneksi `Expensive`. `cx.OnNetworkChange` mendengar perubahan. Online tidak berarti server tertentu akan menjawab.

@@ -53,9 +53,14 @@ func (t *tree) tab(back bool) {
 	findModal(root)
 
 	scope := modalHost
-	if t.focus != nil {
+	// Without a focus, Tab goes on from where a view that had it was.
+	in, start := t.focus, (*view)(nil)
+	if in == nil {
+		in, start = t.views[t.focusStartIn], t.views[t.focusStart]
+	}
+	if in != nil {
 		var found *view
-		for p := t.focus; p != nil; p = p.parent {
+		for p := in; p != nil; p = p.parent {
 			if !visible(p) {
 				found = nil
 				break
@@ -73,6 +78,7 @@ func (t *tree) tab(back bool) {
 	}
 
 	var stops []*view
+	from := -1 // the stops before start's place
 	var visit func(*view)
 	visit = func(v *view) {
 		if !visible(v) || (v != scope && v.kind == driver.KindModal) {
@@ -80,6 +86,9 @@ func (t *tree) tab(back bool) {
 		}
 		if focusable(v) {
 			stops = append(stops, v)
+		}
+		if v == start {
+			from = len(stops)
 		}
 		for _, c := range t.treeChildren(v) {
 			visit(c)
@@ -90,6 +99,12 @@ func (t *tree) tab(back bool) {
 		return
 	}
 	i := slices.Index(stops, t.focus)
+	if i < 0 && from >= 0 {
+		i = from // back goes to the stop before it, forward to the one there
+		if !back {
+			i--
+		}
+	}
 	if back {
 		if i <= 0 {
 			i = len(stops)
@@ -115,7 +130,9 @@ func (t *tree) copyFieldSelection(v *view) {
 
 func (t *tree) key(name, text string, mods driver.Modifiers, repeat bool) bool {
 	if t.overlay() {
-		t.overlayKey(name, text, mods)
+		if name != "escape" || !repeat {
+			t.overlayKey(name, text, mods)
+		}
 		return true
 	}
 	v := t.focus
@@ -142,6 +159,13 @@ func (t *tree) key(name, text string, mods driver.Modifiers, repeat bool) bool {
 		t.tab(mods.Shift)
 		return true
 	}
+	// Text of an input method comes as several characters at once.
+	if t.focus == nil && !repeat && text != "" && name != "space" && !mods.HoldsShortcut(false) {
+		if f := t.views[t.typing]; f != nil && focusable(f) {
+			t.setFocus(f)
+			v = f
+		}
+	}
 	if v != nil && v.kind == driver.KindInput {
 		if t.editKey(v, name, text, mods) {
 			return true
@@ -152,8 +176,16 @@ func (t *tree) key(name, text string, mods driver.Modifiers, repeat bool) bool {
 		t.emit(driver.Event{Kind: driver.EventPress, ID: v.id, Modifiers: mods, Count: 1})
 		return true
 	}
+	if v != nil && v.kind != driver.KindInput && name == "f10" && mods == (driver.Modifiers{Shift: true}) {
+		if !repeat {
+			t.emit(driver.Event{Kind: driver.EventContextMenu, ID: v.id, Modifiers: mods, Keyboard: true})
+		}
+		return true
+	}
 	if name == "escape" {
-		t.emit(driver.Event{Kind: driver.EventBack})
+		if !repeat { // one press closes one layer
+			t.emit(driver.Event{Kind: driver.EventBack, Text: "escape"})
+		}
 		return true
 	}
 	return false
@@ -161,7 +193,8 @@ func (t *tree) key(name, text string, mods driver.Modifiers, repeat bool) bool {
 
 func (t *tree) selection(v *view, from, to int) {
 	v.selection = driver.TextRange{Start: from, End: to}
-	t.emit(driver.Event{Kind: driver.EventSelectionChange, ID: v.id, Index: from, Count: uint32(to)})
+	shown := v.value
+	t.emit(driver.Event{Kind: driver.EventSelectionChange, ID: v.id, Index: from, Count: uint32(to), Shown: &shown})
 }
 
 func (t *tree) replace(v *view, text string) {
@@ -178,9 +211,10 @@ func (t *tree) replace(v *view, text string) {
 		return
 	}
 	from, to := driver.UTF16Offset(v.value, start), driver.UTF16Offset(v.value, end)
+	shown := v.value
 	v.value = v.value[:from] + insert + v.value[to:]
 	v.edits++
-	t.emit(driver.Event{Kind: driver.EventChangeText, ID: v.id, Text: v.value, Count: v.edits})
+	t.emit(driver.Event{Kind: driver.EventChangeText, ID: v.id, Text: v.value, Count: v.edits, Shown: &shown})
 	t.selection(v, start+driver.UTF16Len(insert), start+driver.UTF16Len(insert))
 }
 
@@ -283,7 +317,9 @@ func (t *tree) editKey(v *view, name, text string, mods driver.Modifiers) bool {
 		t.replace(v, "")
 		return true
 	case "enter":
-		t.emit(driver.Event{Kind: driver.EventKeyPress, ID: v.id, Text: "Enter"})
+		if !v.inputConfig().Readonly {
+			t.emit(driver.Event{Kind: driver.EventKeyPress, ID: v.id, Text: "Enter"})
+		}
 		if v.inputConfig().Submit() == driver.SubmitBehaviorNewline || v.inputConfig().Multiline && mods.Shift {
 			t.replace(v, "\n")
 		} else {
@@ -326,6 +362,7 @@ func (t *tree) local(v *view, p driver.Point) driver.Point {
 
 func (t *tree) mouseDown(p driver.Point, mods driver.Modifiers) {
 	t.keyMatcher.Reset()
+	t.streak.Press(p, driver.PointerMouse, time.Now(), 0)
 	if t.overlay() {
 		t.overlayPointer(p, true, false)
 		return
@@ -351,7 +388,7 @@ func (t *tree) mouseDown(p driver.Point, mods driver.Modifiers) {
 		at := driver.HitTest(layout, local).Offset
 		t.selection(v, at, at)
 	}
-	t.emit(driver.Event{Kind: driver.EventPressDown, ID: v.id, Page: p, Point: t.local(v, p), Modifiers: mods, Count: 1})
+	t.emit(driver.Event{Kind: driver.EventPressDown, ID: v.id, Page: p, Point: t.local(v, p), Modifiers: mods, Count: 1, Pointer: driver.PointerMouse})
 }
 
 // auxDown follows btn going down at p toward an aux click when a view
@@ -401,9 +438,9 @@ func (t *tree) mouseUp(p driver.Point, mods driver.Modifiers) {
 	if v == nil || !enabled(v) {
 		return
 	}
-	t.emit(driver.Event{Kind: driver.EventPressUp, ID: v.id, Page: p, Point: t.local(v, p), Modifiers: mods, Count: 1})
+	t.emit(driver.Event{Kind: driver.EventPressUp, ID: v.id, Page: p, Point: t.local(v, p), Modifiers: mods, Count: 1, Pointer: driver.PointerMouse})
 	if hit := t.hit(p, func(n *view) bool { return n == v }); hit != nil {
-		t.emit(driver.Event{Kind: driver.EventPress, ID: v.id, Page: p, Point: t.local(v, p), Modifiers: mods, Count: 1})
+		t.emit(driver.Event{Kind: driver.EventPress, ID: v.id, Page: p, Point: t.local(v, p), Modifiers: mods, Count: 1, Pointer: driver.PointerMouse})
 	}
 }
 
@@ -483,7 +520,8 @@ func (t *tree) wheel(p, delta driver.Point, mods driver.Modifiers) bool {
 		if !self || (top != nil && !within(v, top)) {
 			return false
 		}
-		if enabled(v) && driver.TakesWheel(v.events, v.viewProps(), false) {
+		if enabled(v) && driver.TakesWheel(v.events, v.viewProps(), false) &&
+			v.viewProps().WheelActivation.Matches(false, float64(-delta.X), float64(-delta.Y)) {
 			ev := driver.Event{
 				Kind:      driver.EventWheel,
 				ID:        v.id,
@@ -538,7 +576,7 @@ func (t *tree) contextMenu(p driver.Point, mods driver.Modifiers) {
 		return true
 	})
 	if v != nil {
-		ev := driver.Event{Kind: driver.EventContextMenu, ID: v.id, Page: p, Point: t.local(v, p), Modifiers: mods}
+		ev := driver.Event{Kind: driver.EventContextMenu, ID: v.id, Page: p, Point: t.local(v, p), Modifiers: mods, Pointer: driver.PointerMouse}
 		if v.kind == driver.KindText {
 			ev.Index = idx
 		}

@@ -8,7 +8,10 @@ import "slices"
 // scroll of a table's cells. TestStyleEqualSeesEveryField keeps it to
 // every field.
 func (s *Style) Equal(o *Style) bool {
-	return s.Display == o.Display && s.ItemIsTable == o.ItemIsTable && s.ItemIsReplaced == o.ItemIsReplaced &&
+	if s == o {
+		return true
+	}
+	if !(s.Display == o.Display && s.ItemIsTable == o.ItemIsTable && s.ItemIsReplaced == o.ItemIsReplaced &&
 		s.ItemIsCompressibleReplaced == o.ItemIsCompressibleReplaced && s.BoxSizing == o.BoxSizing &&
 		s.Direction == o.Direction && s.Overflow == o.Overflow && s.ScrollbarWidth == o.ScrollbarWidth &&
 		s.Contain == o.Contain && s.Position == o.Position && s.Inset == o.Inset &&
@@ -19,13 +22,40 @@ func (s *Style) Equal(o *Style) bool {
 		s.Gap == o.Gap && s.TextAlign == o.TextAlign && s.FlexDirection == o.FlexDirection &&
 		s.FlexWrap == o.FlexWrap && s.FlexBasis == o.FlexBasis && s.FlexGrow == o.FlexGrow && s.FlexShrink == o.FlexShrink &&
 		s.GridAutoFlow == o.GridAutoFlow && s.GridRow == o.GridRow && s.GridColumn == o.GridColumn &&
-		slices.EqualFunc(s.GridTemplateRows, o.GridTemplateRows, GridTemplateComponent.equal) &&
-		slices.EqualFunc(s.GridTemplateColumns, o.GridTemplateColumns, GridTemplateComponent.equal) &&
-		namesEqual(s.GridTemplateRowNames, o.GridTemplateRowNames) &&
-		namesEqual(s.GridTemplateColumnNames, o.GridTemplateColumnNames) &&
-		s.GridTemplateAreas.Rows == o.GridTemplateAreas.Rows && s.GridTemplateAreas.Columns == o.GridTemplateAreas.Columns &&
-		slices.Equal(s.GridTemplateAreas.Areas, o.GridTemplateAreas.Areas) &&
-		slices.Equal(s.GridAutoRows, o.GridAutoRows) && slices.Equal(s.GridAutoColumns, o.GridAutoColumns)
+		s.GridTemplateAreas.Rows == o.GridTemplateAreas.Rows && s.GridTemplateAreas.Columns == o.GridTemplateAreas.Columns) {
+		return false
+	}
+	if len(s.GridTemplateRows) != len(o.GridTemplateRows) ||
+		len(s.GridTemplateColumns) != len(o.GridTemplateColumns) ||
+		len(s.GridTemplateRowNames) != len(o.GridTemplateRowNames) ||
+		len(s.GridTemplateColumnNames) != len(o.GridTemplateColumnNames) ||
+		len(s.GridTemplateAreas.Areas) != len(o.GridTemplateAreas.Areas) ||
+		len(s.GridAutoRows) != len(o.GridAutoRows) ||
+		len(s.GridAutoColumns) != len(o.GridAutoColumns) {
+		return false
+	}
+	if len(s.GridTemplateRows) > 0 && !slices.EqualFunc(s.GridTemplateRows, o.GridTemplateRows, GridTemplateComponent.equal) {
+		return false
+	}
+	if len(s.GridTemplateColumns) > 0 && !slices.EqualFunc(s.GridTemplateColumns, o.GridTemplateColumns, GridTemplateComponent.equal) {
+		return false
+	}
+	if len(s.GridTemplateRowNames) > 0 && !namesEqual(s.GridTemplateRowNames, o.GridTemplateRowNames) {
+		return false
+	}
+	if len(s.GridTemplateColumnNames) > 0 && !namesEqual(s.GridTemplateColumnNames, o.GridTemplateColumnNames) {
+		return false
+	}
+	if len(s.GridTemplateAreas.Areas) > 0 && !slices.Equal(s.GridTemplateAreas.Areas, o.GridTemplateAreas.Areas) {
+		return false
+	}
+	if len(s.GridAutoRows) > 0 && !slices.Equal(s.GridAutoRows, o.GridAutoRows) {
+		return false
+	}
+	if len(s.GridAutoColumns) > 0 && !slices.Equal(s.GridAutoColumns, o.GridAutoColumns) {
+		return false
+	}
+	return true
 }
 
 func (c GridTemplateComponent) equal(o GridTemplateComponent) bool {

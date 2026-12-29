@@ -60,13 +60,16 @@ type Scope struct {
 	park *parking
 	// keyMark is the Tree.keyMarks round that wants this scope's key place
 	// (keyPlacesOf), so the walk tells it apart without a map.
-	keyMark    uint64
-	timerMu    sync.Mutex
-	removed    int32 // how many in cleanups cleanup.remove left as holes, so the rest keep their order
-	timerCount atomic.Int32
-	disposed   atomic.Bool
-	disposing  bool
-	cleaning   bool
+	keyMark uint64
+	// keyReadMark is the Tree.keyMarks round of a modal-aware key read's keyPlacesFor.
+	keyReadMark uint64
+	timerMu     sync.Mutex
+	removed     int32 // how many in cleanups cleanup.remove left as holes, so the rest keep their order
+	timerCount  atomic.Int32
+	disposed    atomic.Bool
+	dead        bool
+	disposing   bool
+	cleaning    bool
 	// everTimed is set on the graph goroutine once AfterFunc arms a timer on this
 	// scope, avoiding atomic timerCount loads and preventing reuse of a scope a
 	// timer callback may still reference.
@@ -97,7 +100,7 @@ func (rt *runtime) unpark(p *parking) {
 		rt.parked--
 	}
 	for _, c := range p.deferred {
-		if !c.Disposed() && c.state != clean {
+		if !c.dead && c.state != clean {
 			if c.canSleep() {
 				c.unlink()
 				c.state = dirty
@@ -137,6 +140,10 @@ type RootOptions struct {
 	NetworkWatcher interface {
 		WatchNetwork(changed func(Network)) (initial Network, stop func())
 	}
+	// RemovableStorageWatcher supplies removable storage state when the app first reads or observes it.
+	RemovableStorageWatcher interface {
+		WatchRemovableStorage(changed func(RemovableStorage)) (initial RemovableStorage, stop func())
+	}
 	// EnvProbe resolves deferred environment capability groups on first read.
 	EnvProbe interface {
 		ProbeEnv(surface uint32, group uint32, env *Environment)
@@ -145,10 +152,14 @@ type RootOptions struct {
 	ReadAsset func(context.Context, string) ([]byte, error)
 	// ReadAssetProgress reads a slash-separated resource path on a worker goroutine while reporting byte progress (total 0 when unknown); when nil, ReadAssetWith falls back to ReadAsset and reports completion once.
 	ReadAssetProgress func(context.Context, string, func(loaded, total int64)) ([]byte, error)
+	// OpenAsset opens a slash-separated resource path for ranged reads, on the caller's goroutine; when nil, Scope.OpenAsset reads the whole file with ReadAsset.
+	OpenAsset func(context.Context, string) (driver.AssetFile, error)
 	// Updater is the initial state of package updater, supplied by the platform.
 	Updater UpdaterState
 	// UpdaterMirrors are nsgo.yaml's updates.mirrors (UpdaterMirrors).
 	UpdaterMirrors []string
+	// UpdateDownload is asked on the graph's goroutine as each in-app update download starts (DownloadUpdateInBackground) for what carries it out off that goroutine, as DownloadUpdate does, such as nsgotest's answer for one app; nil, or a nil answer, uses DownloadUpdate.
+	UpdateDownload func() func(ctx context.Context, update UpdateCheck, dir string, progress func(UpdateDownloadProgress)) (string, error)
 	// GameServices is a per-app game services backend (such as nsgotest's fake) for package gameservices; nil uses the platform backend.
 	GameServices GameServices
 	// Attest is a per-app device attestation backend (such as nsgotest's fake) for package attest; nil uses the platform backend.
@@ -192,15 +203,15 @@ func NewRoot(opts RootOptions) *Scope {
 		opts.Clock = SystemClock{}
 	}
 	rt := &runtime{graphOwner: newGraphOwner(opts.CheckCommits), post: opts.Post, clock: opts.Clock, report: opts.Report, checkCommits: opts.CheckCommits,
-		store: opts.Storage, secrets: opts.Secrets, readAsset: opts.ReadAsset, readAssetProgress: opts.ReadAssetProgress, gameServices: opts.GameServices, attest: opts.Attest, cloud: opts.Cloud, dataDir: opts.DataDir, cacheDir: opts.CacheDir, logsDir: opts.LogsDir, configDir: opts.ConfigDir, userDir: opts.UserDir,
-		requestFrame: opts.RequestFrame, requestSurfaceFrame: opts.RequestSurfaceFrame, setFrameRate: opts.SetFrameRate, windows: opts.Windows, platformMain: opts.PlatformMain, takesHotKeys: opts.HotKeys, tray: opts.Tray, networkWatcher: opts.NetworkWatcher, envProbe: opts.EnvProbe,
+		store: opts.Storage, secrets: opts.Secrets, readAsset: opts.ReadAsset, readAssetProgress: opts.ReadAssetProgress, openAsset: opts.OpenAsset, gameServices: opts.GameServices, attest: opts.Attest, cloud: opts.Cloud, dataDir: opts.DataDir, cacheDir: opts.CacheDir, logsDir: opts.LogsDir, configDir: opts.ConfigDir, userDir: opts.UserDir,
+		requestFrame: opts.RequestFrame, requestSurfaceFrame: opts.RequestSurfaceFrame, setFrameRate: opts.SetFrameRate, windows: opts.Windows, platformMain: opts.PlatformMain, takesHotKeys: opts.HotKeys, tray: opts.Tray, networkWatcher: opts.NetworkWatcher, removableStorageWatcher: opts.RemovableStorageWatcher, envProbe: opts.EnvProbe,
 		maxCompRuns: opts.MaxComputationRuns, maxFlushRuns: opts.MaxFlushRuns}
 	rt.root = &Scope{rt: rt}
 	if devtools.Enabled {
 		rt.dev = newDevState()
 	}
 	rt.updater = NewSignalFunc(rt.root, opts.Updater, sameUpdaterState)
-	rt.updaterMirrors = opts.UpdaterMirrors
+	rt.updaterMirrors, rt.updateDownload = opts.UpdaterMirrors, opts.UpdateDownload
 	if opts.Host != nil {
 		rt.attachHost(opts.Host)
 	}
@@ -366,35 +377,38 @@ type runtime struct {
 
 	// firstFrames serves the first tree and scopes with no tree. Every
 	// other surface keeps its own queue and cadence.
-	firstFrames         frameQueue
-	frameRequested      bool   // a request to a host with one shared clock
-	frameSeq            uint64 // display frames run so far, for package gamepad (FrameState)
-	inFrame             bool   // set while a frame's callbacks run, for package gamepad
-	requestFrame        func()
-	requestSurfaceFrame func(uint32)
-	setFrameRate        func(uint32, FrameRateRange)
-	env                 *Env
-	tree                *Tree
-	root                *Scope
-	appScope            *Scope // the scope AppRoot ran in, which owns the main window and further scenes
-	store               *Store
-	storage             *storageWatch
-	secrets             driver.SecretStore
-	readAsset           func(context.Context, string) ([]byte, error)
-	readAssetProgress   func(context.Context, string, func(loaded, total int64)) ([]byte, error)
-	gameServices        driver.GameServices
-	attest              driver.Attester
-	cloud               CloudStore
-	dataDir             string
-	cacheDir            string
-	logsDir             string
-	configDir           string
-	userDir             func(StandardDir) string
-	host                *hostApp
-	networkWatcher      driver.NetworkWatcher
-	envProbe            driver.EnvProbe
-	updater             *Signal[UpdaterState]
-	updaterMirrors      []string
+	firstFrames             frameQueue
+	frameRequested          bool   // a request to a host with one shared clock
+	frameSeq                uint64 // display frames run so far, for package gamepad (FrameState)
+	inFrame                 bool   // set while a frame's callbacks run, for package gamepad
+	requestFrame            func()
+	requestSurfaceFrame     func(uint32)
+	setFrameRate            func(uint32, FrameRateRange)
+	env                     *Env
+	tree                    *Tree
+	root                    *Scope
+	appScope                *Scope // the scope AppRoot ran in, which owns the main window and further scenes
+	store                   *Store
+	storage                 *storageWatch
+	secrets                 driver.SecretStore
+	readAsset               func(context.Context, string) ([]byte, error)
+	readAssetProgress       func(context.Context, string, func(loaded, total int64)) ([]byte, error)
+	openAsset               func(context.Context, string) (driver.AssetFile, error)
+	gameServices            driver.GameServices
+	attest                  driver.Attester
+	cloud                   CloudStore
+	dataDir                 string
+	cacheDir                string
+	logsDir                 string
+	configDir               string
+	userDir                 func(StandardDir) string
+	host                    *hostApp
+	networkWatcher          driver.NetworkWatcher
+	removableStorageWatcher driver.RemovableStorageWatcher
+	envProbe                driver.EnvProbe
+	updater                 *Signal[UpdaterState]
+	updaterMirrors          []string
+	updateDownload          func() func(context.Context, UpdateCheck, string, func(UpdateDownloadProgress)) (string, error)
 	// restricted says an owner was given an Access (ProvideAccess), so
 	// requests look for one, and access hooks check services and sources against it.
 	restricted bool
@@ -455,9 +469,12 @@ type runtime struct {
 	taskProgressSent bool
 	// updateActive says an in-app update downloads or installs (UpdateActive).
 	updateActive atomic.Bool
-	// updateStaged is the update a download staged, which waits to be installed, and updateOnQuit hears it installed as the app quits (InstallStagedUpdateOnQuit).
-	updateStaged *stagedUpdate
-	updateOnQuit func(app *Scope, update UpdateCheck, path string, err error)
+	// updateStaged is the update a download staged, which waits to be installed, and updateOnQuit hears it installed as the app quits (InstallStagedUpdateOnQuit; updateOnQuitWhen asks whether it still applies).
+	updateStaged     *stagedUpdate
+	updateOnQuit     func(app *Scope, update UpdateCheck, path string, err error)
+	updateOnQuitWhen func(app *Scope) bool
+	// updateChosen is what the user chose while an update downloads (ChooseUpdate)
+	updateChosen func(app *Scope)
 	// updateNotes are the release notes files LoadUpdateNotes read, by their SHA-256.
 	updateNotes map[string]string
 	// windows are the main window's options where the platform opens
@@ -534,6 +551,9 @@ type runtime struct {
 	onPaletteScope    func(*Scope)
 	// confined is set once a scope is confined (Scope.Confine), as apps without one skip finding its frames and its owners (confinement).
 	confined bool
+	// hasCarried is set once Scope.Carry mounts a carried scope in this graph,
+	// so provided() skips the carriedKey{} map lookup in graphs that never carry.
+	hasCarried bool
 	// devKeep holds per-graph dev-restart state counters in nsgodev builds (empty in release builds).
 	devKeep devKeepState
 }
@@ -562,6 +582,7 @@ func (cx *Scope) adopt(child *Scope) {
 		child.surf = cx.surf
 	}
 	if cx.closing() {
+		child.dead = true
 		child.disposed.Store(true)
 		return
 	}
@@ -587,7 +608,7 @@ func (cx *Scope) Dispose() {
 	if cx.rt != nil {
 		cx.rt.check()
 	}
-	if cx.disposing || cx.Disposed() {
+	if cx.disposing || cx.dead {
 		return
 	}
 	cx.disposing = true
@@ -606,6 +627,7 @@ func (cx *Scope) Dispose() {
 	cx.unlinkFromSiblings()
 	cx.disposeOwned()
 	rt.endDisposal(disp)
+	cx.dead = true
 	cx.disposed.Store(true)
 	if devtools.Available && rt.dev != nil {
 		rt.dev.forget(cx)
@@ -662,7 +684,7 @@ func (cx *Scope) Disposed() bool { return cx.disposed.Load() }
 func (cx *Scope) HasTree() bool { return cx.tree() != nil }
 
 // closing reports whether cx is currently tearing down or already disposed.
-func (cx *Scope) closing() bool { return cx.disposing || cx.cleaning || cx.Disposed() }
+func (cx *Scope) closing() bool { return cx.disposing || cx.cleaning || cx.dead }
 
 func (cx *Scope) disposeOwned() {
 	if cx.last == nil && len(cx.cleanups) == 0 && !cx.hasTimers() && cx.values == nil && cx.ctx == nil {
@@ -709,13 +731,14 @@ func (cx *Scope) disposeOwned() {
 }
 
 func (cx *Scope) disposeDetached() {
-	if cx.disposing || cx.Disposed() {
+	if cx.disposing || cx.dead {
 		return
 	}
 	cx.disposing = true
 	disp := cx.rt.beginCascadeDisposal(cx)
 	cx.disposeOwned()
 	cx.rt.endDisposal(disp)
+	cx.dead = true
 	cx.disposed.Store(true)
 	if devtools.Available && cx.rt != nil && cx.rt.dev != nil {
 		cx.rt.dev.forget(cx)
@@ -821,6 +844,7 @@ func (c *cleanup) remove() {
 var prunedComp = &computation{}
 
 func init() {
+	prunedComp.dead = true
 	prunedComp.disposed.Store(true)
 	driver.ScopeCleanup = func(scope any, fn func()) func() {
 		o := scope.(*Scope).current()
@@ -1027,7 +1051,7 @@ func (cx *Scope) Batch(fn func()) {
 // changes, until the current owner is disposed or stop is called.
 func (cx *Scope) Effect(fn func()) (stop func()) {
 	c := newComputation(cx.current(), userEffect, nil)
-	if c.Disposed() {
+	if c.dead {
 		return c.Dispose
 	}
 	c.effect = fn
@@ -1061,7 +1085,7 @@ func (cx *Scope) renderEffect(fn func()) *computation {
 	}
 	rt.noteNewComputation(c)
 	c.run()
-	if !c.Disposed() &&
+	if !c.dead &&
 		c.flags&compPending == 0 &&
 		c.async == nil &&
 		len(c.sources) == 0 &&
@@ -1082,6 +1106,7 @@ func (cx *Scope) renderEffect(fn func()) *computation {
 			rt.spareComp = c
 			return prunedComp
 		}
+		c.dead = true
 		c.disposed.Store(true)
 		c.clearOnDispose()
 		c.parent = nil
@@ -1239,6 +1264,7 @@ type carriedKey struct{}
 // carried between them was made, the nearest first.
 func provided(from *Scope, k any) (any, bool) {
 	var made []*Scope
+	checkCarried := from != nil && from.rt != nil && from.rt.hasCarried
 	for s := from; s != nil; s = s.parent {
 		if s.values == nil {
 			continue
@@ -1246,8 +1272,10 @@ func provided(from *Scope, k any) (any, bool) {
 		if v, ok := s.values[k]; ok {
 			return v, true
 		}
-		if m, ok := s.values[carriedKey{}].(*Scope); ok && !m.Disposed() {
-			made = append(made, m)
+		if checkCarried {
+			if m, ok := s.values[carriedKey{}].(*Scope); ok && !m.Disposed() {
+				made = append(made, m)
+			}
 		}
 	}
 	// Each was made before what carries it, so this ends.
@@ -1373,7 +1401,7 @@ func newComputation(owner *Scope, kind compKind, fn func() bool) *computation {
 	c := &computation{kind: kind}
 	c.comp = c
 	owner.adopt(&c.Scope)
-	if c.Disposed() {
+	if c.dead {
 		return c
 	}
 	c.fn = fn
@@ -1387,8 +1415,8 @@ func newComputation(owner *Scope, kind compKind, fn func() bool) *computation {
 func (c *computation) swapSources(i, j int) {
 	si, sj := c.sources[i], c.sources[j]
 	c.sources[i], c.sources[j] = sj, si
-	si.src.readers().list[si.at].at = j
-	sj.src.readers().list[sj.at].at = i
+	si.subs.list[si.at].at = j
+	sj.subs.list[sj.at].at = i
 }
 
 func (c *computation) unlinkTail(from int) {
@@ -1397,7 +1425,7 @@ func (c *computation) unlinkTail(from int) {
 	}
 	for i := from; i < len(c.sources); i++ {
 		s := c.sources[i]
-		s.src.readers().remove(s.at)
+		s.subs.remove(s.at)
 	}
 	clear(c.sources[from:])
 	c.sources = c.sources[:from]
@@ -1413,7 +1441,7 @@ func (c *computation) canSleep() bool {
 }
 
 func (c *computation) mark(s compState) {
-	if c.Disposed() {
+	if c.dead {
 		return
 	}
 	if c.subs != nil {
@@ -1460,17 +1488,19 @@ func (c *computation) mark(s compState) {
 
 // update recomputes c if a source really changed.
 func (c *computation) update() {
-	if c.Disposed() {
+	if c.dead {
 		return
 	}
 	if c.state == check {
 		for i := 0; i < len(c.sources); i++ {
-			c.sources[i].src.refresh()
-			if c.Disposed() {
-				return
-			}
-			if c.state == dirty {
-				break
+			if m := c.sources[i].subs.memo; m != nil && m.state != clean {
+				m.update()
+				if c.dead {
+					return
+				}
+				if c.state == dirty {
+					break
+				}
 			}
 		}
 	}
@@ -1519,44 +1549,73 @@ func (s *Scope) heldBack() *parking {
 	return nil
 }
 
+// exec runs c's body inside a dedicated recover frame so run() avoids
+// allocating a closure capturing local state on every execution.
+func (c *computation) exec(rt *runtime) (changed, notReady bool, caughtAsyncErr error) {
+	defer func() {
+		if r := recover(); r != nil {
+			if r == errNotReady {
+				notReady = true
+				return
+			}
+			if ae, ok := r.(asyncErrSentinel); ok {
+				caughtAsyncErr = ae.err
+				return
+			}
+			rt.fail(&c.Scope, r)
+		}
+	}()
+	if c.effect != nil {
+		c.effect()
+	} else {
+		changed = c.fn()
+	}
+	return changed, false, nil
+}
+
 // run recomputes c. Writes during the run are batched, and a write to
 // something c already read makes it run again.
 func (c *computation) run() {
-	c.rt.check()
-	if c.rt.aborted || c.closing() {
+	rt := c.rt
+	rt.check()
+	if rt.aborted || c.closing() {
 		return
 	}
 	if driver.TraceCauses {
-		c.rt.noteRun(c.kind)
+		rt.noteRun(c.kind)
 	}
 	var began time.Time
-	if devtools.Available && c.rt.dev != nil {
+	if devtools.Available && rt.dev != nil {
 		began = time.Now()
 	}
-	rt := c.rt
 	runTok := rt.beginCompRun(c)
 	// The batch covers the disposal too, so a cleanup's write runs nothing before c has run again.
 	rt.batch++
-	end := c.Scope.BeginWork()
-	if end != nil {
-		defer func() {
+	var end func()
+	if rt.workObserved {
+		end = c.Scope.BeginWork()
+		if end != nil {
+			defer func() {
+				if end != nil {
+					end()
+				}
+			}()
+		}
+	}
+	if c.last != nil || len(c.cleanups) != 0 || c.everTimed || c.values != nil || c.ctx != nil {
+		disp := rt.beginRerunDisposal(c)
+		c.disposeOwned()
+		rt.endDisposal(disp)
+		if c.dead {
 			if end != nil {
 				end()
+				end = nil
 			}
-		}()
-	}
-	disp := rt.beginRerunDisposal(c)
-	c.disposeOwned()
-	rt.endDisposal(disp)
-	if c.Disposed() {
-		if end != nil {
-			end()
-			end = nil
+			rt.endCompRun(c, runTok)
+			rt.batch--
+			rt.maybeFlush()
+			return
 		}
-		rt.endCompRun(c, runTok)
-		rt.batch--
-		rt.maybeFlush()
-		return
 	}
 	wasAsyncFlags := c.flags & (compPending | compStalePending)
 	var wasAsyncErr error
@@ -1586,29 +1645,7 @@ func (c *computation) run() {
 		rt.pendingFlag, rt.latestDepth = nil, 0
 		rt.strictAsync, rt.strictTransition = c.flags&compStrictAsync != 0, nil
 	}
-	changed := false
-	notReady := false
-	var caughtAsyncErr error
-	func() {
-		defer func() {
-			if r := recover(); r != nil {
-				if r == errNotReady {
-					notReady = true
-					return
-				}
-				if ae, ok := r.(asyncErrSentinel); ok {
-					caughtAsyncErr = ae.err
-					return
-				}
-				rt.fail(&c.Scope, r)
-			}
-		}()
-		if c.effect != nil {
-			c.effect()
-		} else {
-			changed = c.fn()
-		}
-	}()
+	changed, notReady, caughtAsyncErr := c.exec(rt)
 	var strictTr *AsyncTransition
 	c.flags &^= compRunning
 	rt.owner, rt.observer = prevOwner, prevObs
@@ -1617,7 +1654,7 @@ func (c *computation) run() {
 		rt.pendingFlag, rt.latestDepth = prevPendingFlag, prevLatestDepth
 		rt.strictAsync, rt.strictTransition = prevStrictAsync, prevStrictTrans
 	}
-	if int(c.sourcePos) < len(c.sources) && !c.Disposed() {
+	if int(c.sourcePos) < len(c.sources) && !c.dead {
 		c.unlinkTail(int(c.sourcePos))
 	}
 	if notReady || caughtAsyncErr != nil || c.async != nil || wasAsyncFlags != 0 || wasAsyncErr != nil || c.flags&(compPending|compStalePending) != 0 {
@@ -1628,7 +1665,7 @@ func (c *computation) run() {
 			}
 			if c.async != nil && c.async.onNotReady != nil {
 				c.async.onNotReady(strictTr)
-			} else if c.subs == nil && c.flags&compNoSuspense == 0 && !c.Disposed() {
+			} else if c.subs == nil && c.flags&compNoSuspense == 0 && !c.dead {
 				c.suspendInBoundary()
 			}
 		} else {
@@ -1640,7 +1677,7 @@ func (c *computation) run() {
 					c.async.onAsyncErr(caughtAsyncErr)
 				} else if c.subs != nil {
 					c.ensureAsync().asyncErr = caughtAsyncErr
-				} else if !c.Disposed() {
+				} else if !c.dead {
 					rt.raise(&c.Scope, caughtAsyncErr)
 				}
 			}
@@ -1887,7 +1924,7 @@ func (rt *runtime) resetAbortedComputation(c *computation) {
 
 func markUpstreamMemosNotifyNeeded(c *computation) {
 	for _, link := range c.sources {
-		m := link.src.comp()
+		m := link.subs.memo
 		if m == nil || m.state == clean || m.flags&compNotifyNeeded != 0 {
 			continue
 		}
@@ -1962,29 +1999,38 @@ func (rt *runtime) cycleError(c *computation, runs, limit, totalRuns int, budget
 // runTop brings c's stale owners up to date first, outermost first, so a
 // branch about to be disposed does not run.
 func (c *computation) runTop() {
+	p := c.parent
+	if p == nil || (p.parent == nil && p.comp == nil && p.park == nil) {
+		c.update()
+		return
+	}
 	slow := false
-	for s := c.parent; s != nil && !slow; s = s.parent {
-		slow = s.comp != nil && s.comp.state != clean || s.park != nil && (s.park.parked || s.park.guard != nil && s.park.guard.state != clean)
+	for s := p; s != nil; s = s.parent {
+		if s.comp != nil && s.comp.state != clean || s.park != nil && (s.park.parked || s.park.guard != nil && s.park.guard.state != clean) {
+			slow = true
+			break
+		}
 	}
 	if !slow {
 		c.update()
 		return
 	}
 	// Outermost first: stale owners run before what they own, and a list's guard before its cells. A computation in a cell the guard leaves spare waits with the cell.
-	var path []*Scope
-	for s := c.parent; s != nil; s = s.parent {
+	var pathBuf [8]*Scope
+	path := pathBuf[:0]
+	for s := p; s != nil; s = s.parent {
 		if s.comp != nil && s.comp.state != clean || s.park != nil {
 			path = append(path, s)
 		}
 	}
 	for _, s := range slices.Backward(path) {
-		if p := s.park; p != nil {
-			if p.guard != nil && p.guard.state != clean {
-				p.guard.update()
+		if pk := s.park; pk != nil {
+			if pk.guard != nil && pk.guard.state != clean {
+				pk.guard.update()
 			}
-			if p.parked {
-				if !c.Disposed() && c.state != clean {
-					p.deferred = append(p.deferred, c)
+			if pk.parked {
+				if !c.dead && c.state != clean {
+					pk.deferred = append(pk.deferred, c)
 				}
 				return
 			}
@@ -1998,21 +2044,27 @@ func (c *computation) runTop() {
 
 // subscribers are a source's readers, each with the source's index in
 // the reader's sources. lastObs and lastRun deduplicate repeated reads
-// of the same source within one computation run in O(1).
+// of the same source within one computation run in O(1). inline backs
+// single-subscriber lists without a separate heap allocation. memo points
+// to the owning computation for memos (nil for signals and selectors).
 type subscribers struct {
-	list    []readerLink
-	lastObs *computation
-	lastRun uint64
+	list     []readerLink
+	inline   [1]readerLink
+	lastObs  *computation
+	memo     *computation
+	lastRun  uint64
+	onRemove func(remaining int)
 }
 
-// sourceLink is a source a computation read and its index in the
-// source's readers; readerLink a computation reading a source and the
-// source's index in the computation's sources. One slice of pairs a side
-// keeps the graph to half the objects of a slice of each.
+// sourceLink is a source's subscriber list a computation read and its index
+// in the source's readers; readerLink a computation reading a source and the
+// source's index in the computation's sources. Storing *subscribers directly
+// keeps sourceLink to 16 bytes and avoids interface comparisons and virtual
+// dispatch on tracking, unlinking and memo refreshes.
 type (
 	sourceLink struct {
-		src source
-		at  int
+		subs *subscribers
+		at   int
 	}
 	readerLink struct {
 		c  *computation
@@ -2031,8 +2083,11 @@ func (s *subscribers) remove(i int) {
 	}
 	s.list[last] = readerLink{}
 	s.list = s.list[:last]
-	if len(s.list) == 0 || s.lastObs == removed {
+	if last == 0 || s.lastObs == removed {
 		s.lastObs = nil
+	}
+	if s.onRemove != nil {
+		s.onRemove(last)
 	}
 }
 
@@ -2041,6 +2096,17 @@ func (s *subscribers) remove(i int) {
 // swap-with-last during mark, it finishes with a backward sweep so no
 // relocated entry is skipped.
 func (s *subscribers) notify(state compState) {
+	n := len(s.list)
+	if n == 0 {
+		return
+	}
+	if n == 1 {
+		r := s.list[0]
+		if r.c.flags&compRunning == 0 || r.at < int(r.c.sourcePos) {
+			r.c.mark(state)
+		}
+		return
+	}
 	for i := 0; i < len(s.list); {
 		n := len(s.list)
 		r := s.list[i]
@@ -2062,24 +2128,29 @@ func (s *subscribers) notify(state compState) {
 	}
 }
 
-func (rt *runtime) track(src source, subs *subscribers) {
+func (rt *runtime) track(_ source, subs *subscribers) {
 	c := rt.observer
 	// A disposed computation never runs again, so nothing would take out a link it made (#997).
-	if c == nil || c.Disposed() {
+	if c == nil || c.dead {
 		return
 	}
 	if subs.lastObs == c && subs.lastRun == c.runSeq {
 		return
 	}
 	pos := int(c.sourcePos)
-	if pos < len(c.sources) && c.sources[pos].src == src {
+	if pos < len(c.sources) && c.sources[pos].subs == subs {
 		subs.lastObs = c
 		subs.lastRun = c.runSeq
 		c.sourcePos = uint32(pos + 1)
 		return
 	}
+	rt.trackSlow(subs, c)
+}
+
+func (rt *runtime) trackSlow(subs *subscribers, c *computation) {
+	pos := int(c.sourcePos)
 	for i := pos + 1; i < len(c.sources); i++ {
-		if c.sources[i].src == src {
+		if c.sources[i].subs == subs {
 			c.swapSources(pos, i)
 			subs.lastObs = c
 			subs.lastRun = c.runSeq
@@ -2089,7 +2160,7 @@ func (rt *runtime) track(src source, subs *subscribers) {
 	}
 	if rt.runSeq != c.runSeq {
 		for i := range pos {
-			if c.sources[i].src == src {
+			if c.sources[i].subs == subs {
 				subs.lastObs = c
 				subs.lastRun = c.runSeq
 				return
@@ -2097,8 +2168,12 @@ func (rt *runtime) track(src source, subs *subscribers) {
 		}
 	}
 	idx := len(c.sources)
-	c.sources = append(c.sources, sourceLink{src, len(subs.list)})
-	subs.list = append(subs.list, readerLink{c, idx})
+	c.sources = append(c.sources, sourceLink{subs: subs, at: len(subs.list)})
+	if subs.list == nil {
+		subs.list = append(subs.inline[:0], readerLink{c, idx})
+	} else {
+		subs.list = append(subs.list, readerLink{c, idx})
+	}
 	if pos < idx {
 		c.swapSources(pos, idx)
 	}
@@ -2106,6 +2181,8 @@ func (rt *runtime) track(src source, subs *subscribers) {
 	subs.lastRun = c.runSeq
 	c.sourcePos = uint32(pos + 1)
 }
+
+func comparableEqual[T comparable](a, b T) bool { return a == b }
 
 // Signal is a value computations subscribe to by reading it.
 type Signal[T any] struct {
@@ -2120,7 +2197,7 @@ type Signal[T any] struct {
 // nothing.
 func NewSignal[T comparable](cx *Scope, v T) *Signal[T] {
 	cx.rt.check()
-	s := &Signal[T]{rt: cx.rt, value: v, equal: func(a, b T) bool { return a == b }}
+	s := &Signal[T]{rt: cx.rt, value: v, equal: comparableEqual[T]}
 	if devtools.Available && cx.rt.dev != nil {
 		devSignal(cx.devOwner(), s)
 	}
@@ -2142,8 +2219,23 @@ func NewSignalFunc[T any](cx *Scope, v T, equal func(a, b T) bool) *Signal[T] {
 // Must be called on the graph's goroutine; capture snapshots before spawning
 // background work and hand updates back through Scope.Post.
 func (s *Signal[T]) Get() T {
-	s.rt.check()
-	s.rt.track(s, &s.subs)
+	rt := s.rt
+	rt.check()
+	if c := rt.observer; c != nil {
+		if s.subs.lastObs == c && s.subs.lastRun == c.runSeq {
+			return s.value
+		}
+		if !c.dead {
+			pos := int(c.sourcePos)
+			if pos < len(c.sources) && c.sources[pos].subs == &s.subs {
+				s.subs.lastObs = c
+				s.subs.lastRun = c.runSeq
+				c.sourcePos = uint32(pos + 1)
+				return s.value
+			}
+			rt.trackSlow(&s.subs, c)
+		}
+	}
 	return s.value
 }
 
@@ -2173,6 +2265,11 @@ func (s *Signal[T]) set(v T) {
 	rt := s.rt
 	if driver.TraceCauses {
 		rt.noteWrite()
+	}
+	if len(s.subs.list) == 0 {
+		writeTok := rt.beginSignalWrite(&s.signalCausal)
+		rt.endSignalWrite(writeTok)
+		return
 	}
 	writeTok := rt.beginSignalWrite(&s.signalCausal)
 	rt.batch++
@@ -2207,6 +2304,7 @@ type reactiveAny interface {
 // value changes.
 type Memo[T any] struct {
 	c        *computation
+	subs     subscribers
 	value    T
 	hasValue bool
 	equal    func(a, b T) bool
@@ -2215,7 +2313,7 @@ type Memo[T any] struct {
 // NewMemo returns a memo of fn, computed lazily on first read and again
 // when what fn read changes.
 func NewMemo[T comparable](cx *Scope, fn func() T) *Memo[T] {
-	return newMemo(cx, fn, func(a, b T) bool { return a == b })
+	return newMemo(cx, fn, comparableEqual[T])
 }
 
 // NewMemoFunc returns a memo that compares values with equal; with a nil
@@ -2239,8 +2337,9 @@ func newMemoOn[T any](owner *Scope, fn func() T, equal func(a, b T) bool) *Memo[
 		m.value = v
 		return true
 	})
-	m.c.subs = &subscribers{}
-	if m.c.Disposed() {
+	m.subs.memo = m.c
+	m.c.subs = &m.subs
+	if m.c.dead {
 		return m
 	}
 	m.c.state = dirty
@@ -2256,11 +2355,27 @@ func newMemoOn[T any](owner *Scope, fn func() T, equal func(a, b T) bool) *Memo[
 // the running computation to it. Must be called on the graph's goroutine.
 func (m *Memo[T]) Get() T {
 	c := m.c
-	c.rt.check()
+	rt := c.rt
+	rt.check()
 	if c.state != clean {
 		c.update()
 	}
-	c.rt.track(m, c.subs)
+	if obs := rt.observer; obs != nil {
+		if m.subs.lastObs == obs && m.subs.lastRun == obs.runSeq {
+			goto ready
+		}
+		if !obs.dead {
+			pos := int(obs.sourcePos)
+			if pos < len(obs.sources) && obs.sources[pos].subs == &m.subs {
+				m.subs.lastObs = obs
+				m.subs.lastRun = obs.runSeq
+				obs.sourcePos = uint32(pos + 1)
+				goto ready
+			}
+			rt.trackSlow(&m.subs, obs)
+		}
+	}
+ready:
 	if c.flags&(compPending|compStalePending) == 0 && (c.async == nil || c.async.asyncErr == nil) {
 		return m.value
 	}

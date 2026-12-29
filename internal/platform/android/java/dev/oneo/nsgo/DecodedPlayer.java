@@ -36,14 +36,14 @@ final class DecodedPlayer implements PlayerEngine {
 
     // Set on the looper, read by the worker, under lock.
     private boolean playing, released, completed;
-    private long seekTarget = -1;
+    private long seekTarget = -1; // in microseconds
     private float volume = 1, rate = 1;
     private AudioDeviceInfo device;
     private volatile boolean mono;
 
     // The prepared source, set once by the worker before prepared.
     private volatile boolean hasAudio;
-    private volatile long duration;
+    private volatile long duration; // in microseconds
 
     // The worker's position: base is where the track's frame 0 is in the source, in microseconds.
     private volatile AudioTrack track;
@@ -116,7 +116,7 @@ final class DecodedPlayer implements PlayerEngine {
         AudioTrack t = track;
         long at = base;
         if (t != null && outRate > 0) at += (t.getPlaybackHeadPosition() & 0xffffffffL) * 1000000L / outRate;
-        return Math.min(duration, at / 1000);
+        return Math.min(duration, at);
     }
 
     @Override
@@ -236,7 +236,7 @@ final class DecodedPlayer implements PlayerEngine {
                 return;
             }
             hasAudio = true;
-            duration = format.containsKey(MediaFormat.KEY_DURATION) ? Math.max(0, format.getLong(MediaFormat.KEY_DURATION) / 1000) : 0;
+            duration = format.containsKey(MediaFormat.KEY_DURATION) ? Math.max(0, format.getLong(MediaFormat.KEY_DURATION)) : 0;
             post(() -> listener.prepared(this));
             out = decode(extractor, codec);
         } catch (RuntimeException e) {
@@ -301,11 +301,11 @@ final class DecodedPlayer implements PlayerEngine {
                     t.flush();
                 }
                 codec.flush();
-                extractor.seekTo(seek * 1000, MediaExtractor.SEEK_TO_PREVIOUS_SYNC);
+                extractor.seekTo(seek, MediaExtractor.SEEK_TO_PREVIOUS_SYNC);
                 inputDone = outputDone = padded = false;
                 pendingAt = pendingEnd = 0;
                 written = 0;
-                skipUntil = seek * 1000;
+                skipUntil = seek;
                 base = skipUntil;
                 synchronized (lock) {
                     if (seekTarget == seek) seekTarget = -1;
@@ -381,7 +381,7 @@ final class DecodedPlayer implements PlayerEngine {
             int frames = samples(buffer, encoding, decoded) / channels;
             int skip = 0;
             if (info.presentationTimeUs < skipUntil) {
-                skip = (int) Math.min(frames, (skipUntil - info.presentationTimeUs) * outRate / 1000000L);
+                skip = (int) Math.min(frames, ((skipUntil - info.presentationTimeUs) * outRate + 500000L) / 1000000L);
             }
             int keep = frames - skip;
             if (pending.length < keep * outChannels) pending = new float[keep * outChannels];

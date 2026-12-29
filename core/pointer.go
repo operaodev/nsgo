@@ -38,6 +38,11 @@ type PressEvent struct {
 	// Keyboard is set when the last input was a key, as Return or Space
 	// pressing the focused view: a menu opened so focuses its first item.
 	Keyboard bool
+	// Carried is set when the press goes on a double click begun before the overlay or modal the view is in opened, as the second click of the double click that opened a dialog lands on the dialog's backdrop. What a press dismisses ignores such a one.
+	Carried bool
+	// Pointer is the kind of pointing device that caused the press (mouse,
+	// touch, pen, or touchpad); zero when the platform did not report it.
+	Pointer PointerKind
 }
 
 // MouseEvent is where the mouse is over a view, as GPUI's MouseMoveEvent
@@ -98,6 +103,14 @@ type AuxClickEvent struct {
 	// the named buttons: the DOM's button, AppKit's buttonNumber or GDK's
 	// button.
 	NativeButton int
+	stopped      *bool
+}
+
+// StopPropagation keeps enclosing views from hearing the click.
+func (e AuxClickEvent) StopPropagation() {
+	if e.stopped != nil {
+		*e.stopped = true
+	}
 }
 
 // MouseButtonsDown returns the mouse buttons currently held on cx's window, in
@@ -181,15 +194,95 @@ func (t *Tree) heldButtonList() []MouseButton {
 }
 
 // ContextMenuEvent is where a context menu was asked for. PagePosition is
-// where a menu for it opens.
+// where a menu for it opens: the pointer, or with Keyboard an input's caret
+// or just inside the bottom leading corner of what shows of the focused view, of its
+// ActiveDescendant or of its selected row.
 type ContextMenuEvent struct {
 	Position     Point
 	PagePosition Point
 	Modifiers    Modifiers
+	// Anchor, when non-empty, is the surface-coordinate box (such as an input's
+	// selected text or field vertical band, or the focused view's with Keyboard)
+	// that a context menu should open beside rather than over.
+	Anchor Bounds
+	// Keyboard is set when a key asked for the menu, as the Menu key,
+	// Shift+F10 and macOS's Control+Return do: a menu opened so focuses its first item.
+	Keyboard bool
+	// Pointer is the kind of pointing device that asked for the menu (mouse,
+	// touch, pen, or touchpad); zero with Keyboard, or when the platform did
+	// not report it.
+	Pointer  PointerKind
+	declined *bool
+}
+
+// Decline leaves the context menu request unhandled so the next enclosing
+// view with OnContextMenu receives it.
+func (e ContextMenuEvent) Decline() {
+	if e.declined != nil {
+		*e.declined = true
+	}
 }
 
 func pressOf(e driver.Event) PressEvent {
-	return PressEvent{Position: e.Point, PagePosition: e.Page, Modifiers: e.Modifiers, Clicks: max(int(e.Count), 1)}
+	return PressEvent{Position: e.Point, PagePosition: e.Page, Modifiers: e.Modifiers, Clicks: max(int(e.Count), 1), Pointer: e.Pointer}
+}
+
+// followPresses notes where a press begins in t.streak, and that it ends as its view hears of it, so one held long still goes on the streak it began on.
+func (t *Tree) followPresses(ev driver.Event) {
+	if t.modality == driver.ModalityKeyboard {
+		t.pressing = 0
+		return
+	}
+	at, pointer := ev.Page, ev.Pointer
+	switch ev.Kind {
+	case driver.EventPress, driver.EventPressUp:
+		if ev.ID == t.pressing {
+			if ev.Kind == driver.EventPress {
+				t.pressing = 0
+			}
+			t.streak.Hold(t.rt.clock.Now())
+			return
+		}
+		if ev.Kind == driver.EventPressUp {
+			return
+		}
+	case driver.EventPressDown:
+		t.pressing = ev.ID
+	case driver.EventMouseDown:
+		if ev.Button != driver.MouseButtonLeft {
+			return
+		}
+	case driver.EventPressOutside:
+		at = ev.Point
+	case driver.EventTouch:
+		if ev.Phase != driver.GestureBegan || len(ev.Touches) != 1 {
+			return
+		}
+		at, pointer = ev.Touches[0].PagePosition, ev.Touches[0].Pointer
+	default:
+		return
+	}
+	if ev.Kind != driver.EventPressOutside {
+		// A page position is in its modal, which a platform may show below its host's top.
+		for n := t.node(ev.ID); n != nil; n = n.nativeParent() {
+			if n.kind == driver.KindModal {
+				o := t.surfaceBounds(n).Origin
+				at.X, at.Y = at.X+o.X, at.Y+o.Y
+				break
+			}
+		}
+	}
+	t.streak.Press(at, pointer, t.rt.clock.Now(), t.reported.DoubleClickInterval)
+}
+
+// pressCarried reports whether the last press goes on a double click begun before the overlay or modal n is in opened.
+func (t *Tree) pressCarried(n *node) bool {
+	for ; n != nil; n = n.parent {
+		if n.hoist != nil {
+			return t.streak.Carried(n.hoist.streak)
+		}
+	}
+	return false
 }
 
 func mouseOf(e driver.Event) MouseEvent {
@@ -402,7 +495,7 @@ type auxClick struct {
 // once OnMouseUp's changes have been made (deliverAuxClicks).
 func (t *Tree) queueAuxClick(ev driver.Event) {
 	press, release := t.node(driver.NodeID(ev.Index)), t.node(ev.ID)
-	if press == nil || release == nil {
+	if press == nil || release == nil || t.inInactiveScreen(press) || t.inInactiveScreen(release) {
 		return
 	}
 	t.auxClicks = append(t.auxClicks, auxClick{ev: ev, press: press, release: release})
@@ -416,7 +509,7 @@ func (t *Tree) deliverAuxClicks() {
 	clicks := t.auxClicks
 	t.auxClicks = nil
 	for _, c := range clicks {
-		if !c.press.alive() || !c.release.alive() {
+		if !c.press.alive() || !c.release.alive() || t.inInactiveScreen(c.press) || t.inInactiveScreen(c.release) {
 			continue
 		}
 		shared := c.release
@@ -429,13 +522,17 @@ func (t *Tree) deliverAuxClicks() {
 				hearing = append(hearing, n)
 			}
 		}
+		stopped := false
 		for _, n := range hearing {
+			if stopped {
+				break
+			}
 			fn := n.h.auxClick
 			if fn == nil || !n.alive() || n.disabledInTree() {
 				continue
 			}
 			e := AuxClickEvent{Position: n.surfacePoint(c.ev.Page), PagePosition: c.ev.Page, Modifiers: c.ev.Modifiers,
-				Button: c.ev.Button, NativeButton: int(c.ev.Count)}
+				Button: c.ev.Button, NativeButton: int(c.ev.Count), stopped: &stopped}
 			t.within(n.owner, func() { fn(e) })
 		}
 	}

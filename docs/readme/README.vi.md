@@ -1,9 +1,9 @@
-<h1 align="center">
+<p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="../../.github/banner/en-dark.webp">
     <img src="../../.github/banner/en-light.webp" alt="NSGo: giao diện gốc trên mọi nền tảng, viết bằng Go" width="100%">
   </picture>
-</h1>
+</p>
 
 <p align="center">
   <a href="../../README.md">English</a> | <a href="README.zh-CN.md">简体中文</a> | <a href="README.zh-TW.md">繁體中文</a> | <a href="README.ja.md">日本語</a> | <a href="README.ko.md">한국어</a> | <a href="README.es.md">Español</a> | <a href="README.fr.md">Français</a> | <a href="README.de.md">Deutsch</a> | <a href="README.pt.md">Português</a> | <a href="README.ru.md">Русский</a> | <a href="README.it.md">Italiano</a> | <strong>Tiếng Việt</strong> | <a href="README.id.md">Bahasa Indonesia</a> | <a href="README.tr.md">Türkçe</a>
@@ -57,7 +57,7 @@ func main() { nsgo.Run(Root) }
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="../../docs/assets/screens/desktop-en-dark.jpg">
-    <img src="../../docs/assets/screens/desktop-en-light.jpg" alt="Bản demo Stocks của gallery trên macOS" width="75%">
+    <img src="../../docs/assets/screens/desktop-en-light.jpg" alt="Trang chào mừng của gallery trên máy tính" width="75%">
   </picture>
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="../../docs/assets/screens/phone-en-dark.jpg">
@@ -96,7 +96,7 @@ func TestClick(t *testing.T) {
 
 ## Trạng thái
 
-NSGo còn ở giai đoạn đầu và API chưa ổn định. [Releases](https://github.com/nsgo-dev/nsgo/releases) liệt kê những thay đổi của mỗi bản phát hành, còn [lộ trình](../../docs/roadmap.md) liệt kê những gì vẫn còn thiếu.
+NSGo còn ở giai đoạn đầu và API chưa ổn định. [Releases](https://github.com/nsgo-dev/nsgo/releases) liệt kê những thay đổi của mỗi bản phát hành, còn [issues](https://github.com/nsgo-dev/nsgo/issues) theo dõi những gì vẫn còn thiếu.
 
 ## Tài liệu
 
@@ -116,7 +116,7 @@ Chạy `go tool nsgo check` và `go tool nsgo test` trên commit bạn đẩy l�
 
 ## Cộng đồng
 
-Câu hỏi, ý tưởng và những gì bạn xây dựng với NSGo đều được chào đón trong nhóm Telegram [@nsgo_dev](https://t.me/nsgo_dev); hãy báo lỗi và đề xuất thay đổi trong [issues](https://github.com/nsgo-dev/nsgo/issues). Theo dõi tác giả trên [GitHub](https://github.com/oneo-me), [blog](https://oneo.me) và [X](https://x.com/oneo666), hoặc tài trợ qua [GitHub Sponsors](https://github.com/sponsors/oneo-me).
+Câu hỏi, ý tưởng và những gì bạn xây dựng với NSGo đều được chào đón trong nhóm Telegram [@nsgo_dev](https://t.me/nsgo_dev); hãy báo lỗi và đề xuất thay đổi trong [issues](https://github.com/nsgo-dev/nsgo/issues). Truy cập [nsgo.dev](https://nsgo.dev) hoặc tài trợ phát triển tại [nsgo.dev/sponsors](https://nsgo.dev/sponsors/).
 
 ## Nhà tài trợ
 

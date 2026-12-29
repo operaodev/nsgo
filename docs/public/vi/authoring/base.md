@@ -77,7 +77,7 @@ base.Slider{
 }
 ```
 
-`Axis` làm nó dọc, `Marks` thêm vạch chia, và `OnChangeEnd` báo khi một lần kéo kết thúc.
+`Axis` làm nó dọc, `Marks` thêm vạch chia, và `OnChangeEnd` báo khi một lần kéo kết thúc hoặc phím đang giữ được thả ra.
 
 ## Rating
 
@@ -176,3 +176,24 @@ base.EmojiPicker{
 ```
 
 `ui.EmojiPicker` là dạng theo chủ đề. `base.EmojiByShortcode` phân giải mã ngắn tiếng Anh chính xác (như `:wave:` hoặc `:wave_tone3:`) thành `base.Emoji` đã bản địa hóa.
+
+## Dock và các bảng thay đổi kích thước
+
+`dock.Area` (`base/dock`, dạng theo chủ đề là `ui.DockArea`) sắp xếp các nhóm thẻ và vùng chia cùng các dock tùy chọn ở bên trái, bên phải và phía dưới, còn `base.ResizablePanelGroup` thay đổi kích thước các bảng dọc theo một trục:
+
+```go
+dock.Area{
+	Layout:         layout.Get,
+	OnLayoutChange: layout.Set,
+	HandleStyle:    core.Style{Background: core.ColorBorder},
+	HandleStyleOf: func(h dock.Handle) core.Style {
+		if h.State.Active() {
+			return core.Style{Background: core.ColorAccent}
+		}
+		return core.Style{}
+	},
+	RenderPanel: renderPanel,
+}
+```
+
+`HandleStyleOf`, `HandleThumbStyleOf`, `RenderHandle` và `OnHandleStateChange` theo dõi `base.ResizeHandleState` của từng thanh phân cách (`HandleIdle`, `HandleHovered`, `HandlePressed`, `HandleDragging`) để thanh đang kéo vẫn được tô sáng ngay cả khi con trỏ rời khỏi dải 3 điểm, trong khi `OnDividerDrag` báo cáo kích thước trực tiếp.

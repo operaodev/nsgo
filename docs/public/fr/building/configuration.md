@@ -17,7 +17,7 @@ build:
   targets: [macos, windows, linux, ios, android_arm64, web]
 ```
 
-`nsgo` refuse les clés inconnues, donc les fautes de frappe échouent. Les maps libres comme `apple.info` restent ouvertes. Les outils Go peuvent lire le fichier avec `project.Load(dir)` de `github.com/nsgo-dev/nsgo/project`.
+`nsgo` refuse les clés inconnues, donc les fautes de frappe échouent. Les maps libres comme `apple.info` restent ouvertes. `apple.info` refuse les clés que NSGo écrit lui-même, comme `UIDeviceFamily`, et indique le réglage à utiliser à la place. Les outils Go peuvent lire le fichier avec `project.Load(dir)` de `github.com/nsgo-dev/nsgo/project`.
 
 ## Cibles
 
@@ -121,6 +121,7 @@ build:
 # apple: { sign_in_with_apple: true }  # the Sign in with Apple entitlement, for iOS, tvOS and Mac App Store builds
 # apple: { purchases: true }  # StoreKit's library, which in-app purchases go through, in macOS, iOS and tvOS packages
 # apple: { privacy: { accessed_apis: { NSPrivacyAccessedAPICategoryDiskSpace: [E174.1] }, tracking: false } }  # add required-reason APIs and tracking declarations to PrivacyInfo.xcprivacy
+# apple: { devices: [iphone] }  # the devices the iOS app, its extensions and its App Clip support; both iphone and ipad when left out
 # apple: { requires_full_screen: false }  # let an iPad run the app in Split View, Slide Over and Stage Manager, in all four orientations
 # apple: { orientations: [portrait, landscape_left] }  # the orientations a full-screen app takes on an iPad
 # apple: { multiple_scenes: true }  # let an iPad open more than one window of the app, each showing the main view with its own state
@@ -135,6 +136,7 @@ build:
 # android: { allow_backup: false }  # keep the app's data out of Android's backups and device-to-device transfers (android:allowBackup="false" and data extraction rules)
 # android: { min_sdk: 30 }  # the oldest API level the APK, App Bundle and development host install on (minSdkVersion), from 28, the default, to target_sdk
 # android: { screen_orientation: landscape }  # the launcher activity's android:screenOrientation from a cold launch, one of Android's values such as portrait, sensorLandscape or fullUser
+# harmonyos: { min_sdk: 23, orientation: landscape }  # the HAP's minimum API version (compatibleSdkVersion, 20 to 26) and EntryAbility's launch orientation, such as portrait or auto_rotation_landscape
 # commands: [{ name: hello-cli, package: ./cmd/hello-cli }]  # command-line programs the desktop packages ship beside the app: see Commands
 # windows: { command_line: true }  # add <name>.com, a console companion that forwards arguments and streams to <name>.exe; not in store builds
 # windows: { path: true }  # the installer puts the app's folder on the user's Path, so consoles find its commands

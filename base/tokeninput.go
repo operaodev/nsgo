@@ -9,6 +9,7 @@ import (
 
 	"github.com/nsgo-dev/nsgo/base/internal/editsink"
 	"github.com/nsgo-dev/nsgo/core"
+	"github.com/nsgo-dev/nsgo/internal/mdlist"
 )
 
 // tokenObjectRune is the single UTF-16 object replacement placeholder used by
@@ -214,9 +215,11 @@ type TokenInput struct {
 	OnChange func(TokenDraft)
 	// OnSubmit runs when Return submits according to SubmitBehavior.
 	OnSubmit func(TokenDraft)
-	// SubmitBehavior decides what Return does: SubmitBehaviorSubmit calls
-	// OnSubmit; any other value inserts a newline.
-	SubmitBehavior core.SubmitBehavior
+	// SubmitBehavior decides what Return does: SubmitBehaviorSubmit calls OnSubmit, SubmitBehaviorBlurAndSubmit takes the focus away too, and any other value inserts a newline. SubmitBehaviorFunc replaces it and may change, keeping the draft and the focus.
+	SubmitBehavior     core.SubmitBehavior
+	SubmitBehaviorFunc func() core.SubmitBehavior
+	// ContinueLists goes on with a Markdown list as the user breaks the line, as core.Input's does; undo takes the break and the marker back together.
+	ContinueLists bool
 	// RenderToken draws an inline token chip; selected is true while the
 	// editor's selection covers it. When nil, a plain unstyled text span of
 	// token.Label is drawn.
@@ -1002,6 +1005,19 @@ func (e *tokenInput) insertText(text string, kind tokenEditKind) {
 	e.applyEdit(from, to, kind, TokenRun{Text: text})
 }
 
+// breakLine breaks the line in place of [from, to), going on with a list where ContinueLists asks for it.
+func (e *tokenInput) breakLine(from, to int) {
+	if e.p.ContinueLists {
+		text := e.doc.suggestString()
+		// Break counts in bytes.
+		if start, end, insert, ok := mdlist.Break(text, core.UTF16Offset(text, from), core.UTF16Offset(text, to)); ok {
+			e.applyEdit(core.UTF16Len(text[:start]), core.UTF16Len(text[:end]), tokenEditDistinct, TokenRun{Text: insert})
+			return
+		}
+	}
+	e.applyEdit(from, to, tokenEditDistinct, TokenRun{Text: "\n"})
+}
+
 func (e *tokenInput) rangeHasToken(from, to int) bool {
 	at := 0
 	for _, r := range e.doc.runs {
@@ -1478,7 +1494,9 @@ func (e *tokenInput) flushSink(composed bool) {
 	} else if diff.Removed != "" && diff.Added == "" {
 		kind = tokenEditDelete
 	}
-	if diff.Added != "" {
+	if diff.Added == "\n" && !composed {
+		e.breakLine(from, to)
+	} else if diff.Added != "" {
 		e.applyEdit(from, to, kind, TokenRun{Text: diff.Added})
 	} else if from < to {
 		e.applyEdit(from, to, kind)
@@ -1563,13 +1581,20 @@ func (e *tokenInput) editAction(action core.EditAction) {
 }
 
 func (e *tokenInput) submitReturn() {
-	if e.p.SubmitBehavior == core.SubmitBehaviorSubmit {
+	behavior := e.p.SubmitBehavior
+	if e.p.SubmitBehaviorFunc != nil {
+		behavior = core.Untracked(e.cx, e.p.SubmitBehaviorFunc)
+	}
+	if behavior == core.SubmitBehaviorSubmit || behavior == core.SubmitBehaviorBlurAndSubmit {
 		if e.p.OnSubmit != nil {
 			e.p.OnSubmit(e.doc.draft())
 		}
+		if behavior == core.SubmitBehaviorBlurAndSubmit {
+			e.sinkRef.Blur()
+		}
 		return
 	}
-	e.insertText("\n", tokenEditDistinct)
+	e.breakLine(e.from(), e.to())
 }
 
 func (e *tokenInput) textCommand(cmd string) {
@@ -1661,7 +1686,7 @@ func (e *tokenInput) textCommand(cmd string) {
 	case "deleteToEndOfParagraph:":
 		e.deleteToParagraphEnd(1)
 	case "insertNewlineIgnoringFieldEditor:", "insertLineBreak:":
-		e.insertText("\n", tokenEditDistinct)
+		e.breakLine(e.from(), e.to())
 	}
 }
 
@@ -1841,10 +1866,11 @@ func (w tokenChipAttachment) Render(cx *core.Scope) core.Node {
 		}
 	}
 	return core.View{
-		Accessible: true,
-		Label:      w.token.AccessibleLabel(),
-		NoFocus:    true,
-		OnPress:    selectSelf,
+		Accessible:       true,
+		YieldsToControls: true,
+		Label:            w.token.AccessibleLabel(),
+		NoFocus:          true,
+		OnPress:          selectSelf,
 		Style: core.Style{
 			Padding:       core.Symmetric(0, 1),
 			VerticalAlign: core.VerticalAlignMiddle,
@@ -2011,8 +2037,8 @@ func (e *tokenInput) keys(cx *core.Scope) {
 		bind("mod+backspace", true, func() { e.deleteToLineEnd(-1) })
 	}
 	bind("enter", false, e.submitReturn)
-	bind("shift+enter", false, func() { e.insertText("\n", tokenEditDistinct) })
-	bind("alt+enter", false, func() { e.insertText("\n", tokenEditDistinct) })
+	bind("shift+enter", false, func() { e.breakLine(e.from(), e.to()) })
+	bind("alt+enter", false, func() { e.breakLine(e.from(), e.to()) })
 }
 
 func (e *tokenInput) selectionRects() []core.Bounds {
@@ -2174,10 +2200,11 @@ func (e *tokenInput) view() core.Node {
 	}
 
 	textNode := core.Text{
-		Ref:           e.textRef,
-		SpansFunc:     e.spans,
-		PointerEvents: core.PointerEventsBoxNone,
-		StyleFunc:     textStyle,
+		Ref:                       e.textRef,
+		ImportantForAccessibility: core.ImportantNo,
+		SpansFunc:                 e.spans,
+		PointerEvents:             core.PointerEventsBoxNone,
+		StyleFunc:                 textStyle,
 		OnLayout: func(b core.Bounds) {
 			e.geo.Update(func(n int) int { return n + 1 })
 			if e.p.OnContentSizeChange != nil {
@@ -2191,15 +2218,19 @@ func (e *tokenInput) view() core.Node {
 
 	desktop := core.Untracked(e.cx, e.cx.Env().Desktop)
 	content := core.View{
-		Ref:     e.contentRef,
-		NoFocus: true,
+		Ref:                       e.contentRef,
+		ImportantForAccessibility: core.ImportantNo,
+		NoFocus:                   true,
 		Style: core.Style{
 			Position: core.Relative,
 			Cursor:   core.CursorText,
 		},
 		StyleFunc: func() core.Style {
 			s := e.resolvedStyle()
-			minH := e.viewport.Get().Height
+			minH := core.Points(0)
+			if _, fixed := s.Height.Points(); fixed || s.FlexGrow > 0 {
+				minH = e.viewport.Get().Height
+			}
 			if pt, ok := s.MinHeight.Points(); ok && pt > minH {
 				minH = pt
 			}
@@ -2217,8 +2248,14 @@ func (e *tokenInput) view() core.Node {
 		content.OnPressDown = func(ev core.PressEvent) {
 			e.pressDown(ev.Position, ev.Clicks, ev.Modifiers)
 		}
+		// Only a press of the content itself drags: claiming one of a token
+		// or a control in it would cancel its press for a pointer that moves
+		// a little. The touch starts before its press is reported, so its
+		// start forgets the press before.
 		content.Responder = &core.Responder{
-			Claims:      []core.TouchClaim{{OnMove: true}},
+			Claims: []core.TouchClaim{
+				{Capture: true, Ask: func(core.ResponderEvent) bool { e.dragging = false; return false }},
+				{OnMove: true, Ask: func(core.ResponderEvent) bool { return e.dragging }}},
 			OnMove:      func(ev core.ResponderEvent) { e.dragMove(ev.Position) },
 			OnRelease:   func(core.ResponderEvent) { e.dragEnd() },
 			OnTerminate: func(core.ResponderEvent) { e.dragEnd() },
@@ -2249,19 +2286,18 @@ func (e *tokenInput) view() core.Node {
 		},
 		Children: []core.Node{
 			e.sinkView(),
-			core.Scroll{
-				Ref:      e.scrollRef,
-				Behavior: core.ScrollBehavior{KeyboardShouldPersistTaps: core.KeyboardTapsAlways},
-				Style: core.Style{
-					Position: core.Absolute,
-					Left:     core.Pt(0),
-					Top:      core.Pt(0),
-					Right:    core.Pt(0),
-					Bottom:   core.Pt(0),
+			core.View{
+				Style: core.Style{Position: core.Relative, FlexGrow: 1, Width: core.Pt(0), MinWidth: core.Pct(100)},
+				Children: []core.Node{
+					core.Scroll{
+						Ref:      e.scrollRef,
+						Behavior: core.ScrollBehavior{KeyboardShouldPersistTaps: core.KeyboardTapsAlways},
+						Style:    core.Style{FlexGrow: 1},
+						OnScroll: func(ev core.ScrollEvent) { e.scrollY.Set(ev.Offset.Y) },
+						OnLayout: func(b core.Bounds) { e.viewport.Set(b.Size) },
+						Children: []core.Node{content},
+					},
 				},
-				OnScroll: func(ev core.ScrollEvent) { e.scrollY.Set(ev.Offset.Y) },
-				OnLayout: func(b core.Bounds) { e.viewport.Set(b.Size) },
-				Children: []core.Node{content},
 			},
 			core.Show{
 				When: func() bool { return e.focused.Get() && e.composing.Get() == "" },

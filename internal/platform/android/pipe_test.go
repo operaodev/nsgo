@@ -33,6 +33,11 @@ func TestAndroidProcessReportsExit(t *testing.T) {
 	runJavaEngineCheck(t, "ProcessExitCheck")
 }
 
+// TestAndroidViewsHearTheAppStop runs the shipped engine against real children that end by themselves and one the host destroys (https://github.com/nsgo-dev/nsgo/issues/6657).
+func TestAndroidViewsHearTheAppStop(t *testing.T) {
+	runJavaEngineCheck(t, "AppStoppedCheck")
+}
+
 func TestJavaAudioPhasesMatchDriver(t *testing.T) {
 	testhost.RequireSource(t)
 	data, err := os.ReadFile("java/dev/oneo/nsgo/Audio.java")
@@ -98,7 +103,7 @@ func runJavaEngineCheck(t *testing.T, check string) {
 	t.Helper()
 	javac, java := androidJDK(t)
 	classes := t.TempDir()
-	args := []string{"-d", classes, "java/dev/oneo/nsgo/Protocol.java", "java/dev/oneo/nsgo/NsgoBillingBridge.java", "java/dev/oneo/nsgo/NsgoEngine.java", "java/dev/oneo/nsgo/TextCache.java", "java/dev/oneo/nsgo/NativeStateStore.java", "java/dev/oneo/nsgo/ViewAttachment.java"}
+	args := []string{"-d", classes, "java/dev/oneo/nsgo/Protocol.java", "java/dev/oneo/nsgo/NsgoBillingBridge.java", "java/dev/oneo/nsgo/NsgoEngine.java", "java/dev/oneo/nsgo/TextCache.java", "java/dev/oneo/nsgo/WordBreak.java", "java/dev/oneo/nsgo/NativeStateStore.java", "java/dev/oneo/nsgo/ViewAttachment.java"}
 	if err := filepath.WalkDir("testdata/pipe", func(path string, entry fs.DirEntry, err error) error {
 		if err == nil && !entry.IsDir() && strings.HasSuffix(path, ".java") {
 			args = append(args, path)

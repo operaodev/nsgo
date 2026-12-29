@@ -1,9 +1,9 @@
-<h1 align="center">
+<p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="../../.github/banner/en-dark.webp">
     <img src="../../.github/banner/en-light.webp" alt="NSGo: нативный интерфейс на каждой платформе, написанный на Go" width="100%">
   </picture>
-</h1>
+</p>
 
 <p align="center">
   <a href="../../README.md">English</a> | <a href="README.zh-CN.md">简体中文</a> | <a href="README.zh-TW.md">繁體中文</a> | <a href="README.ja.md">日本語</a> | <a href="README.ko.md">한국어</a> | <a href="README.es.md">Español</a> | <a href="README.fr.md">Français</a> | <a href="README.de.md">Deutsch</a> | <a href="README.pt.md">Português</a> | <strong>Русский</strong> | <a href="README.it.md">Italiano</a> | <a href="README.vi.md">Tiếng Việt</a> | <a href="README.id.md">Bahasa Indonesia</a> | <a href="README.tr.md">Türkçe</a>
@@ -57,7 +57,7 @@ func main() { nsgo.Run(Root) }
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="../../docs/assets/screens/desktop-en-dark.jpg">
-    <img src="../../docs/assets/screens/desktop-en-light.jpg" alt="Демо Stocks из галереи на macOS" width="75%">
+    <img src="../../docs/assets/screens/desktop-en-light.jpg" alt="Приветственная страница галереи на компьютере" width="75%">
   </picture>
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="../../docs/assets/screens/phone-en-dark.jpg">
@@ -96,7 +96,7 @@ func TestClick(t *testing.T) {
 
 ## Статус
 
-NSGo находится на ранней стадии, и его API пока не стабилен. В [Releases](https://github.com/nsgo-dev/nsgo/releases) перечислено, что изменилось в каждом релизе, а в [дорожной карте](../../docs/roadmap.md) — чего ещё не хватает.
+NSGo находится на ранней стадии, и его API пока не стабилен. В [Releases](https://github.com/nsgo-dev/nsgo/releases) перечислено, что изменилось в каждом релизе, а в [issues](https://github.com/nsgo-dev/nsgo/issues) — чего ещё не хватает.
 
 ## Документация
 
@@ -116,7 +116,7 @@ go tool nsgo test                   # тесты каждого пакета
 
 ## Сообщество
 
-Вопросы, идеи и то, что вы создаёте с NSGo, приветствуются в группе Telegram [@nsgo_dev](https://t.me/nsgo_dev); об ошибках сообщайте и предлагайте изменения в [issues](https://github.com/nsgo-dev/nsgo/issues). Следите за автором в [GitHub](https://github.com/oneo-me), [блоге](https://oneo.me) и [X](https://x.com/oneo666) или поддерживайте проект через [GitHub Sponsors](https://github.com/sponsors/oneo-me).
+Вопросы, идеи и то, что вы создаёте с NSGo, приветствуются в группе Telegram [@nsgo_dev](https://t.me/nsgo_dev); об ошибках сообщайте и предлагайте изменения в [issues](https://github.com/nsgo-dev/nsgo/issues). Посетите сайт [nsgo.dev](https://nsgo.dev) или поддержите разработку на [nsgo.dev/sponsors](https://nsgo.dev/sponsors/).
 
 ## Спонсоры
 

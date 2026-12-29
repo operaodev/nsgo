@@ -28,13 +28,14 @@ import (
 type scrollState struct {
 	// edges are its sides' effects.
 	edges   [4]edgeView
-	handle  scrollHandleView
 	config  driver.ScrollConfig
 	content driver.Size  // unzoomed
 	at      driver.Point // last observed contentOffset
 	zoom    objc.ID      // the zoom view, while it zooms
+	scale   float64      // the zoom scale last observed, 0 while it does not zoom
 	refresh objc.ID      // the UIRefreshControl, while refreshable
 	tap     objc.ID      // the keyboard's tap recognizer
+	tapAt   float64      // when the touch it follows landed, in system uptime
 
 	zoomPanYield objc.ID // the single-finger pan gate on iOS, while zoomable
 
@@ -48,7 +49,7 @@ type scrollState struct {
 	// reported with each offset; follow carries an unclamped non-animated
 	// ItemScrollTo across a shrinking layout motion; sticky are its sticky cells.
 	applied uint32
-	follow  scrollResizeFollow
+	follow  apple.ScrollResizeFollow
 	sticky  scrollbar.StickyCells
 	// tvOS indirect remote-surface scrolling state (tvscroll.go).
 	defaultTouchTypes objc.ID
@@ -60,13 +61,6 @@ type scrollState struct {
 // carry on from: the core keeps the visible content in place as rows
 // above it change size.
 func (v *view) scrollBy(d driver.Point) {
-	if v.sc != nil && v.sc.handle.dragging {
-		if v.sc.config.Horizontal {
-			v.sc.handle.drag.Shift(d.X)
-		} else {
-			v.sc.handle.drag.Shift(d.Y)
-		}
-	}
 	o := objc.Send[apple.CGPoint](v.native, selContentOffset)
 	next := apple.CGPoint{X: o.X + float64(d.X), Y: o.Y + float64(d.Y)}
 	v.native.Send(sel("setContentOffset:"), next)
@@ -160,8 +154,8 @@ func behaviorMethods() []objc.MethodDef {
 		{Cmd: sel("scrollViewDidZoom:"), Fn: scrollDidZoom},
 		{Cmd: selRefreshed, Fn: scrollRefreshed},
 		{Cmd: selDismissKeyboard, Fn: dismissKeyboardTap},
-		{Cmd: selHandleDrag, Fn: scrollHandleAction},
 		{Cmd: selScrollPanned, Fn: scrollPanned},
+		{Cmd: sel("safeAreaInsetsDidChange"), Fn: scrollSafeAreaChanged},
 		{Cmd: sel("gestureRecognizer:shouldReceiveTouch:"), Fn: scrollTapReceives},
 	}
 }
@@ -207,13 +201,8 @@ func (v *view) configureScroll(c *driver.ScrollConfig) {
 	s.config = *c
 	b := &c.Behavior
 	n := v.native
-	if v.hasPhoneHandle() {
-		n.Send(sel("setShowsVerticalScrollIndicator:"), false)
-		n.Send(sel("setShowsHorizontalScrollIndicator:"), false)
-	} else {
-		n.Send(sel("setShowsVerticalScrollIndicator:"), !c.Horizontal && !c.HideIndicator)
-		n.Send(sel("setShowsHorizontalScrollIndicator:"), (c.Horizontal || c.Zooms()) && !c.HideIndicator)
-	}
+	n.Send(sel("setShowsVerticalScrollIndicator:"), !c.Horizontal && !c.HideIndicator)
+	n.Send(sel("setShowsHorizontalScrollIndicator:"), (c.Horizontal || c.Zooms()) && !c.HideIndicator)
 	// Native paging pages by the viewport; other snapping is decided as a
 	// drag ends.
 	n.Send(sel("setPagingEnabled:"), b.Paging && b.SnapToInterval <= 0 && len(b.SnapToOffsets) == 0)
@@ -251,13 +240,14 @@ func (v *view) configureScroll(c *driver.ScrollConfig) {
 	}
 	if s.zoom != 0 {
 		if c.ZoomScale != old.ZoomScale {
-			n.Send(sel("setZoomScale:animated:"), float64(c.ZoomScale), true)
+			// A new view starts at its scale, and one whose limits change with it, as in a rotation, takes it at once: an animation would still run while the batch lays the view and its content out, which then keep the place and the content size of that moment.
+			animated := old.ZoomScale != 0 && c.MinZoomScale == old.MinZoomScale && c.MaxZoomScale == old.MaxZoomScale
+			n.Send(sel("setZoomScale:animated:"), float64(c.ZoomScale), animated)
 		}
 		v.layoutZoom()
 	}
 	v.placeEdges()
 	v.pinSticky()
-	v.updateHandle()
 }
 
 // setInset sets the view's content inset to in, with the refresh room
@@ -271,11 +261,15 @@ func (v *view) setInset(in driver.Edges) {
 	}
 }
 
-// setBarInset keeps the scroll indicators within the behavior's
-// ScrollbarInset, and above the keyboard.
+// setBarInset keeps the scroll indicators clear of the system's header and
+// the keyboard, and within the behavior's ScrollbarInset past those. UIKit
+// adds the safe area to these insets by itself, whatever the content's
+// inset behavior, so only what reaches past it goes in here.
 func (v *view) setBarInset() {
 	bar := v.sc.config.Behavior.BarInset()
-	in := edgeInsets{Top: float64(bar.Top), Left: float64(bar.Left), Bottom: float64(bar.Bottom + v.sc.keyboard), Right: float64(bar.Right)}
+	safe := objc.Send[edgeInsets](v.native, sel("safeAreaInsets"))
+	in := edgeInsets{Top: indicatorInset(bar.Top, v.headerOver(), safe.Top), Left: float64(bar.Left),
+		Bottom: indicatorInset(bar.Bottom, v.sc.keyboard, safe.Bottom), Right: float64(bar.Right)}
 	v.native.Send(sel("setVerticalScrollIndicatorInsets:"), in)
 	v.native.Send(sel("setHorizontalScrollIndicatorInsets:"), in)
 }
@@ -374,7 +368,6 @@ func (v *view) setContent(size driver.Size) {
 		v.layoutZoom()
 	} else {
 		v.native.Send(selSetContentSize, apple.CGSize{Width: float64(size.Width), Height: float64(size.Height)})
-		v.updateHandle()
 	}
 	if v.showEdges() || !v.sc.config.Behavior.FadingEdge.IsNone() {
 		v.fadeContent()
@@ -393,9 +386,10 @@ func scrollLimits(n objc.ID) (start, end apple.CGPoint) {
 
 // pullBackResizedScrolls runs once the batch's scroll commands and the current layout animation step have placed the viewport and its content.
 func (s *surface) pullBackResizedScrolls() {
+	s.followKeyboardRoom()
 	resized := len(s.resizedScrolls) > 0
 	for _, v := range s.resizedScrolls {
-		if s.viewOf(v.id) != v || (v.sc != nil && v.sc.follow.active) {
+		if s.viewOf(v.id) != v || (v.sc != nil && v.sc.follow.Active()) {
 			continue
 		}
 		n := v.native
@@ -453,21 +447,21 @@ func (s *surface) scrollMotionSizes(v *view) (motionActive bool, currentSize, ta
 
 func (s *surface) advanceScrollFollows() {
 	for v := range s.scrollFollows {
-		if s.viewOf(v.id) != v || v.sc == nil || !v.sc.follow.active {
+		if s.viewOf(v.id) != v || v.sc == nil || !v.sc.follow.Active() {
 			delete(s.scrollFollows, v)
 			continue
 		}
 		n := v.native
 		if objc.Send[bool](n, sel("isTracking")) || objc.Send[bool](n, sel("isDragging")) ||
 			objc.Send[bool](n, sel("isZooming")) || objc.Send[bool](n, sel("isZoomBouncing")) {
-			v.sc.applied += v.sc.follow.cancel()
+			v.sc.applied += v.sc.follow.Cancel()
 			delete(s.scrollFollows, v)
 			v.scrollEvent(driver.EventScroll)
 			continue
 		}
 		start, end := scrollLimits(n)
 		motionActive, curSize, targetSize := s.scrollMotionSizes(v)
-		applyTo, appliedDelta, active := v.sc.follow.step(
+		applyTo, appliedDelta, active := v.sc.follow.Step(
 			[2]float64{start.X, start.Y}, [2]float64{end.X, end.Y},
 			motionActive, curSize, targetSize,
 		)
@@ -518,7 +512,7 @@ func (v *view) setZoomable(on bool) {
 		}
 		v.native.Send(sel("setZoomScale:"), 1.0)
 		z := s.zoom
-		s.zoom = 0
+		s.zoom, s.scale = 0, 0
 		for _, child := range subviews(z) {
 			host.Send(selInsertBelow, child, z)
 		}
@@ -533,6 +527,7 @@ func (v *view) setZoomable(on bool) {
 func (v *view) layoutZoom() {
 	s := v.sc
 	z := objc.Send[float64](v.native, selZoomScale)
+	s.scale = z
 	w, h := float64(s.content.Width), float64(s.content.Height)
 	// Bounds and center, never the frame: the view has a zoom transform.
 	s.zoom.Send(sel("setBounds:"), apple.Rect(0, 0, w, h))
@@ -603,7 +598,7 @@ func scrollView(self objc.ID) *view {
 
 func scrollWillDrag(self objc.ID, _ objc.SEL, _ objc.ID) {
 	if v := scrollView(self); v != nil {
-		if n := v.sc.follow.cancel(); n > 0 {
+		if n := v.sc.follow.Cancel(); n > 0 {
 			v.sc.applied += n
 			delete(v.surface.scrollFollows, v)
 		}
@@ -705,8 +700,9 @@ func scrollDidZoom(self objc.ID, _ objc.SEL, _ objc.ID) {
 	if v == nil || v.sc.zoom == 0 {
 		return
 	}
+	z := objc.Send[float64](self, selZoomScale)
+	v.sc.scale = z
 	if v.sc.config.CenterContent {
-		z := objc.Send[float64](self, selZoomScale)
 		seen := objc.Send[apple.CGRect](self, selBounds).Size
 		in := v.sc.config.Behavior.ContentInset
 		w, h := float64(v.sc.content.Width)*z, float64(v.sc.content.Height)*z
@@ -727,7 +723,23 @@ func scrollRefreshed(self objc.ID, _ objc.SEL, _ objc.ID) {
 	}
 }
 
+// scrollSafeAreaChanged keeps the indicators where they were over a header
+// or the keyboard, whose insets leave out the safe area.
+func scrollSafeAreaChanged(self objc.ID, cmd objc.SEL) {
+	apple.Super(self, cmd)
+	if v := scrollView(self); v != nil && (v.sc.config.HeaderInset > 0 || v.sc.keyboard > 0) {
+		v.setBarInset()
+	}
+}
+
+// uikitLongPress is how long, in seconds, UIKit's long press holds a finger by default.
+const uikitLongPress = 0.5
+
 func dismissKeyboardTap(self objc.ID, _ objc.SEL, _ objc.ID) {
+	// A finger held for a long press makes no tap: the press may just have focused a field.
+	if v := scrollView(self); v == nil || webUptime()-v.sc.tapAt >= uikitLongPress {
+		return
+	}
 	if w := self.Send(sel("window")); w != 0 {
 		w.Send(sel("endEditing:"), true)
 	}
@@ -735,7 +747,8 @@ func dismissKeyboardTap(self objc.ID, _ objc.SEL, _ objc.ID) {
 
 // scrollTapReceives lets the keyboard's tap see a touch as
 // KeyboardShouldPersistTaps says: never on a field, and with "handled"
-// only where nothing takes presses. Other recognizers receive every touch.
+// only where nothing takes presses. A touch in a scroll view inside this
+// one is that one's to judge. Other recognizers receive every touch.
 func scrollTapReceives(self objc.ID, cmd objc.SEL, r, touch objc.ID) bool {
 	v := scrollView(self)
 	if v == nil || r != v.sc.tap {
@@ -745,9 +758,12 @@ func scrollTapReceives(self objc.ID, cmd objc.SEL, r, touch objc.ID) bool {
 		return true
 	}
 	under := touch.Send(selView)
-	if v.sc.handle.holder != 0 && under == v.sc.handle.holder {
-		return false
+	for p := under; p != 0 && p != self; p = p.Send(selSuperview) {
+		if scrollView(p) != nil {
+			return false
+		}
 	}
+	v.sc.tapAt = objc.Send[float64](touch, selTimestamp)
 	switch v.sc.config.Behavior.KeyboardShouldPersistTaps {
 	case driver.KeyboardTapsAlways:
 		return false
@@ -757,7 +773,8 @@ func scrollTapReceives(self objc.ID, cmd objc.SEL, r, touch objc.ID) bool {
 	return !onInput(under, self)
 }
 
-// onInput reports whether view is in a text field inside scroll.
+// onInput reports whether view is in a text field, looking no further than
+// scroll unless it is 0.
 func onInput(view, scroll objc.ID) bool {
 	for p := view; p != 0 && p != scroll; p = p.Send(selSuperview) {
 		if v := views[p]; v != nil && v.input != nil {
@@ -767,12 +784,13 @@ func onInput(view, scroll objc.ID) bool {
 	return false
 }
 
-// handlesTouches reports whether view or a view around it inside scroll
-// takes presses.
+// handlesTouches reports whether view or a view around it takes presses,
+// looking no further than scroll unless it is 0.
 func handlesTouches(view, scroll objc.ID) bool {
 	for p := view; p != 0 && p != scroll; p = p.Send(selSuperview) {
 		if v := views[p]; v != nil && (v.events.Has(driver.EventPress) || v.events.Has(driver.EventLongPress) ||
-			v.events.Has(driver.EventPressDown) || v.events.Has(driver.EventPan)) {
+			v.events.Has(driver.EventPressDown) || v.events.Has(driver.EventPan) ||
+			v.viewProps().TouchResponder) {
 			return true
 		}
 	}

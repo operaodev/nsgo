@@ -4,7 +4,6 @@ import (
 	"math"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 	"unicode"
 )
@@ -19,7 +18,42 @@ func UnknownClasses(s string) []string {
 // names (for example from Palette.SetColor) accepted as valid color tokens.
 func UnknownClassesWithColors(s string, extraColors map[string]bool) []string {
 	var out []string
-	for token := range strings.FieldsSeq(s) {
+	i := 0
+	n := len(s)
+	for i < n {
+		c := s[i]
+		if c >= 0x80 {
+			// Fall back to Unicode-aware FieldsSeq from the start of the
+			// remaining substring if any non-ASCII byte appears.
+			for token := range strings.FieldsSeq(s[i:]) {
+				if !CheckToken(token, extraColors) {
+					out = append(out, token)
+				}
+			}
+			return out
+		}
+		if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v' {
+			i++
+			continue
+		}
+		start := i
+		i++
+		for i < n {
+			b := s[i]
+			if b >= 0x80 {
+				for token := range strings.FieldsSeq(s[start:]) {
+					if !CheckToken(token, extraColors) {
+						out = append(out, token)
+					}
+				}
+				return out
+			}
+			if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '\f' || b == '\v' {
+				break
+			}
+			i++
+		}
+		token := s[start:i]
 		if !CheckToken(token, extraColors) {
 			out = append(out, token)
 		}
@@ -30,25 +64,49 @@ func UnknownClassesWithColors(s string, extraColors map[string]bool) []string {
 // CheckToken reports whether token is a known Tailwind class under NSGo's
 // grammar and default theme (plus any extraColors).
 func CheckToken(token string, extraColors map[string]bool) bool {
-	parts := splitVariants(token)
-	utility, variants := parts[len(parts)-1], parts[:len(parts)-1]
-	if u, ok := strings.CutPrefix(utility, "!"); ok {
-		utility = u
-	} else if u, ok := strings.CutSuffix(utility, "!"); ok {
-		utility = u
+	if strings.IndexByte(token, ':') >= 0 {
+		return checkTokenWithVariants(token, extraColors)
 	}
-	if len(variants) == 0 {
-		if utility == "peer" || utility == "group" || utility == "@container" {
+	utility := token
+	if len(utility) > 0 {
+		if utility[0] == '!' {
+			utility = utility[1:]
+		} else if utility[len(utility)-1] == '!' {
+			utility = utility[:len(utility)-1]
+		}
+	}
+	if utility == "" {
+		return false
+	}
+	switch utility[0] {
+	case 'p':
+		if utility == "peer" || (strings.HasPrefix(utility, "peer/") && len(utility) > 5) {
 			return true
 		}
-		if name, ok := strings.CutPrefix(utility, "peer/"); ok && name != "" {
+	case 'g':
+		if utility == "group" || (strings.HasPrefix(utility, "group/") && len(utility) > 6) {
 			return true
 		}
-		if name, ok := strings.CutPrefix(utility, "group/"); ok && name != "" {
+	case '@':
+		if utility == "@container" || (strings.HasPrefix(utility, "@container/") && len(utility) > 11) {
 			return true
 		}
-		if name, ok := strings.CutPrefix(utility, "@container/"); ok && name != "" {
-			return true
+	}
+	if keywordSet[utility] || ignoredUtility(utility) {
+		return true
+	}
+	return checkUtilityBody(utility, extraColors)
+}
+
+func checkTokenWithVariants(token string, extraColors map[string]bool) bool {
+	var varBuf [8]string
+	parts := splitVariantsInto(token, varBuf[:0])
+	utility, variants := parts[len(parts)-1], parts[:len(parts)-1]
+	if len(utility) > 0 {
+		if utility[0] == '!' {
+			utility = utility[1:]
+		} else if utility[len(utility)-1] == '!' {
+			utility = utility[:len(utility)-1]
 		}
 	}
 	var st variantState
@@ -58,9 +116,10 @@ func CheckToken(token string, extraColors map[string]bool) bool {
 				return false
 			}
 			if !strings.Contains(selector, "&") {
-				selector = "&:is(" + selector + ")"
-			}
-			if !validArbitraryVariantSelector(selector) {
+				if !validWrappedArbitraryVariantSelector(selector) {
+					return false
+				}
+			} else if !validArbitraryVariantSelector(selector) {
 				return false
 			}
 			st = variantState{}
@@ -82,11 +141,55 @@ func CheckToken(token string, extraColors map[string]bool) bool {
 	return true
 }
 
-func splitVariants(token string) []string {
-	var parts []string
+func validWrappedArbitraryVariantSelector(selector string) bool {
+	if len(selector)+6 > 2048 {
+		return false
+	}
+	// Check whether &:is(<selector>) is a single balanced part without
+	// allocating a concatenated string.
+	brackets, parens := 0, 0
+	var quote byte
+	for i := range len(selector) {
+		c := selector[i]
+		if c == '\\' {
+			return false
+		}
+		if quote != 0 {
+			if c == quote {
+				quote = 0
+			}
+			continue
+		}
+		switch c {
+		case '\'', '"':
+			quote = c
+		case '[':
+			brackets++
+		case ']':
+			brackets--
+			if brackets < 0 {
+				return false
+			}
+		case '(':
+			parens++
+		case ')':
+			parens--
+			if parens < 0 {
+				return validArbitraryVariantSelector("&:is(" + selector + ")")
+			}
+		}
+	}
+	if quote != 0 || brackets != 0 || parens != 0 {
+		return false
+	}
+	return validSelector(strings.TrimSpace(selector), false, 1)
+}
+
+func splitVariantsInto(token string, parts []string) []string {
 	depth, start := 0, 0
-	var quote rune
-	for i, c := range token {
+	var quote byte
+	for i := range len(token) {
+		c := token[i]
 		if quote != 0 {
 			if c == quote {
 				quote = 0
@@ -254,20 +357,43 @@ func colorOnly(u string, placeholder bool) bool {
 }
 
 func ignoredUtility(u string) bool {
-	switch u {
-	case "isolation-auto", "appearance-none", "appearance-auto",
-		"will-change-auto", "will-change-scroll", "will-change-contents", "will-change-transform", "box-border":
-		return true
+	if len(u) < 10 {
+		return false
 	}
-	_, ok := arbitrary(strings.TrimPrefix(u, "will-change-"))
-	return ok && strings.HasPrefix(u, "will-change-")
+	switch u[0] {
+	case 'a':
+		return u == "appearance-none" || u == "appearance-auto"
+	case 'b':
+		return u == "box-border"
+	case 'i':
+		return u == "isolation-auto"
+	case 'w':
+		if rest, ok := strings.CutPrefix(u, "will-change-"); ok {
+			switch rest {
+			case "auto", "scroll", "contents", "transform":
+				return true
+			}
+			_, ok := arbitraryRaw(rest)
+			return ok
+		}
+	}
+	return false
+}
+
+func arbitraryRaw(s string) (string, bool) {
+	if len(s) >= 3 && s[0] == '[' && s[len(s)-1] == ']' {
+		return s[1 : len(s)-1], true
+	}
+	return "", false
 }
 
 func arbitrary(s string) (string, bool) {
-	if v, ok := strings.CutPrefix(s, "["); ok {
-		if v, ok := strings.CutSuffix(v, "]"); ok && v != "" {
+	if len(s) >= 3 && s[0] == '[' && s[len(s)-1] == ']' {
+		v := s[1 : len(s)-1]
+		if strings.IndexByte(v, '_') >= 0 {
 			return strings.ReplaceAll(v, "_", " "), true
 		}
+		return v, true
 	}
 	return "", false
 }
@@ -286,7 +412,8 @@ func validSelectorWithAnchorCheck(s string, relative bool, depth int, requireSin
 	if depth > 8 || len(s) > 2048 || (relative || depth > 0) && strings.Contains(s, "&") {
 		return false
 	}
-	parts, ok := selectorSplit(s, ',')
+	var splitBuf [4]string
+	parts, ok := selectorSplitInto(s, ',', splitBuf[:0])
 	if !ok {
 		return false
 	}
@@ -295,12 +422,14 @@ func validSelectorWithAnchorCheck(s string, relative bool, depth int, requireSin
 		if text == "" {
 			return false
 		}
-		if relative {
-			text = "& " + text
-		}
 		steps := 0
 		anchors := 0
 		var relation byte
+		if relative {
+			steps = 1
+			anchors = 1
+			relation = ' '
+		}
 		for len(text) > 0 {
 			trimmed := strings.TrimLeft(text, " \t\r\n")
 			if len(trimmed) != len(text) && steps > 0 && relation == 0 {
@@ -344,8 +473,7 @@ func validSelectorWithAnchorCheck(s string, relative bool, depth int, requireSin
 	return true
 }
 
-func selectorSplit(s string, delimiter byte) ([]string, bool) {
-	var parts []string
+func selectorSplitInto(s string, delimiter byte, parts []string) ([]string, bool) {
 	start, brackets, parens := 0, 0, 0
 	var quote byte
 	for i := range len(s) {
@@ -554,306 +682,286 @@ func selectorAttrKnown(name string) bool {
 // Utility matching.
 
 var (
-	tablesOnce    sync.Once
-	keywordSet    map[string]bool
-	defaultColors map[string]bool
-	themeColors   map[string]bool
+	keywordSet       map[string]bool
+	defaultColors    map[string]bool
+	themeColors      map[string]bool
+	cssNamedColorSet map[string]bool
 )
 
-func initTables() {
-	tablesOnce.Do(func() {
-		keywordSet = map[string]bool{
-			"flex": true, "inline-flex": true, "text-left": true, "text-right": true,
-			"inset-ring": true, "truncate": true, "text-ellipsis": true, "text-clip": true,
-			"line-clamp-none": true, "pointer-events-none": true, "pointer-events-auto": true,
-			"space-x-reverse": true, "space-y-reverse": true,
-			"transition": true, "transition-all": true, "transition-colors": true,
-			"transition-opacity": true, "transition-shadow": true, "transition-transform": true,
-			"transition-none": true, "border": true, "outline": true,
-			"outline-none": true, "outline-hidden": true, "outline-solid": true,
-			"outline-dashed": true, "outline-dotted": true, "ring": true, "ring-inset": true,
-			"shadow-none": true, "blur-none": true, "grayscale": true, "invert": true, "sepia": true,
-			"bg-none": true, "bg-radial": true, "bg-conic": true,
-			"transform-none": true, "translate-none": true, "scale-none": true, "rotate-none": true,
-			"perspective-none": true, "justify-items-normal": true, "self-auto": true,
-			"justify-self-auto": true, "place-self-auto": true, "text-current": true, "text-inherit": true,
-			"fill-current": true, "stroke-current": true, "fill-inherit": true, "stroke-inherit": true,
-			"block": true, "inline-block": true, "inline": true, "flow-root": true,
-			"grid": true, "inline-grid": true, "hidden": true, "box-content": true,
-			"static": true, "relative": true, "absolute": true, "fixed": true, "sticky": true,
-			"visible": true, "invisible": true, "collapse": true,
-			"overflow-hidden": true, "overflow-clip": true, "overflow-visible": true,
-			"overflow-scroll": true, "overflow-auto": true,
-			"overflow-x-hidden": true, "overflow-y-hidden": true,
-			"overflow-x-auto": true, "overflow-y-auto": true,
-			"overflow-x-scroll": true, "overflow-y-scroll": true,
-			"flex-row": true, "flex-row-reverse": true, "flex-col": true, "flex-col-reverse": true,
-			"flex-wrap": true, "flex-wrap-reverse": true, "flex-nowrap": true,
-			"flex-auto": true, "flex-initial": true, "flex-none": true, "grow": true, "shrink": true,
-			"justify-start": true, "justify-normal": true, "justify-end": true, "justify-center": true,
-			"justify-between": true, "justify-around": true, "justify-evenly": true, "justify-stretch": true,
-			"justify-items-start": true, "justify-items-end": true, "justify-items-center": true, "justify-items-stretch": true,
-			"justify-self-start": true, "justify-self-end": true, "justify-self-center": true, "justify-self-stretch": true,
-			"content-normal": true, "content-start": true, "content-end": true, "content-center": true,
-			"content-between": true, "content-around": true, "content-evenly": true, "content-stretch": true,
-			"items-start": true, "items-end": true, "items-center": true, "items-baseline": true, "items-stretch": true,
-			"self-start": true, "self-end": true, "self-center": true, "self-stretch": true, "self-baseline": true,
-			"place-content-center": true, "place-content-start": true, "place-content-end": true,
-			"place-content-between": true, "place-content-stretch": true,
-			"place-items-center": true, "place-items-start": true, "place-items-end": true, "place-items-stretch": true,
-			"place-self-center": true, "place-self-start": true, "place-self-end": true, "place-self-stretch": true,
-			"grid-flow-row": true, "grid-flow-col": true, "grid-flow-dense": true,
-			"grid-flow-row-dense": true, "grid-flow-col-dense": true,
-			"col-span-full": true, "row-span-full": true,
-			"auto-cols-auto": true, "auto-cols-min": true, "auto-cols-max": true, "auto-cols-fr": true,
-			"auto-rows-auto": true, "auto-rows-min": true, "auto-rows-max": true, "auto-rows-fr": true,
-			"italic": true, "not-italic": true, "underline": true, "line-through": true, "no-underline": true,
-			"decoration-solid": true, "decoration-double": true, "decoration-dotted": true,
-			"decoration-dashed": true, "decoration-wavy": true, "decoration-auto": true,
-			"decoration-from-font": true, "underline-offset-auto": true,
-			"normal-nums": true, "small-caps": true, "oldstyle-nums": true, "lining-nums": true,
-			"tabular-nums": true, "proportional-nums": true,
-			"uppercase": true, "lowercase": true, "capitalize": true, "normal-case": true,
-			"antialiased": true, "subpixel-antialiased": true,
-			"text-start": true, "text-center": true, "text-end": true, "text-justify": true,
-			"align-baseline": true, "align-text-top": true, "align-text-bottom": true,
-			"align-middle": true, "align-center": true, "align-sub": true, "align-super": true,
-			"whitespace-nowrap": true, "text-nowrap": true, "whitespace-normal": true,
-			"text-wrap": true, "text-balance": true, "text-pretty": true,
-			"select-none": true, "select-text": true, "select-auto": true,
-			"border-solid": true, "border-dashed": true, "border-dotted": true,
-			"border-hidden": true, "border-none": true,
-			"rounded-full": true, "aspect-auto": true, "backface-hidden": true,
-			"animate-spin": true, "animate-ping": true, "animate-pulse": true, "animate-bounce": true, "animate-none": true,
-			"fill-none": true, "stroke-none": true,
+func init() {
+	keywordSet = map[string]bool{
+		"flex": true, "inline-flex": true, "text-left": true, "text-right": true,
+		"inset-ring": true, "truncate": true, "text-ellipsis": true, "text-clip": true,
+		"line-clamp-none": true, "pointer-events-none": true, "pointer-events-auto": true, "pointer-events-box-none": true,
+		"space-x-reverse": true, "space-y-reverse": true,
+		"transition": true, "transition-all": true, "transition-colors": true,
+		"transition-opacity": true, "transition-shadow": true, "transition-transform": true,
+		"transition-none": true, "border": true, "outline": true,
+		"outline-none": true, "outline-hidden": true, "outline-solid": true,
+		"outline-dashed": true, "outline-dotted": true, "ring": true, "ring-inset": true,
+		"shadow-none": true, "blur-none": true, "grayscale": true, "invert": true, "sepia": true,
+		"bg-none": true, "bg-radial": true, "bg-conic": true,
+		"transform-none": true, "translate-none": true, "scale-none": true, "rotate-none": true,
+		"perspective-none": true, "justify-items-normal": true, "self-auto": true,
+		"justify-self-auto": true, "place-self-auto": true, "text-current": true, "text-inherit": true,
+		"fill-current": true, "stroke-current": true, "fill-inherit": true, "stroke-inherit": true,
+		"block": true, "inline-block": true, "inline": true, "flow-root": true,
+		"grid": true, "inline-grid": true, "hidden": true, "box-content": true,
+		"static": true, "relative": true, "absolute": true, "fixed": true, "sticky": true,
+		"visible": true, "invisible": true, "collapse": true,
+		"overflow-hidden": true, "overflow-clip": true, "overflow-visible": true,
+		"overflow-scroll": true, "overflow-auto": true,
+		"overflow-x-hidden": true, "overflow-y-hidden": true,
+		"overflow-x-auto": true, "overflow-y-auto": true,
+		"overflow-x-scroll": true, "overflow-y-scroll": true,
+		"flex-row": true, "flex-row-reverse": true, "flex-col": true, "flex-col-reverse": true,
+		"flex-wrap": true, "flex-wrap-reverse": true, "flex-nowrap": true,
+		"flex-auto": true, "flex-initial": true, "flex-none": true, "grow": true, "shrink": true,
+		"justify-start": true, "justify-normal": true, "justify-end": true, "justify-center": true,
+		"justify-between": true, "justify-around": true, "justify-evenly": true, "justify-stretch": true,
+		"justify-items-start": true, "justify-items-end": true, "justify-items-center": true, "justify-items-stretch": true,
+		"justify-self-start": true, "justify-self-end": true, "justify-self-center": true, "justify-self-stretch": true,
+		"content-normal": true, "content-start": true, "content-end": true, "content-center": true,
+		"content-between": true, "content-around": true, "content-evenly": true, "content-stretch": true,
+		"items-start": true, "items-end": true, "items-center": true, "items-baseline": true, "items-stretch": true,
+		"self-start": true, "self-end": true, "self-center": true, "self-stretch": true, "self-baseline": true,
+		"place-content-center": true, "place-content-start": true, "place-content-end": true,
+		"place-content-between": true, "place-content-stretch": true,
+		"place-items-center": true, "place-items-start": true, "place-items-end": true, "place-items-stretch": true,
+		"place-self-center": true, "place-self-start": true, "place-self-end": true, "place-self-stretch": true,
+		"grid-flow-row": true, "grid-flow-col": true, "grid-flow-dense": true,
+		"grid-flow-row-dense": true, "grid-flow-col-dense": true,
+		"col-span-full": true, "row-span-full": true,
+		"auto-cols-auto": true, "auto-cols-min": true, "auto-cols-max": true, "auto-cols-fr": true,
+		"auto-rows-auto": true, "auto-rows-min": true, "auto-rows-max": true, "auto-rows-fr": true,
+		"italic": true, "not-italic": true, "underline": true, "line-through": true, "no-underline": true,
+		"decoration-solid": true, "decoration-double": true, "decoration-dotted": true,
+		"decoration-dashed": true, "decoration-wavy": true, "decoration-auto": true,
+		"decoration-from-font": true, "underline-offset-auto": true,
+		"normal-nums": true, "small-caps": true, "oldstyle-nums": true, "lining-nums": true,
+		"tabular-nums": true, "proportional-nums": true,
+		"uppercase": true, "lowercase": true, "capitalize": true, "normal-case": true,
+		"antialiased": true, "subpixel-antialiased": true,
+		"text-start": true, "text-center": true, "text-end": true, "text-justify": true,
+		"align-baseline": true, "align-text-top": true, "align-text-bottom": true,
+		"align-middle": true, "align-center": true, "align-sub": true, "align-super": true,
+		"whitespace-nowrap": true, "text-nowrap": true, "whitespace-normal": true,
+		"text-wrap": true, "text-balance": true, "text-pretty": true,
+		"select-none": true, "select-text": true, "select-auto": true,
+		"border-solid": true, "border-dashed": true, "border-dotted": true,
+		"border-hidden": true, "border-none": true,
+		"rounded-full": true, "aspect-auto": true, "backface-hidden": true,
+		"animate-spin": true, "animate-ping": true, "animate-pulse": true, "animate-bounce": true, "animate-none": true,
+		"fill-none": true, "stroke-none": true,
+	}
+	defaultColors = map[string]bool{"black": true, "white": true, "transparent": true}
+	for name := range Palette {
+		for _, shade := range Shades {
+			defaultColors[name+"-"+shade] = true
 		}
-		defaultColors = map[string]bool{"black": true, "white": true, "transparent": true}
-		for name := range Palette {
-			for _, shade := range Shades {
-				defaultColors[name+"-"+shade] = true
-			}
-		}
-		themeColors = map[string]bool{
-			// Palette roles (camelCase and kebab-case)
-			"background": true, "surface": true, "surfaceHover": true, "surface-hover": true,
-			"surfacePressed": true, "surface-pressed": true, "border": true, "text": true,
-			"textMuted": true, "text-muted": true, "accent": true, "accentHover": true, "accent-hover": true,
-			"accentPressed": true, "accent-pressed": true, "accentText": true, "accent-text": true,
-			"danger": true, "warning": true, "success": true, "selection": true, "focus": true, "scrollbar": true,
-			// DefaultTheme shadcn/ui tokens
-			"foreground": true, "card": true, "card-foreground": true, "popover": true, "popover-foreground": true,
-			"primary": true, "primary-foreground": true, "secondary": true, "secondary-foreground": true,
-			"muted": true, "muted-foreground": true, "accent-foreground": true, "destructive": true,
-			"input": true, "ring": true, "chart-1": true, "chart-2": true, "chart-3": true, "chart-4": true, "chart-5": true,
-			"sidebar": true, "sidebar-foreground": true, "sidebar-primary": true, "sidebar-primary-foreground": true,
-			"sidebar-accent": true, "sidebar-accent-foreground": true, "sidebar-border": true, "sidebar-ring": true,
-			// DefaultTheme ui roles
-			"inset": true, "raised": true, "field": true, "fieldBorder": true, "line": true,
-			"faint": true, "accentFill": true, "light": true, "onLight": true, "track": true,
-			"knob": true, "code": true, "info": true, "down": true,
-		}
-	})
+	}
+	themeColors = map[string]bool{
+		// Palette roles (camelCase and kebab-case)
+		"background": true, "surface": true, "surfaceHover": true, "surface-hover": true,
+		"surfacePressed": true, "surface-pressed": true, "border": true, "text": true,
+		"textMuted": true, "text-muted": true, "accent": true, "accentHover": true, "accent-hover": true,
+		"accentPressed": true, "accent-pressed": true, "accentText": true, "accent-text": true,
+		"danger": true, "warning": true, "success": true, "selection": true, "focus": true, "scrollbar": true,
+		// DefaultTheme shadcn/ui tokens
+		"foreground": true, "card": true, "card-foreground": true, "popover": true, "popover-foreground": true,
+		"primary": true, "primary-foreground": true, "secondary": true, "secondary-foreground": true,
+		"muted": true, "muted-foreground": true, "accent-foreground": true, "destructive": true,
+		"input": true, "ring": true, "chart-1": true, "chart-2": true, "chart-3": true, "chart-4": true, "chart-5": true,
+		"sidebar": true, "sidebar-foreground": true, "sidebar-primary": true, "sidebar-primary-foreground": true,
+		"sidebar-accent": true, "sidebar-accent-foreground": true, "sidebar-border": true, "sidebar-ring": true,
+		// DefaultTheme ui roles
+		"inset": true, "raised": true, "field": true, "fieldBorder": true, "field-border": true, "line": true,
+		"faint": true, "accentFill": true, "accent-fill": true, "light": true, "onLight": true, "on-light": true, "track": true,
+		"knob": true, "code": true, "info": true, "down": true,
+	}
+	cssNamedColorSet = make(map[string]bool, 150)
+	for name := range strings.FieldsSeq(cssNamedColors) {
+		cssNamedColorSet[name] = true
+	}
 }
 
 func checkUtility(u string, extraColors map[string]bool) bool {
-	initTables()
 	if keywordSet[u] {
 		return true
 	}
-	if corner, ok := strings.CutPrefix(u, "bg-linear-to-"); ok {
-		return isGradientDirection(corner)
-	}
-	if corner, ok := strings.CutPrefix(u, "bg-gradient-to-"); ok {
-		return isGradientDirection(corner)
+	return checkUtilityBody(u, extraColors)
+}
+
+func checkUtilityBody(u string, extraColors map[string]bool) bool {
+	if u == "" {
+		return false
 	}
 	neg := false
-	if rest, ok := strings.CutPrefix(u, "-"); ok {
-		u, neg = rest, true
-	}
-	// Spacing
-	for _, p := range []string{"px-", "py-", "pt-", "pr-", "pb-", "pl-", "ps-", "pe-", "p-"} {
-		if v, ok := strings.CutPrefix(u, p); ok {
-			if neg {
-				return false
-			}
-			return checkEdgeSpacing(p, v, false, false)
-		}
-	}
-	for _, p := range []string{"mx-", "my-", "mt-", "mr-", "mb-", "ml-", "ms-", "me-", "m-"} {
-		if v, ok := strings.CutPrefix(u, p); ok {
-			if v == "auto" && !neg {
-				return true
-			}
-			return checkEdgeSpacing(p, v, true, neg)
-		}
-	}
-	for _, p := range []string{"space-x-", "space-y-"} {
-		if v, ok := strings.CutPrefix(u, p); ok {
-			return validSpacing(v, false)
-		}
-	}
-	for _, p := range []string{"gap-x-", "gap-y-", "gap-"} {
-		if v, ok := strings.CutPrefix(u, p); ok {
-			if neg {
-				return false
-			}
-			return validSpacing(v, false)
-		}
-	}
-	// Sizing
-	for _, spec := range []struct {
-		prefix string
-		axis   byte
-	}{
-		{"size-", 0}, {"min-w-", 'w'}, {"min-h-", 'h'}, {"max-w-", 'w'}, {"max-h-", 'h'},
-		{"w-", 'w'}, {"h-", 'h'}, {"basis-", 'w'},
-	} {
-		if v, ok := strings.CutPrefix(u, spec.prefix); ok {
-			if neg {
-				return false
-			}
-			if spec.axis == 'w' && (isContainerSize(v) || v == "prose" && spec.prefix == "max-w-") {
-				return true
-			}
-			return validSizeDecl(v, spec.axis)
-		}
-	}
-	// Placement (skip inset-ring- and inset-shadow-, handled under borders/effects).
-	if !strings.HasPrefix(u, "inset-ring-") && !strings.HasPrefix(u, "inset-shadow-") {
-		for _, p := range []string{"inset-x-", "inset-s-", "inset-e-", "inset-y-", "inset-", "top-", "right-", "bottom-", "left-", "start-", "end-"} {
-			if v, ok := strings.CutPrefix(u, p); ok {
-				return validSize(v, neg, true)
-			}
-		}
-	}
-	if v, ok := strings.CutPrefix(u, "z-"); ok {
-		_, ok := parseInteger(v)
-		return ok
-	}
-	if v, ok := strings.CutPrefix(u, "aspect-"); ok {
-		if neg {
+	if u[0] == '-' {
+		u, neg = u[1:], true
+		if u == "" {
 			return false
 		}
-		return v == "square" || v == "video" || validRatio(v)
 	}
-	// Flexbox and grid
-	if v, ok := strings.CutPrefix(u, "flex-"); ok {
-		if neg {
-			return false
+	switch u[0] {
+	case 'a':
+		if v, ok := strings.CutPrefix(u, "aspect-"); ok {
+			return !neg && (v == "square" || v == "video" || validRatio(v))
 		}
-		if a, ok := arbitrary(v); ok && strings.Contains(a, " ") {
-			f := strings.Fields(a)
-			if len(f) != 3 {
-				return false
-			}
-			g, ok1 := cssNumber(f[0])
-			s, ok2 := cssNumber(f[1])
-			ok3 := validNonNegCSSLengthOrPercent(f[2])
-			return ok1 && ok2 && ok3 && g >= 0 && s >= 0 && isFinite32(float32(g)) && isFinite32(float32(s))
-		}
-		n, ok := parseNumber(v)
-		return ok && n >= 0 && isFinite32(n)
-	}
-	if v, ok := strings.CutPrefix(u, "grow-"); ok {
-		return !neg && validPositiveNumeric(v)
-	}
-	if v, ok := strings.CutPrefix(u, "shrink-"); ok {
-		return !neg && validPositiveNumeric(v)
-	}
-	for _, p := range []string{"grid-cols-", "grid-rows-"} {
-		if v, ok := strings.CutPrefix(u, p); ok {
-			return !neg && validTracks(v)
-		}
-	}
-	for _, p := range []string{"auto-cols-", "auto-rows-"} {
-		if v, ok := strings.CutPrefix(u, p); ok {
+		if v, ok := strings.CutPrefix(u, "auto-cols-"); ok {
 			_, ok := arbitrary(v)
 			return !neg && ok
 		}
-	}
-	for _, p := range []string{"col-span-", "row-span-"} {
-		if v, ok := strings.CutPrefix(u, p); ok {
+		if v, ok := strings.CutPrefix(u, "auto-rows-"); ok {
+			_, ok := arbitrary(v)
+			return !neg && ok
+		}
+	case 'b':
+		if v, ok := strings.CutPrefix(u, "bg-"); ok {
+			if !neg {
+				if corner, ok := strings.CutPrefix(v, "linear-to-"); ok {
+					return isGradientDirection(corner)
+				}
+				if corner, ok := strings.CutPrefix(v, "gradient-to-"); ok {
+					return isGradientDirection(corner)
+				}
+			}
+			if angle, ok := strings.CutPrefix(v, "linear-"); ok {
+				return validAngle(angle)
+			}
+			if angle, ok := strings.CutPrefix(v, "conic-"); ok {
+				return validAngle(angle)
+			}
 			if neg {
 				return false
 			}
-			if a, ok := arbitrary(v); ok {
-				v = "[" + typeHint(a) + "]"
+			if a, ok := arbitrary(v); ok && strings.Contains(a, "gradient(") {
+				return validCSSGradients(a)
 			}
-			n, ok := parseInteger(v)
-			return ok && n >= 1
+			return validColor(v, extraColors)
 		}
-	}
-	for _, p := range []string{"col-start-", "col-end-", "row-start-", "row-end-"} {
-		if v, ok := strings.CutPrefix(u, p); ok {
-			return validGridLine(v, neg)
+		if v, ok := strings.CutPrefix(u, "border"); ok {
+			if neg {
+				return false
+			}
+			if rest, ok := strings.CutPrefix(v, "-"); ok {
+				switch rest {
+				case "x", "y", "t", "r", "b", "l":
+					return true
+				}
+				if len(rest) >= 2 && rest[1] == '-' {
+					switch rest[0] {
+					case 'x', 'y', 't', 'r', 'b', 'l':
+						rest = rest[2:]
+					}
+				}
+				return validWidth(rest) || validColor(rest, extraColors)
+			}
+			return false
 		}
-	}
-	for _, p := range []string{"col-", "row-"} {
-		if v, ok := strings.CutPrefix(u, p); ok {
+		if v, ok := strings.CutPrefix(u, "basis-"); ok {
+			if neg {
+				return false
+			}
+			if isContainerSize(v) {
+				return true
+			}
+			return validSizeDecl(v, 'w')
+		}
+		if v, ok := strings.CutPrefix(u, "bottom-"); ok {
+			return validSize(v, neg, true)
+		}
+		if v, ok := strings.CutPrefix(u, "backdrop-"); ok {
+			if neg && !strings.HasPrefix(v, "hue-rotate-") {
+				return false
+			}
+			return validFilter(v, true, extraColors)
+		}
+		if !neg {
+			return validFilter(u, false, extraColors)
+		}
+	case 'c':
+		if v, ok := strings.CutPrefix(u, "col-"); ok {
+			if rest, ok := strings.CutPrefix(v, "span-"); ok {
+				if neg {
+					return false
+				}
+				if a, ok := arbitrary(rest); ok {
+					rest = "[" + typeHint(a) + "]"
+				}
+				n, ok := parseInteger(rest)
+				return ok && n >= 1
+			}
+			if rest, ok := strings.CutPrefix(v, "start-"); ok {
+				return validGridLine(rest, neg)
+			}
+			if rest, ok := strings.CutPrefix(v, "end-"); ok {
+				return validGridLine(rest, neg)
+			}
 			return validGridPlacement(v, neg)
 		}
-	}
-	// Typography
-	if v, ok := strings.CutPrefix(u, "font-"); ok {
-		return !neg && validFont(v)
-	}
-	if v, ok := strings.CutPrefix(u, "text-shadow"); ok {
-		return !neg && validTextShadow(v, extraColors)
-	}
-	if v, ok := strings.CutPrefix(u, "text-"); ok {
-		return !neg && validText(v, extraColors)
-	}
-	if v, ok := strings.CutPrefix(u, "leading-"); ok {
-		return !neg && validLeading(v)
-	}
-	if v, ok := strings.CutPrefix(u, "tracking-"); ok {
-		return validTracking(v)
-	}
-	if v, ok := strings.CutPrefix(u, "indent-"); ok {
-		if neg {
-			return false
+		if v, ok := strings.CutPrefix(u, "caret-"); ok {
+			return !neg && validColor(v, extraColors)
 		}
-		if _, ok := tokenVar(v); ok {
-			return true
+		if v, ok := strings.CutPrefix(u, "cursor-"); ok {
+			return !neg && isCursor(v)
 		}
-		return validSpacing(v, false)
-	}
-	if v, ok := strings.CutPrefix(u, "line-clamp-"); ok {
-		if neg {
-			return false
+		if !neg {
+			return validFilter(u, false, extraColors)
 		}
-		n, ok := parseInteger(v)
-		return ok && n >= 0
-	}
-	if v, ok := strings.CutPrefix(u, "decoration-"); ok {
-		if neg {
-			return false
+	case 'd':
+		if v, ok := strings.CutPrefix(u, "duration-"); ok {
+			return !neg && validMillis(v)
 		}
-		if validFontLength(v) {
-			return true
+		if v, ok := strings.CutPrefix(u, "delay-"); ok {
+			return !neg && validMillis(v)
 		}
-		return validColor(v, extraColors)
-	}
-	if v, ok := strings.CutPrefix(u, "underline-offset-"); ok {
-		return validFontLength(v)
-	}
-	// Backgrounds
-	for _, p := range []string{"bg-linear-", "bg-conic-"} {
-		if v, ok := strings.CutPrefix(u, p); ok {
-			return validAngle(v)
+		if v, ok := strings.CutPrefix(u, "decoration-"); ok {
+			if neg {
+				return false
+			}
+			return validFontLength(v) || validColor(v, extraColors)
 		}
-	}
-	if v, ok := strings.CutPrefix(u, "bg-"); ok {
-		if neg {
-			return false
+		if !neg {
+			return validFilter(u, false, extraColors)
 		}
-		if a, ok := arbitrary(v); ok && strings.Contains(a, "gradient(") {
-			return validCSSGradients(a)
+	case 'e':
+		if v, ok := strings.CutPrefix(u, "ease-"); ok {
+			if neg {
+				return false
+			}
+			switch v {
+			case "linear", "in", "out", "in-out":
+				return true
+			}
+			a, ok := arbitrary(v)
+			return ok && validCubicBezier(a)
 		}
-		return validColor(v, extraColors)
-	}
-	for _, p := range []string{"from-", "via-", "to-"} {
-		if v, ok := strings.CutPrefix(u, p); ok {
+		if v, ok := strings.CutPrefix(u, "end-"); ok {
+			return validSize(v, neg, true)
+		}
+	case 'f':
+		if v, ok := strings.CutPrefix(u, "flex-"); ok {
+			if neg {
+				return false
+			}
+			if a, ok := arbitrary(v); ok && strings.Contains(a, " ") {
+				f := strings.Fields(a)
+				if len(f) != 3 {
+					return false
+				}
+				g, ok1 := cssNumber(f[0])
+				s, ok2 := cssNumber(f[1])
+				ok3 := validNonNegCSSLengthOrPercent(f[2])
+				return ok1 && ok2 && ok3 && g >= 0 && s >= 0 && isFinite32(float32(g)) && isFinite32(float32(s))
+			}
+			n, ok := parseNumber(v)
+			return ok && n >= 0 && isFinite32(n)
+		}
+		if v, ok := strings.CutPrefix(u, "font-"); ok {
+			return !neg && validFont(v)
+		}
+		if v, ok := strings.CutPrefix(u, "from-"); ok {
 			if neg {
 				return false
 			}
@@ -862,181 +970,338 @@ func checkUtility(u string, extraColors map[string]bool) bool {
 			}
 			return validColor(v, extraColors)
 		}
-	}
-	// Borders
-	if v, ok := strings.CutPrefix(u, "rounded"); ok {
-		return !neg && validRounded(v)
-	}
-	for _, p := range []string{"border-x-", "border-y-", "border-t-", "border-r-", "border-b-", "border-l-", "border-"} {
-		if v, ok := strings.CutPrefix(u, p); ok {
+		if v, ok := strings.CutPrefix(u, "fill-"); ok {
+			return !neg && validColor(v, extraColors)
+		}
+	case 'g':
+		if v, ok := strings.CutPrefix(u, "gap-"); ok {
 			if neg {
 				return false
 			}
-			return validWidth(v) || validColor(v, extraColors)
+			if rest, ok := strings.CutPrefix(v, "x-"); ok {
+				v = rest
+			} else if rest, ok := strings.CutPrefix(v, "y-"); ok {
+				v = rest
+			}
+			return validSpacing(v, false)
 		}
-	}
-	if v, ok := strings.CutPrefix(u, "border"); ok {
-		if neg {
+		if v, ok := strings.CutPrefix(u, "grid-cols-"); ok {
+			return !neg && validTracks(v)
+		}
+		if v, ok := strings.CutPrefix(u, "grid-rows-"); ok {
+			return !neg && validTracks(v)
+		}
+		if v, ok := strings.CutPrefix(u, "grow-"); ok {
+			return !neg && validPositiveNumeric(v)
+		}
+		if !neg {
+			return validFilter(u, false, extraColors)
+		}
+	case 'h':
+		if v, ok := strings.CutPrefix(u, "h-"); ok {
+			return !neg && validSizeDecl(v, 'h')
+		}
+		if strings.HasPrefix(u, "hue-rotate-") {
+			return validFilter(u, false, extraColors)
+		}
+	case 'i':
+		if v, ok := strings.CutPrefix(u, "inset-"); ok {
+			if rest, ok := strings.CutPrefix(v, "ring-"); ok {
+				return !neg && (validWidth(rest) || validColor(rest, extraColors))
+			}
+			if rest, ok := strings.CutPrefix(v, "shadow-"); ok {
+				if neg {
+					return false
+				}
+				switch rest {
+				case "2xs", "xs", "sm":
+					return true
+				}
+				if a, ok := arbitraryRaw(rest); ok && validCSSShadowListArb(a, true) {
+					return true
+				}
+				return validColor(rest, extraColors)
+			}
+			if len(v) >= 2 && v[1] == '-' {
+				switch v[0] {
+				case 'x', 's', 'e', 'y':
+					v = v[2:]
+				}
+			}
+			return validSize(v, neg, true)
+		}
+		if v, ok := strings.CutPrefix(u, "indent-"); ok {
+			if neg {
+				return false
+			}
+			if _, ok := tokenVar(v); ok {
+				return true
+			}
+			return validSpacing(v, false)
+		}
+		if !neg {
+			return validFilter(u, false, extraColors)
+		}
+	case 'l':
+		if v, ok := strings.CutPrefix(u, "leading-"); ok {
+			return !neg && validLeading(v)
+		}
+		if v, ok := strings.CutPrefix(u, "left-"); ok {
+			return validSize(v, neg, true)
+		}
+		if v, ok := strings.CutPrefix(u, "line-clamp-"); ok {
+			if neg {
+				return false
+			}
+			n, ok := parseInteger(v)
+			return ok && n >= 0
+		}
+	case 'm':
+		if len(u) >= 2 && u[1] == '-' {
+			v := u[2:]
+			if v == "auto" && !neg {
+				return true
+			}
+			return checkEdgeSpacing("m-", v, true, neg)
+		}
+		if len(u) >= 3 && u[2] == '-' {
+			switch u[1] {
+			case 'x', 'y', 't', 'r', 'b', 'l', 's', 'e':
+				v := u[3:]
+				if v == "auto" && !neg {
+					return true
+				}
+				return checkEdgeSpacing(u[:3], v, true, neg)
+			}
+		}
+		if v, ok := strings.CutPrefix(u, "min-w-"); ok {
+			if neg {
+				return false
+			}
+			return isContainerSize(v) || validSizeDecl(v, 'w')
+		}
+		if v, ok := strings.CutPrefix(u, "min-h-"); ok {
+			return !neg && validSizeDecl(v, 'h')
+		}
+		if v, ok := strings.CutPrefix(u, "max-w-"); ok {
+			if neg {
+				return false
+			}
+			return isContainerSize(v) || v == "prose" || validSizeDecl(v, 'w')
+		}
+		if v, ok := strings.CutPrefix(u, "max-h-"); ok {
+			return !neg && validSizeDecl(v, 'h')
+		}
+		if v, ok := strings.CutPrefix(u, "mix-blend-"); ok {
+			return !neg && isBlendMode(v)
+		}
+	case 'o':
+		if v, ok := strings.CutPrefix(u, "opacity-"); ok {
+			return !neg && validFraction(v)
+		}
+		if v, ok := strings.CutPrefix(u, "outline-"); ok {
+			if rest, ok := strings.CutPrefix(v, "offset-"); ok {
+				return validWidth(rest)
+			}
+			return !neg && (validWidth(v) || validColor(v, extraColors))
+		}
+		if v, ok := strings.CutPrefix(u, "object-"); ok {
+			if neg {
+				return false
+			}
+			if isObjectFit(v) || isObjectKeyword(v) {
+				return true
+			}
+			if a, ok := arbitrary(v); ok {
+				return validObjectPosition(a)
+			}
 			return false
 		}
-		switch v {
-		case "-x", "-y", "-t", "-r", "-b", "-l":
-			return true
+		if v, ok := strings.CutPrefix(u, "origin-"); ok {
+			return !neg && isOrigin(v)
 		}
-		return false
-	}
-	if v, ok := strings.CutPrefix(u, "outline-offset-"); ok {
-		return validWidth(v)
-	}
-	if v, ok := strings.CutPrefix(u, "outline-"); ok {
-		return !neg && (validWidth(v) || validColor(v, extraColors))
-	}
-	if v, ok := strings.CutPrefix(u, "inset-ring-"); ok {
-		return !neg && (validWidth(v) || validColor(v, extraColors))
-	}
-	if v, ok := strings.CutPrefix(u, "ring-offset-"); ok {
-		return !neg && (validWidth(v) || validColor(v, extraColors))
-	}
-	if v, ok := strings.CutPrefix(u, "ring-"); ok {
-		return !neg && (validWidth(v) || validColor(v, extraColors))
-	}
-	// Effects
-	if v, ok := strings.CutPrefix(u, "inset-shadow-"); ok {
-		if neg {
+	case 'p':
+		if len(u) >= 2 && u[1] == '-' {
+			return !neg && checkEdgeSpacing("p-", u[2:], false, false)
+		}
+		if len(u) >= 3 && u[2] == '-' {
+			switch u[1] {
+			case 'x', 'y', 't', 'r', 'b', 'l', 's', 'e':
+				return !neg && checkEdgeSpacing(u[:3], u[3:], false, false)
+			}
+		}
+		if v, ok := strings.CutPrefix(u, "perspective-"); ok {
+			if neg {
+				return false
+			}
+			switch v {
+			case "dramatic", "near", "normal", "midrange", "distant":
+				return true
+			}
+			if a, ok := arbitrary(v); ok {
+				_, ok := parseLength(a)
+				return ok
+			}
 			return false
 		}
-		switch v {
-		case "2xs", "xs", "sm":
-			return true
+	case 'r':
+		if v, ok := strings.CutPrefix(u, "rounded"); ok {
+			return !neg && validRounded(v)
 		}
-		if a, ok := arbitrary(v); ok && validCSSShadowList(a, true) {
-			return true
+		if v, ok := strings.CutPrefix(u, "ring-"); ok {
+			if rest, ok := strings.CutPrefix(v, "offset-"); ok {
+				return !neg && (validWidth(rest) || validColor(rest, extraColors))
+			}
+			return !neg && (validWidth(v) || validColor(v, extraColors))
 		}
-		return validColor(v, extraColors)
-	}
-	if v, ok := strings.CutPrefix(u, "caret-"); ok {
-		return !neg && validColor(v, extraColors)
-	}
-	if v, ok := strings.CutPrefix(u, "shadow"); ok {
-		if neg || (v != "" && v[0] != '-') {
-			return false
+		if v, ok := strings.CutPrefix(u, "right-"); ok {
+			return validSize(v, neg, true)
 		}
-		rest := strings.TrimPrefix(v, "-")
-		return validShadowLayers(rest, false) || validColor(rest, extraColors)
-	}
-	if v, ok := strings.CutPrefix(u, "opacity-"); ok {
-		return !neg && validFraction(v)
-	}
-	if v, ok := strings.CutPrefix(u, "mix-blend-"); ok {
-		return !neg && isBlendMode(v)
-	}
-	if v, ok := strings.CutPrefix(u, "backdrop-"); ok {
-		if neg && !strings.HasPrefix(v, "hue-rotate-") {
-			return false
-		}
-		return validFilter(v, true, extraColors)
-	}
-	if (!neg || strings.HasPrefix(u, "hue-rotate-")) && validFilter(u, false, extraColors) {
-		return true
-	}
-	// Transforms
-	for _, p := range []string{"scale-x-", "scale-y-", "scale-"} {
-		if v, ok := strings.CutPrefix(u, p); ok {
-			return validPercent(v)
-		}
-	}
-	for _, p := range []string{"rotate-x-", "rotate-y-", "rotate-z-", "rotate-", "skew-x-", "skew-y-"} {
-		if v, ok := strings.CutPrefix(u, p); ok {
+		if v, ok := strings.CutPrefix(u, "rotate-"); ok {
+			if len(v) >= 2 && v[1] == '-' && (v[0] == 'x' || v[0] == 'y' || v[0] == 'z') {
+				v = v[2:]
+			}
 			return validAngle(v)
 		}
-	}
-	for _, p := range []string{"translate-x-", "translate-y-", "translate-"} {
-		if v, ok := strings.CutPrefix(u, p); ok {
+		if v, ok := strings.CutPrefix(u, "row-"); ok {
+			if rest, ok := strings.CutPrefix(v, "span-"); ok {
+				if neg {
+					return false
+				}
+				if a, ok := arbitrary(rest); ok {
+					rest = "[" + typeHint(a) + "]"
+				}
+				n, ok := parseInteger(rest)
+				return ok && n >= 1
+			}
+			if rest, ok := strings.CutPrefix(v, "start-"); ok {
+				return validGridLine(rest, neg)
+			}
+			if rest, ok := strings.CutPrefix(v, "end-"); ok {
+				return validGridLine(rest, neg)
+			}
+			return validGridPlacement(v, neg)
+		}
+	case 's':
+		if v, ok := strings.CutPrefix(u, "shadow"); ok {
+			if neg || (v != "" && v[0] != '-') {
+				return false
+			}
+			rest := strings.TrimPrefix(v, "-")
+			return validShadowLayers(rest, false) || validColor(rest, extraColors)
+		}
+		if v, ok := strings.CutPrefix(u, "space-"); ok {
+			if rest, ok := strings.CutPrefix(v, "x-"); ok {
+				return validSpacing(rest, false)
+			}
+			if rest, ok := strings.CutPrefix(v, "y-"); ok {
+				return validSpacing(rest, false)
+			}
+		}
+		if v, ok := strings.CutPrefix(u, "size-"); ok {
+			return !neg && validSizeDecl(v, 0)
+		}
+		if v, ok := strings.CutPrefix(u, "scale-"); ok {
+			if len(v) >= 2 && v[1] == '-' && (v[0] == 'x' || v[0] == 'y') {
+				v = v[2:]
+			}
+			return validPercent(v)
+		}
+		if v, ok := strings.CutPrefix(u, "shrink-"); ok {
+			return !neg && validPositiveNumeric(v)
+		}
+		if v, ok := strings.CutPrefix(u, "stroke-"); ok {
+			if neg {
+				return false
+			}
+			if n, ok := parseNumber(v); ok && n >= 0 && isFinite32(n) {
+				return true
+			}
+			if a, ok := arbitrary(v); ok {
+				if p, ok := parseLength(strings.TrimPrefix(a, "length:")); ok && p >= 0 {
+					return true
+				}
+			}
+			return validColor(v, extraColors)
+		}
+		if v, ok := strings.CutPrefix(u, "start-"); ok {
+			return validSize(v, neg, true)
+		}
+		if v, ok := strings.CutPrefix(u, "skew-"); ok {
+			if len(v) >= 2 && v[1] == '-' && (v[0] == 'x' || v[0] == 'y') {
+				return validAngle(v[2:])
+			}
+		}
+		if !neg {
+			return validFilter(u, false, extraColors)
+		}
+	case 't':
+		if v, ok := strings.CutPrefix(u, "text-"); ok {
+			if rest, ok := strings.CutPrefix(v, "shadow"); ok {
+				return !neg && validTextShadow(rest, extraColors)
+			}
+			return !neg && validText(v, extraColors)
+		}
+		if v, ok := strings.CutPrefix(u, "top-"); ok {
+			return validSize(v, neg, true)
+		}
+		if v, ok := strings.CutPrefix(u, "translate-"); ok {
+			if len(v) >= 2 && v[1] == '-' && (v[0] == 'x' || v[0] == 'y') {
+				v = v[2:]
+			}
 			if v == "auto" {
 				return false
 			}
 			return validSize(v, neg, false)
 		}
-	}
-	if v, ok := strings.CutPrefix(u, "origin-"); ok {
-		return !neg && isOrigin(v)
-	}
-	if v, ok := strings.CutPrefix(u, "perspective-"); ok {
-		if neg {
-			return false
+		if v, ok := strings.CutPrefix(u, "tracking-"); ok {
+			return validTracking(v)
 		}
-		switch v {
-		case "dramatic", "near", "normal", "midrange", "distant":
-			return true
+		if v, ok := strings.CutPrefix(u, "to-"); ok {
+			if neg {
+				return false
+			}
+			if pct, ok := strings.CutSuffix(v, "%"); ok {
+				return digits(pct)
+			}
+			return validColor(v, extraColors)
 		}
-		if a, ok := arbitrary(v); ok {
-			_, ok := parseLength(a)
+		if v, ok := strings.CutPrefix(u, "transition-"); ok {
+			if neg {
+				return false
+			}
+			a, ok := arbitrary(v)
+			return ok && validTransitionProperties(a)
+		}
+		if v, ok := strings.CutPrefix(u, "tint-"); ok {
+			return !neg && validColor(v, extraColors)
+		}
+	case 'u':
+		if v, ok := strings.CutPrefix(u, "underline-offset-"); ok {
+			return validFontLength(v)
+		}
+	case 'v':
+		if v, ok := strings.CutPrefix(u, "via-"); ok {
+			if neg {
+				return false
+			}
+			if pct, ok := strings.CutSuffix(v, "%"); ok {
+				return digits(pct)
+			}
+			return validColor(v, extraColors)
+		}
+	case 'w':
+		if v, ok := strings.CutPrefix(u, "w-"); ok {
+			if neg {
+				return false
+			}
+			return isContainerSize(v) || validSizeDecl(v, 'w')
+		}
+	case 'z':
+		if v, ok := strings.CutPrefix(u, "z-"); ok {
+			_, ok := parseInteger(v)
 			return ok
 		}
-		return false
-	}
-	// Transitions and animation
-	if v, ok := strings.CutPrefix(u, "transition-"); ok {
-		if neg {
-			return false
-		}
-		a, ok := arbitrary(v)
-		return ok && validTransitionProperties(a)
-	}
-	for _, p := range []string{"duration-", "delay-"} {
-		if v, ok := strings.CutPrefix(u, p); ok {
-			return !neg && validMillis(v)
-		}
-	}
-	if v, ok := strings.CutPrefix(u, "ease-"); ok {
-		if neg {
-			return false
-		}
-		switch v {
-		case "linear", "in", "out", "in-out":
-			return true
-		}
-		a, ok := arbitrary(v)
-		return ok && validCubicBezier(a)
-	}
-	// Interactivity and SVG
-	if v, ok := strings.CutPrefix(u, "cursor-"); ok {
-		return !neg && isCursor(v)
-	}
-	if v, ok := strings.CutPrefix(u, "fill-"); ok {
-		return !neg && validColor(v, extraColors)
-	}
-	if v, ok := strings.CutPrefix(u, "stroke-"); ok {
-		if neg {
-			return false
-		}
-		if n, ok := parseNumber(v); ok && n >= 0 && isFinite32(n) {
-			return true
-		}
-		if a, ok := arbitrary(v); ok {
-			if p, ok := parseLength(strings.TrimPrefix(a, "length:")); ok && p >= 0 {
-				return true
-			}
-		}
-		return validColor(v, extraColors)
-	}
-	if v, ok := strings.CutPrefix(u, "tint-"); ok {
-		return !neg && validColor(v, extraColors)
-	}
-	if v, ok := strings.CutPrefix(u, "object-"); ok {
-		if neg {
-			return false
-		}
-		if isObjectFit(v) {
-			return true
-		}
-		pos := strings.ReplaceAll(v, "-", " ")
-		if a, ok := arbitrary(v); ok {
-			pos = a
-		} else if !isObjectKeyword(v) {
-			return false
-		}
-		return validObjectPosition(pos)
 	}
 	return false
 }
@@ -1050,7 +1315,7 @@ func isGradientDirection(d string) bool {
 }
 
 func checkEdgeSpacing(prefix, v string, signed, neg bool) bool {
-	if a, ok := arbitrary(v); ok && strings.Contains(a, "env(") {
+	if a, ok := arbitraryRaw(v); ok && strings.Contains(a, "env(") {
 		if neg || (prefix[0] != 'p' && prefix[0] != 'm') || strings.ContainsAny(prefix[1:2], "se") {
 			return false
 		}
@@ -1060,8 +1325,10 @@ func checkEdgeSpacing(prefix, v string, signed, neg bool) bool {
 }
 
 func validSpacing(v string, signed bool) bool {
-	switch v {
-	case "px", "0":
+	if v == "px" || v == "0" {
+		return true
+	}
+	if len(v) <= 6 && digits(v) {
 		return true
 	}
 	if a, ok := arbitrary(v); ok {
@@ -1141,7 +1408,15 @@ func isFinite32(v float32) bool {
 }
 
 func cssNumber(s string) (float64, bool) {
-	f, err := strconv.ParseFloat(strings.TrimSpace(s), 64)
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return 0, false
+	}
+	c := s[0]
+	if !((c >= '0' && c <= '9') || c == '.' || c == '+' || c == '-') {
+		return 0, false
+	}
+	f, err := strconv.ParseFloat(s, 64)
 	return f, err == nil && !math.IsInf(f, 0) && !math.IsNaN(f)
 }
 
@@ -1224,6 +1499,9 @@ func parseInteger(v string) (int, bool) {
 }
 
 func validPercent(v string) bool {
+	if len(v) <= 6 && digits(v) {
+		return true
+	}
 	if a, ok := arbitrary(v); ok {
 		if p, ok := strings.CutSuffix(strings.TrimSpace(a), "%"); ok {
 			f, err := strconv.ParseFloat(strings.TrimSpace(p), 32)
@@ -1237,7 +1515,10 @@ func validPercent(v string) bool {
 }
 
 func validFraction(v string) bool {
-	if _, ok := arbitrary(v); ok {
+	if len(v) <= 6 && digits(v) {
+		return true
+	}
+	if _, ok := arbitraryRaw(v); ok {
 		return validPercent(v)
 	}
 	f, ok := parseNumber(v)
@@ -1308,17 +1589,29 @@ func validCSSAngle(s string) bool {
 }
 
 func validWidth(v string) bool {
+	if len(v) <= 9 && digits(v) {
+		return true
+	}
 	if a, ok := arbitrary(v); ok {
 		_, ok := parseLength(a)
 		return ok
+	}
+	if v == "" || (v[0] != '+' && (v[0] < '0' || v[0] > '9')) {
+		return false
 	}
 	n, err := strconv.Atoi(v)
 	return err == nil && n >= 0
 }
 
 func validFontLength(v string) bool {
+	if len(v) <= 9 && digits(v) {
+		return true
+	}
 	a, ok := arbitrary(v)
 	if !ok {
+		if v == "" || (v[0] != '+' && (v[0] < '0' || v[0] > '9')) {
+			return false
+		}
 		n, err := strconv.Atoi(v)
 		return err == nil && n >= 0
 	}
@@ -1348,22 +1641,57 @@ func validTracks(v string) bool {
 	if v == "none" {
 		return true
 	}
-	if n, err := strconv.Atoi(v); err == nil && n > 0 && digits(v) {
-		return true
+	if digits(v) {
+		if len(v) <= 9 {
+			n := 0
+			for i := range len(v) {
+				n = n*10 + int(v[i]-'0')
+			}
+			return n > 0
+		}
+		n, err := strconv.Atoi(v)
+		return err == nil && n > 0
 	}
-	a, ok := arbitrary(v)
+	a, ok := arbitraryRaw(v)
 	if !ok {
 		return false
 	}
-	return validGridTemplate(typeHint(a))
+	return validGridTemplateArb(typeHint(a))
 }
 
-func validGridTemplate(s string) bool {
-	s = strings.TrimSpace(s)
+func trimSpaceAndUnderscore(s string) string {
+	start := 0
+	for start < len(s) {
+		c := s[start]
+		if c == ' ' || c == '_' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v' {
+			start++
+			continue
+		}
+		break
+	}
+	end := len(s)
+	for end > start {
+		c := s[end-1]
+		if c == ' ' || c == '_' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v' {
+			end--
+			continue
+		}
+		break
+	}
+	s = s[start:end]
+	if len(s) > 0 && (s[0] >= 0x80 || s[len(s)-1] >= 0x80) {
+		s = strings.TrimSpace(s)
+	}
+	return s
+}
+
+func validGridTemplateArb(s string) bool {
+	s = trimSpaceAndUnderscore(s)
 	if s == "" || s == "none" {
 		return true
 	}
-	tokens := splitGridTokens(s)
+	var tokBuf [8]string
+	tokens := splitGridTokensArbInto(s, tokBuf[:0])
 	if len(tokens) == 0 {
 		return false
 	}
@@ -1378,20 +1706,20 @@ func validGridTemplate(s string) bool {
 			if !ok {
 				return false
 			}
-			countStr = strings.TrimSpace(countStr)
+			countStr = trimSpaceAndUnderscore(countStr)
 			if countStr != "auto-fill" && countStr != "auto-fit" {
 				n, err := strconv.Atoi(countStr)
 				if err != nil || n <= 0 {
 					return false
 				}
 			}
-			if !validGridTemplate(trackStr) {
+			if !validGridTemplateArb(trackStr) {
 				return false
 			}
 			tracks++
 			continue
 		}
-		if !validTrackSize(tok) {
+		if !validTrackSizeArb(tok) {
 			return false
 		}
 		tracks++
@@ -1399,8 +1727,7 @@ func validGridTemplate(s string) bool {
 	return tracks > 0
 }
 
-func splitGridTokens(s string) []string {
-	var out []string
+func splitGridTokensArbInto(s string, out []string) []string {
 	depth, start := 0, -1
 	for i := range len(s) {
 		c := s[i]
@@ -1415,7 +1742,7 @@ func splitGridTokens(s string) []string {
 			if depth < 0 {
 				return nil
 			}
-		case unicode.IsSpace(rune(c)) && depth == 0:
+		case (c == '_' || c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v' || (c >= 0x80 && unicode.IsSpace(rune(c)))) && depth == 0:
 			if start >= 0 {
 				out = append(out, s[start:i])
 				start = -1
@@ -1435,28 +1762,28 @@ func splitGridTokens(s string) []string {
 	return out
 }
 
-func validTrackSize(tok string) bool {
+func validTrackSizeArb(tok string) bool {
 	switch tok {
 	case "auto", "min-content", "max-content":
 		return true
 	}
 	if strings.HasPrefix(tok, "minmax(") && strings.HasSuffix(tok, ")") {
 		a, b, ok := strings.Cut(tok[len("minmax("):len(tok)-1], ",")
-		return ok && validTrackBreadth(strings.TrimSpace(a)) && validTrackBreadth(strings.TrimSpace(b))
+		return ok && validTrackBreadthArb(trimSpaceAndUnderscore(a)) && validTrackBreadthArb(trimSpaceAndUnderscore(b))
 	}
 	if strings.HasPrefix(tok, "fit-content(") && strings.HasSuffix(tok, ")") {
-		return validNonNegCSSLengthOrPercent(tok[len("fit-content(") : len(tok)-1])
+		return validNonNegCSSLengthOrPercent(trimSpaceAndUnderscore(tok[len("fit-content(") : len(tok)-1]))
 	}
-	return validTrackBreadth(tok)
+	return validTrackBreadthArb(tok)
 }
 
-func validTrackBreadth(tok string) bool {
+func validTrackBreadthArb(tok string) bool {
 	switch tok {
 	case "auto", "min-content", "max-content":
 		return true
 	}
 	if n, ok := strings.CutSuffix(tok, "fr"); ok {
-		f, ok := cssNumber(n)
+		f, ok := cssNumber(trimSpaceAndUnderscore(n))
 		return ok && f >= 0
 	}
 	return validNonNegCSSLengthOrPercent(tok)
@@ -1546,12 +1873,12 @@ func validFont(v string) bool {
 }
 
 func validText(v string, extraColors map[string]bool) bool {
-	name, lead, hasLead := cutModifier(v)
+	name, mod, hasMod := cutModifier(v)
 	if isTextSize(name) {
-		if !hasLead {
+		if !hasMod {
 			return true
 		}
-		return validLeading(lead)
+		return validLeading(mod)
 	}
 	if a, ok := arbitrary(v); ok {
 		if p, ok := parseLength(strings.TrimPrefix(a, "length:")); ok {
@@ -1561,7 +1888,7 @@ func validText(v string, extraColors map[string]bool) bool {
 	if _, ok := tokenVar(v); ok && strings.HasPrefix(v, "(length:") {
 		return true
 	}
-	return validColor(v, extraColors)
+	return validColorSplit(name, mod, hasMod, extraColors)
 }
 
 func isTextSize(name string) bool {
@@ -1640,21 +1967,34 @@ func tokenVar(v string) (string, bool) {
 }
 
 func validRounded(v string) bool {
-	sides := []string{"-tl", "-tr", "-br", "-bl", "-ss", "-se", "-ee", "-es", "-t", "-r", "-b", "-l", "-s", "-e"}
 	size := ""
-	matched := false
-	for _, s := range sides {
-		if v == s || strings.HasPrefix(v, s+"-") {
-			size = strings.TrimPrefix(strings.TrimPrefix(v, s), "-")
-			matched = true
-			break
-		}
-	}
-	if !matched {
-		if v != "" && v[0] != '-' {
+	if v != "" {
+		if v[0] != '-' {
 			return false
 		}
-		size = strings.TrimPrefix(v, "-")
+		rest := v[1:]
+		matched := false
+		if len(rest) >= 2 && (len(rest) == 2 || rest[2] == '-') {
+			switch rest[:2] {
+			case "tl", "tr", "br", "bl", "ss", "se", "ee", "es":
+				if len(rest) > 2 {
+					size = rest[3:]
+				}
+				matched = true
+			}
+		}
+		if !matched && len(rest) >= 1 && (len(rest) == 1 || rest[1] == '-') {
+			switch rest[0] {
+			case 't', 'r', 'b', 'l', 's', 'e':
+				if len(rest) > 1 {
+					size = rest[2:]
+				}
+				matched = true
+			}
+		}
+		if !matched {
+			size = rest
+		}
 	}
 	if _, ok := tokenVar(size); ok {
 		return true
@@ -1697,8 +2037,8 @@ func validShadowLayers(v string, drop bool) bool {
 		known = !drop
 	}
 	if !known {
-		a, ok := arbitrary(name)
-		if !ok || !validCSSShadowList(a, !drop) {
+		a, ok := arbitraryRaw(name)
+		if !ok || !validCSSShadowListArb(a, !drop) {
 			return false
 		}
 	}
@@ -1706,45 +2046,76 @@ func validShadowLayers(v string, drop bool) bool {
 }
 
 func validFilter(v string, backdrop bool, extraColors map[string]bool) bool {
-	if rest, ok := strings.CutPrefix(v, "blur"); ok && (rest == "" || rest[0] == '-') {
-		size := strings.TrimPrefix(rest, "-")
-		switch size {
-		case "", "none", "xs", "sm", "md", "lg", "xl", "2xl", "3xl":
-			return true
-		}
-		a, ok := arbitrary(size)
-		if !ok {
-			return false
-		}
-		r, ok := parseLength(a)
-		return ok && isFinite32(r) && r >= 0
+	if v == "" {
+		return false
 	}
-	for _, p := range []string{"brightness-", "contrast-", "saturate-", "grayscale-", "invert-", "sepia-"} {
-		if n, ok := strings.CutPrefix(v, p); ok {
+	switch v[0] {
+	case 'b':
+		if rest, ok := strings.CutPrefix(v, "blur"); ok && (rest == "" || rest[0] == '-') {
+			size := strings.TrimPrefix(rest, "-")
+			switch size {
+			case "", "none", "xs", "sm", "md", "lg", "xl", "2xl", "3xl":
+				return true
+			}
+			a, ok := arbitrary(size)
+			if !ok {
+				return false
+			}
+			r, ok := parseLength(a)
+			return ok && isFinite32(r) && r >= 0
+		}
+		if n, ok := strings.CutPrefix(v, "brightness-"); ok {
 			return validNonNegPercent(n)
 		}
-	}
-	if backdrop {
-		if n, ok := strings.CutPrefix(v, "opacity-"); ok {
-			return validNonNegFraction(n)
+	case 'c':
+		if n, ok := strings.CutPrefix(v, "contrast-"); ok {
+			return validNonNegPercent(n)
 		}
-		switch v {
-		case "grayscale", "invert", "sepia":
+	case 'd':
+		if size, ok := strings.CutPrefix(v, "drop-shadow"); ok && !backdrop {
+			if size != "" && size[0] != '-' {
+				return false
+			}
+			rest := strings.TrimPrefix(size, "-")
+			if rest == "none" {
+				return true
+			}
+			return validShadowLayers(rest, true) || validColor(rest, extraColors)
+		}
+	case 'g':
+		if backdrop && v == "grayscale" {
 			return true
 		}
-	}
-	if n, ok := strings.CutPrefix(v, "hue-rotate-"); ok {
-		return validAngle(n)
-	}
-	if size, ok := strings.CutPrefix(v, "drop-shadow"); ok && !backdrop {
-		if size != "" && size[0] != '-' {
-			return false
+		if n, ok := strings.CutPrefix(v, "grayscale-"); ok {
+			return validNonNegPercent(n)
 		}
-		rest := strings.TrimPrefix(size, "-")
-		if rest == "none" {
+	case 'h':
+		if n, ok := strings.CutPrefix(v, "hue-rotate-"); ok {
+			return validAngle(n)
+		}
+	case 'i':
+		if backdrop && v == "invert" {
 			return true
 		}
-		return validShadowLayers(rest, true) || validColor(rest, extraColors)
+		if n, ok := strings.CutPrefix(v, "invert-"); ok {
+			return validNonNegPercent(n)
+		}
+	case 'o':
+		if backdrop {
+			if n, ok := strings.CutPrefix(v, "opacity-"); ok {
+				return validNonNegFraction(n)
+			}
+		}
+	case 's':
+		if backdrop && v == "sepia" {
+			return true
+		}
+		if n, ok := strings.CutPrefix(v, "saturate-"); ok {
+			return validNonNegPercent(n)
+		}
+		if n, ok := strings.CutPrefix(v, "sepia-"); ok {
+			return validNonNegPercent(n)
+		}
 	}
 	return false
 }
@@ -1773,9 +2144,15 @@ func validNonNegFraction(v string) bool {
 }
 
 func validMillis(v string) bool {
+	if len(v) <= 9 && digits(v) {
+		return true
+	}
 	if a, ok := arbitrary(v); ok {
 		_, err := time.ParseDuration(a)
 		return err == nil
+	}
+	if v == "" || (v[0] != '+' && (v[0] < '0' || v[0] > '9')) {
+		return false
 	}
 	n, err := strconv.Atoi(v)
 	return err == nil && n >= 0
@@ -1790,12 +2167,22 @@ func validCubicBezier(s string) bool {
 	if !ok {
 		return false
 	}
-	parts := strings.Split(args, ",")
-	if len(parts) != 4 {
-		return false
-	}
 	var n [4]float32
-	for i, part := range parts {
+	rest := args
+	for i := range 4 {
+		var part string
+		if i < 3 {
+			var cut bool
+			part, rest, cut = strings.Cut(rest, ",")
+			if !cut {
+				return false
+			}
+		} else {
+			if strings.IndexByte(rest, ',') >= 0 {
+				return false
+			}
+			part = rest
+		}
 		f, ok := cssNumber(part)
 		if !ok || !isFinite32(float32(f)) {
 			return false
@@ -1936,6 +2323,9 @@ func validObjectPosition(s string) bool {
 }
 
 func cutModifier(v string) (string, string, bool) {
+	if strings.IndexByte(v, '/') < 0 {
+		return v, "", false
+	}
 	depth := 0
 	for i := len(v) - 1; i >= 0; i-- {
 		switch v[i] {
@@ -1954,24 +2344,61 @@ func cutModifier(v string) (string, string, bool) {
 
 func validColor(v string, extraColors map[string]bool) bool {
 	name, mod, hasMod := cutModifier(v)
+	return validColorSplit(name, mod, hasMod, extraColors)
+}
+
+func validColorSplit(name, mod string, hasMod bool, extraColors map[string]bool) bool {
 	if hasMod && !validFraction(mod) {
 		return false
 	}
 	if name == "current" || defaultColors[name] {
 		return true
 	}
-	if a, ok := arbitrary(name); ok {
+	if a, ok := arbitraryRaw(name); ok {
 		a = strings.TrimPrefix(a, "color:")
 		if strings.HasPrefix(a, "length:") || strings.HasPrefix(a, "number:") {
 			return false
 		}
-		return validCSSColor(a)
+		return validCSSColorArb(a)
 	}
 	if inner, ok := strings.CutPrefix(name, "(--"); ok && strings.HasSuffix(inner, ")") {
 		role := strings.TrimPrefix(strings.TrimSuffix(inner, ")"), "color:")
-		return themeColors[role] || themeColors[camel(role)] || extraColors[role]
+		return isThemeColor(role) || extraColors[role]
 	}
-	return themeColors[name] || themeColors[camel(name)] || extraColors[name]
+	return isThemeColor(name) || extraColors[name]
+}
+
+func isThemeColor(name string) bool {
+	if themeColors[name] {
+		return true
+	}
+	if strings.IndexByte(name, '-') < 0 {
+		return false
+	}
+	var buf [64]byte
+	if len(name) <= len(buf) {
+		n := 0
+		upper := false
+		for i := range len(name) {
+			c := name[i]
+			if c == '-' {
+				upper = true
+				continue
+			}
+			if upper {
+				if c >= 'a' && c <= 'z' {
+					c -= 'a' - 'A'
+				} else if c >= 0x80 {
+					return themeColors[camel(name)]
+				}
+				upper = false
+			}
+			buf[n] = c
+			n++
+		}
+		return themeColors[string(buf[:n])]
+	}
+	return themeColors[camel(name)]
 }
 
 func camel(s string) string {
@@ -1984,8 +2411,16 @@ func camel(s string) string {
 	return strings.Join(parts, "")
 }
 
-func validCSSColor(v string) bool {
-	v = strings.TrimSpace(v)
+func validCSSColorArb(v string) bool {
+	return validCSSColorMode(v, true)
+}
+
+func validCSSColorMode(v string, underscoreSpace bool) bool {
+	if underscoreSpace {
+		v = trimSpaceAndUnderscore(v)
+	} else {
+		v = strings.TrimSpace(v)
+	}
 	if v == "" {
 		return false
 	}
@@ -2005,31 +2440,69 @@ func validCSSColor(v string) bool {
 		}
 		return false
 	}
-	lower := strings.ToLower(v)
-	if open := strings.IndexByte(lower, '('); open > 0 && strings.HasSuffix(lower, ")") {
-		fn := strings.TrimSpace(lower[:open])
-		inner := lower[open+1 : len(lower)-1]
-		switch fn {
-		case "rgb", "rgba", "hsl", "hsla", "oklab", "oklch":
-			args := strings.FieldsFunc(inner, func(r rune) bool {
-				return r == ',' || r == '/' || r == ' ' || r == '\t' || r == '\n' || r == '\r'
-			})
-			return len(args) == 3 || len(args) == 4
-		case "color-mix":
-			return strings.HasPrefix(strings.TrimSpace(inner), "in ") && strings.Contains(inner, ",")
+	if open := strings.IndexByte(v, '('); open > 0 && v[len(v)-1] == ')' {
+		var fn string
+		if underscoreSpace {
+			fn = trimSpaceAndUnderscore(v[:open])
+		} else {
+			fn = strings.TrimSpace(v[:open])
+		}
+		inner := v[open+1 : len(v)-1]
+		switch {
+		case strings.EqualFold(fn, "rgb"), strings.EqualFold(fn, "rgba"),
+			strings.EqualFold(fn, "hsl"), strings.EqualFold(fn, "hsla"),
+			strings.EqualFold(fn, "oklab"), strings.EqualFold(fn, "oklch"):
+			count := 0
+			inField := false
+			for i := range len(inner) {
+				c := inner[i]
+				if c == ',' || c == '/' || c == ' ' || c == '\t' || c == '\n' || c == '\r' || (underscoreSpace && c == '_') {
+					inField = false
+				} else if !inField {
+					inField = true
+					count++
+					if count > 4 {
+						return false
+					}
+				}
+			}
+			return count == 3 || count == 4
+		case strings.EqualFold(fn, "color-mix"):
+			var trimmed string
+			if underscoreSpace {
+				trimmed = trimSpaceAndUnderscore(inner)
+			} else {
+				trimmed = strings.TrimSpace(inner)
+			}
+			if len(trimmed) < 3 {
+				return false
+			}
+			inSep := trimmed[2] == ' ' || (underscoreSpace && trimmed[2] == '_')
+			return inSep && strings.EqualFold(trimmed[:2], "in") && strings.IndexByte(inner, ',') >= 0
 		}
 		return false
 	}
-	// Standard CSS named colors.
-	return strings.Contains(cssNamedColors, " "+lower+" ")
+	// Standard CSS named colors (ASCII lowercase lookup into cssNamedColorSet).
+	if len(v) > 32 {
+		return false
+	}
+	var buf [32]byte
+	for i := range len(v) {
+		c := v[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		buf[i] = c
+	}
+	return cssNamedColorSet[string(buf[:len(v)])]
 }
 
 const cssNamedColors = " aliceblue antiquewhite aqua aquamarine azure beige bisque black blanchedalmond blue blueviolet brown burlywood cadetblue chartreuse chocolate coral cornflowerblue cornsilk crimson cyan darkblue darkcyan darkgoldenrod darkgray darkgreen darkgrey darkkhaki darkmagenta darkolivegreen darkorange darkorchid darkred darksalmon darkseagreen darkslateblue darkslategray darkslategrey darkturquoise darkviolet deeppink deepskyblue dimgray dimgrey dodgerblue firebrick floralwhite forestgreen fuchsia gainsboro ghostwhite gold goldenrod gray green greenyellow grey honeydew hotpink indianred indigo ivory khaki lavender lavenderblush lawngreen lemonchiffon lightblue lightcoral lightcyan lightgoldenrodyellow lightgray lightgreen lightgrey lightpink lightsalmon lightseagreen lightskyblue lightslategray lightslategrey lightsteelblue lightyellow lime limegreen linen magenta maroon mediumaquamarine mediumblue mediumorchid mediumpurple mediumseagreen mediumslateblue mediumspringgreen mediumturquoise mediumvioletred midnightblue mintcream mistyrose moccasin navajowhite navy oldlace olive olivedrab orange orangered orchid palegoldenrod palegreen paleturquoise palevioletred papayawhip peachpuff peru pink plum powderblue purple rebeccapurple red rosybrown royalblue saddlebrown salmon sandybrown seagreen seashell sienna silver skyblue slateblue slategray slategrey snow springgreen steelblue tan teal thistle tomato turquoise violet wheat white whitesmoke yellow yellowgreen "
 
-func splitTop(s string, sep rune) []string {
-	var parts []string
+func splitTopInto(s string, sep byte, parts []string) []string {
 	depth, start := 0, 0
-	for i, c := range s {
+	for i := range len(s) {
+		c := s[i]
 		switch {
 		case c == '(' || c == '[':
 			depth++
@@ -2037,14 +2510,13 @@ func splitTop(s string, sep rune) []string {
 			depth--
 		case c == sep && depth == 0:
 			parts = append(parts, strings.TrimSpace(s[start:i]))
-			start = i + len(string(c))
+			start = i + 1
 		}
 	}
 	return append(parts, strings.TrimSpace(s[start:]))
 }
 
-func cssWords(s string) []string {
-	var out []string
+func cssWordsArbInto(s string, out []string) []string {
 	depth, start := 0, -1
 	for i, c := range s {
 		switch {
@@ -2055,7 +2527,7 @@ func cssWords(s string) []string {
 			}
 		case c == ')' || c == ']':
 			depth--
-		case unicode.IsSpace(c) && depth == 0:
+		case (c == '_' || c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v' || (c >= 0x80 && unicode.IsSpace(c))) && depth == 0:
 			if start >= 0 {
 				out = append(out, s[start:i])
 				start = -1
@@ -2072,37 +2544,44 @@ func cssWords(s string) []string {
 	return out
 }
 
-func validCSSShadowList(s string, allowInsetSpread bool) bool {
-	s = strings.TrimSpace(s)
+func validCSSShadowListArb(s string, allowInsetSpread bool) bool {
+	s = trimSpaceAndUnderscore(s)
 	if s == "" || s == "none" {
 		return true
 	}
-	for _, part := range splitTop(s, ',') {
-		if !validCSSShadow(part, allowInsetSpread) {
+	var buf [4]string
+	for _, part := range splitTopInto(s, ',', buf[:0]) {
+		if !validCSSShadowArb(part, allowInsetSpread) {
 			return false
 		}
 	}
 	return true
 }
 
-func validCSSShadow(s string, allowInsetSpread bool) bool {
-	var lengths []float32
+func validCSSShadowArb(s string, allowInsetSpread bool) bool {
+	var lengths [4]float32
+	nLen := 0
 	insetSeen, colorSeen := false, false
-	for _, w := range cssWords(s) {
+	var wordBuf [8]string
+	for _, w := range cssWordsArbInto(s, wordBuf[:0]) {
 		if w == "inset" {
 			if !allowInsetSpread || insetSeen {
 				return false
 			}
 			insetSeen = true
 		} else if l, ok := cssLength(w); ok {
-			lengths = append(lengths, l)
-		} else if validCSSColor(w) && !colorSeen {
+			if nLen >= len(lengths) {
+				return false
+			}
+			lengths[nLen] = l
+			nLen++
+		} else if validCSSColorArb(w) && !colorSeen {
 			colorSeen = true
 		} else {
 			return false
 		}
 	}
-	switch len(lengths) {
+	switch nLen {
 	case 4:
 		return allowInsetSpread && lengths[2] >= 0
 	case 3:
@@ -2118,7 +2597,9 @@ func validCSSGradients(s string) bool {
 	if s == "" || s == "none" {
 		return true
 	}
-	for _, part := range splitTop(s, ',') {
+	var partBuf [4]string
+	var argBuf [8]string
+	for _, part := range splitTopInto(s, ',', partBuf[:0]) {
 		p := strings.TrimSpace(part)
 		open := strings.IndexByte(p, '(')
 		if open < 0 || !strings.HasSuffix(p, ")") {
@@ -2130,7 +2611,7 @@ func validCSSGradients(s string) bool {
 		default:
 			return false
 		}
-		if len(splitTop(p[open+1:len(p)-1], ',')) < 2 {
+		if len(splitTopInto(p[open+1:len(p)-1], ',', argBuf[:0])) < 2 {
 			return false
 		}
 	}
@@ -2138,26 +2619,29 @@ func validCSSGradients(s string) bool {
 }
 
 func validEnvLength(s string) bool {
-	inner := strings.TrimSpace(s)
+	inner := trimSpaceAndUnderscore(s)
+	isCalc := false
 	if c, ok := strings.CutPrefix(inner, "calc("); ok {
 		if !strings.HasSuffix(c, ")") {
 			return false
 		}
 		inner = strings.TrimSuffix(c, ")")
-		inner = strings.ReplaceAll(strings.ReplaceAll(inner, "+", " + "), ")-", ") - ")
+		isCalc = true
 	}
 	hasEnv := false
 	sign := 1
-	for _, w := range cssWords(inner) {
+	checkWord := func(w string) bool {
 		switch {
 		case w == "+":
 			sign = 1
+			return true
 		case w == "-":
 			sign = -1
+			return true
 		case strings.HasPrefix(w, "env(") && strings.HasSuffix(w, ")"):
-			name := strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(w, "env("), ")"))
+			name := trimSpaceAndUnderscore(w[4 : len(w)-1])
 			if i := strings.IndexByte(name, ','); i >= 0 {
-				name = strings.TrimSpace(name[:i])
+				name = trimSpaceAndUnderscore(name[:i])
 			}
 			if hasEnv || sign < 0 {
 				return false
@@ -2165,13 +2649,87 @@ func validEnvLength(s string) bool {
 			switch name {
 			case "safe-area-inset-top", "safe-area-inset-right", "safe-area-inset-bottom", "safe-area-inset-left", "keyboard-inset-height":
 				hasEnv = true
+				return true
 			default:
 				return false
 			}
 		default:
-			if _, ok := cssLength(w); !ok {
+			_, ok := cssLength(w)
+			return ok
+		}
+	}
+
+	if !isCalc {
+		var wordBuf [8]string
+		for _, w := range cssWordsArbInto(inner, wordBuf[:0]) {
+			if !checkWord(w) {
 				return false
 			}
+		}
+		return hasEnv
+	}
+
+	// Scan calc(...) tokens directly without ReplaceAll allocations:
+	// '+' and ')-' split into separate operator tokens just like ReplaceAll("+", " + ") and ReplaceAll(")-", ") - ").
+	depth := 0
+	start := -1
+	n := len(inner)
+	for i := 0; i < n; i++ {
+		c := inner[i]
+		if c == '(' || c == '[' {
+			depth++
+			if start < 0 {
+				start = i
+			}
+			continue
+		}
+		if c == ')' || c == ']' {
+			depth--
+			if depth == 0 && c == ')' && i+1 < n && inner[i+1] == '-' {
+				if start < 0 {
+					start = i
+				}
+				if !checkWord(inner[start : i+1]) {
+					return false
+				}
+				if !checkWord("-") {
+					return false
+				}
+				start = -1
+				i++
+			}
+			continue
+		}
+		if depth == 0 {
+			if c == '+' {
+				if start >= 0 {
+					if !checkWord(inner[start:i]) {
+						return false
+					}
+					start = -1
+				}
+				if !checkWord("+") {
+					return false
+				}
+				continue
+			}
+			if c == '_' || c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v' {
+				if start >= 0 {
+					if !checkWord(inner[start:i]) {
+						return false
+					}
+					start = -1
+				}
+				continue
+			}
+		}
+		if start < 0 {
+			start = i
+		}
+	}
+	if start >= 0 {
+		if !checkWord(inner[start:]) {
+			return false
 		}
 	}
 	return hasEnv

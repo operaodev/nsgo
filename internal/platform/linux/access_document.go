@@ -219,7 +219,11 @@ func entryTextNotify(text, pspec, entry uintptr) {
 		return
 	}
 	var start, end int32
-	gtkEditableGetSelectionBounds(text, &start, &end)
+	if r := restingCaret(accessText.fields[entry]); r != nil {
+		start, end = int32(min(r.bound, r.at)), int32(max(r.bound, r.at))
+	} else {
+		gtkEditableGetSelectionBounds(text, &start, &end)
+	}
 	was, ok := accessText.bounds[entry]
 	if !ok || was == [2]int32{start, end} {
 		return
@@ -300,8 +304,11 @@ func documentSelection(d *driver.AccessibilityDocument) (start, end int) {
 }
 
 func accessTextCaret(text uintptr) uint32 {
-	d, _ := documentFor(text)
+	d, v := documentFor(text)
 	if d == nil {
+		if r := restingCaret(v); r != nil {
+			return uint32(r.at)
+		}
 		return uint32(textSlot(slotGetCaretPosition, text))
 	}
 	_, end := documentSelection(d)
@@ -312,11 +319,19 @@ func accessTextCaret(text uintptr) uint32 {
 type gtkTextRange struct{ start, length uintptr }
 
 func accessTextSelection(text uintptr, n *uintptr, ranges *uintptr) int32 {
-	d, _ := documentFor(text)
+	d, v := documentFor(text)
 	if d == nil {
+		if r := restingCaret(v); r != nil {
+			return writeSelection(min(r.bound, r.at), max(r.bound, r.at), n, ranges)
+		}
 		return int32(textSlot(slotGetSelection, text, uintptr(unsafe.Pointer(n)), uintptr(unsafe.Pointer(ranges))))
 	}
 	start, end := documentSelection(d)
+	return writeSelection(start, end, n, ranges)
+}
+
+// writeSelection answers get_selection with the characters from start to end.
+func writeSelection(start, end int, n, ranges *uintptr) int32 {
 	if start == end {
 		return 0
 	}
@@ -444,15 +459,34 @@ func accessTextOffset(text uintptr, point *graphenePoint, offset *uint32) int32 
 
 // accessTextSetCaret and accessTextSetSelection leave a document's selection to its editor.
 func accessTextSetCaret(text uintptr, offset uint32) int32 {
-	if d, _ := documentFor(text); d == nil {
+	if d, v := documentFor(text); d == nil {
+		defer moveRestingCaret(v)()
 		return int32(textSlot(slotSetCaretPosition, text, uintptr(offset)))
 	}
 	return 0
 }
 
 func accessTextSetSelection(text uintptr, i uintptr, r *gtkTextRange) int32 {
-	if d, _ := documentFor(text); d == nil {
+	if d, v := documentFor(text); d == nil {
+		defer moveRestingCaret(v)()
 		return int32(textSlot(slotSetSelection, text, i, uintptr(unsafe.Pointer(r))))
 	}
 	return 0
+}
+
+// restingCaret is the caret of v, a field without the focus, or nil where GTK has it.
+func restingCaret(v *view) *entryCaret {
+	if v == nil || v.win == nil {
+		return nil
+	}
+	return v.win.resting[v]
+}
+
+// moveRestingCaret gives GTK the caret of v, a field without the focus, for AT-SPI to move, and returns what puts it at rest again.
+func moveRestingCaret(v *view) func() {
+	if restingCaret(v) == nil {
+		return func() {}
+	}
+	v.win.wakeCaret(v)
+	return func() { v.win.restCaret(v) }
 }

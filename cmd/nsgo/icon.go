@@ -25,6 +25,7 @@ import (
 	"text/template"
 
 	"github.com/nsgo-dev/nsgo/cmd/nsgo/apk"
+	"github.com/nsgo-dev/nsgo/image/svg"
 	projectcfg "github.com/nsgo-dev/nsgo/project"
 )
 
@@ -46,6 +47,11 @@ func (p *project) useDevIcons() {
 	}
 	if p.Dev.Icon.PNG != "" {
 		p.Icon.PNG = p.Dev.Icon.PNG
+		p.Icon.SVG = ""
+	}
+	if p.Dev.Icon.SVG != "" {
+		p.Icon.SVG = p.Dev.Icon.SVG
+		p.Icon.PNG = ""
 	}
 	if p.Dev.Icon.TVOS != "" {
 		p.Icon.TVOS = p.Dev.Icon.TVOS
@@ -58,9 +64,17 @@ func (p *project) useDevIcons() {
 	}
 }
 
-// iconImage decodes the project's PNG icon, nil when it has none.
+// defaultIconPath returns the project's shared PNG or SVG icon path, or "".
+func (p *project) defaultIconPath() string {
+	if p.Icon.PNG != "" {
+		return p.Icon.PNG
+	}
+	return p.Icon.SVG
+}
+
+// iconImage decodes the project's shared PNG or SVG icon, nil when it has none.
 func (p *project) iconImage() (image.Image, error) {
-	return readOptionalIcon(p.Icon.PNG)
+	return readOptionalIcon(p.defaultIconPath())
 }
 
 func (p *project) windowsIconImage() (image.Image, error) {
@@ -168,9 +182,21 @@ func readSquareIcon(path string) (image.Image, error) {
 	return img, nil
 }
 
-// readIcon decodes a PNG icon of any shape, such as the wide art an Apple
-// TV's icon fills with.
+// readIcon decodes a PNG or SVG icon of any shape, such as the wide art an
+// Apple TV's icon fills with. SVG icons are rasterized in pure Go onto a
+// 1024×1024 canvas, centered uniformly without stretching and preserving alpha.
 func readIcon(path string) (image.Image, error) {
+	if strings.EqualFold(filepath.Ext(path), ".svg") {
+		src, err := os.ReadFile(path)
+		if err != nil {
+			return nil, err
+		}
+		img, err := svg.Rasterize(src, 1024, 1024)
+		if err != nil {
+			return nil, fmt.Errorf("icon %s: %w", rel(path), err)
+		}
+		return img, nil
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
@@ -202,6 +228,9 @@ func scaled(img image.Image, size int) *image.NRGBA {
 // It reads the common formats directly, so a pixel does not allocate.
 func premultipliedAt(img image.Image, x, y int) (r, g, b, a uint32) {
 	switch m := img.(type) {
+	case *image.RGBA:
+		i := m.PixOffset(x, y)
+		return color.RGBA{R: m.Pix[i], G: m.Pix[i+1], B: m.Pix[i+2], A: m.Pix[i+3]}.RGBA()
 	case *image.NRGBA:
 		i := m.PixOffset(x, y)
 		return color.NRGBA{R: m.Pix[i], G: m.Pix[i+1], B: m.Pix[i+2], A: m.Pix[i+3]}.RGBA()
@@ -245,8 +274,9 @@ func scaledTo(img image.Image, w, h int) *image.NRGBA {
 
 // writeMacIcon puts the app's icon into a macOS bundle's Resources and
 // returns the Info.plist entries naming it. An Icon Composer .icon
-// compiles with actool on Xcode 26 or later; older Xcode uses a sibling
-// .icns or the PNG. An .icns is copied, and a PNG becomes an .icns.
+// compiles with actool on Xcode 26 or later; without it or on older Xcode,
+// a sibling .icns or the PNG or SVG is used. An .icns is copied, and a PNG
+// or SVG becomes an .icns.
 func writeMacIcon(ctx context.Context, p *project, resources string) (string, error) {
 	minimum, err := p.appleMinimum(nil)
 	if err != nil {
@@ -256,7 +286,11 @@ func writeMacIcon(ctx context.Context, p *project, resources string) (string, er
 	case ".icon":
 		version, err := actoolVersion(ctx)
 		if err != nil {
-			return "", err
+			if ctx.Err() != nil {
+				return "", err
+			}
+			// A Mac without Xcode has no actool, so the bundle uses its other icon.
+			return fallbackMacIcon(ctx, p, resources, "Xcode's actool is unavailable")
 		}
 		supported, err := actoolSupportsIconComposer(version)
 		if err != nil {
@@ -265,22 +299,7 @@ func writeMacIcon(ctx context.Context, p *project, resources string) (string, er
 		if supported {
 			return compileAssetsWith(ctx, version, []string{p.Icon.Apple}, iconAssetName(p.Icon.Apple), resources, "macosx", minimum, nil)
 		}
-		fallback := strings.TrimSuffix(p.Icon.Apple, ".icon") + ".icns"
-		if data, err := os.ReadFile(fallback); err == nil {
-			warnIn(ctx, "Xcode's actool does not support Icon Composer icons; using %s instead of %s", rel(fallback), rel(p.Icon.Apple))
-			return iconFilePlist, os.WriteFile(filepath.Join(resources, "AppIcon.icns"), data, 0o644)
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return "", err
-		}
-		img, err := p.iconImage()
-		if err != nil {
-			return "", err
-		}
-		if img == nil {
-			return "", fmt.Errorf("the Icon Composer app icon needs Xcode 26 or later; provide %s or a PNG icon", rel(fallback))
-		}
-		warnIn(ctx, "Xcode's actool does not support Icon Composer icons; using %s instead of %s", rel(p.Icon.PNG), rel(p.Icon.Apple))
-		return iconFilePlist, os.WriteFile(filepath.Join(resources, "AppIcon.icns"), icns(img), 0o644)
+		return fallbackMacIcon(ctx, p, resources, "Xcode's actool does not support Icon Composer icons")
 	case ".icns":
 		data, err := os.ReadFile(p.Icon.Apple)
 		if err != nil {
@@ -292,6 +311,28 @@ func writeMacIcon(ctx context.Context, p *project, resources string) (string, er
 	if img == nil || err != nil {
 		return "", err
 	}
+	return iconFilePlist, os.WriteFile(filepath.Join(resources, "AppIcon.icns"), icns(img), 0o644)
+}
+
+// fallbackMacIcon puts a sibling .icns or the app's PNG or SVG into the
+// bundle when actool cannot compile the Icon Composer icon; why says what
+// actool lacked.
+func fallbackMacIcon(ctx context.Context, p *project, resources, why string) (string, error) {
+	fallback := strings.TrimSuffix(p.Icon.Apple, ".icon") + ".icns"
+	if data, err := os.ReadFile(fallback); err == nil {
+		warnIn(ctx, "%s; using %s instead of %s", why, rel(fallback), rel(p.Icon.Apple))
+		return iconFilePlist, os.WriteFile(filepath.Join(resources, "AppIcon.icns"), data, 0o644)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
+	img, err := p.iconImage()
+	if err != nil {
+		return "", err
+	}
+	if img == nil {
+		return "", fmt.Errorf("the Icon Composer app icon needs Xcode 26 or later; provide %s or a PNG/SVG icon", rel(fallback))
+	}
+	warnIn(ctx, "%s; using %s instead of %s", why, rel(p.defaultIconPath()), rel(p.Icon.Apple))
 	return iconFilePlist, os.WriteFile(filepath.Join(resources, "AppIcon.icns"), icns(img), 0o644)
 }
 
@@ -326,7 +367,7 @@ func icns(img image.Image) []byte {
 	return out.Bytes()
 }
 
-// writeIOSAssets compiles the icon and launch screen into one asset catalog's output and returns the Info.plist entries naming the icon. tvOS uses its own layered icon and top shelf art.
+// writeIOSAssets compiles the icon and launch screen into one asset catalog's output and returns the Info.plist entries naming the icon. The app's device families choose the idioms, so an iPhone's app holds no iPad images. tvOS uses its own layered icon and top shelf art.
 func writeIOSAssets(ctx context.Context, p *project, sys *appleOS, app string, simulator bool) (string, error) {
 	minimum, err := p.appleMinimum(sys)
 	if err != nil {
@@ -336,6 +377,7 @@ func writeIOSAssets(ctx context.Context, p *project, sys *appleOS, app string, s
 	if sys == tvOS {
 		return writeTVOSIcon(ctx, p, app, sdk)
 	}
+	_, idioms := p.appleDevices(sys)
 	var inputs []string
 	var name string
 	var img image.Image
@@ -355,7 +397,7 @@ func writeIOSAssets(ctx context.Context, p *project, sys *appleOS, app string, s
 		if len(inputs) == 0 {
 			return "", nil
 		}
-		return compileIcon(ctx, inputs[0], app, sdk, minimum, sys.idioms)
+		return compileIcon(ctx, inputs[0], app, sdk, minimum, idioms)
 	}
 	tmp, err := os.MkdirTemp("", "nsgo-assets-")
 	if err != nil {
@@ -378,7 +420,7 @@ func writeIOSAssets(ctx context.Context, p *project, sys *appleOS, app string, s
 		}
 	}
 	inputs = append(inputs, catalog)
-	return compileAssets(ctx, inputs, name, app, sdk, minimum, sys.idioms)
+	return compileAssets(ctx, inputs, name, app, sdk, minimum, idioms)
 }
 
 // fullBleedIcon is img as iOS wants an app icon: opaque and filling its square. iOS rounds an icon itself and draws transparent pixels black, so the shared PNG, often a desktop tile inset on transparent corners as macOS's grid draws it, would show inside a black frame. A tile is cropped to fill the square, and its rounded corners take the color along its edge, which iOS's own mask then cuts away; artwork on a transparent background, with no tile, is laid on white. An opaque image is returned as it is.
@@ -456,7 +498,7 @@ func writeTVOSIcon(ctx context.Context, p *project, app, sdk string) (string, er
 	}
 	icon := p.Icon.TVOS
 	if icon == "" {
-		icon = p.Icon.PNG
+		icon = p.defaultIconPath()
 	}
 	switch filepath.Ext(icon) {
 	case "":
@@ -928,7 +970,7 @@ func writeLinuxIcon(p *project, dir string) error {
 			return err
 		}
 	}
-	desktop, err := p.linuxDesktopEntry(p.Name, types)
+	desktop, err := p.linuxDesktopEntry(p.outputStem(), types)
 	if err != nil {
 		return err
 	}
@@ -942,6 +984,11 @@ func (p *project) linuxDesktopEntry(execPath string, mimeTypes []string) ([]byte
 	if err := projectcfg.ValidateLinuxDesktop(p.Linux.Desktop); err != nil {
 		return nil, err
 	}
+	if len(p.Shortcuts) > 0 {
+		if _, ok := p.Linux.Desktop["Actions"]; ok {
+			return nil, fmt.Errorf("shortcuts and linux.desktop.Actions both declare Linux desktop actions")
+		}
+	}
 	n, err := p.appNames()
 	if err != nil {
 		return nil, err
@@ -953,6 +1000,7 @@ func (p *project) linuxDesktopEntry(execPath string, mimeTypes []string) ([]byte
 		MIMETypes:  mimeTypes,
 		URLSchemes: p.URLSchemes,
 		Categories: p.linuxCategories(),
+		Actions:    linuxDesktopActions(p.Shortcuts),
 	}
 	if n != nil {
 		entry.Name = n.names[n.source]
@@ -977,6 +1025,7 @@ type desktopData struct {
 	MIMETypes      []string
 	URLSchemes     []string
 	Categories     []string
+	Actions        []desktopActionData
 	Extra          [][2]string
 }
 
@@ -991,12 +1040,16 @@ func desktopExec(s string) string {
 	if strings.Contains(s, "%") {
 		prefix = "env -- "
 	}
+	return prefix + desktopExecArg(s)
+}
+
+func desktopExecArg(s string) string {
 	s = strings.NewReplacer(`\`, `\\`, `"`, `\"`, "`", "\\`", `$`, `\$`, `%`, `%%`).Replace(s)
-	return prefix + desktopString(`"`+s+`"`)
+	return desktopString(`"` + s + `"`)
 }
 
 var desktopEntry = template.Must(template.New("desktop").Funcs(template.FuncMap{
-	"s": desktopString, "exec": desktopExec,
+	"s": desktopString, "exec": desktopExec, "execArg": desktopExecArg,
 }).Parse(`[Desktop Entry]
 Type=Application
 Name={{s .Name}}
@@ -1013,8 +1066,20 @@ StartupWMClass={{.ID}}
 {{- if .Categories}}
 Categories={{range .Categories}}{{.}};{{end}}
 {{- end}}
+{{- if .Actions}}
+Actions={{range .Actions}}{{.ID}};{{end}}
+{{- end}}
 {{- range .Extra}}
 {{index . 0}}={{s (index . 1)}}
+{{- end}}
+{{- range .Actions}}
+
+[Desktop Action {{.ID}}]
+Name={{s .Name}}
+{{- if .Icon}}
+Icon={{s .Icon}}
+{{- end}}
+Exec={{exec $.Exec}} {{execArg (print "--nsgo-shortcut=" .Link)}}
 {{- end}}
 `))
 

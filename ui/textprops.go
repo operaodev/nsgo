@@ -24,6 +24,12 @@ func textNode(text string, read func() string, size core.Points, weight core.Fon
 	return core.Text{Content: txt, ContentFunc: fn, Style: core.Style{FontSize: size, FontWeight: weight, Color: c}}
 }
 
+// textLine builds a core.Text with s and lines from either text or read, preferring read.
+func textLine(text string, read func() string, s core.Style, lines int) core.Text {
+	txt, fn := textPair(text, read)
+	return core.Text{Content: txt, ContentFunc: fn, MaxLines: lines, Style: s}
+}
+
 // textBinding supplies the fallback when a control has no explicit name.
 func textBinding(text string, read func() string, fallback string, readFallback func() string) (string, func() string) {
 	switch {

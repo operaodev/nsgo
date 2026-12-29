@@ -36,6 +36,9 @@ var ariaRoles = map[driver.Role]string{
 	driver.RoleColumnHeader:     "columnheader",
 	driver.RoleRowHeader:        "rowheader",
 	driver.RoleCell:             "cell",
+	driver.RoleTabPanel:         "tabpanel",
+	driver.RoleList:             "list",
+	driver.RoleListItem:         "listitem",
 	driver.RoleListbox:          "listbox",
 	driver.RoleOption:           "option",
 	driver.RoleGroup:            "group",
@@ -47,6 +50,7 @@ var ariaRoles = map[driver.Role]string{
 	driver.RoleMenuItemCheckbox: "menuitemcheckbox",
 	driver.RoleMenuItemRadio:    "menuitemradio",
 	driver.RoleStatus:           "status",
+	driver.RoleTimer:            "timer",
 	driver.RoleSearchField:      "searchbox",
 }
 
@@ -119,6 +123,10 @@ func accessJSON(kind driver.ViewKind, p *driver.ViewProps) []byte {
 	if p.ElementsHidden {
 		o.boolean("hd", true)
 	}
+	if kind == driver.KindText && p.Accessible == driver.AccessibleNo && !p.ElementsHidden {
+		// Hide the drawn text alone; its attachment children stay reachable.
+		o.boolean("nt", true)
+	}
 	if checked != "" {
 		o.str("ck", checked)
 	}
@@ -142,6 +150,9 @@ func accessJSON(kind driver.ViewKind, p *driver.ViewProps) []byte {
 	}
 	if int(p.Orientation) < len(ariaOrientations) && ariaOrientations[p.Orientation] != "" {
 		o.str("or", ariaOrientations[p.Orientation])
+	}
+	if cur := p.Current.String(); cur != "" {
+		o.str("cur", cur)
 	}
 	if len(o.b) == 0 {
 		return nil

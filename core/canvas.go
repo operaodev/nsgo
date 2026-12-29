@@ -424,39 +424,11 @@ func (t *Tree) pickDrawingScales(d *Drawing) {
 		}
 	}
 	if d.Shaded() {
-		eachShaderImage(d, func(img *ImageSource) {
+		driver.EachShaderImage(d, func(img *ImageSource) {
 			if img.Scales != 0 {
 				*img = t.pickScale(*img)
 			}
 		})
-	}
-}
-
-// eachShaderImage calls fn with each image the shaders of d's ops read,
-// in copies of the shaders that d's ops then name: ops sharing a shader
-// (SetShader) share its copy.
-func eachShaderImage(d *Drawing, fn func(*ImageSource)) {
-	var copies map[*driver.Shader]*driver.Shader
-	for i := range d.Ops {
-		op := &d.Ops[i]
-		from := driver.PaintShader(op.Shader)
-		if from == nil || len(from.Images) == 0 {
-			continue
-		}
-		c := copies[from]
-		if c == nil {
-			s := *from
-			s.Images = slices.Clone(s.Images)
-			for j := range s.Images {
-				fn(&s.Images[j])
-			}
-			if copies == nil {
-				copies = map[*driver.Shader]*driver.Shader{}
-			}
-			c = &s
-			copies[from] = c
-		}
-		op.Shader = driver.NewShaderPaint(c)
 	}
 }
 
@@ -471,7 +443,7 @@ func (t *Tree) refuseDrawingImagesOwner(owner *Scope, d *Drawing) {
 		t.refuseImageOwner(owner, &d.Images[i])
 	}
 	if d.Shaded() {
-		eachShaderImage(d, func(img *ImageSource) { t.refuseImageOwner(owner, img) })
+		driver.EachShaderImage(d, func(img *ImageSource) { t.refuseImageOwner(owner, img) })
 	}
 }
 
@@ -489,18 +461,23 @@ func (t *Tree) canvasNodeAccepts(n *node, nodeID, action string) bool {
 	return !cn.Disabled && cn.HasAction(action)
 }
 
-// NewDrawing returns an empty drawing that measures, aligns and wraps its
-// text with text, as a Canvas records its drawings, for a drawing played
-// outside a canvas, such as by Scope.RenderDrawing or nsgotest.Render with
-// nsgotest.PlatformTextEngine. A nil engine approximates, as a zero
-// Drawing does.
+// NewDrawing returns an empty drawing that measures, aligns and wraps its text with text, for a drawing played outside an app, such as by nsgotest.Render with nsgotest.PlatformTextEngine. A nil engine approximates, as a zero Drawing does. In an app, Scope.NewDrawing measures with the platform's engine.
 func NewDrawing(text TextEngine) *Drawing { return driver.NewDrawing(text) }
+
+// NewDrawing returns an empty drawing that measures, aligns and wraps its text with the platform's text engine, as a Canvas records its drawings, for a drawing played outside a canvas, such as by RenderDrawing. Outside a tree it approximates, as NewDrawing(nil) does.
+func (cx *Scope) NewDrawing() *Drawing {
+	if t := cx.tree(); t != nil {
+		return driver.NewDrawing(t.text)
+	}
+	return driver.NewDrawing(nil)
+}
 
 // MeasureText returns the advance width and the metrics of text's first
 // line in font, laid out by the platform's text engine as a canvas measures
 // it (Drawing.TextMetrics): a column fitted to its widest text, a
 // monospaced font's character width. In a reactive function it follows changes
-// to the available fonts.
+// to the available fonts. It measures font at its own size: to fit a Text, which
+// follows the user's text size, multiply font.Size by Env.FontScale.
 func (cx *Scope) MeasureText(text string, font Font) TextMetrics {
 	if t := cx.tree(); t != nil {
 		if t.fontsRead == nil {

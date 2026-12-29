@@ -9,12 +9,13 @@ import (
 	"github.com/nsgo-dev/nsgo/internal/driver"
 )
 
-// Focus stays in the newest modal. Every active Tab stop keeps GTK focusable
+// Focus stays in the newest modal and what is above it. Every active Tab stop keeps GTK focusable
 // enabled so AT-SPI reports it as focusable to screen readers such as Orca;
 // NsgoView's focus vfunc declines GTK's directional traversal so mapping a
 // window does not focus a button or field on the app's behalf.
 func (v *view) focusKind() driver.ViewKind { return v.kind }
 func (v *view) focusHidden() bool          { return v.viewStyle().Hidden }
+func (v *view) focusDisabled() bool        { return v.viewProps().Disabled }
 func (v *view) focusDeleted() bool         { return v.deleted }
 func (v *view) focusChildren() []*view     { return v.children }
 func (v *view) focusParent() *view         { return v.parent }
@@ -37,22 +38,27 @@ func (w *window) invalidateFocusScope() {
 	w.focusScopeCache = nil
 }
 
-// focusableView reports whether v is a keyboard stop: an enabled field or a stop view that shows within the newest modal.
+// focusableView reports whether v is a keyboard stop: an enabled field or a stop view, in no disabled view, that shows within the newest modal or above it.
 func (w *window) focusableView(v *view) bool { return w.focusableIn(v, w.focusScope()) }
 
 // focusableIn is focusableView for a focus scope the caller found once, as Tab does for every view.
 func (w *window) focusableIn(v, scope *view) bool {
+	return w.reachableIn(v, scope) && v.focusStopSelf()
+}
+
+// reachableIn reports whether v shows in the window, in no disabled view, within scope or above it.
+func (w *window) reachableIn(v, scope *view) bool {
 	if v == nil || v.deleted {
 		return false
 	}
 	inside := false
 	for p := v; p != nil; p = p.parent {
-		if p.viewStyle().Hidden {
+		if p.viewStyle().Hidden || p.viewProps().Disabled {
 			return false
 		}
 		inside = inside || p == scope
 		if p == w.view(w.root) {
-			return inside && v.focusStopSelf()
+			return inside || above(v, scope)
 		}
 	}
 	return false
@@ -150,13 +156,13 @@ func (w *window) syncFocusableIncremental(detached, singles, subtrees []*view) {
 		return
 	}
 	scope := w.focusScope()
-	ancestorState := func(v *view) (inRoot, insideScope, parentHidden bool) {
+	ancestorState := func(v *view) (inRoot, insideScope, parentOff bool) {
 		for p := v.parent; p != nil; p = p.parent {
 			if p.deleted {
 				return false, false, false
 			}
-			if p.viewStyle().Hidden {
-				parentHidden = true
+			if p.viewStyle().Hidden || p.viewProps().Disabled {
+				parentOff = true
 			}
 			if p == scope {
 				insideScope = true
@@ -169,7 +175,7 @@ func (w *window) syncFocusableIncremental(detached, singles, subtrees []*view) {
 		if v == root {
 			inRoot = true
 		}
-		return inRoot, insideScope, parentHidden
+		return inRoot, insideScope || inRoot && above(v, scope), parentOff
 	}
 	set := func(v *view, viewFocus, editorFocus bool) {
 		w.setViewFocusable(v, viewFocus)
@@ -179,12 +185,12 @@ func (w *window) syncFocusableIncremental(detached, singles, subtrees []*view) {
 		if v == nil || v.deleted {
 			continue
 		}
-		inRoot, inside, hidden := ancestorState(v)
+		inRoot, inside, off := ancestorState(v)
 		if !inRoot {
 			set(v, false, false)
 			continue
 		}
-		stop := !hidden && !v.viewStyle().Hidden && (inside || v == scope) && v.focusStopSelf()
+		stop := !off && !v.viewStyle().Hidden && (inside || v == scope) && v.focusStopSelf()
 		viewFocus, editorFocus := widgetFocusableTargets(v.kind, stop)
 		set(v, viewFocus, editorFocus)
 	}
@@ -192,12 +198,12 @@ func (w *window) syncFocusableIncremental(detached, singles, subtrees []*view) {
 		if v == nil || v.deleted {
 			continue
 		}
-		inRoot, inside, hidden := ancestorState(v)
+		inRoot, inside, off := ancestorState(v)
 		if !inRoot {
 			w.clearFocusableSubtree(v)
 			continue
 		}
-		syncFocusSubtree(v, scope, inside, hidden, set)
+		syncFocusSubtree(v, scope, inside, off, set)
 	}
 }
 
@@ -206,6 +212,20 @@ func (w *window) focusedView() *view {
 		return w.controlFocus
 	}
 	return w.focusedEntry()
+}
+
+// focusOnTyping gives the focus to the field that takes typed text (driver.MountItem.Field) as a key starts some while nothing has it, and reports whether it did.
+func (w *window) focusOnTyping(keycode, keyval, state uint32) bool {
+	v := w.view(w.typing)
+	if v == nil || v.entry == 0 && v.textView == 0 || w.focus != nil || w.controlFocus != nil || w.focusedWeb() != nil {
+		return false
+	}
+	name, mods, _ := w.keyEvent(keycode, keyval, state, true)
+	if !driver.KeyTypes(name, keyCode(keycode), mods, false) {
+		return false
+	}
+	w.focusCommand(v, false)
+	return w.focus == v
 }
 
 // focusCommand applies ItemFocus. A single-line field is focused without GTK's select-on-focus: it keeps a selection set in the same batch, or else gets the caret at the end of its text.
@@ -219,7 +239,11 @@ func (w *window) focusCommand(v *view, selectionSet bool) {
 	}
 	w.setControlFocus(nil)
 	w.setEditorFocusable(v, true)
-	if gtkEntryGrabFocusWithoutSelecting(v.entry) != 0 && !selectionSet {
+	grabbed := gtkEntryGrabFocusWithoutSelecting(v.entry) != 0
+	if !w.entryRests(v) {
+		w.wakeCaret(v)
+	}
+	if grabbed && !selectionSet {
 		end := int32(utf8.RuneCountInString(w.editorText(v)))
 		gtkEditableSelectRegion(v.entry, end, end)
 	}
@@ -227,6 +251,12 @@ func (w *window) focusCommand(v *view, selectionSet bool) {
 
 // focusView grabs the actual GTK widget; focus reports then drive the engine's focus and focus-visible styles as they do for text fields.
 func (w *window) focusView(v *view) {
+	if v.web != nil {
+		if v.web.widget != 0 && w.reachableIn(v, w.focusScope()) {
+			gtkWidgetGrabFocus(v.web.widget)
+		}
+		return
+	}
 	if !w.focusableView(v) {
 		return
 	}
@@ -334,23 +364,47 @@ func (w *window) tabFrom(cur *view, back bool, dir driver.NativeFocusDirection) 
 	if canvas, part := w.focusedCanvasPart(); part != nil && cur == w.focusedView() {
 		current = tabStop{canvas, part}
 	}
-	scope := tabFocusScope(modalScope, current.view)
+	// Without a focus, Tab goes on from where a view that had it was.
+	in, start := current.view, (*view)(nil)
+	if in == nil {
+		in, start = w.view(w.focusStartIn), w.view(w.focusStart)
+		for p := start; p != nil; p = p.parent {
+			if p.viewProps().Disabled {
+				start = p // the walk leaves out what is in it
+			}
+		}
+	}
+	root, bound := w.view(w.root), modalScope
+	if in != nil && above(in, modalScope) {
+		bound = root
+	}
+	scope := tabFocusScope(bound, in)
+	for p := modalScope; p != nil; p = p.parent {
+		if p == scope {
+			scope = modalScope // around the modal, or none
+		}
+	}
 	var stops []tabStop
+	from := -1 // the stops before start's place
 	var walk func(*view)
 	walk = func(v *view) {
-		if v.deleted || v.viewStyle().Hidden || (v != scope && v.kind == driver.KindModal) {
+		if v.deleted || v.viewStyle().Hidden || v.viewProps().Disabled || (v != scope && v.kind == driver.KindModal) {
+			if v == start {
+				from = len(stops)
+			}
 			return
 		}
 		if w.focusableIn(v, modalScope) {
 			stops = append(stops, tabStop{view: v})
 		}
 		// Canvas parts have GTK widgets but are not children in the view tree.
-		if !v.viewProps().Disabled {
-			for i := range v.parts {
-				if v.parts[i].node.EffectiveActions() != 0 {
-					stops = append(stops, tabStop{v, &v.parts[i]})
-				}
+		for i := range v.parts {
+			if v.parts[i].node.EffectiveActions() != 0 {
+				stops = append(stops, tabStop{v, &v.parts[i]})
 			}
+		}
+		if v == start {
+			from = len(stops)
 		}
 		for _, c := range v.treeChildren() {
 			walk(c)
@@ -358,6 +412,14 @@ func (w *window) tabFrom(cur *view, back bool, dir driver.NativeFocusDirection) 
 	}
 	if scope != nil {
 		walk(scope)
+	}
+	// Tab goes on from the modal's stops to those of what is above it.
+	for p := scope; scope == modalScope && p != nil && p != root && p.parent != nil; p = p.parent {
+		for _, c := range p.parent.treeChildren() {
+			if above(c, modalScope) {
+				walk(c)
+			}
+		}
 	}
 	if len(stops) == 0 {
 		return scope != nil && scope != modalScope
@@ -371,6 +433,12 @@ func (w *window) tabFrom(cur *view, back bool, dir driver.NativeFocusDirection) 
 			next = (i + len(stops) - 1) % len(stops)
 		} else {
 			next = (i + 1) % len(stops)
+		}
+	} else if from >= 0 {
+		if back {
+			next = (from + len(stops) - 1) % len(stops)
+		} else {
+			next = from % len(stops)
 		}
 	}
 	// Keyboard traversal supersedes any earlier programmatic accessibility focus.

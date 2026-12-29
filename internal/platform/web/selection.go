@@ -42,9 +42,29 @@ func (s *surface) setSelection(v *view, p *driver.ViewProps) {
 			}
 		}
 	}
-	if p.SelectionArea != v.area {
-		v.area = p.SelectionArea
+	if p.SelectionArea != v.area || p.TouchResponder != v.touchResponder {
+		v.area, v.touchResponder = p.SelectionArea, p.TouchResponder
 		s.setFeel(v)
+	}
+}
+
+// touchResponderAt returns the nearest view around el that claims its
+// presses as the touch responder.
+func (s *surface) touchResponderAt(el js.Value) *view {
+	for ; el.Truthy() && !el.Equal(s.host); el = el.Get("parentElement") {
+		if v := s.viewOf(el); v != nil && v.touchResponder {
+			return v
+		}
+	}
+	return nil
+}
+
+// selectStart keeps a selection from starting in or from a view that claims
+// touches as the touch responder, such as a custom scroll bar over a
+// selection area.
+func (s *surface) selectStart(e js.Value) {
+	if s.touchResponderAt(e.Get("target")) != nil {
+		e.Call("preventDefault")
 	}
 }
 
@@ -78,7 +98,7 @@ func (s *surface) clearSelection() {
 // Ctrl+A, rather than the page, and clears the selection on Escape. It
 // reports whether it took the key.
 func (s *surface) selectKey(e js.Value) bool {
-	if e.Get("isComposing").Bool() || editing(s.doc.Get("activeElement")) {
+	if composingKey(e) || editing(s.doc.Get("activeElement")) {
 		return false
 	}
 	sel := js.Global().Call("getSelection")
@@ -124,23 +144,25 @@ func (s *surface) selectionChanged() {
 				area = v
 			}
 		}
-		if area != nil {
+		if area != nil && area.events.Has(driver.EventSelectionChange) {
 			from, to := area.el.Call("getBoundingClientRect"), r.Call("getBoundingClientRect")
 			box = driver.Bounds{
 				Origin: driver.Point{X: driver.Points(to.Get("left").Float() - from.Get("left").Float()), Y: driver.Points(to.Get("top").Float() - from.Get("top").Float())},
 				Size:   driver.Size{Width: driver.Points(to.Get("width").Float()), Height: driver.Points(to.Get("height").Float())},
 			}
-			text = sel.Call("toString").String()
+			text, _, _ = s.rangeText(r)
 			ranges = s.selectionRanges(area, r)
 			focus = s.selectionFocus(area, sel, r)
 		}
 	}
 	if s.selectedArea != nil && s.selectedArea != area {
-		s.send(s.selectedArea, driver.Event{Kind: driver.EventSelectionChange})
+		if s.selectedArea.events.Has(driver.EventSelectionChange) {
+			s.send(s.selectedArea, driver.Event{Kind: driver.EventSelectionChange})
+		}
 		s.selectedBox, s.selectedText, s.selectedRanges, s.selectedFocus = driver.Bounds{}, "", nil, driver.SelectedCaret{}
 	}
 	s.selectedArea = area
-	if area != nil && (box != s.selectedBox || text != s.selectedText || focus != s.selectedFocus || !slices.Equal(ranges, s.selectedRanges)) {
+	if area != nil && area.events.Has(driver.EventSelectionChange) && (box != s.selectedBox || text != s.selectedText || focus != s.selectedFocus || !slices.Equal(ranges, s.selectedRanges)) {
 		s.selectedBox, s.selectedText, s.selectedRanges, s.selectedFocus = box, text, ranges, focus
 		s.send(area, driver.Event{Kind: driver.EventSelectionChange, Point: box.Origin, Size: box.Size, Text: text, Ranges: ranges, SelectionFocus: focus})
 	}
@@ -170,16 +192,45 @@ func (s *surface) selectionFocus(area *view, sel, r js.Value) driver.SelectedCar
 	if node.Equal(r.Get("endContainer")) && offset.Int() == r.Get("endOffset").Int() {
 		affinity = driver.Upstream
 	}
-	return driver.SelectedCaret{ID: v.id, Caret: driver.Caret{Offset: jsTextLen(pre.Call("cloneContents").Get("textContent")), Affinity: affinity}}
+	return driver.SelectedCaret{ID: v.id, Caret: driver.Caret{Offset: jsRangeUTF16Len(pre.Call("cloneContents")), Affinity: affinity}}
+}
+
+// textsInRange returns the narrowest set of .nsgo-text elements under scope
+// that can intersect DOM range r, using r.commonAncestorContainer so
+// single-text or localized selections avoid scanning the entire area or host.
+func textsInRange(scope, r js.Value) []js.Value {
+	common := r.Get("commonAncestorContainer")
+	if common.Truthy() && scope.Call("contains", common).Bool() {
+		commonEl := common
+		if common.Get("nodeType").Int() != 1 {
+			commonEl = common.Get("parentElement")
+		}
+		if commonEl.Truthy() {
+			if single := commonEl.Call("closest", ".nsgo-text"); single.Truthy() && scope.Call("contains", single).Bool() {
+				return []js.Value{single}
+			}
+			nodes := commonEl.Call("querySelectorAll", ".nsgo-text")
+			out := make([]js.Value, nodes.Length())
+			for i := range out {
+				out[i] = nodes.Index(i)
+			}
+			return out
+		}
+	}
+	nodes := scope.Call("querySelectorAll", ".nsgo-text")
+	out := make([]js.Value, nodes.Length())
+	for i := range out {
+		out[i] = nodes.Index(i)
+	}
+	return out
 }
 
 // selectionRanges returns what each text of area has selected in DOM range r, as UTF-16 offsets of its content, in document order.
 func (s *surface) selectionRanges(area *view, r js.Value) []driver.SelectedRange {
 	var out []driver.SelectedRange
-	texts := area.el.Call("querySelectorAll", ".nsgo-text")
-	for i := range texts.Length() {
-		el := texts.Index(i)
-		if !r.Call("intersectsNode", el).Bool() || !s.userSelects(el) || el.Call("closest", ".nsgo-attachment").Truthy() {
+	selectCache := map[driver.NodeID]bool{}
+	for _, el := range textsInRange(area.el, r) {
+		if !r.Call("intersectsNode", el).Bool() || !s.userSelectsCached(el, selectCache) || el.Call("closest", ".nsgo-attachment").Truthy() {
 			continue
 		}
 		v := s.viewOf(el.Get("parentElement"))
@@ -197,8 +248,8 @@ func (s *surface) selectionRanges(area *view, r js.Value) []driver.SelectedRange
 		pre := s.doc.Call("createRange")
 		pre.Call("setStart", el, 0)
 		pre.Call("setEnd", part.Get("startContainer"), part.Get("startOffset"))
-		start := jsTextLen(pre.Call("cloneContents").Get("textContent"))
-		selLen := jsTextLen(part.Call("cloneContents").Get("textContent"))
+		start := jsRangeUTF16Len(pre.Call("cloneContents"))
+		selLen := jsRangeUTF16Len(part.Call("cloneContents"))
 		if selLen > 0 {
 			out = append(out, driver.SelectedRange{ID: v.id, Start: start, End: start + selLen})
 		}
@@ -206,11 +257,14 @@ func (s *surface) selectionRanges(area *view, r js.Value) []driver.SelectedRange
 	return out
 }
 
-func jsTextLen(v js.Value) int {
-	if v.Type() != js.TypeString {
-		return 0
+// jsRangeUTF16Len counts UTF-16 code units in a cloned range fragment, including
+// one unit per empty attachment placeholder to match driver.AttributedText offsets.
+func jsRangeUTF16Len(frag js.Value) int {
+	n := frag.Call("querySelectorAll", "[data-attachment]").Length()
+	if v := frag.Get("textContent"); v.Type() == js.TypeString {
+		n += len(utf16.Encode([]rune(v.String())))
 	}
-	return len(utf16.Encode([]rune(v.String())))
+	return n
 }
 
 // selectionScope returns the element Select All selects for a selection
@@ -234,7 +288,7 @@ func (s *surface) selectionScope(node js.Value) js.Value {
 	return scope
 }
 
-// copySelection writes a selection across texts as core.SelectionModel copies one: each text's selected part, hidden spans left out and an attachment as its copy text (data-copy) or else left out, texts on one row joined by a tab and the others by a line break. The browser would run the absolutely placed texts together, and leave attachments' copy texts out.
+// copySelection writes a selection across texts as rangeText joins it, where the browser would run the absolutely placed texts together and leave attachments' copy texts out.
 func (s *surface) copySelection(e js.Value) {
 	sel := js.Global().Call("getSelection")
 	if !sel.Truthy() || sel.Get("rangeCount").Int() == 0 || sel.Get("isCollapsed").Bool() {
@@ -244,16 +298,33 @@ func (s *surface) copySelection(e js.Value) {
 	if !s.host.Call("contains", r.Get("commonAncestorContainer")).Bool() {
 		return
 	}
+	text, item, plain := s.rangeText(r)
+	if plain {
+		return // the browser's copy is right
+	}
+	cd := e.Get("clipboardData")
+	cd.Call("setData", "text/plain", text)
+	if item != "" {
+		for _, rep := range decodeWebCopyItem(item) {
+			if rep.T != "" && rep.T != "text/plain" {
+				cd.Call("setData", rep.T, rep.V)
+			}
+		}
+	}
+	e.Call("preventDefault")
+}
+
+// rangeText is the text of DOM range r as core.SelectionModel copies a selection: each text's selected part, hidden spans left out and an attachment as its copy text (data-copy) or else left out, texts on one row joined by a tab and the others by a line break. item is the data-copy-item of the one attachment the range holds, "" for more, and plain whether the browser's own copy gives the same.
+func (s *surface) rangeText(r js.Value) (text, item string, plain bool) {
 	var parts []string
 	var rows []js.Value
 	var conts []bool
 	copied := false
 	singleItem := ""
 	multiItem := false
-	texts := s.host.Call("querySelectorAll", ".nsgo-text")
-	for i := range texts.Length() {
-		el := texts.Index(i)
-		if !r.Call("intersectsNode", el).Bool() || !s.userSelects(el) || el.Call("closest", ".nsgo-attachment").Truthy() {
+	selectCache := map[driver.NodeID]bool{}
+	for _, el := range textsInRange(s.host, r) {
+		if !r.Call("intersectsNode", el).Bool() || !s.userSelectsCached(el, selectCache) || el.Call("closest", ".nsgo-attachment").Truthy() {
 			continue
 		}
 		part := s.doc.Call("createRange")
@@ -302,9 +373,6 @@ func (s *surface) copySelection(e js.Value) {
 		rows = append(rows, el.Call("getBoundingClientRect"))
 		conts = append(conts, el.Call("hasAttribute", "data-continues").Bool())
 	}
-	if len(parts) < 2 && !copied && singleItem == "" {
-		return // the browser's copy is right
-	}
 	var out strings.Builder
 	for i, p := range parts {
 		if i > 0 && !conts[i] {
@@ -317,16 +385,7 @@ func (s *surface) copySelection(e js.Value) {
 		}
 		out.WriteString(p)
 	}
-	cd := e.Get("clipboardData")
-	cd.Call("setData", "text/plain", out.String())
-	if singleItem != "" {
-		for _, rep := range decodeWebCopyItem(singleItem) {
-			if rep.T != "" && rep.T != "text/plain" {
-				cd.Call("setData", rep.T, rep.V)
-			}
-		}
-	}
-	e.Call("preventDefault")
+	return out.String(), singleItem, len(parts) < 2 && !copied && singleItem == ""
 }
 
 type webCopyRep struct {
@@ -382,13 +441,80 @@ func decodeWebCopyItem(raw string) []webCopyRep {
 // userSelects reports whether the browser selects text in el: the
 // nearest element setting user-select decides.
 func (s *surface) userSelects(el js.Value) bool {
+	return s.userSelectsCached(el, nil)
+}
+
+// userSelectsCached checks whether el is selectable using Go-side view state
+// and per-pass memoization on ancestor views instead of repeatedly querying
+// DOM inline styles for every text node in a selection.
+func (s *surface) userSelectsCached(el js.Value, cache map[driver.NodeID]bool) bool {
+	if !el.Truthy() {
+		return true
+	}
+	// Check the .nsgo-text element itself first: its parent view stores Selectable.
+	if parent := el.Get("parentElement"); parent.Truthy() {
+		if v := s.viewOf(parent); v != nil && v.kind == driver.KindText && v.inner.Equal(el) {
+			switch v.selectable {
+			case driver.SelectableOff:
+				return false
+			case driver.SelectableOn:
+				return true
+			}
+		} else {
+			switch el.Get("style").Call("getPropertyValue", "user-select").String() {
+			case "none":
+				return false
+			case "text":
+				return true
+			}
+		}
+		el = parent
+	}
+	var chain []driver.NodeID
+	result := true
 	for ; el.Truthy() && !el.Equal(s.host); el = el.Get("parentElement") {
+		if v := s.viewOf(el); v != nil {
+			if cache != nil {
+				if cached, ok := cache[v.id]; ok {
+					result = cached
+					break
+				}
+			}
+			if v.kind != driver.KindInput {
+				switch {
+				case v.pressable() || v.hasGestures() || !v.area && v.events.Has(driver.EventTouch):
+					result = false
+					if cache != nil {
+						cache[v.id] = false
+					}
+					goto done
+				case v.area:
+					result = true
+					if cache != nil {
+						cache[v.id] = true
+					}
+					goto done
+				}
+			}
+			if cache != nil {
+				chain = append(chain, v.id)
+			}
+			continue
+		}
 		switch el.Get("style").Call("getPropertyValue", "user-select").String() {
 		case "none":
-			return false
+			result = false
+			goto done
 		case "text":
-			return true
+			result = true
+			goto done
 		}
 	}
-	return true
+done:
+	if cache != nil {
+		for _, id := range chain {
+			cache[id] = result
+		}
+	}
+	return result
 }

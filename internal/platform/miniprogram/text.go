@@ -166,11 +166,14 @@ type runPaint struct {
 	size  driver.Points
 	color driver.Color
 	// above is how far the baseline is below the top of a run.
-	above         driver.Points
-	letterSpacing driver.Points
-	decoration    driver.TextDecoration
+	above           driver.Points
+	letterSpacing   driver.Points
+	decoration      driver.TextDecoration
+	decorationStyle driver.TextDecorationStyle
 	// decorationColor is the lines' color, color's when 0.
-	decorationColor driver.Color
+	decorationColor     driver.Color
+	decorationThickness driver.Points
+	underlineTop        driver.Points
 }
 
 type fontMetrics struct {
@@ -178,13 +181,66 @@ type fontMetrics struct {
 }
 
 func (e *TextEngine) newRunStyle(t driver.TextStyle) runStyle {
+	lh := t.LineHeight
+	if lh <= 0 {
+		lh = t.Font.Size * 1.2
+	}
+	font := canvasFont(t.Font)
+	fm := e.fontMetrics(font, t.Font.Language, t.Font.Size)
+	above := lh/2 + (fm.ascent-fm.descent)/2
+	thick := float64(t.DecorationThickness)
+	if thick <= 0 {
+		thick = math.Max(1, float64(t.Font.Size)/14)
+	}
+	underlineTop := t.UnderlineTop(float64(t.Font.Size)*0.1, thick, float64(fm.descent))
+
 	css := fontCSS(t.Font) + "color:" + webstyle.Color(t.Color) + ";"
-	if t.Decoration != 0 {
+	if webstyle.HasZigzagDecoration(t) {
+		col := t.DecorationColor
+		if col == 0 {
+			col = t.Color
+		}
+		img, w, h := webstyle.ZigzagDecorationSVG(col, driver.Points(thick))
+		size := webstyle.Px(driver.Points(w)) + " " + webstyle.Px(driver.Points(h))
+		var imgs, sizes, repeats, positions []string
+		maxBottom := float64(lh)
+		if t.Decoration&driver.TextDecorationUnderline != 0 {
+			midY := float64(above) + underlineTop + thick/2
+			topY := midY - h/2
+			imgs = append(imgs, img)
+			sizes = append(sizes, size)
+			repeats = append(repeats, "repeat-x")
+			positions = append(positions, "0px "+webstyle.Px(driver.Points(topY)))
+			maxBottom = max(maxBottom, topY+h)
+		}
+		if t.Decoration&driver.TextDecorationLineThrough != 0 {
+			midY := float64(above) - float64(t.Font.Size)*0.3 + math.Max(1, float64(t.Font.Size)/14)/2
+			topY := midY - h/2
+			imgs = append(imgs, img)
+			sizes = append(sizes, size)
+			repeats = append(repeats, "repeat-x")
+			positions = append(positions, "0px "+webstyle.Px(driver.Points(topY)))
+			maxBottom = max(maxBottom, topY+h)
+		}
+		css += "background-image:" + strings.Join(imgs, ",") +
+			";background-size:" + strings.Join(sizes, ",") +
+			";background-repeat:" + strings.Join(repeats, ",") +
+			";background-position:" + strings.Join(positions, ",") + ";"
+		if maxBottom > float64(lh) {
+			css += "padding-bottom:" + webstyle.Px(driver.Points(maxBottom-float64(lh))) + ";"
+		}
+	} else if t.Decoration != 0 {
 		css += "text-decoration:" + webstyle.Decoration(t.Decoration) + " " + webstyle.DecorationStyles[t.DecorationStyle]
 		if t.DecorationColor != 0 {
 			css += " " + webstyle.Color(t.DecorationColor)
 		}
 		css += ";"
+		if t.DecorationThickness > 0 {
+			css += "text-decoration-thickness:" + webstyle.Px(t.DecorationThickness) + ";"
+		}
+		if o, ok := t.UnderlineOffset.Points(); ok {
+			css += "text-underline-offset:" + webstyle.Px(o) + ";"
+		}
 	}
 	if t.LetterSpacing != 0 {
 		css += "letter-spacing:" + webstyle.Px(t.LetterSpacing) + ";"
@@ -192,12 +248,6 @@ func (e *TextEngine) newRunStyle(t driver.TextStyle) runStyle {
 	if t.Font.Variant&driver.FontTabularNums != 0 {
 		css += "font-variant-numeric:tabular-nums;"
 	}
-	lh := t.LineHeight
-	if lh <= 0 {
-		lh = t.Font.Size * 1.2
-	}
-	font := canvasFont(t.Font)
-	fm := e.fontMetrics(font, t.Font.Language, t.Font.Size)
 	st := runStyle{
 		font:          font,
 		css:           css,
@@ -211,8 +261,18 @@ func (e *TextEngine) newRunStyle(t driver.TextStyle) runStyle {
 		xHeight:       fm.xHeight,
 		capHeight:     fm.capHeight,
 	}
-	st.paint = runPaint{font: font, size: t.Font.Size, color: t.Color, above: st.above(), letterSpacing: t.LetterSpacing,
-		decoration: t.Decoration, decorationColor: t.DecorationColor}
+	st.paint = runPaint{
+		font:                font,
+		size:                t.Font.Size,
+		color:               t.Color,
+		above:               above,
+		letterSpacing:       t.LetterSpacing,
+		decoration:          t.Decoration,
+		decorationStyle:     t.DecorationStyle,
+		decorationColor:     t.DecorationColor,
+		decorationThickness: driver.Points(thick),
+		underlineTop:        driver.Points(underlineTop),
+	}
 	return st
 }
 
@@ -344,6 +404,12 @@ type prepared struct {
 	paragraphs [][]piece
 	// starts are the paragraphs' byte offsets.
 	starts []int
+	// advances are how wide each character is, by its first byte, and
+	// styleAt and attachmentAt each byte's style and attachment, for
+	// brokenLines; nil when lines break automatically.
+	advances     []driver.Points
+	styleAt      func(int) int
+	attachmentAt map[int]int
 }
 
 // Prepare implements driver.TextEngine.
@@ -418,6 +484,10 @@ func (e *TextEngine) Prepare(t *driver.AttributedText) driver.PreparedText {
 		p.paragraphs = append(p.paragraphs, pieces)
 		start += len(para) + 1
 	}
+	if t.Style.LineBreak != 0 {
+		p.styleAt, p.attachmentAt = styleAt, attachmentAt
+		p.measureCharacters()
+	}
 	return p
 }
 
@@ -470,6 +540,9 @@ type line struct {
 // lines breaks the text at maxWidth (Auto: only at line breaks), with
 // the line limit applied; cut marks a last line that lost what followed.
 func (p *prepared) lines(maxWidth driver.Points) []line {
+	if p.advances != nil {
+		return p.limitLines(p.brokenLines(maxWidth))
+	}
 	limit := !maxWidth.IsAuto()
 	indent := max(p.t.Style.Indent, 0)
 	var out []line
@@ -497,6 +570,11 @@ func (p *prepared) lines(maxWidth driver.Points) []line {
 		}
 		out = append(out, ln)
 	}
+	return p.limitLines(out)
+}
+
+// limitLines cuts out at the line limit.
+func (p *prepared) limitLines(out []line) []line {
 	if n := p.t.MaxLines; n > 0 && len(out) > n {
 		out = out[:n]
 		out[n-1].cut = true
@@ -952,6 +1030,7 @@ func (p *prepared) carets(lines []line, boxes []driver.TextLine) driver.CaretLay
 }
 
 // Release implements driver.TextLayout.
+func (*TextLayout) Retain()  {}
 func (*TextLayout) Release() {}
 
 // TextLines implements core.LineLayout.

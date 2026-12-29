@@ -67,6 +67,8 @@ type Select[T comparable] struct {
 	// Width, MinWidth or MaxWidth for narrow or FitContent fields with
 	// virtualized or searchable lists). Ignored when presented as a sheet.
 	PopupStyle core.Style
+	// OnFocusIn and OnFocusOut are base.Select's.
+	OnFocusIn, OnFocusOut func()
 }
 
 // optionItems are options as a list's, valued by their index.
@@ -87,12 +89,18 @@ func optionItemsFunc[T comparable](options func() []Option[T]) func() []base.Sel
 
 // optionRow draws an option of a list.
 func optionRow[T comparable](_ *core.Scope, o Option[T], id string) core.Node {
-	var children []core.Node
+	capN := 1
+	if o.Leading != nil {
+		capN++
+	}
+	if o.Trailing != nil {
+		capN++
+	}
+	children := make([]core.Node, 0, capN)
 	if o.Leading != nil {
 		children = append(children, o.Leading)
 	}
-	children = append(children, core.Text{ContentFunc: o.label, MaxLines: 1,
-		Style: TypeBody.Merge(core.Style{FlexGrow: 1, FlexShrink: core.Shrink(1), Color: core.ColorText})})
+	children = append(children, core.Text{ContentFunc: o.label, MaxLines: 1, Style: menuItemTextDefaultStyle})
 	if o.Trailing != nil {
 		children = append(children, o.Trailing)
 	}
@@ -147,7 +155,7 @@ func (s Select[T]) render(cx *core.Scope, compact bool) core.Node {
 	row := listRowStyle(present)
 	group := listGroupStyle()
 	popup, backdrop := pickerSurface(cx, present)
-	if present != base.PresentSheet {
+	if present != base.PresentSheet && !s.PopupStyle.IsZero() {
 		surface := popup
 		popup = func() core.Style { return surface().Merge(s.PopupStyle) }
 	}
@@ -156,7 +164,7 @@ func (s Select[T]) render(cx *core.Scope, compact bool) core.Node {
 	if present != base.PresentSheet {
 		end = popupFaded
 	}
-	b := base.Select{Items: optionItemsFunc(options), Disabled: s.Disabled, Presentation: present, Placement: s.Placement, Align: s.Align, Open: open.Get, OnOpenChange: func(v bool, _ base.Reason) { open.Set(v) },
+	b := base.Select{OnFocusIn: s.OnFocusIn, OnFocusOut: s.OnFocusOut, Items: optionItemsFunc(options), Disabled: s.Disabled, Presentation: present, Placement: s.Placement, Align: s.Align, Open: open.Get, OnOpenChange: func(v bool, _ base.Reason) { open.Set(v) },
 		Value: func() *string {
 			if i := chosen.Get(); i >= 0 {
 				return new(strconv.Itoa(i))
@@ -208,7 +216,7 @@ func (s Select[T]) render(cx *core.Scope, compact bool) core.Node {
 		b.Empty = empty
 	}
 	if s.OnClear != nil {
-		b.Cleanable, b.ClearButton, b.ClearButtonStyle, b.ClearButtonLabel = true, clearMark(cx), clearStyle, locales.ListClear(cx)
+		b.Cleanable, b.ClearButton, b.ClearButtonStyle, b.ClearButtonLabelFunc = true, clearMark(cx), clearStyle, func() string { return locales.ListClear(cx) }
 	}
 	return b
 }

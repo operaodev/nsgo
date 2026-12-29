@@ -9,6 +9,7 @@ import java.util.Map;
 public class WebView extends ViewGroup {
     private final WebSettings settings = new WebSettings();
     public WebViewClient client;
+    public WebChromeClient chrome;
     public final Map<String, Object> jsInterfaces = new HashMap<>();
     public String currentUrl = "";
     public String currentTitle = "";
@@ -23,11 +24,23 @@ public class WebView extends ViewGroup {
     public String lastLoadedHTML = "";
     public Map<String, String> lastHeaders;
     public String lastEvaluatedScript = "";
+    public ValueCallback<String> lastEvaluatedCallback;
+    public DownloadListener downloads;
     public boolean stopLoadingCalled;
     public WebViewClient clientAtStopLoading;
 
+    public static boolean debugging;
+
+    /** What making a WebView throws, as without a provider; null makes one. */
+    public static RuntimeException failure;
+
     public WebView(Context context) {
         super(context);
+        if (failure != null) throw failure;
+    }
+
+    public static void setWebContentsDebuggingEnabled(boolean enabled) {
+        debugging = enabled;
     }
 
     public WebSettings getSettings() {
@@ -46,12 +59,17 @@ public class WebView extends ViewGroup {
         this.client = client;
     }
 
-    public void setWebChromeClient(WebChromeClient client) {}
+    public void setWebChromeClient(WebChromeClient client) {
+        this.chrome = client;
+    }
 
-    public void setDownloadListener(DownloadListener listener) {}
+    public void setDownloadListener(DownloadListener listener) {
+        downloads = listener;
+    }
 
     public void evaluateJavascript(String script, ValueCallback<String> resultCallback) {
         lastEvaluatedScript = script;
+        lastEvaluatedCallback = resultCallback;
     }
 
     public String getUrl() {
@@ -119,9 +137,25 @@ public class WebView extends ViewGroup {
         reloadCalls++;
     }
 
-    public void goBack() {}
+    /** The history copyBackForwardList names, and the steps taken in it: goBack and goForward as "back" and "forward", goBackOrForward as its number. */
+    public WebBackForwardList history = new WebBackForwardList(1);
+    public final java.util.List<String> steps = new java.util.ArrayList<>();
 
-    public void goForward() {}
+    public WebBackForwardList copyBackForwardList() {
+        return history;
+    }
+
+    public void goBack() {
+        steps.add("back");
+    }
+
+    public void goForward() {
+        steps.add("forward");
+    }
+
+    public void goBackOrForward(int by) {
+        steps.add(String.valueOf(by));
+    }
 
     public void stopLoading() {
         stopLoadingCalled = true;

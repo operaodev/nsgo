@@ -2,6 +2,7 @@ package core
 
 import (
 	"encoding/binary"
+	"hash/maphash"
 	"math"
 	"slices"
 	"strings"
@@ -35,7 +36,8 @@ type Style struct {
 	FlexShrink   FlexShrink
 	FlexBasis    Length
 
-	Width, Height       Length
+	Width, Height Length
+	// MinWidth and MinHeight take MinContent, MaxContent and FitContent on flex items only: children of a grid, a ZStack or a block box, and absolute and fixed views, ignore them, with a warning in the log.
 	MinWidth, MinHeight Length
 	MaxWidth, MaxHeight Length
 	// AspectRatio is width divided by height; 0 is unset.
@@ -64,6 +66,8 @@ type Style struct {
 	// node first in the tree.
 	ZIndex int
 
+	// Margin is the space around the node; its sides may be negative. Auto is
+	// not a margin value and lays out as 0: AutoMargin makes a side auto.
 	Margin Edges
 	// AutoMargin makes the margins on those sides auto: they take the free
 	// space, centering a node between two of them.
@@ -94,8 +98,11 @@ type Style struct {
 	// Gradients are drawn over Background, the first on top. A state
 	// style that sets Background and no Gradients replaces them, so press
 	// feedback shows.
-	Gradients    []Gradient
-	CornerRadius Points
+	Gradients []Gradient
+	// BackgroundClip draws Background and Gradients in the box, or (on Text
+	// views) only in the glyphs of the node's own text.
+	BackgroundClip BackgroundClip
+	CornerRadius   Points
 	// CornerRadii, when set, gives each corner its own radius instead of
 	// CornerRadius.
 	CornerRadii Corners
@@ -134,7 +141,9 @@ type Style struct {
 	Overflow             Overflow
 	OverflowX, OverflowY Overflow
 	// ShadowColor, ShadowOffset and ShadowRadius are React Native's
-	// shadow: ShadowRadius is the blur's standard deviation.
+	// shadow: ShadowRadius is the blur's standard deviation. It is the
+	// shadow of the box when the node has a background, else of what the
+	// node draws.
 	ShadowColor  Color
 	ShadowOffset Point
 	ShadowRadius Points
@@ -143,7 +152,7 @@ type Style struct {
 	Shadows []BoxShadow
 	// Filters change what the node and its children draw, in order.
 	Filters []Filter
-	// BackdropFilters change what is behind the node, seen through its background, as CSS's backdrop-filter does: Blur frosts it by its radius, and brightness, contrast, grayscale, hue rotation, invert, opacity, saturate and sepia change its colors; a drop shadow draws nothing. A blur without color filters on iOS draws the system material BackdropMaterial (or a view's IOS.BackdropMaterial) names; a blur with a material other than BackdropUltraThin draws that material on iOS and AppKit's closest one on macOS, leaving color filters out, and in a transparent window, panel or anchored overlay panel on macOS it blends behind the window within the view's corners, as it does in a popup shown past its window on Windows 11. Android draws the blur and color filters from Android 12 and only the background before it. GlassEffect replaces the filters with glass on iOS and macOS 26 and Android 13 or later. Set a blur as a fallback. GlassInteractive enables press feedback on macOS 27, iOS 26 and Android 13 or later.
+	// BackdropFilters change what is behind the node, seen through its background, as CSS's backdrop-filter does: Blur frosts it by its radius, and brightness, contrast, grayscale, hue rotation, invert, opacity, saturate and sepia change its colors; a drop shadow draws nothing. A blur without color filters on iOS draws the system material BackdropMaterial (or a view's IOS.BackdropMaterial) names; a blur with a material other than BackdropUltraThin draws that material on iOS and AppKit's closest one on macOS, leaving color filters out, and in a transparent window, panel or anchored overlay panel on macOS it blends behind the window within the view's corners, as it does in a popup shown past its window on Windows 11 and on Linux compositors that blur behind popups. Android draws the blur and color filters from Android 12 and only the background before it. GlassEffect replaces the filters with glass on iOS and macOS 26 and Android 13 or later. Set a blur as a fallback. GlassInteractive enables press feedback on macOS 27, iOS 26 and Android 13 or later.
 	BackdropFilters  []Filter
 	BackdropMaterial BackdropMaterial
 	GlassEffect      GlassEffect
@@ -244,7 +253,12 @@ type Style struct {
 	// TextIndent starts the first line of every paragraph, the text's
 	// first line and each line after a newline, this far in from its
 	// leading edge, as CSS's text-indent does; 0 or less is none.
-	TextIndent     Points
+	TextIndent Points
+	// LineBreak is where the lines of a text may break, which text
+	// inherits; the zero value inherits, and LineBreakAuto, what a text
+	// under no other does, undoes an inherited one. It is the paragraph's:
+	// a span that sets it changes nothing, and inputs ignore it.
+	LineBreak      LineBreak
 	TextDecoration TextDecoration
 	// TextDecorationStyle draws the decoration's lines solid, double,
 	// dotted, dashed, wavy or zigzag; TextDecorationColor colors them, the
@@ -345,7 +359,7 @@ func (s *Style) hasDeferredColorFields() bool {
 }
 
 func (s *Style) usesPalette() bool {
-	if s == nil {
+	if s == nil || s == &zeroStyle {
 		return false
 	}
 	if s.hasDeferredColorFields() && (colorUsesPalette(s.Background) || colorUsesPalette(s.BorderColor) ||
@@ -356,7 +370,7 @@ func (s *Style) usesPalette() bool {
 		colorUsesPalette(s.SelectionColor) || colorUsesPalette(s.CaretColor) || colorUsesPalette(s.PlaceholderColor)) {
 		return true
 	}
-	if driver.PaintUsesPalette(s.Fill) || driver.PaintUsesPalette(s.Stroke) {
+	if (s.Fill.IsSet() && driver.PaintUsesPalette(s.Fill)) || (s.Stroke.IsSet() && driver.PaintUsesPalette(s.Stroke)) {
 		return true
 	}
 	for _, sh := range s.Shadows {
@@ -387,6 +401,9 @@ func (s *Style) usesPalette() bool {
 				return true
 			}
 		}
+	}
+	if !s.hasStateStyles() {
+		return false
 	}
 	for _, sp := range s.states().slots {
 		if *sp != nil && (*sp).usesPalette() {
@@ -625,6 +642,19 @@ const (
 	BorderCurveContinuous
 )
 
+// BackgroundClip says where a node's Background and Gradients draw.
+type BackgroundClip uint8
+
+const (
+	// BackgroundClipBorderBox fills the node's box, as CSS's border-box.
+	BackgroundClipBorderBox BackgroundClip = iota + 1
+	// BackgroundClipText fills only the glyphs of a Text node's own text:
+	// with a transparent text color a gradient becomes the text's color.
+	// Applies to Text views only; on non-Text views, Background and
+	// Gradients draw nothing rather than clipping onto descendant text.
+	BackgroundClipText
+)
+
 // Visibility says whether a node is seen while it keeps its place.
 type Visibility uint8
 
@@ -732,7 +762,8 @@ const (
 // ordinary items do not shrink (0), while growing items (FlexGrow > 0),
 // scroll views along their scroll axis, and auto-sized wrappers around
 // them shrink to fit (1). Direct children of a Scroll along its scroll
-// axis default to 0. Make an explicit factor with Shrink, or use NoShrink
+// axis default to 0, but for scroll views and their wrappers in one with
+// FlexContent. Make an explicit factor with Shrink, or use NoShrink
 // for 0.
 type FlexShrink struct {
 	value float32
@@ -926,6 +957,7 @@ func (s Style) Merge(o Style) Style {
 	set(&s.BackgroundInsetTop, o.BackgroundInsetTop)
 	set(&s.BackgroundInsetBottom, o.BackgroundInsetBottom)
 	setSlice(&s.Gradients, o.Gradients)
+	set(&s.BackgroundClip, o.BackgroundClip)
 	set(&s.CornerRadius, o.CornerRadius)
 	set(&s.CornerRadii, o.CornerRadii)
 	set(&s.BorderCurve, o.BorderCurve)
@@ -1100,6 +1132,7 @@ func (s *Style) mergeText(o Style) {
 	}
 	set(&s.TextAlign, o.TextAlign)
 	set(&s.TextIndent, o.TextIndent)
+	set(&s.LineBreak, o.LineBreak)
 	set(&s.TextDecoration, o.TextDecoration)
 	set(&s.TextDecorationStyle, o.TextDecorationStyle)
 	set(&s.TextDecorationColor, o.TextDecorationColor)
@@ -1164,6 +1197,7 @@ type textFields struct {
 	LineHeight, LetterSpacing Points
 	TextAlign                 TextAlign
 	TextIndent                Points
+	LineBreak                 LineBreak
 	TextDecoration            TextDecoration
 	SelectionColor            Color
 	TextDecorationStyle       TextDecorationStyle
@@ -1204,6 +1238,9 @@ func (s *Style) inherit(parent textFields) textFields {
 }
 
 func (s *Style) inheritWithPalette(parent textFields, pal driver.ColorLookup) textFields {
+	if s == &zeroStyle && parent.LineHeightEm == 0 && parent.LetterSpacingEm == 0 {
+		return parent
+	}
 	t := parent
 	if s.Color.IsDeferred() {
 		if s.Color != CurrentColor {
@@ -1225,6 +1262,7 @@ func (s *Style) inheritWithPalette(parent textFields, pal driver.ColorLookup) te
 	}
 	set(&t.TextAlign, s.TextAlign)
 	set(&t.TextIndent, s.TextIndent)
+	set(&t.LineBreak, s.LineBreak)
 	set(&t.TextDecoration, s.TextDecoration)
 	set(&t.TextDecorationStyle, s.TextDecorationStyle)
 	set(&t.TextDecorationColor, s.TextDecorationColor)
@@ -1355,6 +1393,9 @@ func (s *textFields) textStyleWithPalette(pal driver.ColorLookup) driver.TextSty
 		Decoration:    s.TextDecoration &^ TextDecorationNone,
 		Antialiased:   s.FontSmoothing == FontSmoothingAntialiased,
 	}
+	if s.LineBreak != LineBreakAuto {
+		t.LineBreak = s.LineBreak
+	}
 	if t.Decoration != 0 {
 		if s.TextDecorationStyle > DecorationSolid {
 			t.DecorationStyle = s.TextDecorationStyle
@@ -1405,42 +1446,110 @@ func (s *Style) viewStyle(size Size, color Color, rtl bool) driver.ViewStyle {
 	return s.viewStyleWithPalette(size, color, rtl, nil)
 }
 
-func (s *Style) viewStyleWithPalette(size Size, color Color, rtl bool, pal driver.ColorLookup) driver.ViewStyle {
-	border := func(c Color, width Points) Color {
-		if c.IsDeferred() {
-			return driver.ResolveColor(c, color, pal)
-		}
-		if c == 0 && width > 0 {
-			return color
-		}
+func resolveColor(c, current Color, pal driver.ColorLookup) Color {
+	if !c.IsDeferred() {
 		return c
 	}
-	v := driver.ViewStyle{
-		Background:        driver.ResolveColor(s.Background, color, pal),
-		CornerRadius:      s.CornerRadius,
-		ContinuousCorners: s.BorderCurve == BorderCurveContinuous,
-		BorderWidth:       s.BorderWidth,
-		BorderColor:       border(s.BorderColor, s.BorderWidth),
-		Opacity:           s.Opacity.Value(),
-		Clip:              s.clips(),
-		ShadowColor:       driver.ResolveColor(s.ShadowColor, color, pal),
-		ShadowOffset:      s.ShadowOffset,
-		ShadowRadius:      s.ShadowRadius,
-		TintColor:         driver.ResolveColor(s.TintColor, color, pal),
-		Cursor:            s.Cursor,
-		BackfaceHidden:    s.BackfaceHidden,
-		ChildPerspective:  max(s.Perspective, 0),
-		BlendMode:         s.BlendMode,
-		Material:          s.BackdropMaterial,
-		Glass:             s.GlassEffect,
-		GlassInteractive:  s.GlassInteractive,
-		Transition:        s.Transition,
-		Animation:         s.Animation,
-		Hidden:            s.Visibility == VisibilityHidden,
+	return driver.ResolveColor(c, current, pal)
+}
+
+func resolveBorderColor(c Color, width Points, current Color, pal driver.ColorLookup) Color {
+	if c.IsDeferred() {
+		return driver.ResolveColor(c, current, pal)
 	}
+	if c == 0 && width > 0 {
+		return current
+	}
+	return c
+}
+
+func (s *Style) viewStyleWithPalette(size Size, color Color, rtl bool, pal driver.ColorLookup) driver.ViewStyle {
+	var v driver.ViewStyle
+	s.fillViewStyleWithPalette(&v, size, color, rtl, pal)
+	return v
+}
+
+// isDefaultViewStyle reports whether s produces driver.DefaultViewStyle
+// regardless of size, text color, rtl, and palette, with no local interaction look.
+func (s *Style) isDefaultViewStyle() bool {
+	if s == &zeroStyle {
+		return true
+	}
+	return s.Background == 0 && s.CornerRadius == 0 && s.BorderCurve != BorderCurveContinuous &&
+		s.BorderWidth == 0 && s.BorderColor == 0 && s.Opacity == (Opacity{}) &&
+		s.Overflow == 0 && s.OverflowX == 0 && s.OverflowY == 0 &&
+		s.ShadowColor == 0 && s.ShadowOffset == (Point{}) && s.ShadowRadius == 0 &&
+		s.TintColor == 0 && s.Cursor == 0 && !s.BackfaceHidden && s.Perspective == 0 &&
+		s.BlendMode == 0 && s.BackdropMaterial == 0 && s.GlassEffect == 0 && !s.GlassInteractive &&
+		s.Transition == (driver.Transition{}) && s.Animation == (driver.KeyframeAnimation{}) &&
+		s.Visibility != VisibilityHidden && s.Display != DisplayNone &&
+		len(s.Transforms) == 0 && s.Transform == (Transform{}) &&
+		s.CursorImage == nil && s.CornerRadii == (Corners{}) &&
+		s.Borders == (Edges{}) && s.BorderColors == (EdgeColors{}) &&
+		s.BorderStyle == 0 && s.OutlineWidth == 0 &&
+		s.TransformOrigin == (ObjectPosition{}) && s.TransformOriginZ == 0 &&
+		len(s.Shadows) == 0 && len(s.Gradients) == 0 && s.BackgroundClip != BackgroundClipText &&
+		len(s.Filters) == 0 && len(s.BackdropFilters) == 0 && s.Mask == nil && s.ClipPath == nil &&
+		s.Hover == nil && s.Active == nil
+}
+
+// fillViewStyleWithPalette populates a zero-initialized v with the ViewStyle
+// resolved from s.
+func (s *Style) fillViewStyleWithPalette(v *driver.ViewStyle, size Size, color Color, rtl bool, pal driver.ColorLookup) {
+	s.fillViewStyleWithPaletteReuse(v, size, color, rtl, pal, false, nil, nil, true)
+}
+
+// fillViewStyleWithPaletteReuse populates a zero-initialized v with the
+// ViewStyle resolved from s, reusing prevEffects or cache when the resolved
+// effects match.
+func (s *Style) fillViewStyleWithPaletteReuse(v *driver.ViewStyle, size Size, color Color, rtl bool, pal driver.ColorLookup, skipGradients bool, prevEffects *driver.Effects, cache *effectsCache, useDefaultEffects bool) {
+	v.Opacity = 1
+	if s == &zeroStyle {
+		return
+	}
+	if s.Background != 0 {
+		v.Background = resolveColor(s.Background, color, pal)
+	}
+	v.CornerRadius = s.CornerRadius
+	v.ContinuousCorners = s.BorderCurve == BorderCurveContinuous
+	if s.BorderWidth != 0 || s.BorderColor != 0 {
+		borderWidth := validEdge(s.BorderWidth, false)
+		v.BorderWidth = borderWidth
+		v.BorderColor = resolveBorderColor(s.BorderColor, borderWidth, color, pal)
+	}
+	if s.Opacity != (Opacity{}) {
+		v.Opacity = s.Opacity.Value()
+	}
+	if s.Overflow != 0 || s.OverflowX != 0 || s.OverflowY != 0 {
+		v.Clip = s.clips()
+	}
+	if s.ShadowColor != 0 {
+		v.ShadowColor = resolveColor(s.ShadowColor, color, pal)
+	}
+	v.ShadowOffset = s.ShadowOffset
+	v.ShadowRadius = s.ShadowRadius
+	if s.TintColor != 0 {
+		v.TintColor = resolveColor(s.TintColor, color, pal)
+	}
+	v.Cursor = s.Cursor
+	v.BackfaceHidden = s.BackfaceHidden
+	if s.Perspective != 0 {
+		v.ChildPerspective = max(s.Perspective, 0)
+	}
+	v.BlendMode = s.BlendMode
+	v.Material = s.BackdropMaterial
+	v.Glass = s.GlassEffect
+	v.GlassInteractive = s.GlassInteractive
+	if s.Transition != (driver.Transition{}) {
+		v.Transition = s.Transition
+	}
+	if s.Animation != (driver.KeyframeAnimation{}) {
+		v.Animation = s.Animation
+	}
+	v.Hidden = s.Visibility == VisibilityHidden
 	if len(s.Transforms) != 0 || s.Transform.TranslateXPercent != 0 || s.Transform.TranslateYPercent != 0 {
 		v.Transform = s.frameTransform(size)
-	} else {
+	} else if s.Transform != (Transform{}) {
 		v.Transform = s.Transform
 	}
 	if s.CursorImage != nil {
@@ -1471,7 +1580,7 @@ func (s *Style) viewStyleWithPalette(size Size, color Color, rtl bool, pal drive
 			if side != 0 {
 				return side
 			}
-			return border(s.BorderColor, width)
+			return resolveBorderColor(s.BorderColor, width, color, pal)
 		}
 		c := EdgeColors{
 			Top:    sideColor(s.BorderColors.Top, w.Top),
@@ -1515,10 +1624,14 @@ func (s *Style) viewStyleWithPalette(size Size, color Color, rtl bool, pal drive
 		v.Origin = Point{X: at.X - size.Width/2, Y: at.Y - size.Height/2}
 	}
 	v.OriginZ = s.TransformOriginZ
-	if s.Shadows != nil || s.Gradients != nil || s.Filters != nil || s.BackdropFilters != nil || s.Mask != nil || s.ClipPath != nil {
-		v.Effects = s.effectsWithPalette(size, color, pal)
+	if len(s.Shadows) != 0 || len(s.Gradients) != 0 || s.BackgroundClip == BackgroundClipText ||
+		len(s.Filters) != 0 || len(s.BackdropFilters) != 0 || s.Mask != nil || s.ClipPath != nil {
+		if useDefaultEffects {
+			v.Effects = s.effectsWithPalette(size, color, pal)
+		} else {
+			v.Effects = s.effectsWithPaletteOpts(size, color, pal, skipGradients, prevEffects, cache)
+		}
 	}
-	return v
 }
 
 // mirrored places a left and a right value right to left: each goes to
@@ -1552,52 +1665,454 @@ func (s *Style) effects(size Size, color Color) *driver.Effects {
 	return s.effectsWithPalette(size, color, nil)
 }
 
+const effectsCacheSize = 64
+
+type effectsCache struct {
+	seed  maphash.Seed
+	slots [effectsCacheSize]*driver.Effects
+}
+
+func (c *effectsCache) get(cand *driver.Effects) (*driver.Effects, uint64) {
+	if c.seed == (maphash.Seed{}) {
+		c.seed = maphash.MakeSeed()
+	}
+	h := hashEffects(c.seed, cand)
+	if existing := c.slots[h&(effectsCacheSize-1)]; existing != nil && cand.Equal(existing) {
+		return existing, h
+	}
+	return nil, h
+}
+
+func (c *effectsCache) put(h uint64, e *driver.Effects) {
+	c.slots[h&(effectsCacheSize-1)] = e
+}
+
+func hashEffects(seed maphash.Seed, e *driver.Effects) uint64 {
+	var h maphash.Hash
+	h.SetSeed(seed)
+	maphash.WriteComparable(&h, e.BackgroundClipText)
+	maphash.WriteComparable(&h, len(e.Shadows))
+	for _, sh := range e.Shadows {
+		sh.WriteHash(&h)
+	}
+	maphash.WriteComparable(&h, len(e.Gradients))
+	for i := range e.Gradients {
+		g := &e.Gradients[i]
+		maphash.WriteComparable(&h, g.Kind)
+		maphash.WriteComparable(&h, g.X0)
+		maphash.WriteComparable(&h, g.Y0)
+		maphash.WriteComparable(&h, g.X1)
+		maphash.WriteComparable(&h, g.Y1)
+		maphash.WriteComparable(&h, g.CX)
+		maphash.WriteComparable(&h, g.CY)
+		maphash.WriteComparable(&h, g.RX)
+		maphash.WriteComparable(&h, g.RY)
+		maphash.WriteComparable(&h, g.Angle)
+		maphash.WriteComparable(&h, len(g.Stops))
+		if len(g.Stops) > 0 {
+			maphash.WriteComparable(&h, g.Stops[0])
+			maphash.WriteComparable(&h, g.Stops[len(g.Stops)-1])
+		}
+	}
+	maphash.WriteComparable(&h, len(e.Filters))
+	for _, f := range e.Filters {
+		f.WriteHash(&h)
+	}
+	maphash.WriteComparable(&h, len(e.BackdropFilters))
+	for _, f := range e.BackdropFilters {
+		f.WriteHash(&h)
+	}
+	if e.Mask != nil {
+		h.WriteByte(1)
+		maphash.WriteComparable(&h, e.Mask.Kind)
+		maphash.WriteComparable(&h, len(e.Mask.Stops))
+		if len(e.Mask.Stops) > 0 {
+			maphash.WriteComparable(&h, e.Mask.Stops[0])
+		}
+	}
+	if e.ClipPath != nil {
+		h.WriteByte(2)
+	}
+	return h.Sum64()
+}
+
+type effects1Grad struct {
+	e driver.Effects
+	g [1]driver.GradientPaint
+}
+
+type effects1GradShadows struct {
+	e driver.Effects
+	g [1]driver.GradientPaint
+	s [2]BoxShadow
+}
+
+type effectsShadowsFilters struct {
+	e driver.Effects
+	s [4]BoxShadow
+	f [4]Filter
+}
+
 func (s *Style) effectsWithPalette(size Size, color Color, pal driver.ColorLookup) *driver.Effects {
-	if s.Shadows == nil && s.Gradients == nil && s.Filters == nil && s.BackdropFilters == nil && s.Mask == nil && s.ClipPath == nil {
+	// An animated background replaces the gradients, as a state's does.
+	skipGradients := s.Animated != nil && s.Animated.Background != nil
+	return s.effectsWithPaletteOpts(size, color, pal, skipGradients, nil, nil)
+}
+
+func (s *Style) effectsWithPaletteOpts(size Size, color Color, pal driver.ColorLookup, skipGradients bool, prev *driver.Effects, cache *effectsCache) *driver.Effects {
+	clipText := s.BackgroundClip == BackgroundClipText
+	if len(s.Shadows) == 0 && len(s.Gradients) == 0 && !clipText &&
+		len(s.Filters) == 0 && len(s.BackdropFilters) == 0 && s.Mask == nil && s.ClipPath == nil {
 		return nil
 	}
-	e := &driver.Effects{}
-	for _, sh := range s.Shadows {
+	var shadowBuf [4]BoxShadow
+	heapShadows, stackShadows := resolveShadowsSplit(&shadowBuf, s.Shadows, color, pal)
+
+	var gradBuf [2]driver.GradientPaint
+	var heapGrads []driver.GradientPaint
+	stackGrads := 0
+	if len(s.Gradients) > 0 && !skipGradients {
+		if len(s.Gradients) <= len(gradBuf) {
+			for i := range s.Gradients {
+				if p, ok := paintGradient(s.Gradients[i], size, color, pal); ok {
+					gradBuf[stackGrads] = p
+					stackGrads++
+				}
+			}
+		} else {
+			for i := range s.Gradients {
+				if p, ok := paintGradient(s.Gradients[i], size, color, pal); ok {
+					if heapGrads == nil {
+						heapGrads = make([]driver.GradientPaint, 0, len(s.Gradients)-i)
+					}
+					heapGrads = append(heapGrads, p)
+				}
+			}
+		}
+	}
+
+	var filterBuf [4]Filter
+	heapFilters, stackFilters := resolveFiltersSplit(&filterBuf, s.Filters, color, pal)
+	var backdropBuf [4]Filter
+	heapBackdrop, stackBackdrop := resolveFiltersSplit(&backdropBuf, s.BackdropFilters, color, pal)
+
+	var maskVal driver.GradientPaint
+	hasMask := false
+	if s.Mask != nil {
+		if p, ok := paintGradient(*s.Mask, size, color, pal); ok {
+			maskVal = p
+			hasMask = true
+		}
+	}
+	var clipPath *driver.ClipPath
+	if s.ClipPath != nil {
+		clipPath = s.ClipPath.resolve()
+	}
+	if len(heapShadows) == 0 && stackShadows == 0 && len(heapGrads) == 0 && stackGrads == 0 && !clipText &&
+		len(heapFilters) == 0 && stackFilters == 0 && len(heapBackdrop) == 0 && stackBackdrop == 0 && !hasMask && clipPath == nil {
+		return nil
+	}
+
+	var cacheHash uint64
+	if prev != nil || cache != nil {
+		cand := driver.Effects{
+			Shadows:            heapShadows,
+			Gradients:          heapGrads,
+			BackgroundClipText: clipText,
+			Filters:            heapFilters,
+			BackdropFilters:    heapBackdrop,
+			ClipPath:           clipPath,
+		}
+		if stackShadows > 0 {
+			cand.Shadows = shadowBuf[:stackShadows]
+		}
+		if stackGrads > 0 {
+			cand.Gradients = gradBuf[:stackGrads]
+		}
+		if stackFilters > 0 {
+			cand.Filters = filterBuf[:stackFilters]
+		}
+		if stackBackdrop > 0 {
+			cand.BackdropFilters = backdropBuf[:stackBackdrop]
+		}
+		if hasMask {
+			cand.Mask = &maskVal
+		}
+		if prev != nil && cand.Equal(prev) {
+			return prev
+		}
+		if cache != nil {
+			var hit *driver.Effects
+			if hit, cacheHash = cache.get(&cand); hit != nil {
+				return hit
+			}
+		}
+	}
+
+	if cache == nil {
+		if stackShadows == 0 && stackGrads == 0 && stackFilters == 0 && stackBackdrop == 0 && !hasMask {
+			return &driver.Effects{
+				Shadows:            heapShadows,
+				Gradients:          heapGrads,
+				BackgroundClipText: clipText,
+				Filters:            heapFilters,
+				BackdropFilters:    heapBackdrop,
+				ClipPath:           clipPath,
+			}
+		}
+		if stackGrads == 1 && stackShadows == 0 && stackFilters == 0 && stackBackdrop == 0 && !hasMask {
+			box := &effects1Grad{
+				e: driver.Effects{
+					Shadows:            heapShadows,
+					BackgroundClipText: clipText,
+					Filters:            heapFilters,
+					BackdropFilters:    heapBackdrop,
+					ClipPath:           clipPath,
+				},
+				g: [1]driver.GradientPaint{gradBuf[0]},
+			}
+			box.e.Gradients = box.g[:]
+			return &box.e
+		}
+		if (stackShadows > 0 || stackFilters > 0) && stackGrads == 0 && stackBackdrop == 0 && !hasMask {
+			box := &effectsShadowsFilters{
+				e: driver.Effects{
+					Gradients:          heapGrads,
+					BackgroundClipText: clipText,
+					BackdropFilters:    heapBackdrop,
+					ClipPath:           clipPath,
+				},
+			}
+			if stackShadows > 0 {
+				copy(box.s[:stackShadows], shadowBuf[:stackShadows])
+				box.e.Shadows = box.s[:stackShadows]
+			} else {
+				box.e.Shadows = heapShadows
+			}
+			if stackFilters > 0 {
+				copy(box.f[:stackFilters], filterBuf[:stackFilters])
+				box.e.Filters = box.f[:stackFilters]
+			} else {
+				box.e.Filters = heapFilters
+			}
+			return &box.e
+		}
+		out := &driver.Effects{
+			Shadows:            heapShadows,
+			Gradients:          heapGrads,
+			BackgroundClipText: clipText,
+			Filters:            heapFilters,
+			BackdropFilters:    heapBackdrop,
+			ClipPath:           clipPath,
+		}
+		if stackShadows > 0 {
+			out.Shadows = slices.Clone(shadowBuf[:stackShadows])
+		}
+		if stackGrads > 0 {
+			out.Gradients = slices.Clone(gradBuf[:stackGrads])
+		}
+		if stackFilters > 0 {
+			out.Filters = slices.Clone(filterBuf[:stackFilters])
+		}
+		if stackBackdrop > 0 {
+			out.BackdropFilters = slices.Clone(backdropBuf[:stackBackdrop])
+		}
+		if hasMask {
+			m := maskVal
+			out.Mask = &m
+		}
+		return out
+	}
+
+	// Cache miss: produce an immutable *driver.Effects whose slices cannot be
+	// mutated externally, packing common small shapes into a single allocation.
+	nShadows := stackShadows
+	if nShadows == 0 {
+		nShadows = len(heapShadows)
+	}
+	nFilters := stackFilters
+	if nFilters == 0 {
+		nFilters = len(heapFilters)
+	}
+	nBackdrop := stackBackdrop
+	if nBackdrop == 0 {
+		nBackdrop = len(heapBackdrop)
+	}
+	var out *driver.Effects
+	switch {
+	case stackGrads == 1 && nShadows <= 2 && nFilters == 0 && nBackdrop == 0 && !hasMask:
+		box := &effects1GradShadows{
+			e: driver.Effects{
+				BackgroundClipText: clipText,
+				ClipPath:           clipPath,
+			},
+			g: [1]driver.GradientPaint{gradBuf[0]},
+		}
+		box.e.Gradients = box.g[:]
+		if stackShadows > 0 {
+			copy(box.s[:stackShadows], shadowBuf[:stackShadows])
+			box.e.Shadows = box.s[:stackShadows]
+		} else if len(heapShadows) > 0 {
+			copy(box.s[:len(heapShadows)], heapShadows)
+			box.e.Shadows = box.s[:len(heapShadows)]
+		}
+		out = &box.e
+	case stackGrads == 0 && len(heapGrads) == 0 && nShadows <= 4 && nFilters <= 4 && nBackdrop == 0 && !hasMask:
+		box := &effectsShadowsFilters{
+			e: driver.Effects{
+				BackgroundClipText: clipText,
+				ClipPath:           clipPath,
+			},
+		}
+		if stackShadows > 0 {
+			copy(box.s[:stackShadows], shadowBuf[:stackShadows])
+			box.e.Shadows = box.s[:stackShadows]
+		} else if len(heapShadows) > 0 {
+			copy(box.s[:len(heapShadows)], heapShadows)
+			box.e.Shadows = box.s[:len(heapShadows)]
+		}
+		if stackFilters > 0 {
+			copy(box.f[:stackFilters], filterBuf[:stackFilters])
+			box.e.Filters = box.f[:stackFilters]
+		} else if len(heapFilters) > 0 {
+			copy(box.f[:len(heapFilters)], heapFilters)
+			box.e.Filters = box.f[:len(heapFilters)]
+		}
+		out = &box.e
+	default:
+		out = &driver.Effects{
+			BackgroundClipText: clipText,
+			ClipPath:           clipPath,
+		}
+		if stackShadows > 0 {
+			out.Shadows = slices.Clone(shadowBuf[:stackShadows])
+		} else if len(heapShadows) > 0 {
+			out.Shadows = slices.Clone(heapShadows)
+		}
+		if stackGrads > 0 {
+			out.Gradients = slices.Clone(gradBuf[:stackGrads])
+		} else if len(heapGrads) > 0 {
+			out.Gradients = heapGrads
+		}
+		if stackFilters > 0 {
+			out.Filters = slices.Clone(filterBuf[:stackFilters])
+		} else if len(heapFilters) > 0 {
+			out.Filters = slices.Clone(heapFilters)
+		}
+		if stackBackdrop > 0 {
+			out.BackdropFilters = slices.Clone(backdropBuf[:stackBackdrop])
+		} else if len(heapBackdrop) > 0 {
+			out.BackdropFilters = slices.Clone(heapBackdrop)
+		}
+		if hasMask {
+			m := maskVal
+			out.Mask = &m
+		}
+	}
+	cache.put(cacheHash, out)
+	return out
+}
+
+func resolveShadowsSplit(buf *[4]BoxShadow, in []BoxShadow, color Color, pal driver.ColorLookup) (heap []BoxShadow, stackLen int) {
+	if len(in) == 0 {
+		return nil, 0
+	}
+	copyNeeded := false
+	for _, sh := range in {
+		if sh.Color.IsDeferred() || sh.Color&0xff == 0 {
+			copyNeeded = true
+			break
+		}
+	}
+	if !copyNeeded {
+		return in, 0
+	}
+	if len(in) <= len(buf) {
+		n := 0
+		for _, sh := range in {
+			if sh.Color.IsDeferred() {
+				sh.Color = driver.ResolveColor(sh.Color, color, pal)
+			}
+			if sh.Color&0xff != 0 {
+				buf[n] = sh
+				n++
+			}
+		}
+		return nil, n
+	}
+	var out []BoxShadow
+	for i, sh := range in {
 		if sh.Color.IsDeferred() {
 			sh.Color = driver.ResolveColor(sh.Color, color, pal)
 		}
 		if sh.Color&0xff != 0 {
-			e.Shadows = append(e.Shadows, sh)
-		}
-	}
-	// An animated background replaces the gradients, as a state's does.
-	if s.Animated == nil || s.Animated.Background == nil {
-		for i := range s.Gradients {
-			g := currentStops(s.Gradients[i], color, pal)
-			if p, ok := g.Paint(size); ok {
-				e.Gradients = append(e.Gradients, p)
+			if out == nil {
+				out = make([]BoxShadow, 0, len(in)-i)
 			}
+			out = append(out, sh)
 		}
 	}
-	for _, list := range [2]struct {
-		in  []Filter
-		out *[]Filter
-	}{{s.Filters, &e.Filters}, {s.BackdropFilters, &e.BackdropFilters}} {
-		for _, f := range list.in {
-			if f.Shadow.Color.IsDeferred() {
-				f.Shadow.Color = driver.ResolveColor(f.Shadow.Color, color, pal)
+	return out, 0
+}
+
+func resolveFiltersSplit(buf *[4]Filter, in []Filter, color Color, pal driver.ColorLookup) (heap []Filter, stackLen int) {
+	if len(in) == 0 {
+		return nil, 0
+	}
+	for i := range in {
+		if in[i].Shadow.Color.IsDeferred() {
+			if len(in) <= len(buf) {
+				copy(buf[:i], in[:i])
+				for j := i; j < len(in); j++ {
+					f := in[j]
+					if f.Shadow.Color.IsDeferred() {
+						f.Shadow.Color = driver.ResolveColor(f.Shadow.Color, color, pal)
+					}
+					buf[j] = f
+				}
+				return nil, len(in)
 			}
-			*list.out = append(*list.out, f)
+			out := make([]Filter, len(in))
+			copy(out, in[:i])
+			for j := i; j < len(in); j++ {
+				f := in[j]
+				if f.Shadow.Color.IsDeferred() {
+					f.Shadow.Color = driver.ResolveColor(f.Shadow.Color, color, pal)
+				}
+				out[j] = f
+			}
+			return out, 0
 		}
 	}
-	if s.Mask != nil {
-		g := currentStops(*s.Mask, color, pal)
-		if p, ok := g.Paint(size); ok {
-			e.Mask = &p
+	return in, 0
+}
+
+// paintGradient resolves any deferred stop colors in g against color and pal
+// and paints it against size, using a stack buffer for common small stop counts
+// so deferred gradients do not allocate a temporary ColorStop slice.
+func paintGradient(g Gradient, size Size, color Color, pal driver.ColorLookup) (driver.GradientPaint, bool) {
+	if len(g.Stops) == 0 {
+		return driver.GradientPaint{}, false
+	}
+	var buf [4]ColorStop
+	var stops []ColorStop
+	for i, st := range g.Stops {
+		if st.Color.IsDeferred() {
+			if stops == nil {
+				if len(g.Stops) <= len(buf) {
+					stops = buf[:len(g.Stops)]
+					copy(stops, g.Stops)
+				} else {
+					stops = slices.Clone(g.Stops)
+				}
+			}
+			stops[i].Color = driver.ResolveColor(st.Color, color, pal)
 		}
 	}
-	if s.ClipPath != nil {
-		e.ClipPath = s.ClipPath.resolve()
+	if stops != nil {
+		g.Stops = stops
 	}
-	if e.Empty() {
-		return nil
-	}
-	return e
+	return g.Paint(size)
 }
 
 // currentStops returns g with any deferred stop colors resolved against

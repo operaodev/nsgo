@@ -14,7 +14,9 @@ import android.media.AudioAttributes;
 import android.media.AudioFocusRequest;
 import android.media.AudioManager;
 import android.media.MediaPlayer;
+import android.media.PlaybackParams;
 import android.net.Uri;
+import android.util.Log;
 import android.view.MotionEvent;
 import android.view.Surface;
 import android.view.TextureView;
@@ -51,6 +53,8 @@ final class VideoNode extends TextureView implements TextureView.SurfaceTextureL
         default void pictureInPictureState(String json) {}
     }
 
+    private static final String TAG = "nsgo";
+
     private final Context context;
     private final Handler ui;
     private final Reporter reporter;
@@ -73,6 +77,7 @@ final class VideoNode extends TextureView implements TextureView.SurfaceTextureL
     /** Whether the player plays or not is the controls' or the system's, not paused, until paused changes: each such play or pause is reported once. resumable is a pause for a transient loss of the audio focus, which plays on when the focus comes back. */
     private boolean held, resumable;
     private float volume = 1, rate = 1;
+    private float warnedRate = Float.NaN;
     private int resizeMode = Protocol.RESIZE_CONTAIN;
     private long progressInterval = 250;
     /** Protocol's audio session: 0 default, 1 playback, 2 mix with others. */
@@ -371,11 +376,27 @@ final class VideoNode extends TextureView implements TextureView.SurfaceTextureL
             }
         }
         // Setting a speed starts playback, so only while playing.
-        if (p.isPlaying() && rate > 0 && p.getPlaybackParams().getSpeed() != rate) {
-            p.setPlaybackParams(p.getPlaybackParams().setSpeed(rate));
-        }
+        if (p.isPlaying()) applyRate(p);
         scheduleProgress(p.isPlaying(), progressInterval);
         followPlaying();
+    }
+
+    /** Applies rate to a playing player, keeping its current speed when the decoder or state rejects the change. */
+    private void applyRate(MediaPlayer p) {
+        if (rate <= 0 || !Float.isFinite(rate)) return;
+        try {
+            PlaybackParams params = p.getPlaybackParams();
+            if (params == null) return;
+            if (params.getSpeed() != rate) {
+                p.setPlaybackParams(params.setSpeed(rate));
+            }
+            warnedRate = Float.NaN;
+        } catch (IllegalArgumentException | IllegalStateException | UnsupportedOperationException e) {
+            if (warnedRate != rate) {
+                warnedRate = rate;
+                Log.w(TAG, "video playback rate " + rate + " is not supported", e);
+            }
+        }
     }
 
     /** The sound of a playback or mix-with-others video is speech; a default one keeps the player's own. */
@@ -468,9 +489,7 @@ final class VideoNode extends TextureView implements TextureView.SurfaceTextureL
         p.start();
         held = paused;
         resumable = false;
-        if (rate > 0 && p.getPlaybackParams().getSpeed() != rate) {
-            p.setPlaybackParams(p.getPlaybackParams().setSpeed(rate));
-        }
+        applyRate(p);
         scheduleProgress(true, 0);
         report(Protocol.EVENT_VIDEO_PLAY, "", 0, 0, 0, 0, false);
         followPlaying();
@@ -562,6 +581,7 @@ final class VideoNode extends TextureView implements TextureView.SurfaceTextureL
         }
         held = false;
         resumable = false;
+        warnedRate = Float.NaN;
         followPlaying();
         abandonFocus();
     }

@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/nsgo-dev/nsgo/core"
+	"github.com/nsgo-dev/nsgo/internal/driver"
 	"github.com/nsgo-dev/nsgo/internal/engine"
 	"github.com/nsgo-dev/nsgo/internal/logging"
 )
@@ -37,6 +38,8 @@ type launchFlags struct {
 	toastActivation bool
 	// dockTask is the label of the app icon menu's item a Windows Jump List task starts the app with, --nsgo-dock-menu=<label> (desktop.SetDockMenu).
 	dockTask string
+	// shortcuts are the links of desktop launcher shortcuts (Windows Jump List tasks and Linux .desktop Actions), --nsgo-shortcut=<link>.
+	shortcuts []string
 	// launchedAtLogin is set by the login entries of macOS 11 and 12, Windows and Linux.
 	launchedAtLogin bool
 }
@@ -75,6 +78,7 @@ func restartArgs(args []string) []string {
 			own = true
 			out = append(out, arg)
 		case strings.HasPrefix(arg, "-") && strings.HasPrefix(strings.TrimPrefix(strings.TrimPrefix(arg, "-"), "-"), "nsgo-dock-menu="):
+		case strings.HasPrefix(arg, "-") && strings.HasPrefix(strings.TrimPrefix(strings.TrimPrefix(arg, "-"), "-"), "nsgo-shortcut="):
 		case arg != loginMarker && arg != loginMarker[1:]:
 			out = append(out, arg)
 		}
@@ -146,6 +150,11 @@ func (f *launchFlags) set(flag string) error {
 			return errors.New("needs the item's label")
 		}
 		f.dockTask = value
+	case "shortcut":
+		if err := driver.CheckURL(value); err != nil {
+			return err
+		}
+		f.shortcuts = append(f.shortcuts, value)
 	case "launched-at-login":
 		f.launchedAtLogin = true
 	case "os":

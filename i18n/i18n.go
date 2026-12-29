@@ -8,8 +8,12 @@
 package i18n
 
 import (
+	"maps"
 	"slices"
+	"strconv"
+	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/nsgo-dev/nsgo/core"
 	"github.com/nsgo-dev/nsgo/internal/cldr"
@@ -19,10 +23,11 @@ import (
 // source language, first, its translations, and the languages other
 // packages supply. The code nsgo writes makes one per package.
 type Catalog struct {
-	mu       sync.RWMutex
-	langs    []string
-	langsGen uint64
-	matched  map[string]string
+	mu        sync.RWMutex
+	langs     []string
+	langsGen  uint64
+	matched   map[string]string
+	matchSnap atomic.Pointer[map[string]string]
 	// Message schema registered by Define; indexed lazily on first Merge.
 	textKeys  []string
 	formatted []MessageSpec
@@ -62,6 +67,7 @@ func (c *Catalog) Add(lang string) {
 	c.langs = append(c.langs, lang)
 	c.langsGen++
 	c.matched = nil
+	c.matchSnap.Store(nil)
 }
 
 // Match returns the catalog's language that suits locale best, as
@@ -70,6 +76,11 @@ func (c *Catalog) Add(lang string) {
 func (c *Catalog) Match(locale string) string {
 	if IsPseudo(locale) {
 		return locale
+	}
+	if snap := c.matchSnap.Load(); snap != nil {
+		if lang, ok := (*snap)[locale]; ok {
+			return lang
+		}
 	}
 	c.mu.RLock()
 	lang, ok := c.matched[locale]
@@ -81,9 +92,15 @@ func (c *Catalog) Match(locale string) string {
 	defer c.mu.Unlock()
 	if c.matched == nil {
 		c.matched = map[string]string{}
+	} else if lang, ok := c.matched[locale]; ok {
+		return lang
 	}
 	lang = cldr.MatchCatalog(c.langs, locale)
 	c.matched[locale] = lang
+	if len(c.matched) <= 64 {
+		next := maps.Clone(c.matched)
+		c.matchSnap.Store(&next)
+	}
 	return lang
 }
 
@@ -110,16 +127,39 @@ func Language(cx *core.Scope) string {
 	return "en"
 }
 
-var parents sync.Map // string → string
+var (
+	parentsMu   sync.Mutex
+	parentsSnap atomic.Pointer[map[string]string]
+	parents     sync.Map // fallback when >64 distinct locales are cached
+)
 
 // Parent returns the language a message missing in lang is looked up in
 // next, by CLDR's parent locales: en-001 for en-AU, en for en-001,
 // zh-Hant for zh-TW; "" after the language alone.
 func Parent(lang string) string {
+	if snap := parentsSnap.Load(); snap != nil {
+		if p, ok := (*snap)[lang]; ok {
+			return p
+		}
+	}
 	if p, ok := parents.Load(lang); ok {
 		return p.(string)
 	}
 	p := cldr.ParentLocale(lang)
+	parentsMu.Lock()
+	snap := parentsSnap.Load()
+	if snap == nil || len(*snap) < 64 {
+		next := make(map[string]string, 8)
+		if snap != nil {
+			next = make(map[string]string, len(*snap)+1)
+			maps.Copy(next, *snap)
+		}
+		next[lang] = p
+		parentsSnap.Store(&next)
+		parentsMu.Unlock()
+		return p
+	}
+	parentsMu.Unlock()
 	parents.Store(lang, p)
 	return p
 }
@@ -150,8 +190,7 @@ func Pseudo(lang, s string) string { return cldr.Pseudolocalize(lang, s) }
 func Arg(s string) string { return cldr.ArgStart + s + cldr.ArgEnd }
 
 // Texts are a catalog's messages without arguments in one language, by
-// index: their text one after another, each as long in bytes as lens
-// says, 0 where the language lacks one. The code nsgo writes holds a
+// index, "" where the language lacks one. The code nsgo writes holds a
 // language's as one string, which the linker writes as it is, rather
 // than a string for each, whose header the program must fix up.
 type Texts struct {
@@ -159,18 +198,66 @@ type Texts struct {
 	lens []uint16
 	once sync.Once
 	ends []uint32
+	// quoted are the texts that do not stand in their line as they are.
+	quoted map[int]string
 }
 
-// NewTexts returns the texts in text, as long as lens says.
+// NewTexts returns the texts in text, one after another, each as long in
+// bytes as lens says.
 func NewTexts(text string, lens []uint16) *Texts { return &Texts{text: text, lens: lens} }
+
+// NewTextLines returns the texts in text, a line break and then a line for
+// each. A line that starts with a double quote is a text as a Go string
+// literal. A line for each lets version control merge two changes of a
+// catalog, which it cannot with all texts on one line.
+func NewTextLines(text string) *Texts { return &Texts{text: text} }
 
 // At returns the message at i, "" where the language lacks it.
 func (t *Texts) At(i int) string {
-	t.once.Do(func() {
+	t.once.Do(t.index)
+	if t.lens != nil {
+		return t.text[t.ends[i]:t.ends[i+1]]
+	}
+	if t.quoted != nil {
+		if s, ok := t.quoted[i]; ok {
+			return s
+		}
+	}
+	return t.text[t.ends[i]+1 : t.ends[i+1]]
+}
+
+// index finds where the texts end: with lines, at the line break before the
+// first and after each.
+func (t *Texts) index() {
+	if t.lens != nil {
 		t.ends = make([]uint32, len(t.lens)+1)
 		for j, n := range t.lens {
 			t.ends[j+1] = t.ends[j] + uint32(n)
 		}
-	})
-	return t.text[t.ends[i]:t.ends[i+1]]
+		return
+	}
+	text := t.text
+	ends := make([]uint32, 0, strings.Count(text, "\n"))
+	pos := 0
+	for {
+		off := strings.IndexByte(text[pos:], '\n')
+		if off < 0 {
+			break
+		}
+		end := pos + off
+		if n := len(ends); n > 0 {
+			start := int(ends[n-1]) + 1
+			if start < end && text[start] == '"' {
+				if s, err := strconv.Unquote(text[start:end]); err == nil {
+					if t.quoted == nil {
+						t.quoted = map[int]string{}
+					}
+					t.quoted[n-1] = s
+				}
+			}
+		}
+		ends = append(ends, uint32(end))
+		pos = end + 1
+	}
+	t.ends = ends
 }

@@ -23,6 +23,12 @@ func TestBreadcrumbs(t *testing.T) {
 		if app.Exists("role:link Projects") {
 			t.Fatal("the current item is pressable")
 		}
+		if cur := app.Query("state:current"); len(cur) != 2 || cur[0].Props.Label != "Projects" || cur[0].Props.Current != core.AccessibilityCurrentPage || cur[1].Props.Label != "Album" || cur[1].Props.Current != core.AccessibilityCurrentPage {
+			t.Fatalf("current breadcrumbs = %+v, want Projects and Album with AccessibilityCurrentPage", cur)
+		}
+		if got := app.Find("role:link Documents").Props.Current; got != core.AccessibilityCurrentNone {
+			t.Fatalf("ancestor Documents current = %v, want None", got)
+		}
 		app.Press("role:button More")
 		app.Press("role:menuitem Archive")
 		if len(chosen) != 2 || chosen[0] != 1 || chosen[1] != 2 {
@@ -64,4 +70,22 @@ func TestBreadcrumbsFit(t *testing.T) {
 			}
 		}
 	})
+}
+
+// TestBreadcrumbsFitAtFontScale collapses items by the width they take at the user's text size.
+func TestBreadcrumbsFitAtFontScale(t *testing.T) {
+	path := []string{"Home", "Documents", "Projects", "NSGo", "Notes"}
+	env := core.Environment{OS: core.OSMacOS, Idiom: core.IdiomDesktop, FontScale: 1}
+	app, _ := start(t, env, func(cx *core.Scope) core.Node {
+		return core.View{Style: core.Style{Width: core.Pt(400)}, Children: []core.Node{Breadcrumbs{Items: path, TestID: "path"}}}
+	})
+	if app.Exists("role:button More") {
+		t.Fatal("the path collapses with room for it")
+	}
+	env.FontScale = 2
+	app.SetEnvironment(env)
+	app.Settle()
+	if !app.Exists("role:button More") {
+		t.Fatal("the path stays whole at twice the text size, without room for it")
+	}
 }

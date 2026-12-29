@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -41,6 +42,7 @@ func (n *testNode) Style() *Style       { return &n.style }
 func (n *testNode) ChildCount() int     { return len(n.children) }
 func (n *testNode) Child(i int) Node    { return n.children[i] }
 func (n *testNode) LayoutState() *State { return &n.state }
+func (n *testNode) LayoutStats() *Stats { return nil }
 
 // Measure is Taffy's test_measure_function.
 func (n *testNode) Measure(known Size[Opt], available Size[AvailableSpace]) Size[float32] {
@@ -244,8 +246,8 @@ func buildStyle(e *xmlElement) (Style, error) {
 
 	attr("width", set(&s.Size.Width, parseDimension))
 	attr("height", set(&s.Size.Height, parseDimension))
-	attr("min-width", set(&s.MinSize.Width, parseLengthPercentageAuto))
-	attr("min-height", set(&s.MinSize.Height, parseLengthPercentageAuto))
+	attr("min-width", set(&s.MinSize.Width, parseDimension))
+	attr("min-height", set(&s.MinSize.Height, parseDimension))
 	attr("max-width", set(&s.MaxSize.Width, parseLengthPercentageAuto))
 	attr("max-height", set(&s.MaxSize.Height, parseLengthPercentageAuto))
 	attr("top", set(&s.Inset.Top, parseLengthPercentageAuto))
@@ -472,6 +474,30 @@ func TestFixtures(t *testing.T) {
 		fmt.Fprintf(&b, "\n%-10s %4d passed %4d failed %4d skipped", c, tl.pass, tl.fail, tl.skip)
 	}
 	t.Log(b.String())
+}
+
+// TestChromeFixtures runs NSGo's own fixtures, whose expectations Chrome printed (testdata/README.md), several to a file.
+func TestChromeFixtures(t *testing.T) {
+	files, err := filepath.Glob("testdata/chrome/*.xml")
+	if err != nil || len(files) == 0 {
+		t.Fatalf("no fixtures: %v", err)
+	}
+	for _, file := range files {
+		data, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, test := range strings.SplitAfter(string(data), "</test>\n") {
+			if test == "" {
+				continue
+			}
+			doc, err := parseXML([]byte(test))
+			if err != nil {
+				t.Fatalf("%s: %v", file, err)
+			}
+			t.Run(doc.attrs["name"], func(t *testing.T) { runFixture(t, []byte(test)) })
+		}
+	}
 }
 
 func runFixture(t *testing.T, data []byte) {

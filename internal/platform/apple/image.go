@@ -38,6 +38,7 @@ var (
 	cgImageSourceCreateImage                   func(src uintptr, i int, options uintptr) uintptr
 	cgImageSourceCreateThumbnail               func(src uintptr, i int, options uintptr) uintptr
 	cgImageSourceGetCount                      func(src uintptr) int
+	cgImageSourceCopyTypeIdentifiers           func() uintptr
 	cgColorSpaceCreateWithName                 func(name uintptr) uintptr
 	cgDataProviderCreateWithData               func(data uintptr) uintptr
 	cgImageCreate                              func(w, h, bits, pixelBits, row int, space uintptr, info uint32, provider, decode uintptr, interpolate bool, intent int32) uintptr
@@ -101,6 +102,7 @@ func ensureImageIO() {
 		reg(&cgImageSourceCreateImage, io, "CGImageSourceCreateImageAtIndex")
 		reg(&cgImageSourceCreateThumbnail, io, "CGImageSourceCreateThumbnailAtIndex")
 		reg(&cgImageSourceGetCount, io, "CGImageSourceGetCount")
+		reg(&cgImageSourceCopyTypeIdentifiers, io, "CGImageSourceCopyTypeIdentifiers")
 		for _, k := range [][4]string{
 			{"kCGImagePropertyGIFDictionary", "kCGImagePropertyGIFUnclampedDelayTime", "kCGImagePropertyGIFDelayTime", "kCGImagePropertyGIFLoopCount"},
 			{"kCGImagePropertyWebPDictionary", "kCGImagePropertyWebPUnclampedDelayTime", "kCGImagePropertyWebPDelayTime", "kCGImagePropertyWebPLoopCount"},
@@ -223,8 +225,8 @@ const (
 	// decode their first frame only.
 	maxAnimationBytes = 48 << 20
 	// maxBitmapPixels bounds a decoded bitmap, matching
-	// imagedecode.MaxBitmapPixels (64 Mi pixels): larger ones are refused.
-	maxBitmapPixels = 1 << 26
+	// imagedecode.MaxBitmapPixels: larger ones are refused.
+	maxBitmapPixels = 12032 * 9024
 )
 
 // checkBitmapSize refuses a bitmap without pixels or over maxBitmapPixels,
@@ -891,9 +893,12 @@ func number(dict, key uintptr) float64 {
 // CoreImage, or 0.
 func blur(img uintptr, radius float64) (out uintptr) {
 	ciOnce.Do(func() {
-		load("/System/Library/Frameworks/CoreImage.framework/CoreImage")
+		ci := load("/System/Library/Frameworks/CoreImage.framework/CoreImage")
 		withPool(func() {
-			ciContext = objc.ID(Class("CIContext")).Send(sel("contextWithOptions:"), objc.ID(0)).Send(sel("retain"))
+			// Its default space is linear, where light spreads further into dark than the web's blurs and the layers' own.
+			options := objc.ID(Class("NSDictionary")).Send(sel("dictionaryWithObject:forKey:"),
+				cgColorSpaceCreateWithName(constant(cgLib, "kCGColorSpaceExtendedSRGB")), constant(ci, "kCIContextWorkingColorSpace"))
+			ciContext = objc.ID(Class("CIContext")).Send(sel("contextWithOptions:"), options).Send(sel("retain"))
 		})
 	})
 	withPool(func() {

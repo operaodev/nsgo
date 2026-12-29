@@ -33,6 +33,28 @@ d.SetFillGradient(core.CanvasLinear(0, 0, float32(size.Width), 0,
 - `FillFromView` und `StrokeFromView` nehmen Farben aus dem Theme.
 - `Em` bemisst eine Leinwand in Em der Schrift, sodass sie mit dem Text skaliert.
 
+### Weiche Schatten und Verläufe
+
+Ein breiter, schwacher Schatten oder Verlauf kann Stufen zeigen, da die Farben eines Bildschirms 256 Stufen je Kanal haben. `SetDither(true)` verbirgt sie mit einem festen Muster von weniger als einer Stufe:
+
+```go
+d.Save().SetDither(true).SetShadow(core.RGBA(0x1e1b4b, 0.1), 0, 20, 60).
+	SetFillColor(core.RGB(0xffffff)).FillRect(40, 40, 240, 140).Restore()
+```
+
+Standardmäßig ist es aus. Was gerastert wird, hängt von der Plattform ab; der Rest wird wie ohne die Einstellung gezeichnet:
+
+| Plattform | Schatten | Verläufe | Shader-Füllungen |
+| --- | --- | --- | --- |
+| Linux | Ja | Ja | Ja |
+| Apple-Plattformen | Ja | Macht das System bereits | Ja |
+| Windows | Nein | Nein | Ja |
+| Web | Nein | Entscheidet der Browser | Ja |
+| Android, HarmonyOS, Miniprogramme | Nein | Nein | Nein |
+
+- Volltonfarben bleiben exakt. Eine durchscheinende Farbe, die ein Verlauf oder Shader konstant hält, kann zwischen ihren zwei nächsten Stufen wechseln.
+- Auf Apple-Plattformen wird ein Schatten nur unter der Standard-Kompositionsoperation source-over gerastert.
+
 ## Text und Bilder
 
 - `FillTextBox` bricht Text bei einer Breite um; `MeasureText` misst ihn mit den Schriften der App.
@@ -57,16 +79,17 @@ d.DrawSVGIn(badge, 12, 12, 180, 60)
 
 ```go
 d.Node(core.CanvasNode{
-	ID:        "volume",
-	Bounds:    core.Bounds{Origin: core.Point{X: x, Y: y}, Size: core.Size{Width: w, Height: h}},
-	Role:      core.RoleAdjustable,
-	Label:     "Volume",
-	Hint:      "Swipe up or down to adjust",
-	Value:     level,
-	Min:       0,
-	Max:       100,
-	Step:      10,
-	ValueText: fmt.Sprintf("%.0f%%", level),
+	ID:          "volume",
+	Bounds:      core.Bounds{Origin: core.Point{X: x, Y: y}, Size: core.Size{Width: w, Height: h}},
+	Role:        core.RoleAdjustable,
+	Label:       "Volume",
+	Hint:        "Swipe up or down to adjust",
+	Value:       level,
+	Min:         0,
+	Max:         100,
+	Step:        10,
+	ValueText:   fmt.Sprintf("%.0f%%", level),
+	Orientation: core.AccessibilityVertical,
 })
 ```
 
@@ -140,6 +163,7 @@ core.Shader{
 ```
 
 - `RenderScale` zeichnet die Frames mit einem Anteil der Pixel der Ansicht je Seite, über 0 bis 1, über die Box gestreckt: Ein weicher Hintergrund, etwa ein Verlauf oder Wolken, sieht mit halb so vielen Pixeln gleich aus, für ein Viertel der GPU-Arbeit.
+- `FrameRate` begrenzt, wie oft pro Sekunde `nsh.time` eines WGSL-Programms fortschreitet, damit ein langsamer Hintergrund seltener neu zeichnet: Die Animation behält ihr Tempo, und eine Änderung von Größe, Uniforms oder Bildern wird weiterhin sofort gezeichnet. Die Zeit schreitet mit den Display-Frames fort, daher zeichnet 24 auf einem 60-Hz-Bildschirm 20-mal pro Sekunde.
 - Auch eine Leinwand kann schattieren: `d.DrawShader` schattiert ein Rechteck, und `d.SetShader` schattiert die danach gezeichneten Bilder, etwa Glyphen aus einem Distanzfeld-Atlas:
 
 ```go
@@ -166,4 +190,14 @@ d.ClearShader()
 
 ## Eine Zeichnung exportieren
 
-`cx.RenderDrawing(d, size, scale, done)` macht aus einer Zeichnung ohne Fenster ein `image.Image`, bereit zum Speichern als PNG. `cx.Env().CanRenderDrawings()` sagt, ob die Plattform es unterstützt.
+`cx.RenderDrawing(d, size, scale, done)` macht aus einer Zeichnung ohne Fenster ein `image.Image`, bereit zum Speichern als PNG. `cx.Env().CanRenderDrawings()` sagt, ob die Plattform es unterstützt. Nimm die Zeichnung mit `cx.NewDrawing()` auf, das Text wie eine Leinwand mit den Schriften der Plattform misst, damit zentrierter und umbrochener Text dort landet, wo er auf dem Bildschirm stünde.
+
+```go
+d := cx.NewDrawing()
+d.SetTextAlign(core.TextAlignCenter).FillText("Score 1200", 300, 50, core.Font{Size: 32})
+cx.RenderDrawing(d, core.Size{Width: 600, Height: 100}, 2, func(img image.Image, err error) {
+	if err == nil {
+		saveCard(img)
+	}
+})
+```

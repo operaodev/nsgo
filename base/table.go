@@ -10,20 +10,22 @@ import "github.com/nsgo-dev/nsgo/core"
 // sorting, selection and resizing, DataTable is the table.
 type Table struct {
 	Label     string
+	LabelFunc func() string
 	Class     string
 	Style     core.Style
 	StyleFunc func() core.Style
 	Children  []core.Node
 	TestID    string
-	// OnLayout and Tooltip are its view's, as a core.View's.
-	OnLayout func(core.Bounds)
-	Tooltip  core.Node
+	// OnLayout, OnFocusIn, OnFocusOut and Tooltip are its view's, as a core.View's.
+	OnLayout              func(core.Bounds)
+	OnFocusIn, OnFocusOut func()
+	Tooltip               core.Node
 }
 
 // Render implements core.Node.
 func (t Table) Render(*core.Scope) core.Node {
-	return core.View{Role: core.RoleTable, Label: t.Label, Class: t.Class, Style: t.Style, StyleFunc: t.StyleFunc, Children: t.Children, TestID: t.TestID,
-		OnLayout: t.OnLayout, Tooltip: t.Tooltip}
+	return core.View{Role: core.RoleTable, Label: t.Label, LabelFunc: t.LabelFunc, Class: t.Class, Style: t.Style, StyleFunc: t.StyleFunc, Children: t.Children, TestID: t.TestID,
+		OnLayout: t.OnLayout, OnFocusIn: t.OnFocusIn, OnFocusOut: t.OnFocusOut, Tooltip: t.Tooltip}
 }
 
 // TablePart holds a part of a Table: Children, styled by Class, Style and
@@ -34,9 +36,10 @@ type TablePart struct {
 	StyleFunc func() core.Style
 	Children  []core.Node
 	TestID    string
-	// OnLayout and Tooltip are its view's, as a core.View's.
-	OnLayout func(core.Bounds)
-	Tooltip  core.Node
+	// OnLayout, OnFocusIn, OnFocusOut and Tooltip are its view's, as a core.View's.
+	OnLayout              func(core.Bounds)
+	OnFocusIn, OnFocusOut func()
+	Tooltip               core.Node
 }
 
 func (p TablePart) view(role core.Role, row bool) core.Node {
@@ -45,7 +48,7 @@ func (p TablePart) view(role core.Role, row bool) core.Node {
 		s.Direction = core.Row
 	}
 	return core.View{Role: role, Class: p.Class, Style: s, StyleFunc: p.StyleFunc, Children: p.Children, TestID: p.TestID,
-		OnLayout: p.OnLayout, Tooltip: p.Tooltip}
+		OnLayout: p.OnLayout, OnFocusIn: p.OnFocusIn, OnFocusOut: p.OnFocusOut, Tooltip: p.Tooltip}
 }
 
 // TableHeader is a Table's header group: the rows of column headers.

@@ -13,6 +13,7 @@ Los componentes de `ui` ya son accesibles. Esta página es para las vistas que c
 - `Role`: qué es, como `core.RoleButton`, `RoleHeader`, `RoleCheckbox` o `RoleAdjustable`.
 - `Hint`: qué hace al activarlo.
 - `LabelFunc` y `HintFunc` siguen a señales, como un cambio de idioma.
+- `KeyShortcuts` (`KeyShortcutsFunc`) indica al lector de pantalla qué teclas activan el control, escritas como en `cx.OnKey` y con un espacio entre alternativas, como `"mod+k"` o `"3 f5"`. No asigna ninguna tecla: llama también a `cx.OnKey`. Lo aceptan `base.Button`, `base.Toggle`, `base.Checkbox` y `base.MenuItem`, y los controles de `ui` con `Shortcut` comunican ese atajo. macOS, Windows, Linux (GTK 4.18 o posterior) y la web lo comunican; iOS, Android y las demás plataformas no tienen una propiedad para ello.
 
 ```go
 core.View{
@@ -37,6 +38,7 @@ core.View{Accessible: true, Label: "Apples, $1.20 a kilo", Children: []core.Node
 - `AccessibilityValue` da un valor, como el número de un deslizador.
 - `AccessibilityOrientation` dice en qué dirección va un control, como un deslizador vertical; `base.Slider` la fija.
 - `Checked`, `Selected`, `Expanded`, `Busy` e `Invalid` informan del estado de un control.
+- `AccessibilityCurrent` marca el elemento actual de un conjunto, como la página de una paginación o el paso de un asistente; `base.Pagination`, `base.Link`, `ui.Breadcrumbs` y `ui.Stepper` lo fijan.
 
 ## Etiquetas visibles
 

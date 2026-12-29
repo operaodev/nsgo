@@ -1,9 +1,9 @@
-<h1 align="center">
+<p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="../../.github/banner/en-dark.webp">
     <img src="../../.github/banner/en-light.webp" alt="NSGo: interfaccia nativa su ogni piattaforma, scritta in Go" width="100%">
   </picture>
-</h1>
+</p>
 
 <p align="center">
   <a href="../../README.md">English</a> | <a href="README.zh-CN.md">简体中文</a> | <a href="README.zh-TW.md">繁體中文</a> | <a href="README.ja.md">日本語</a> | <a href="README.ko.md">한국어</a> | <a href="README.es.md">Español</a> | <a href="README.fr.md">Français</a> | <a href="README.de.md">Deutsch</a> | <a href="README.pt.md">Português</a> | <a href="README.ru.md">Русский</a> | <strong>Italiano</strong> | <a href="README.vi.md">Tiếng Việt</a> | <a href="README.id.md">Bahasa Indonesia</a> | <a href="README.tr.md">Türkçe</a>
@@ -57,7 +57,7 @@ func main() { nsgo.Run(Root) }
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="../../docs/assets/screens/desktop-en-dark.jpg">
-    <img src="../../docs/assets/screens/desktop-en-light.jpg" alt="La demo Stocks della gallery su macOS" width="75%">
+    <img src="../../docs/assets/screens/desktop-en-light.jpg" alt="La pagina di benvenuto della gallery su desktop" width="75%">
   </picture>
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="../../docs/assets/screens/phone-en-dark.jpg">
@@ -96,7 +96,7 @@ func TestClick(t *testing.T) {
 
 ## Stato
 
-NSGo è agli inizi e la sua API non è ancora stabile. Le [release](https://github.com/nsgo-dev/nsgo/releases) elencano cosa è cambiato in ciascuna versione, e la [roadmap](../../docs/roadmap.md) cosa manca ancora.
+NSGo è agli inizi e la sua API non è ancora stabile. Le [release](https://github.com/nsgo-dev/nsgo/releases) elencano cosa è cambiato in ciascuna versione, e le [issue](https://github.com/nsgo-dev/nsgo/issues) tracciano cosa manca ancora.
 
 ## Documentazione
 
@@ -116,7 +116,7 @@ Esegui `go tool nsgo check` e `go tool nsgo test` sul commit che pubblichi, poi 
 
 ## Community
 
-Domande, idee e ciò che costruisci con NSGo sono benvenuti nel gruppo Telegram [@nsgo_dev](https://t.me/nsgo_dev); segnala bug e proponi modifiche nelle [issue](https://github.com/nsgo-dev/nsgo/issues). Segui l'autore su [GitHub](https://github.com/oneo-me), sul [blog](https://oneo.me) e su [X](https://x.com/oneo666), o sostienilo su [GitHub Sponsors](https://github.com/sponsors/oneo-me).
+Domande, idee e ciò che costruisci con NSGo sono benvenuti nel gruppo Telegram [@nsgo_dev](https://t.me/nsgo_dev); segnala bug e proponi modifiche nelle [issue](https://github.com/nsgo-dev/nsgo/issues). Visita [nsgo.dev](https://nsgo.dev) o sostieni lo sviluppo su [nsgo.dev/sponsors](https://nsgo.dev/sponsors/).
 
 ## Sponsor
 

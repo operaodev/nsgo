@@ -11,7 +11,8 @@ import (
 // Carousel is base.Carousel in ui's look, a row of Count slides that
 // snaps one to the center, its neighbors in view, smaller and dimmer: a
 // swipe or a trackpad moves it, and the arrows and the indicators below
-// choose a slide. The app keeps the centered slide's Index and sets it from
+// choose a slide. Slides count in the order they are read, from the right
+// in a right-to-left layout. The app keeps the centered slide's Index and sets it from
 // OnChange as the user's scroll rests; setting it glides the slides there.
 // Every slide stays built, so keep the set short.
 type Carousel struct {
@@ -28,11 +29,13 @@ type Carousel struct {
 	Looping bool
 	// Label names the carousel, and SlideLabel slide i of count and its
 	// indicator, "i+1 / count" when nil.
-	Label                    string
-	SlideLabel               func(i, count int) string
-	PreviousLabel, NextLabel string
-	TestID                   string
-	Style                    core.Style
+	Label                            string
+	LabelFunc                        func() string
+	SlideLabel                       func(i, count int) string
+	PreviousLabel, NextLabel         string
+	PreviousLabelFunc, NextLabelFunc func() string
+	TestID                           string
+	Style                            core.Style
 }
 
 // Render implements core.Node.
@@ -41,6 +44,8 @@ func (c Carousel) Render(cx *core.Scope) core.Node {
 	animate := !ReduceMotion(cx)
 	width := core.NewSignal(cx, core.Points(0))
 	offset := core.NewAnimatedValue(cx, 0)
+	row := new(core.Ref)
+	rtl := directionOf(cx, row)
 	const gap = 12
 	slideWidth := func(w core.Points) core.Points {
 		most := c.SlideWidth
@@ -62,13 +67,18 @@ func (c Carousel) Render(cx *core.Scope) core.Node {
 	}
 	slides := make([]core.Node, 0, n)
 	for i := range n {
-		slides = append(slides, base.CarouselItem{Label: label(i, n), Children: []core.Node{c.Slide(cx, i)}, StyleFunc: func() core.Style {
+		slides = append(slides, base.CarouselItem{LabelFunc: func() string { return label(i, n) }, Children: []core.Node{c.Slide(cx, i)}, StyleFunc: func() core.Style {
 			w := width.Get()
 			s := core.Style{Width: core.Pt(slideWidth(w)), FlexShrink: core.NoShrink}
 			if w == 0 {
 				return s
 			}
-			at := float64(core.Points(i) * step(w))
+			// Right to left the offsets run from the last slide to the first.
+			place := i
+			if rtl() {
+				place = n - 1 - i
+			}
+			at := float64(core.Points(place) * step(w))
 			d := float64(step(w))
 			var position core.AnimatedNode = offset
 			if c.Looping && n > 1 {
@@ -100,19 +110,30 @@ func (c Carousel) Render(cx *core.Scope) core.Node {
 		if animate {
 			dot.Transition = quick
 		}
-		dots = append(dots, base.CarouselPaginationItem{Index: i, Label: label(i, n), HitSlop: core.All(4), Style: dot})
+		dots = append(dots, base.CarouselPaginationItem{Index: i, LabelFunc: func() string { return label(i, n) }, HitSlop: core.All(4), Style: dot})
 	}
-	arrow := func(icon func() *core.SVG) core.Node { return glyph(icon, iconSize) }
+	// The arrows point the way their slides are.
+	arrow := func(next bool) core.Node {
+		return glyph(func() *core.SVG {
+			if next != rtl() {
+				return lucide.ChevronRight()
+			}
+			return lucide.ChevronLeft()
+		}, iconSize)
+	}
 	face := core.Style{Width: core.Pt(ButtonHeight), Height: core.Pt(ButtonHeight), AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter,
 		CornerRadius: RadiusControl, Transition: quick, Color: core.ColorText,
 		Hover: &core.Style{Background: core.ColorSurfaceHover}, Active: &core.Style{Background: core.ColorSurfacePressed},
 		FocusVisible: FocusRing(2), Disabled: Dimmed()}
-	controls := core.View{Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter, Gap: 12},
+	prevLabel, prevLabelFunc := textPair(c.PreviousLabel, c.PreviousLabelFunc)
+	nextLabel, nextLabelFunc := textPair(c.NextLabel, c.NextLabelFunc)
+	carouselLabel, carouselLabelFunc := textPair(c.Label, c.LabelFunc)
+	controls := core.View{Ref: row, Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter, Gap: 12},
 		Children: []core.Node{
-			base.CarouselPrevious{Label: c.PreviousLabel, Style: face, Children: []core.Node{arrow(lucide.ChevronLeft)}},
+			base.CarouselPrevious{Label: prevLabel, LabelFunc: prevLabelFunc, Style: face, Children: []core.Node{arrow(false)}},
 			base.CarouselPagination{Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 8}, Children: dots},
-			base.CarouselNext{Label: c.NextLabel, Style: face, Children: []core.Node{arrow(lucide.ChevronRight)}},
+			base.CarouselNext{Label: nextLabel, LabelFunc: nextLabelFunc, Style: face, Children: []core.Node{arrow(true)}},
 		}}
-	return base.Carousel{Index: func() int { return index() }, Looping: c.Looping, OnChange: c.OnChange, Label: c.Label, Style: core.Style{Gap: 12}.Merge(c.Style),
+	return base.Carousel{Index: func() int { return index() }, Looping: c.Looping, OnChange: c.OnChange, Label: carouselLabel, LabelFunc: carouselLabelFunc, Style: core.Style{Gap: 12}.Merge(c.Style),
 		Children: []core.Node{track, controls}}
 }

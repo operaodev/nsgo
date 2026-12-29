@@ -501,3 +501,66 @@ func TestTrayMenuShapeAndCommandOrder(t *testing.T) {
 		t.Fatalf("nested submenu kept identical shape: %v", trayMenuShape(nested))
 	}
 }
+
+func TestValidateWinMenuSubtreeKeepsInPlaceSyncConsistent(t *testing.T) {
+	ops := newFakeWinMenuOps()
+	bar := ops.newBar()
+
+	entries := []driver.MenuEntry{
+		{Label: "Edit", Items: []driver.MenuEntry{
+			{Role: driver.MenuUndo, ID: 1},
+			{Role: driver.MenuCut},
+			{Role: driver.MenuCopy, Disabled: true},
+		}},
+	}
+
+	canUndo, hasSelection := false, false
+	validate := func(role driver.MenuRole, hasFallback bool) bool {
+		switch role {
+		case driver.MenuUndo:
+			return canUndo
+		case driver.MenuCut, driver.MenuCopy:
+			return hasSelection
+		}
+		return hasFallback
+	}
+
+	var refs []menuRef
+	tree := buildWinMenuTreeValidated(entries, "en", mfString, false, winMenuIconLook{size: 16}, &refs, validate)
+	syncWinMenu(ops, bar, nil, tree)
+	editSub := tree[0].handle
+	if editSub == 0 {
+		t.Fatal("Edit submenu handle = 0")
+	}
+	if ops.menus[editSub][0].fState&mfsGrayed == 0 || !winMenuCommandDisabled(tree, 1) {
+		t.Fatal("Undo started enabled with empty undo stack")
+	}
+	if ops.menus[editSub][1].fState&mfsGrayed == 0 || !winMenuCommandDisabled(tree, 2) {
+		t.Fatal("Cut started enabled with no selection")
+	}
+
+	// Simulate WM_INITMENUPOPUP enabling Undo and Cut, while explicitly Disabled Copy stays grayed.
+	canUndo, hasSelection = true, true
+	matched, _ := validateWinMenuSubtree(ops, bar, tree, editSub, validate)
+	if !matched {
+		t.Fatal("validateWinMenuSubtree did not match Edit submenu")
+	}
+	if ops.menus[editSub][0].fState&mfsGrayed != 0 || winMenuCommandDisabled(tree, 1) {
+		t.Fatal("Undo stayed grayed after canUndo=true")
+	}
+	if ops.menus[editSub][1].fState&mfsGrayed != 0 || winMenuCommandDisabled(tree, 2) {
+		t.Fatal("Cut stayed grayed after hasSelection=true")
+	}
+	if ops.menus[editSub][2].fState&mfsGrayed == 0 || !winMenuCommandDisabled(tree, 3) {
+		t.Fatal("explicitly Disabled Copy became enabled")
+	}
+
+	// Subsequent SetApplicationMenu with canUndo=false again must re-gray Undo on the HMENU.
+	canUndo = false
+	var nextRefs []menuRef
+	next := buildWinMenuTreeValidated(entries, "en", mfString, false, winMenuIconLook{size: 16}, &nextRefs, validate)
+	syncWinMenu(ops, bar, tree, next)
+	if ops.menus[editSub][0].fState&mfsGrayed == 0 {
+		t.Fatal("SetApplicationMenu after WM_INITMENUPOPUP failed to re-gray Undo")
+	}
+}

@@ -1,6 +1,7 @@
 package nsgotest
 
 import (
+	"io"
 	"slices"
 
 	"github.com/nsgo-dev/nsgo/core"
@@ -51,6 +52,22 @@ func filePick(r driver.FilesRequest) FilePick {
 	}
 }
 
+// MediaPick records the app's options for picking media from the photo library
+// or system file dialog.
+type MediaPick struct {
+	Limit  int
+	Kind   core.MediaKind
+	Title  string
+	Button string
+	Start  string
+}
+
+func mediaPick(r driver.MediaRequest) MediaPick {
+	return MediaPick{
+		Limit: r.Limit, Kind: r.Kind, Title: r.Title, Button: r.Button, Start: r.Start,
+	}
+}
+
 // DirectoryPick records the app's options for picking directories.
 type DirectoryPick struct {
 	Limit   int
@@ -67,14 +84,23 @@ func directoryPick(r driver.DirectoriesRequest) DirectoryPick {
 }
 
 // FileSave records the app's suggested file name and what it wants to
-// save, from the file at Path when given or from Data.
+// save, from SourceURI, Path, Open, or Data.
 type FileSave struct {
-	Photo bool
-	Name  string
-	MIME  string
-	Start string
-	Path  string
-	Data  []byte
+	Photo     bool
+	Video     bool
+	Name      string
+	MIME      string
+	Types     []string
+	TypesName string
+	// Filters are the entries of the dialog's type menu, where the app gave several.
+	Filters   []core.SaveFilter
+	Title     string
+	Button    string
+	Start     string
+	SourceURI string
+	Path      string
+	Open      func() (io.ReadCloser, error)
+	Data      []byte
 	// Preflight asks the platform to confirm the destination before writing.
 	Preflight bool
 	// ChooseOnly asks for the destination without writing to it.
@@ -82,5 +108,8 @@ type FileSave struct {
 }
 
 func fileSave(r driver.SaveRequest) FileSave {
-	return FileSave{Photo: r.Photo, Name: r.Name, MIME: r.MIME, Start: r.Start, Path: r.Path, Data: slices.Clone(r.Data), Preflight: r.Preflight, ChooseOnly: r.ChooseOnly}
+	return FileSave{
+		Photo: r.Photo, Video: r.Video, Name: r.Name, MIME: r.MIME, Types: slices.Clone(r.Types), TypesName: r.TypesName,
+		Filters: slices.Clone(r.Filters), Title: r.Title, Button: r.Button, Start: r.Start, SourceURI: r.SourceURI, Path: r.Path, Open: r.Opener, Data: slices.Clone(r.Data), Preflight: r.Preflight, ChooseOnly: r.ChooseOnly,
+	}
 }

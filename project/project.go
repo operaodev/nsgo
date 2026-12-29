@@ -81,6 +81,8 @@ type Config struct {
 	// per language, Source's with every message. Their languages are the ones the
 	// app shows.
 	I18n I18nConfig `yaml:"i18n"`
+	// Resources are the directories whose files the app's packages carry, relative to nsgo.yaml and possibly outside its directory: a file's path inside its directory is its asset: path, and no two directories may hold the same one. Empty means the project's own resources directory, which may be missing; a list replaces it.
+	Resources []string `yaml:"resources"`
 	// Components configures where copied components are placed: Dir, relative to
 	// nsgo.yaml, holds copies written by nsgo add (default: components).
 	Components ComponentsConfig `yaml:"components"`
@@ -113,15 +115,17 @@ type Config struct {
 	// AppLinks are the HTTPS hosts associated with the full app on iOS and
 	// Android; the app's server supplies their association files.
 	AppLinks []string `yaml:"app_links"`
-	// Shortcuts are static home-screen quick actions on iOS
-	// (UIApplicationShortcutItems) and static launcher shortcuts on Android
-	// (res/xml/shortcuts.xml). Choosing one delivers Link to OnOpenLinks.
+	// Shortcuts are static home-screen and desktop launcher shortcuts: iOS
+	// UIApplicationShortcutItems, Android res/xml/shortcuts.xml, macOS Dock
+	// menu items, Windows Jump List tasks and Linux .desktop Actions. Choosing
+	// one delivers Link to OnOpenLinks.
 	Shortcuts []Shortcut `yaml:"shortcuts"`
 	// Commands are command-line programs the app's desktop packages ship beside
 	// its executable.
 	Commands []Command `yaml:"commands"`
-	// Widgets are the kinds of the app's widgets, which nsgo build puts into its
-	// macOS and iOS packages as a widget extension.
+	// Intents are what the system can ask of the iOS app: Siri, the Shortcuts app, Spotlight and the Action button (widget.OnIntent).
+	Intents []Intent `yaml:"intents"`
+	// Widgets are the kinds of the app's widgets, which nsgo build puts into its macOS and iOS packages as a widget extension and into its Android ones as App Widgets.
 	Widgets []WidgetKind `yaml:"widgets"`
 	// LiveActivities turns on the app's Live Activities, which the iOS widget
 	// extension draws and Android shows as notifications.
@@ -244,8 +248,11 @@ type Icons struct {
 	// an icon of its own, or an .icns for macOS.
 	Apple string `yaml:"apple"`
 	// PNG is the shared square-image fallback for targets without their own
-	// artwork, including Apple targets Apple does not cover.
+	// artwork, including Apple targets Apple does not cover. It accepts PNG or SVG.
 	PNG string `yaml:"png"`
+	// SVG is an SVG fallback rasterized in pure Go for targets without their own
+	// artwork. Set PNG or SVG, not both.
+	SVG string `yaml:"svg"`
 	// Windows and Linux replace PNG for their packages, store assets and installers.
 	Windows string `yaml:"windows"`
 	Linux   string `yaml:"linux"`
@@ -289,6 +296,10 @@ type DevConfig struct {
 	StrictPort bool `yaml:"strict_port"`
 	// Headers, by name, go on every response of the dev server that serves the app, its page, modules, chunks, worker and resources, for policies only a header sets, such as a Content-Security-Policy with frame-ancestors; the dev server's own endpoints under /_nsgo/ keep theirs.
 	Headers map[string]string `yaml:"headers"`
+	// Ignore lists files or directories nsgo dev skips when watching for hot reload.
+	// Relative entries resolve from the directory containing nsgo.yaml, including
+	// sibling directories such as ../shared, and may name paths not created yet.
+	Ignore []string `yaml:"ignore"`
 }
 
 // DevService is one of nsgo.yaml's dev.services.
@@ -342,6 +353,8 @@ type WebConfig struct {
 	// Compress selects the client-decoded compressed wasm copy for static
 	// hosts without encoding negotiation: gzip (default), brotli, or off.
 	Compress string `yaml:"compress"`
+	// BrotliQuality is the Brotli quality, 1 to 11, of a release's compressed web files. 0, the default, is quality 8 with a 4 MiB window; 10 and 11 search for the smallest files with a 16 MiB window, which takes many times longer.
+	BrotliQuality int `yaml:"brotli_quality"`
 	// Head lists custom tags inserted at the start of <head> in release and dev builds.
 	Head []WebHeadTag `yaml:"head"`
 	// Mount is auto (default), where the page mounts the app as it loads, or manual, where the build writes no module that mounts it and a script of the app's own, such as a web.head module from web.public, calls the loader's mount with nsgo.json.
@@ -449,6 +462,9 @@ func MatchSubpackageResource(pattern, rel string) bool {
 // AppleConfig is nsgo.yaml's apple section.
 type AppleConfig struct {
 	Info map[string]any `yaml:"info"`
+	// Devices are the device families the iOS app supports, iphone and ipad, both
+	// unless set.
+	Devices []string `yaml:"devices"`
 	// ShareTypes are the UTIs the iOS share extension accepts.
 	ShareTypes []string `yaml:"share_types"`
 	// ShareOpenApp has the share extension open the app through its first URL scheme, <scheme>://nsgo-share, once a share is saved, rather than say to open it; this calls UIApplication from the extension, outside Apple's extension APIs.
@@ -591,23 +607,52 @@ func (f FileType) On(platform string) bool {
 	return slices.Contains(f.Platforms, platform)
 }
 
-// Shortcut is one of nsgo.yaml's shortcuts entries: a static home-screen
-// quick action on iOS and a static launcher shortcut on Android.
+// Shortcut is one of nsgo.yaml's shortcuts entries: a static home-screen quick
+// action on iOS, a static launcher shortcut on Android, a Dock menu shortcut on
+// macOS, a Jump List task on Windows, and a .desktop Action on Linux.
 type Shortcut struct {
 	// ID uniquely identifies the shortcut: letters, digits, '.', '_' and '-',
 	// up to 64 characters. When omitted, Load assigns shortcut_1, shortcut_2, ...
 	ID string `yaml:"id"`
 	// Title is the primary label shown by the home screen or launcher.
 	Title string `yaml:"title"`
-	// Subtitle is optional secondary text shown beneath Title on iOS and as the
-	// long label on Android when set.
+	// Subtitle is optional secondary text shown beneath Title on iOS and macOS,
+	// as the long label on Android, and as the Jump List tooltip on Windows.
 	Subtitle string `yaml:"subtitle"`
-	// Icon is an optional icon name: an SF Symbol name on iOS (for example
-	// "plus.circle"), or a drawable resource name on Android when present.
+	// Icon is an optional icon name: an SF Symbol name on iOS and macOS (for
+	// example "plus.circle"), a drawable resource name on Android, or a
+	// freedesktop icon theme name on Linux.
 	Icon string `yaml:"icon"`
 	// Link is the app URL delivered to core.Scope.OnOpenLinks when the user
 	// opens the shortcut.
 	Link string `yaml:"link"`
+}
+
+// Intent is one of nsgo.yaml's intents entries: what Siri, the Shortcuts app, Spotlight and the Action button can ask of the app on iOS 16 and later (App Intents). It opens Link, or widget.OnIntent answers it without opening the app.
+type Intent struct {
+	// ID names the intent in widget.Intent. Shortcuts that users made keep it, so it stays once published.
+	ID string `yaml:"id"`
+	// Title and Description are what the Shortcuts app shows, catalog keys or text.
+	Title       string `yaml:"title"`
+	Description string `yaml:"description"`
+	// Phrases are what users say to Siri, catalog keys or text that name the app as {app}. An intent with phrases is there without a shortcut the user makes.
+	Phrases []string `yaml:"phrases"`
+	// Icon is the SF Symbol of an intent with phrases, "app" when empty.
+	Icon string `yaml:"icon"`
+	// Parameters are the texts the intent takes, which the system asks for when a shortcut gives none.
+	Parameters []IntentParameter `yaml:"parameters"`
+	// Unlocked has the system ask for Face ID, Touch ID or the code before it runs the intent on a locked device, as for an answer that is not for everyone.
+	Unlocked bool `yaml:"unlocked"`
+	// Link opens the app with this URL of its url_schemes (core.Scope.OnOpenLinks), in which {name} is a parameter's text. Without one widget.OnIntent answers the intent.
+	Link string `yaml:"link"`
+}
+
+// IntentParameter is a text an intent takes.
+type IntentParameter struct {
+	// Name is the parameter's key in Intent.Link and widget.Intent.Values.
+	Name string `yaml:"name"`
+	// Title is what the Shortcuts app shows and Siri asks, a catalog key or text.
+	Title string `yaml:"title"`
 }
 
 // Command is one of nsgo.yaml's commands shipped beside desktop executables.
@@ -615,7 +660,12 @@ type Command struct {
 	Name    string   `yaml:"name"`
 	Package string   `yaml:"package"`
 	LDFlags []string `yaml:"ldflags"`
+	// Link has the Linux packages and the Homebrew cask put the command on the user's PATH; nil does.
+	Link *bool `yaml:"link"`
 }
+
+// Linked reports whether packages put the command on the user's PATH, rather than only beside the app that starts it.
+func (c Command) Linked() bool { return c.Link == nil || *c.Link }
 
 // WidgetKind is a kind of the app's widgets in nsgo.yaml.
 type WidgetKind struct {
@@ -623,8 +673,32 @@ type WidgetKind struct {
 	Name        string   `yaml:"name"`
 	Description string   `yaml:"description"`
 	Families    []string `yaml:"families"`
+	// Platforms are the platforms whose packages have the kind, of WidgetPlatforms: all of them by default.
+	Platforms []string `yaml:"platforms"`
 	// Parameters are what the user picks for each widget of the kind as they add or edit it, from the options the app sets with widget.SetOptions.
 	Parameters []WidgetParameter `yaml:"parameters"`
+}
+
+// WidgetPlatforms are the platforms whose packages have widgets.
+var WidgetPlatforms = []string{"ios", "macos", "android"}
+
+// On reports whether platform's packages have w: platform is one of WidgetPlatforms.
+func (w WidgetKind) On(platform string) bool {
+	if len(w.Platforms) == 0 {
+		return slices.Contains(WidgetPlatforms, platform)
+	}
+	return slices.Contains(w.Platforms, platform)
+}
+
+// WidgetsOn returns the kinds of widgets platform's packages have, platform being one of WidgetPlatforms.
+func (c *Config) WidgetsOn(platform string) []WidgetKind {
+	var on []WidgetKind
+	for _, w := range c.Widgets {
+		if w.On(platform) {
+			on = append(on, w)
+		}
+	}
+	return on
 }
 
 // WidgetParameter is a choice the user makes for each widget of a kind, such as the account it shows.
@@ -639,6 +713,8 @@ type WidgetParameter struct {
 type LiveActivities struct {
 	Enabled         bool `yaml:"enabled"`
 	FrequentUpdates bool `yaml:"frequent_updates"`
+	// Push says whether a server updates the activities through APNs, which takes the push notifications capability on iOS. It is true when unset; an app that updates its activities only itself sets false.
+	Push *bool `yaml:"push"`
 }
 
 // AppClip is nsgo.yaml's app_clip section.
@@ -739,9 +815,11 @@ type AndroidConfig struct {
 	// DataSync declares the runtime's generic dataSync foreground service (mobile.StartDataSync) and its permissions.
 	DataSync bool `yaml:"data_sync"`
 	// MediaPlayback declares the runtime's mediaPlayback foreground service (MediaPlaybackService) for Now Playing and background media playback.
-	MediaPlayback        bool `yaml:"media_playback"`
-	LoopbackCleartext    bool `yaml:"loopback_cleartext"`
-	UsesCleartextTraffic bool `yaml:"uses_cleartext_traffic"`
+	MediaPlayback bool `yaml:"media_playback"`
+	// Push names what brings the app its push messages (mobile.OnPush): unifiedpush, for a distributor app the user installs, or empty for none.
+	Push                 string `yaml:"push"`
+	LoopbackCleartext    bool   `yaml:"loopback_cleartext"`
+	UsesCleartextTraffic bool   `yaml:"uses_cleartext_traffic"`
 	// AllowBackup set to false keeps the app's data out of Android's backups and device transfers (true when omitted, as Android has it).
 	AllowBackup *bool `yaml:"allow_backup"`
 	// PlayIntegrityProject is the Google Cloud project number used by
@@ -751,10 +829,26 @@ type AndroidConfig struct {
 	// PlayGames configures Google Play Games Services on Android.
 	PlayGames AndroidPlayGamesConfig    `yaml:"play_games"`
 	Channels  map[string]AndroidChannel `yaml:"channels"`
+	// FCM has Google Play services or microG (GMS) take push messages as one
+	// more distributor (mobile.PushDistributorGMS) over FCM Web Push.
+	FCM AndroidFCMConfig `yaml:"fcm"`
 }
 
 // AllowsBackup reports whether the app's data may leave the device in backups and device transfers (true when allow_backup is omitted).
 func (a AndroidConfig) AllowsBackup() bool { return a.AllowBackup == nil || *a.AllowBackup }
+
+// AndroidFCMConfig configures GMS as a push distributor on Android.
+type AndroidFCMConfig struct {
+	// VAPID is the sender's uncompressed P-256 public key in unpadded base64url.
+	VAPID string `yaml:"vapid"`
+	// Endpoint is the https base URL, ending in a slash, to which the runtime
+	// appends the channel's Web Push token (either https://fcm.googleapis.com/fcm/send/
+	// or the app's push gateway).
+	Endpoint string `yaml:"endpoint"`
+}
+
+// Enabled reports whether android.fcm is set.
+func (c AndroidFCMConfig) Enabled() bool { return c.VAPID != "" || c.Endpoint != "" }
 
 // AndroidPlayGamesConfig is nsgo.yaml's android.play_games section.
 type AndroidPlayGamesConfig struct {
@@ -802,7 +896,11 @@ type SteamCompliance struct {
 
 // HarmonyConfig is nsgo.yaml's harmonyos section.
 type HarmonyConfig struct {
-	Permissions []string        `yaml:"permissions"`
+	Permissions []string `yaml:"permissions"`
+	// MinSDK raises the HAP's compatibleSdkVersion and minAPIVersion above the runtime's floor (20), up to the target API version (26).
+	MinSDK int `yaml:"min_sdk"`
+	// Orientation is EntryAbility's orientation in module.json5 from a cold launch, one of HarmonyOS's values such as landscape or auto_rotation_landscape; empty leaves the field out.
+	Orientation string          `yaml:"orientation"`
 	Signing     *HarmonySigning `yaml:"signing"`
 }
 
@@ -834,6 +932,8 @@ type WindowsConfig struct {
 	BeforeUninstall []string `yaml:"before_uninstall"`
 	// RemoveOnUninstall lists files and directories to remove under %APPDATA%\<id>, relative to that directory and separated by slashes.
 	RemoveOnUninstall []string `yaml:"remove_on_uninstall"`
+	// RemoveCacheOnUninstall lists files and directories to remove under %LOCALAPPDATA%\<id>, relative to that directory and separated by slashes.
+	RemoveCacheOnUninstall []string `yaml:"remove_cache_on_uninstall"`
 	// Portable has a direct build also release the app's executable alone, which a copy run where the user put it updates itself from (windows.portable).
 	Portable           bool               `yaml:"portable"`
 	DeviceCapabilities []string           `yaml:"device_capabilities"`
@@ -853,7 +953,9 @@ type LinuxConfig struct {
 	Categories []string `yaml:"categories"`
 	// Desktop holds extra freedesktop Desktop Entry keys emitted in the app's
 	// [Desktop Entry] group across staged, deb, Arch, AppImage and Flatpak
-	// packages, excluding keys NSGo manages itself.
+	// packages, excluding keys NSGo manages itself. A package without a
+	// D-Bus service, an AppImage or a Flatpak of an app that ships none,
+	// leaves out a true DBusActivatable, and Implements with it.
 	Desktop map[string]string `yaml:"desktop"`
 	// Packages are the installer formats the Linux package writes: deb,
 	// arch and appimage. Omitted, it writes all of them.
@@ -1075,11 +1177,20 @@ func (c *Config) Validate() error {
 	if err := c.validateAppleMinimums(); err != nil {
 		return fmt.Errorf("nsgo.yaml: %w", err)
 	}
+	if err := c.validateAppleDevices(); err != nil {
+		return fmt.Errorf("nsgo.yaml: %w", err)
+	}
+	if err := c.validateAppleInfo(); err != nil {
+		return fmt.Errorf("nsgo.yaml: %w", err)
+	}
 	if err := c.validateIPadMultitasking(); err != nil {
 		return err
 	}
 	if err := c.validateAssetPacks(); err != nil {
 		return err
+	}
+	if err := c.validateResources(); err != nil {
+		return fmt.Errorf("nsgo.yaml: %w", err)
 	}
 	if err := c.ValidateIdentity(); err != nil {
 		return err
@@ -1131,6 +1242,9 @@ func (c *Config) Validate() error {
 	case "", "gzip", "brotli", "off":
 	default:
 		return fmt.Errorf("nsgo.yaml: web.compress is %q; use gzip, brotli or off", c.Web.Compress)
+	}
+	if q := c.Web.BrotliQuality; q < 0 || q > 11 {
+		return fmt.Errorf("nsgo.yaml: web.brotli_quality is %d; use 1 to 11, or leave it out for 8", q)
 	}
 	if err := c.validateLaunchScreen(); err != nil {
 		return fmt.Errorf("nsgo.yaml: %w", err)
@@ -1248,6 +1362,9 @@ func (c *Config) Validate() error {
 	if err := c.validateWindowsUninstall(); err != nil {
 		return fmt.Errorf("nsgo.yaml: %w", err)
 	}
+	if err := c.validateWindowsStore(); err != nil {
+		return fmt.Errorf("nsgo.yaml: %w", err)
+	}
 	if err := c.validateAppLinks(); err != nil {
 		return fmt.Errorf("nsgo.yaml: %w", err)
 	}
@@ -1275,7 +1392,13 @@ func (c *Config) Validate() error {
 	if err := c.validateAndroidChannels(); err != nil {
 		return fmt.Errorf("nsgo.yaml: %w", err)
 	}
+	if err := c.validateHarmony(); err != nil {
+		return fmt.Errorf("nsgo.yaml: %w", err)
+	}
 	if err := c.validateIOSShareTypes(); err != nil {
+		return fmt.Errorf("nsgo.yaml: %w", err)
+	}
+	if err := c.validateIntents(); err != nil {
 		return fmt.Errorf("nsgo.yaml: %w", err)
 	}
 	if err := c.validateWidgets(); err != nil {
@@ -1465,6 +1588,11 @@ func (c *Config) TagPrefix() string {
 	return "v"
 }
 
+// IOSSupports says whether the iOS app supports device, iphone or ipad.
+func (c *Config) IOSSupports(device string) bool {
+	return len(c.Apple.Devices) == 0 || slices.Contains(c.Apple.Devices, device)
+}
+
 // IOSRequiresFullScreen is the iOS package's UIRequiresFullScreen value.
 func (c *Config) IOSRequiresFullScreen() bool {
 	return c.Apple.RequiresFullScreen == nil || *c.Apple.RequiresFullScreen
@@ -1477,7 +1605,7 @@ func (c *Config) IOSSupportsMultipleScenes() bool {
 
 // IOSHasIPadOrientations says whether the iOS package declares iPad orientations.
 func (c *Config) IOSHasIPadOrientations() bool {
-	return len(c.Apple.Orientations) > 0 || !c.IOSRequiresFullScreen()
+	return c.IOSSupports("ipad") && (len(c.Apple.Orientations) > 0 || !c.IOSRequiresFullScreen())
 }
 
 // MacOSCategory returns the bundle's category, with Games as the default for a

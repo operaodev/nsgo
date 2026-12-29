@@ -297,3 +297,44 @@ func TestClipboardWriteIsReportedWritten(t *testing.T) {
 		t.Fatalf("clipboard %q, heard %v, want the text written", app.Clipboard, heard)
 	}
 }
+
+func TestPrimarySelectionRoundTrip(t *testing.T) {
+	// Default headless phone environment has no primary selection.
+	var defaultScope *core.Scope
+	defaultGot := "unset"
+	defaultApp := Start(t, func(cx *core.Scope) core.Node {
+		defaultScope = cx
+		return core.View{}
+	})
+	defaultApp.Post(func() {
+		if defaultScope.Env().PrimarySelection() || defaultScope.Env().PrimaryPaste() {
+			t.Errorf("default headless primary env = (%v, %v), want (false, false)",
+				defaultScope.Env().PrimarySelection(), defaultScope.Env().PrimaryPaste())
+		}
+		defaultScope.SetPrimarySelection("ignored")
+		defaultScope.ReadPrimarySelection(func(text string) { defaultGot = text })
+	})
+	defaultApp.Settle()
+	if defaultGot != "" || defaultApp.PrimarySelection != "" {
+		t.Fatalf("default headless primary selection = %q/%q, want empty", defaultGot, defaultApp.PrimarySelection)
+	}
+
+	var scope *core.Scope
+	got := ""
+	app := Start(t, func(cx *core.Scope) core.Node {
+		scope = cx
+		return core.View{}
+	}, Environment(core.Environment{OS: core.OSLinux, Idiom: core.IdiomDesktop, PrimarySelection: true}))
+	app.Post(func() {
+		scope.SetClipboard("regular")
+		scope.SetPrimarySelection("selected")
+		scope.ReadPrimarySelection(func(text string) { got = text })
+	})
+	app.Settle()
+	if got != "selected" || app.PrimarySelection != "selected" || app.Clipboard != "regular" {
+		t.Fatalf("primary %q/%q, regular %q; want selected/selected, regular", got, app.PrimarySelection, app.Clipboard)
+	}
+	if app.ClipboardChangeCount != 1 {
+		t.Fatalf("primary write changed clipboard count to %d, want 1", app.ClipboardChangeCount)
+	}
+}

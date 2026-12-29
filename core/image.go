@@ -34,12 +34,18 @@ const (
 	CompressedBC1RGBAUnormSRGB   = driver.CompressedBC1RGBAUnormSRGB
 	CompressedBC3RGBAUnorm       = driver.CompressedBC3RGBAUnorm
 	CompressedBC3RGBAUnormSRGB   = driver.CompressedBC3RGBAUnormSRGB
+	CompressedBC4RUnorm          = driver.CompressedBC4RUnorm
+	CompressedBC5RGUnorm         = driver.CompressedBC5RGUnorm
+	CompressedBC6HRGBUfloat      = driver.CompressedBC6HRGBUfloat
+	CompressedBC6HRGBFloat       = driver.CompressedBC6HRGBFloat
 	CompressedBC7RGBAUnorm       = driver.CompressedBC7RGBAUnorm
 	CompressedBC7RGBAUnormSRGB   = driver.CompressedBC7RGBAUnormSRGB
 	CompressedETC2RGB8Unorm      = driver.CompressedETC2RGB8Unorm
 	CompressedETC2RGB8UnormSRGB  = driver.CompressedETC2RGB8UnormSRGB
 	CompressedETC2RGBA8Unorm     = driver.CompressedETC2RGBA8Unorm
 	CompressedETC2RGBA8UnormSRGB = driver.CompressedETC2RGBA8UnormSRGB
+	CompressedEACR11Unorm        = driver.CompressedEACR11Unorm
+	CompressedEACRG11Unorm       = driver.CompressedEACRG11Unorm
 	CompressedASTC4x4Unorm       = driver.CompressedASTC4x4Unorm
 	CompressedASTC4x4UnormSRGB   = driver.CompressedASTC4x4UnormSRGB
 )
@@ -137,6 +143,14 @@ func (t *Tree) mountImage(cx *Scope, parent *node, v Image) {
 					t.markLayout(n)
 				}
 				n.image.config.Source = src
+				t.mark(n)
+			}
+		})
+	}
+	if v.StillFunc != nil {
+		cx.renderEffect(func() {
+			if still := v.StillFunc(); still != n.image.config.Still {
+				n.image.config.Still = still
 				t.mark(n)
 			}
 		})

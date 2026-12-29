@@ -60,6 +60,20 @@ core.Suspense{
 }
 ```
 
+## Proxy của hệ thống
+
+`net/http` chỉ đọc proxy từ biến môi trường, thứ mà ứng dụng mở từ biểu tượng hiếm khi có. `systemproxy.ForRequest` trong `github.com/nsgo-dev/nsgo/systemproxy` trả về proxy trong cài đặt hệ thống trên macOS, iOS, Windows, Linux và Android:
+
+```go
+transport := http.DefaultTransport.(*http.Transport).Clone()
+transport.Proxy = systemproxy.ForRequest
+client := &http.Client{Transport: transport}
+```
+
+- Các ngoại lệ trong cài đặt, các máy chủ mà tệp PAC trả về `DIRECT` và địa chỉ loopback được kết nối trực tiếp.
+- Thay đổi trong cài đặt có hiệu lực từ yêu cầu tiếp theo.
+- Trên máy tính, `HTTPS_PROXY` và `HTTP_PROXY` được ưu tiên nếu đã đặt. Trên web, trình duyệt dùng proxy của chính nó.
+
 ## Trạng thái mạng
 
 `cx.Env().Network()` cho biết thiết bị có `Online` không và kết nối có `Expensive` không. `cx.OnNetworkChange` nghe thay đổi. Có mạng không có nghĩa là một server cụ thể sẽ trả lời.

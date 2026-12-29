@@ -348,7 +348,7 @@ final class WidgetRenderer {
         options.inSampleSize = 1;
         while (Math.max(options.outWidth, options.outHeight) / options.inSampleSize > 1024) options.inSampleSize *= 2;
         options.inJustDecodeBounds = false;
-        Bitmap image = BitmapFactory.decodeFile(file.getAbsolutePath(), options);
+        Bitmap image = Upright.turn(BitmapFactory.decodeFile(file.getAbsolutePath(), options), file);
         images.put(name, image); return image;
     }
 

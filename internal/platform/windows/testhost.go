@@ -102,14 +102,14 @@ func onTestThread(fn func()) {
 // serveTestThread serves the messages of every app on testThread, as serveMessages does one app's. An app whose root window is destroyed posts WM_QUIT (onDestroy), which here ends that app alone. The wake window, which wndProc does not know, takes the thread's tasks; they also run after each message, as a modal loop, such as a menu's, hands the wake to the window procedure, which drops it.
 func serveTestThread() {
 	var m msg
+	own := func(*window) bool { return true }
 	serveLoop(func() bool {
-		r, _, _ := getMessageW.Call(uintptr(unsafe.Pointer(&m)), 0, 0, 0)
-		switch {
-		case int32(r) <= 0:
+		switch r := nextMessage(&m, own); {
+		case r <= 0:
 			endTestApps()
 		case m.Hwnd == testThread.wake && m.Message == wmRun:
 		default:
-			serveMessage(&m, func(*window) bool { return true })
+			serveMessage(&m, own)
 		}
 		runTestThreadTasks()
 		return true

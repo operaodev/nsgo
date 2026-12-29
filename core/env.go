@@ -16,6 +16,7 @@ type Env struct {
 	owner                                          *Scope
 	lazy, probed                                   driver.EnvLazy
 	network                                        *networkState
+	removableStorage                               *removableStorageState
 	deviceName, deviceModel                        *Signal[string]
 	hardwareConcurrency                            *Signal[int]
 	deviceMemoryGB                                 *Signal[float32]
@@ -38,11 +39,14 @@ type Env struct {
 	screenColor, speech                            *Signal[bool]
 	audio, speak, gamepads                         *Signal[bool]
 	gpu                                            *Signal[bool]
+	canvasShaders                                  *Signal[bool]
 	audioSchedule                                  *Signal[bool]
 	hapticPatterns                                 *Signal[bool]
 	clipboardItems                                 *Signal[bool]
 	clipboardFiles                                 *Signal[bool]
 	clipboardWriteResult                           *Signal[bool]
+	primarySelection                               *Signal[bool]
+	primaryPaste                                   *Signal[bool]
 	nowPlaying                                     *Signal[bool]
 	camera                                         *Signal[bool]
 	scanCode                                       *Signal[bool]
@@ -95,6 +99,9 @@ type Env struct {
 	idiom          *Signal[Idiom]
 	pointer        *Signal[Pointer]
 	lifecycle      *Signal[Lifecycle]
+	windowFocused  *Signal[bool]
+	// focusReported is set once the platform reports which window has the keyboard (Tree.SetWindowFocused); before, and where none does, windowFocused follows lifecycle.
+	focusReported  bool
 	systemWakes    *Signal[int]
 	thermal        *Signal[ThermalState]
 	lowPower       *Signal[LowPowerMode]
@@ -194,6 +201,8 @@ func newEnv(cx *Scope, app *Env) *Env {
 		clipboardItems:            f(),
 		clipboardFiles:            f(),
 		clipboardWriteResult:      f(),
+		primarySelection:          f(),
+		primaryPaste:              f(),
 		audio:                     f(),
 		audioSchedule:             f(),
 		hapticPatterns:            f(),
@@ -201,6 +210,7 @@ func newEnv(cx *Scope, app *Env) *Env {
 		speak:                     f(),
 		gamepads:                  f(),
 		gpu:                       f(),
+		canvasShaders:             f(),
 		camera:                    f(),
 		scanCode:                  f(),
 		cameraPreview:             f(),
@@ -251,6 +261,7 @@ func newEnv(cx *Scope, app *Env) *Env {
 		idiom:                     NewSignal(cx, IdiomPhone),
 		pointer:                   NewSignal(cx, PointerCoarse),
 		lifecycle:                 NewSignal(cx, LifecycleActive),
+		windowFocused:             NewSignal(cx, true),
 		thermal:                   NewSignal(cx, ThermalUnknown),
 		lowPower:                  NewSignal(cx, LowPowerUnknown),
 		battery:                   NewSignal(cx, Battery{}),
@@ -283,9 +294,11 @@ func newEnv(cx *Scope, app *Env) *Env {
 		e.forced, e.appearance, e.tokens = app.forced, app.appearance, app.tokens
 		e.forcedFontScale = app.forcedFontScale
 		e.network = app.network
+		e.removableStorage = app.removableStorage
 		e.systemWakes = app.systemWakes
 	} else {
 		e.network = newNetworkState(cx)
+		e.removableStorage = newRemovableStorageState(cx)
 		e.forcedFontScale = NewSignal(cx, float32(0))
 		e.systemWakes = NewSignal(cx, 0)
 	}
@@ -392,6 +405,8 @@ func (e *Env) set(v Environment) {
 	e.clipboardItems.Set(v.ClipboardItems)
 	e.clipboardFiles.Set(v.ClipboardFiles)
 	e.clipboardWriteResult.Set(v.ClipboardWriteResult)
+	e.primarySelection.Set(v.PrimarySelection)
+	e.primaryPaste.Set(v.PrimaryPaste)
 	e.gamepads.Set(v.Gamepads)
 	e.canSendInput.Set(v.CanSendInput)
 	e.webInputFeatures.Set(v.WebInputFeatures)
@@ -446,6 +461,9 @@ func (e *Env) set(v Environment) {
 	e.idiom.Set(v.Idiom)
 	e.pointer.Set(pointerOf(v))
 	e.lifecycle.Set(v.Lifecycle)
+	if !e.focusReported {
+		e.windowFocused.Set(v.Lifecycle == LifecycleActive)
+	}
 	e.thermal.Set(v.ThermalState)
 	e.lowPower.Set(v.LowPowerMode)
 	e.appClip.Set(v.AppClip)
@@ -585,6 +603,9 @@ func (e *Env) applyGroup(group driver.EnvLazy, v Environment, seed bool) {
 			e.frontmost.Set(v.FrontmostApp)
 		}
 	}
+	if group&driver.EnvLazyCanvasShaders != 0 {
+		setBool(e.canvasShaders, v.CanvasShaders)
+	}
 }
 
 // DeviceName returns the name the user gave the device, such as "Ada's MacBook Pro", as the system's settings show it; it is empty on the web and where the platform keeps it private, as iOS does from apps without Apple's user-assigned device name entitlement.
@@ -657,6 +678,17 @@ func regionSafeArea(f Bounds, safe Edges, size Size) Edges {
 // SafeArea returns the insets system UI covers on each edge.
 func (e *Env) SafeArea() Edges { return e.safe.Get() }
 
+// PrimarySelection reports whether the platform provides the X11/Wayland
+// primary selection used by SetPrimarySelection and ReadPrimarySelection. It is
+// true on Linux (X11 and Wayland) and false on all other targets.
+func (e *Env) PrimarySelection() bool { return e.primarySelection.Get() }
+
+// PrimaryPaste reports whether the desktop's middle-click primary-paste
+// preference is enabled. On Linux it follows GtkSettings'
+// gtk-enable-primary-paste live (which GNOME disables by default); it is false
+// on platforms without a primary selection.
+func (e *Env) PrimaryPaste() bool { return e.primaryPaste.Get() }
+
 // SupportsGPU reports whether this target and device can host a gpu.View
 // (docs/architecture/gpu.md).
 func (e *Env) SupportsGPU() bool {
@@ -710,7 +742,7 @@ func (e *Env) CanPlaceWindows() bool { return e.place.Get() }
 // CanDockPanels reports whether desktop.PanelOptions.Dock can attach a panel to a display's usable edge. Wayland needs gtk4-layer-shell and a compositor implementing layer-shell; an explicit display must still be connected.
 func (e *Env) CanDockPanels() bool { return e.canDockPanels.Get() }
 
-// PopupMaterials reports whether a popup shown past its window, such as a menu or a popover, draws a view's Style.BackdropMaterial (with a backdrop blur) as the system's material of what is behind it: on macOS, and on Windows 11 or later. Elsewhere such a blur reads only the popup's own pixels, so a translucent popup should stay opaque.
+// PopupMaterials reports whether a popup shown past its window, such as a menu or a popover, draws a view's Style.BackdropMaterial (with a backdrop blur) as the system's material of what is behind it: on macOS, on Windows 11 or later, and on Linux where the compositor blurs behind popups. Elsewhere such a blur reads only the popup's own pixels, so a translucent popup should stay opaque.
 func (e *Env) PopupMaterials() bool { return e.popupMaterials.Get() }
 
 // WindowCapabilities reports what desktop windows and panels the app opens can do on this platform and session, known from startup even in the app's own scope or a tray icon's before any window opens: the core's part of desktop.Capabilities, which apps use.
@@ -768,6 +800,9 @@ func (e *Env) Appearance() Appearance { return e.appearance.Get() }
 
 // FontScale returns the app's text size multiplier, following its host or the system unless SetFontScale overrides it.
 func (e *Env) FontScale() float32 { return e.fontScale.Get() }
+
+// SystemFontScale returns the text size multiplier the system or the host sets, whatever SetFontScale overrides: an app that offers larger text of its own multiplies it by its factor, so the user's setting still counts.
+func (e *Env) SystemFontScale() float32 { return e.systemFontScale.Get() }
 
 // ReduceMotion reports whether the user asked for less motion.
 func (e *Env) ReduceMotion() bool { return e.reduce.Get() }
@@ -1077,7 +1112,8 @@ func (e *Env) LocaleSettings() LocaleSettings { return e.settings.Get() }
 
 // Displays returns the reported displays in screen coordinates. Frame is the
 // whole display, VisibleFrame is the area available to windows, Scale is
-// device pixels per point, and Main marks the primary display. Each display's
+// device pixels per point, and Main marks the primary display, which on Wayland
+// is the first the compositor lists, as it names none. Each display's
 // ID matches the platform identifier (decimal CGDirectDisplayID on macOS, GDI
 // monitor device name on Windows, GDK connector name on Linux), which package
 // screencapture and desktop.SetFullScreen also use. It is empty where the
@@ -1262,6 +1298,9 @@ func pointerOf(v Environment) Pointer {
 
 // Lifecycle returns whether the app is in use: active, inactive (shown without the focus) or in the background. On desktops it is the window's the scope is in, a minimized or covered window's in the background while the others show, and the app's own scope's is every window's together.
 func (e *Env) Lifecycle() Lifecycle { return e.lifecycle.Get() }
+
+// WindowFocused reports whether the window the scope is in takes the keyboard, tracked, as Window.Focused does for any window: one of the app's at a time on desktops, none while another app is in front. Phones, tablets and the web, which do not say which window that is, report whether the app is active (Lifecycle). It is false in a desktop app's own scope and in a tray icon's view.
+func (e *Env) WindowFocused() bool { return e.windowFocused.Get() }
 
 // AppClip reports whether the app runs as an iOS App Clip: the core's
 // part of mobile.IsAppClip, which apps use.

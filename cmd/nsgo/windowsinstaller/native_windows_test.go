@@ -5,10 +5,12 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -376,4 +378,146 @@ func TestUninstallerCleanup(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestUninstallerCleanupWaitsForBusyFiles holds the app and its shortcut for a moment, as Explorer and virus scanners do, and removes both.
+func TestUninstallerCleanupWaitsForBusyFiles(t *testing.T) {
+	dir := t.TempDir()
+	m := Manifest{ID: "dev.nsgo.test.busy", Name: "Busy App", Version: "1.0.0", Exe: "Busy App.exe", Files: []string{"Busy App.exe"}, Uninstall: true}
+	program, link := filepath.Join(dir, m.Exe), filepath.Join(t.TempDir(), m.Name+".lnk")
+	if err := os.WriteFile(program, []byte("app"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := withCOM(func() error { return shortcut(link, program, false) }); err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		file   string
+		remove func() error
+	}{
+		{link, func() error { return withCOM(func() error { return shortcut(link, program, true) }) }},
+		{program, func() error { return RemoveFiles(dir, m, true) }},
+	} {
+		handle, err := syscall.CreateFile(wide(test.file), syscall.GENERIC_READ, 0, nil, syscall.OPEN_EXISTING, 0, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		released := make(chan struct{})
+		time.AfterFunc(time.Second, func() { syscall.CloseHandle(handle); close(released) })
+		err = test.remove()
+		<-released
+		if err != nil {
+			t.Errorf("removing %s, briefly held: %v", filepath.Base(test.file), err)
+		}
+		if _, err := os.Stat(test.file); !os.IsNotExist(err) {
+			t.Errorf("%s is left: %v", filepath.Base(test.file), err)
+		}
+	}
+}
+
+// TestUninstallerCleanupRetiresRunningImage renames an uninstaller that still runs, as the original does while it waits for its temporary copy. An installer that starts meanwhile must not take it for the app and end it.
+func TestUninstallerCleanupRetiresRunningImage(t *testing.T) {
+	const child = "NSGO_TEST_RUNNING_UNINSTALLER"
+	if os.Getenv(child) != "" {
+		io.Copy(io.Discard, os.Stdin) // until the test closes it
+		return
+	}
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	image, err := os.ReadFile(self)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir, err := filepath.EvalSymlinks(t.TempDir()) // Windows reports the image's long path, and TEMP may be a short one.
+	if err != nil {
+		t.Fatal(err)
+	}
+	installed := filepath.Join(dir, "Uninstall.exe")
+	if err := os.WriteFile(installed, image, 0700); err != nil {
+		t.Fatal(err)
+	}
+	command := exec.CommandContext(t.Context(), installed, "-test.run=^"+t.Name()+"$")
+	command.Env = append(os.Environ(), child+"=1")
+	stdin, err := command.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := command.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		stdin.Close()
+		if err := command.Wait(); err != nil {
+			t.Errorf("the renamed uninstaller: %v", err)
+		}
+	}()
+	retired := retireUninstaller(dir)
+	if _, err := os.Stat(installed); !os.IsNotExist(err) {
+		t.Errorf("the uninstaller kept its name: %v", err)
+	}
+	if _, err := os.Stat(retired); err != nil || retired == installed {
+		t.Errorf("the uninstaller was not renamed: %q, %v", retired, err)
+	}
+	if processes, err := installedProcesses(dir); err != nil || len(processes) != 0 {
+		t.Errorf("the renamed uninstaller counts as the app: %v, %v", processes, err)
+	}
+}
+
+// TestUninstallerCleanupBesideExtract removes the installation folder while an installation creates it, once each time as the cleanup batch does each second. The installation survives because Windows keeps a folder os.OpenRoot holds and Extract creates again one that went before it was open.
+func TestUninstallerCleanupBesideExtract(t *testing.T) {
+	held := t.TempDir()
+	root, err := os.OpenRoot(held)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rmdir := func() error {
+		exec.Command("cmd", "/D", "/C", "rmdir", held).Run()
+		_, err := os.Stat(held)
+		return err
+	}
+	err = rmdir()
+	root.Close()
+	if err != nil {
+		t.Fatalf("rmdir removed a folder os.OpenRoot holds: %v", err)
+	}
+	if err := rmdir(); !os.IsNotExist(err) {
+		t.Fatalf("rmdir kept a folder nothing holds: %v", err)
+	}
+
+	m := testManifest()
+	archive, _ := testArchive(t, append(slices.Clone(m.Files), "Uninstall.exe"))
+	base := t.TempDir()
+	removed, failed := 0, 0
+	const installations = 300
+	for i := range installations {
+		destination := filepath.Join(base, fmt.Sprint(i))
+		done, result := make(chan struct{}), make(chan bool)
+		go func() {
+			for {
+				if syscall.RemoveDirectory(wide(destination)) == nil {
+					result <- true
+					return
+				}
+				select {
+				case <-done:
+					result <- false
+					return
+				default:
+				}
+			}
+		}()
+		err := Extract(destination, m, archive, nil)
+		close(done)
+		if <-result {
+			removed++
+		}
+		if err != nil {
+			if failed++; failed <= 3 {
+				t.Errorf("installation %d: %v", i, err)
+			}
+		}
+	}
+	t.Logf("the folder went during %d of %d installations, %d of which failed", removed, installations, failed)
 }

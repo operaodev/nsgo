@@ -29,18 +29,20 @@ type ColorField struct {
 	Format     ColorFormat
 	// Digits writes the color as six hex digits in capitals, with no # or
 	// alpha, and takes six or eight as they are typed; six keep the alpha.
-	Digits      bool
-	Disabled    func() bool
-	Placeholder string
-	Class       string
-	Style       core.Style
+	Digits          bool
+	Disabled        func() bool
+	Placeholder     string
+	PlaceholderFunc func() string
+	Class           string
+	Style           core.Style
 	// Letter is a Channel's scrub handle, a step a point, such as "R".
 	Letter string
 	// Field draws the input, and Number a Channel's, as a styled form does.
-	Field  func(core.Input) core.Node
-	Number func(NumberInput) core.Node
-	Label  string
-	TestID string
+	Field     func(core.Input) core.Node
+	Number    func(NumberInput) core.Node
+	Label     string
+	LabelFunc func() string
+	TestID    string
 }
 
 // Render implements core.Node.
@@ -106,8 +108,8 @@ func (f ColorField) Render(cx *core.Scope) core.Node {
 		}
 		picker.end()
 	}
-	return drawnField(f.Field, core.Input{Ref: field, Placeholder: f.Placeholder, NoAutoCorrect: true, AutoCapitalize: core.AutoCapitalizeNone,
-		ReadonlyFunc: disabled, Disabled: disabled, Invalid: invalid, Label: f.Label, TestID: f.TestID, Class: f.Class, Style: f.Style,
+	return drawnField(f.Field, core.Input{Ref: field, Placeholder: f.Placeholder, PlaceholderFunc: f.PlaceholderFunc, NoAutoCorrect: true, AutoCapitalize: core.AutoCapitalizeNone,
+		ReadonlyFunc: disabled, Disabled: disabled, Invalid: invalid, Label: f.Label, LabelFunc: f.LabelFunc, TestID: f.TestID, Class: f.Class, Style: f.Style,
 		Value: func() string {
 			if d := draft.Get(); d != nil {
 				return *d
@@ -164,11 +166,28 @@ func (f ColorField) channel(cx *core.Scope, picker *colorState, channel ColorCha
 		decimals = spec.decimals
 	}
 	zero, top := 0.0, spec.max
-	label := f.Label
-	if label == "" {
-		label = colorChannelLabel(cx, channel)
+	var label string
+	var labelFunc func() string
+	switch {
+	case f.LabelFunc != nil:
+		labelFunc = func() string {
+			if l := f.LabelFunc(); l != "" {
+				return l
+			}
+			return colorChannelLabel(cx, channel)
+		}
+	case f.Label != "":
+		label = f.Label
+	default:
+		labelFunc = func() string { return colorChannelLabel(cx, channel) }
 	}
-	in := NumberInput{Class: f.Class, Style: f.Style, TestID: f.TestID, Label: label, Disabled: disabled, Invalid: invalid, Placeholder: func() string { return f.Placeholder },
+	placeholder := func() string {
+		if f.PlaceholderFunc != nil {
+			return f.PlaceholderFunc()
+		}
+		return f.Placeholder
+	}
+	in := NumberInput{Class: f.Class, Style: f.Style, TestID: f.TestID, Label: label, LabelFunc: labelFunc, Disabled: disabled, Invalid: invalid, Placeholder: placeholder,
 		Min: func() *float64 { return &zero }, Max: func() *float64 { return &top }, Step: func() float64 { return step },
 		OnCommit: true, Live: true, Snap: true, Precision: precision, OnChangeEnd: picker.end,
 		Format: func(v float64) string { return colorNumber(v, decimals) + suffix },

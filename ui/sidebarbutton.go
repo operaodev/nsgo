@@ -21,10 +21,12 @@ const (
 // items: an Icon and Text, with the Shortcut's keys at its end. It is a
 // stop of Tab of its own.
 type SidebarButton struct {
-	Text string
-	Icon func() *core.SVG
+	Text     string
+	TextFunc func() string
+	Icon     func() *core.SVG
 	// Shortcut is the keys that press it, such as "mod+k", shown at its
-	// end when a hardware keyboard is connected. The app binds them.
+	// end when a hardware keyboard is connected, and told to assistive
+	// technology (base.Button.KeyShortcuts). The app binds them.
 	Shortcut string
 	Variant  SidebarButtonVariant
 	// Selected fills it as a Sidebar's selected item while it returns
@@ -32,20 +34,53 @@ type SidebarButton struct {
 	Selected func() bool
 	OnPress  func()
 	TestID   string
+	// OnFocusIn and OnFocusOut are base.Button's.
+	OnFocusIn, OnFocusOut func()
 }
+
+var (
+	sidebarButtonShortcutStyle = core.Style{
+		FontSize:   TypeCaption.FontSize,
+		LineHeight: TypeCaption.LineHeight,
+		FlexShrink: core.NoShrink,
+		Color:      core.ColorTextMuted,
+	}
+	sidebarButtonPlainStyle = core.Style{
+		Direction: core.Row, AlignItems: core.AlignCenter, Gap: 8, MinHeight: core.Pt(32), MinWidth: core.Pt(0), FlexShrink: core.NoShrink,
+		Padding: core.Symmetric(0, 8), CornerRadius: 8, Cursor: core.CursorDefault,
+		Selected: &listSelectedStyle, FocusVisible: FocusRing(-2),
+	}
+	sidebarButtonFieldStyle = core.Style{
+		Direction: core.Row, AlignItems: core.AlignCenter, Gap: 8, MinHeight: core.Pt(32), MinWidth: core.Pt(0), FlexShrink: core.NoShrink,
+		Padding: core.Symmetric(0, 8), CornerRadius: 8, Cursor: core.CursorDefault,
+		Background: core.ColorText.Faded(0.06), Hover: &listSelectedStyle,
+		Selected: &listSelectedStyle, FocusVisible: FocusRing(-2),
+	}
+)
 
 // Render implements core.Node.
 func (b SidebarButton) Render(cx *core.Scope) core.Node {
 	ink := core.ColorText
+	style := sidebarButtonPlainStyle
 	if b.Variant == SidebarButtonField {
 		ink = core.ColorTextMuted
+		style = sidebarButtonFieldStyle
 	}
+	txt, txtFunc := textPair(b.Text, b.TextFunc)
 	label := core.Text{
-		Content:  b.Text,
-		MaxLines: 1,
-		Style:    core.Style{FontSize: 13, FlexGrow: 1, FlexShrink: core.Shrink(1), Color: ink},
+		Content:     txt,
+		ContentFunc: txtFunc,
+		MaxLines:    1,
+		Style:       core.Style{FontSize: 13, FlexGrow: 1, FlexShrink: core.Shrink(1), Color: ink},
 	}
-	var children []core.Node
+	capN := 1
+	if b.Icon != nil {
+		capN++
+	}
+	if b.Shortcut != "" {
+		capN++
+	}
+	children := make([]core.Node, 0, capN)
 	if b.Icon != nil {
 		children = append(children, core.Icon{SVGFunc: b.Icon, Style: core.Style{Width: core.Pt(16), Height: core.Pt(16), Color: core.ColorTextMuted}})
 	}
@@ -54,18 +89,11 @@ func (b SidebarButton) Render(cx *core.Scope) core.Node {
 		children = append(children, core.Show{
 			When: func() bool { return showShortcuts(cx) },
 			Then: func(cx *core.Scope) core.Node {
-				return core.Text{ContentFunc: func() string { return cx.KeyLabel(b.Shortcut) }, MaxLines: 1,
-					Style: TypeCaption.Merge(core.Style{FlexShrink: core.NoShrink, Color: core.ColorTextMuted})}
+				return core.Text{ContentFunc: func() string { return cx.KeyLabel(b.Shortcut) }, MaxLines: 1, Style: sidebarButtonShortcutStyle}
 			},
 		})
 	}
-	style := core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 8, MinHeight: core.Pt(32), MinWidth: core.Pt(0), FlexShrink: core.NoShrink,
-		Padding: core.Symmetric(0, 8), CornerRadius: 8, Cursor: core.CursorDefault,
-		Selected: &core.Style{Background: core.ColorText.Faded(0.1)}, FocusVisible: FocusRing(-2)}
-	if b.Variant == SidebarButtonField {
-		style.Background, style.Hover = core.ColorText.Faded(0.06), &core.Style{Background: core.ColorText.Faded(0.1)}
-	}
-	return base.Button{Label: b.Text, Selected: b.Selected, TestID: b.TestID,
+	return base.Button{OnFocusIn: b.OnFocusIn, OnFocusOut: b.OnFocusOut, Label: txt, LabelFunc: txtFunc, KeyShortcuts: keyShortcuts(b.Shortcut), Selected: b.Selected, TestID: b.TestID,
 		OnPress: func(core.PressEvent) {
 			if b.OnPress != nil {
 				b.OnPress()

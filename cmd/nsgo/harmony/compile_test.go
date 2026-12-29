@@ -4,13 +4,17 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"io"
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+
+	"github.com/nsgo-dev/nsgo/project"
 )
 
 func TestCommittedHostMatchesTemplates(t *testing.T) {
@@ -61,36 +65,48 @@ func TestSDKAvailableNeedsSDK(t *testing.T) {
 	}
 }
 
-// hostKey names a host by its bundle and the templates, so two ids differ and
-// one id repeats.
+// hostKey names a host by its bundle, options and templates, so two ids or
+// SDK/orientation overrides differ while default and floor settings repeat.
 func TestHostKey(t *testing.T) {
-	a, err := hostKey("com.example.one")
+	a, err := hostKey("com.example.one", Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	b, err := hostKey("com.example.one")
+	b, err := hostKey("com.example.one", Options{MinSDK: 20, Permissions: []string{"ohos.permission.CAMERA"}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	c, err := hostKey("com.example.two")
+	c, err := hostKey("com.example.two", Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	minKey, err := hostKey("com.example.one", Options{MinSDK: 23})
+	if err != nil {
+		t.Fatal(err)
+	}
+	orientKey, err := hostKey("com.example.one", Options{Orientation: "landscape"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if a != b {
-		t.Errorf("hostKey is not stable: %s != %s", a, b)
+		t.Errorf("hostKey is not stable across floor defaults: %s != %s", a, b)
 	}
 	if a == c {
 		t.Error("two bundles share a host key")
+	}
+	if a == minKey || a == orientKey || minKey == orientKey {
+		t.Errorf("hostKey collided across options: base=%s min=%s orient=%s", a, minKey, orientKey)
 	}
 	if len(a) != 32 {
 		t.Errorf("hostKey length %d, want 32 hex digits", len(a))
 	}
 }
 
-// materialize fills the host's placeholders and adds the page hvigor needs.
+// materialize fills the host's placeholders, applies min_sdk and orientation
+// overrides when set, and adds the page hvigor needs.
 func TestMaterialize(t *testing.T) {
 	dir := t.TempDir()
-	if err := materialize(dir, "com.example.test"); err != nil {
+	if err := materialize(dir, "com.example.test", Options{}); err != nil {
 		t.Fatal(err)
 	}
 	for _, name := range []string{"build-profile.json5", "entry/src/main/module.json5", "AppScope/app.json5"} {
@@ -111,6 +127,61 @@ func TestMaterialize(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, "entry", "src", "main", "resources", "rawfile", "web", "index.html")); err != nil {
 		t.Errorf("materialize did not write the page: %v", err)
+	}
+	readStaged := func(t *testing.T, root string) (compatible int, orientation string) {
+		t.Helper()
+		profileBytes, err := os.ReadFile(filepath.Join(root, "build-profile.json5"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var profile struct {
+			App struct {
+				Products []struct {
+					CompatibleSDKVersion int `json:"compatibleSdkVersion"`
+				} `json:"products"`
+			} `json:"app"`
+		}
+		if err := json.Unmarshal(profileBytes, &profile); err != nil {
+			t.Fatalf("build-profile.json5 is not JSON: %v\n%s", err, profileBytes)
+		}
+		moduleBytes, err := os.ReadFile(filepath.Join(root, "entry", "src", "main", "module.json5"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var mod struct {
+			Module struct {
+				Abilities []struct {
+					Name        string `json:"name"`
+					Orientation string `json:"orientation"`
+				} `json:"abilities"`
+			} `json:"module"`
+		}
+		if err := json.Unmarshal(moduleBytes, &mod); err != nil {
+			t.Fatalf("module.json5 is not JSON: %v\n%s", err, moduleBytes)
+		}
+		for _, a := range mod.Module.Abilities {
+			if a.Name == "EntryAbility" {
+				orientation = a.Orientation
+			}
+		}
+		return profile.App.Products[0].CompatibleSDKVersion, orientation
+	}
+	if compat, orient := readStaged(t, dir); compat != 20 || orient != "" {
+		t.Fatalf("default materialize: compatibleSdkVersion=%d orientation=%q, want 20 and empty", compat, orient)
+	}
+
+	custom := t.TempDir()
+	if err := materialize(custom, "com.example.custom", Options{MinSDK: 23, Orientation: "auto_rotation_landscape"}); err != nil {
+		t.Fatal(err)
+	}
+	if compat, orient := readStaged(t, custom); compat != 23 || orient != "auto_rotation_landscape" {
+		t.Fatalf("custom materialize: compatibleSdkVersion=%d orientation=%q, want 23 and auto_rotation_landscape", compat, orient)
+	}
+
+	for _, bad := range []Options{{MinSDK: 19}, {MinSDK: 27}, {Orientation: "Landscape"}} {
+		if err := materialize(t.TempDir(), "com.example.bad", bad); err == nil {
+			t.Errorf("materialize accepted %+v", bad)
+		}
 	}
 }
 
@@ -135,11 +206,66 @@ func TestHostComplete(t *testing.T) {
 }
 
 // CompileHost reports ErrNoSDK before it builds anything when the machine has
-// no SDK.
+// no SDK, and rejects invalid options first.
 func TestCompileHostWithoutSDK(t *testing.T) {
 	t.Setenv("PATH", t.TempDir())
 	t.Setenv("OHOS_BASE_SDK_HOME", "")
-	if _, err := CompileHost(context.Background(), "com.example.none"); !errors.Is(err, ErrNoSDK) {
+	if _, err := CompileHost(context.Background(), "com.example.none", Options{}); !errors.Is(err, ErrNoSDK) {
 		t.Fatalf("CompileHost() = %v, want ErrNoSDK", err)
+	}
+	if _, err := CompileHost(context.Background(), "com.example.none", Options{Orientation: "Landscape"}); err == nil || errors.Is(err, ErrNoSDK) {
+		t.Fatalf("CompileHost(invalid orientation) = %v, want validation error", err)
+	}
+}
+
+func TestOrientationsMatchSDKSchema(t *testing.T) {
+	sdk := os.Getenv("OHOS_BASE_SDK_HOME")
+	if sdk == "" {
+		t.Skip("OHOS_BASE_SDK_HOME is not set")
+	}
+	matches, _ := filepath.Glob(filepath.Join(sdk, "*", "toolchains", "modulecheck", "module.json"))
+	if len(matches) == 0 {
+		t.Skip("no OpenHarmony modulecheck/module.json under OHOS_BASE_SDK_HOME")
+	}
+	data, err := os.ReadFile(matches[len(matches)-1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var schema struct {
+		Properties struct {
+			Module struct {
+				Properties struct {
+					Abilities struct {
+						Items struct {
+							Properties struct {
+								Orientation struct {
+									OneOf []struct {
+										Enum []string `json:"enum"`
+									} `json:"oneOf"`
+								} `json:"orientation"`
+							} `json:"properties"`
+						} `json:"items"`
+					} `json:"abilities"`
+				} `json:"properties"`
+			} `json:"module"`
+		} `json:"properties"`
+	}
+	if err := json.Unmarshal(data, &schema); err != nil {
+		t.Fatal(err)
+	}
+	var sdkEnum []string
+	for _, branch := range schema.Properties.Module.Properties.Abilities.Items.Properties.Orientation.OneOf {
+		if len(branch.Enum) > 0 {
+			sdkEnum = branch.Enum
+			break
+		}
+	}
+	if len(sdkEnum) == 0 {
+		t.Fatal("SDK module.json schema declared no abilities[].orientation enum")
+	}
+	got := slices.Sorted(slices.Values(project.HarmonyOrientations))
+	want := slices.Sorted(slices.Values(sdkEnum))
+	if !slices.Equal(got, want) {
+		t.Fatalf("project.HarmonyOrientations = %v, SDK schema = %v", got, want)
 	}
 }

@@ -205,7 +205,7 @@ func wheelShouldBegin(self objc.ID, _ objc.SEL, r objc.ID) bool {
 	if v == nil || (r != v.scrolls && r != v.notches) {
 		return true
 	}
-	if r == v.scrolls && !driver.TakesWheel(v.events, v.viewProps(), true) {
+	if !driver.TakesWheel(v.events, v.viewProps(), r == v.scrolls) {
 		return false
 	}
 	at := objc.Send[apple.CGPoint](r, selLocationInView, self)
@@ -219,11 +219,14 @@ func wheelShouldBegin(self objc.ID, _ objc.SEL, r objc.ID) bool {
 	return v.wheelAnswer(self, r)
 }
 
-// wheelAnswer asks v's OnWheel whether it takes the scroll r is about to begin, by its translation so far, and reports whether it did. One it declines fails r, so the scroll views around v, whose pans wait for r to fail (wheelHoldsBack), take the scroll, as though v had no OnWheel. The event asked is the gesture's first: wheeled reports the rest.
+// wheelAnswer asks v's OnWheel whether it takes the scroll r is about to begin, by its translation so far, and reports whether it did. One whose WheelActivation does not match or whose handler declines fails r, so the scroll views around v, whose pans wait for r to fail (wheelHoldsBack), take the scroll, as though v had no OnWheel. The event asked is the gesture's first: wheeled reports the rest.
 func (v *view) wheelAnswer(self, r objc.ID) bool {
 	ev, ok := v.wheelEvent(self, r, stateBegan)
 	if !ok {
 		return true
+	}
+	if !v.viewProps().WheelActivation.Matches(ev.Precise, float64(ev.Delta.X), float64(ev.Delta.Y)) {
+		return false
 	}
 	ev.ID = v.id
 	if !v.surface.engine.DispatchWheel(ev, apple.KeyDownWait) {
@@ -443,6 +446,16 @@ func gateMoved(self objc.ID, _ objc.SEL, _, _ objc.ID) {
 	state := objc.Send[int](self, selState)
 	if state != statePossible && state != stateBegan && state != stateChanged {
 		return
+	}
+	if g.view != nil && g.view.surface != nil {
+		if g.view.surface.fingers.keepsFrom(g.view) {
+			if state == statePossible {
+				self.Send(selSetState, stateFailed)
+			} else {
+				self.Send(selSetState, stateCancelled)
+			}
+			return
+		}
 	}
 	at := objc.Send[apple.CGPoint](g.finger, selLocationInView, objc.ID(0))
 	d := driver.Point{X: driver.Points(at.X - g.start.X), Y: driver.Points(at.Y - g.start.Y)}

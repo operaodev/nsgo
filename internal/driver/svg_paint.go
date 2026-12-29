@@ -58,8 +58,8 @@ func svgURL(v string) (string, bool) {
 
 // svgHref reads the id an element's href or xlink:href names in the
 // document; references to other documents name nothing.
-func svgHref(a map[string]string) string {
-	v := strings.TrimSpace(a["href"])
+func svgHref(a svgAttrList) string {
+	v := strings.TrimSpace(a.get("href"))
 	if !strings.HasPrefix(v, "#") {
 		return ""
 	}
@@ -78,18 +78,18 @@ func svgTranslate(x, y float32) svgMatrix {
 // mul returns the transform that applies n, then m.
 func (m svgMatrix) mul(n svgMatrix) svgMatrix {
 	return svgMatrix{
-		a: m.a*n.a + m.c*n.b,
-		b: m.b*n.a + m.d*n.b,
-		c: m.a*n.c + m.c*n.d,
-		d: m.b*n.c + m.d*n.d,
-		e: m.a*n.e + m.c*n.f + m.e,
-		f: m.b*n.e + m.d*n.f + m.f,
+		a: float64(m.a*n.a) + float64(m.c*n.b),
+		b: float64(m.b*n.a) + float64(m.d*n.b),
+		c: float64(m.a*n.c) + float64(m.c*n.d),
+		d: float64(m.b*n.c) + float64(m.d*n.d),
+		e: float64(m.a*n.e) + float64(m.c*n.f) + m.e,
+		f: float64(m.b*n.e) + float64(m.d*n.f) + m.f,
 	}
 }
 
 func (m svgMatrix) apply(x, y float32) (float32, float32) {
 	fx, fy := float64(x), float64(y)
-	return float32(m.a*fx + m.c*fy + m.e), float32(m.b*fx + m.d*fy + m.f)
+	return float32(float64(m.a*fx) + float64(m.c*fy) + m.e), float32(float64(m.b*fx) + float64(m.d*fy) + m.f)
 }
 
 // parseSVGTransform reads a transform list. It reports false for one it
@@ -107,11 +107,21 @@ func parseSVGTransform(v string) (svgMatrix, bool) {
 		if open < 0 || end < open {
 			return svgIdentity, false
 		}
-		args, err := svgNumbers(s[open+1:end], -1)
-		if err != nil {
-			return svgIdentity, false
+		var args [6]float32
+		n := 0
+		sc := svgScanner{s: s[open+1 : end]}
+		for {
+			sc.skip()
+			if sc.eof() {
+				break
+			}
+			f, ok := sc.number()
+			if !ok || n >= len(args) {
+				return svgIdentity, false
+			}
+			args[n] = f
+			n++
 		}
-		n := len(args)
 		var t svgMatrix
 		switch strings.TrimSpace(s[:open]) {
 		case "matrix":
@@ -177,7 +187,9 @@ func (p *svgParser) gradient(el *svgNode, ctm svgMatrix) (g *CanvasGradient, sol
 // coordinates with isBBox true so text runs can map it onto their measured
 // bounding box when drawn.
 func (p *svgParser) gradientWith(el *svgNode, ctm svgMatrix, deferredBBox bool) (g *CanvasGradient, solid Color, isBBox, ok bool) {
-	chain := []*svgNode{el}
+	var chainBuf [maxSVGUses]*svgNode
+	chainBuf[0] = el
+	chain := chainBuf[:1]
 	for cur := el; len(chain) < maxSVGUses; {
 		next := p.ids[svgHref(cur.attrs)]
 		if next == nil || next.name != "linearGradient" && next.name != "radialGradient" ||
@@ -189,7 +201,7 @@ func (p *svgParser) gradientWith(el *svgNode, ctm svgMatrix, deferredBBox bool) 
 	}
 	attr := func(name string) (string, bool) {
 		for _, n := range chain {
-			if v, ok := n.attrs[name]; ok {
+			if v, ok := n.attrs.lookup(name); ok {
 				return strings.TrimSpace(v), true
 			}
 		}
@@ -203,19 +215,19 @@ func (p *svgParser) gradientWith(el *svgNode, ctm svgMatrix, deferredBBox bool) 
 				if c.name != "stop" {
 					continue
 				}
-				off := svgOpacity(c.attrs["offset"])
-				if _, ok := c.attrs["offset"]; !ok {
-					off = 0
+				off := float32(0)
+				if v, ok := c.attrs.lookup("offset"); ok {
+					off = svgOpacity(v)
 				}
 				off = max(off, last)
 				last = off
 				color := RGB(0x000000)
-				if v, ok := c.attrs["stop-color"]; ok {
+				if v, ok := c.attrs.lookup("stop-color"); ok {
 					if c, ok, _ := parseSVGColor(v); ok {
 						color = c
 					}
 				}
-				if v, ok := c.attrs["stop-opacity"]; ok {
+				if v, ok := c.attrs.lookup("stop-opacity"); ok {
 					color = svgAlpha(color, svgOpacity(v))
 				}
 				stops = append(stops, GradientStop{Offset: off, Color: color})
@@ -255,7 +267,7 @@ func (p *svgParser) gradientWith(el *svgNode, ctm svgMatrix, deferredBBox bool) 
 			m = m.mul(t)
 		}
 	}
-	diag := float32(math.Sqrt(float64(p.vw*p.vw+p.vh*p.vh) / 2))
+	diag := float32(math.Sqrt(float64(float32(p.vw*p.vw)+float32(p.vh*p.vh)) / 2))
 	coord := func(name, def string, ref float32) float32 {
 		v, ok := attr(name)
 		if !ok || v == "" {
@@ -292,9 +304,9 @@ func (p *svgParser) gradientWith(el *svgNode, ctm svgMatrix, deferredBBox bool) 
 			return nil, lastColor, false, true
 		}
 		// A focal point outside the circle moves onto it, as SVG 1.1 has it.
-		if dx, dy := fx-cx, fy-cy; dx*dx+dy*dy > r*r*0.998 {
-			s := r * 0.999 / float32(math.Sqrt(float64(dx*dx+dy*dy)))
-			fx, fy = cx+dx*s, cy+dy*s
+		if dx, dy := fx-cx, fy-cy; float32(dx*dx)+float32(dy*dy) > r*r*0.998 {
+			s := r * 0.999 / float32(math.Sqrt(float64(float32(dx*dx)+float32(dy*dy))))
+			fx, fy = cx+float32(dx*s), cy+float32(dy*s)
 		}
 		g.Radial = true
 		g.X1, g.Y1, g.R1 = fx, fy, min(fr, r)
@@ -317,10 +329,11 @@ func (g *CanvasGradient) average() Color {
 	add := func(c0, c1 Color, w float64) {
 		r0, g0, b0, a0 := c0.Components()
 		r1, g1, b1, a1 := c1.Components()
-		sum[0] += w * (r0*a0 + r1*a1) / 2
-		sum[1] += w * (g0*a0 + g1*a1) / 2
-		sum[2] += w * (b0*a0 + b1*a1) / 2
-		sum[3] += w * (a0 + a1) / 2
+		// Every product is rounded before it is added, so arm64 fuses none and the color matches amd64's (#6079).
+		sum[0] += float64(w * (float64(r0*a0) + float64(r1*a1)) / 2)
+		sum[1] += float64(w * (float64(g0*a0) + float64(g1*a1)) / 2)
+		sum[2] += float64(w * (float64(b0*a0) + float64(b1*a1)) / 2)
+		sum[3] += float64(w * (a0 + a1) / 2)
 	}
 	s := g.Stops
 	first, last := s[0], s[len(s)-1]
@@ -352,17 +365,24 @@ func svgBounds(ops []DrawOp) (svgBox, bool) {
 			cx, cy = x, y
 		case DrawQuadTo:
 			add(x, y)
-			for _, t := range quadExtrema(cx, float64(op.X1), x) {
+			if t, ok := quadExtrema(cx, float64(op.X1), x); ok {
 				add(quadAt(cx, float64(op.X1), x, t), quadAt(cy, float64(op.Y1), y, t))
 			}
-			for _, t := range quadExtrema(cy, float64(op.Y1), y) {
+			if t, ok := quadExtrema(cy, float64(op.Y1), y); ok {
 				add(quadAt(cx, float64(op.X1), x, t), quadAt(cy, float64(op.Y1), y, t))
 			}
 			cx, cy = x, y
 		case DrawCubicTo:
 			add(x, y)
-			for _, t := range append(cubicExtrema(cx, float64(op.X1), float64(op.X2), x),
-				cubicExtrema(cy, float64(op.Y1), float64(op.Y2), y)...) {
+			tx, nx := cubicExtrema(cx, float64(op.X1), float64(op.X2), x)
+			for i := range nx {
+				t := tx[i]
+				add(cubicAt(cx, float64(op.X1), float64(op.X2), x, t),
+					cubicAt(cy, float64(op.Y1), float64(op.Y2), y, t))
+			}
+			ty, ny := cubicExtrema(cy, float64(op.Y1), float64(op.Y2), y)
+			for i := range ny {
+				t := ty[i]
 				add(cubicAt(cx, float64(op.X1), float64(op.X2), x, t),
 					cubicAt(cy, float64(op.Y1), float64(op.Y2), y, t))
 			}
@@ -372,8 +392,8 @@ func svgBounds(ops []DrawOp) (svgBox, bool) {
 			add(x+float64(op.W), y+float64(op.H))
 			cx, cy = x, y
 		case DrawEllipse:
-			add(x-float64(op.R), y-float64(op.RY))
-			add(x+float64(op.R), y+float64(op.RY))
+			add(x-float64(op.R()), y-float64(op.RY()))
+			add(x+float64(op.R()), y+float64(op.RY()))
 		}
 	}
 	if x0 > x1 {
@@ -384,51 +404,54 @@ func svgBounds(ops []DrawOp) (svgBox, bool) {
 
 func quadAt(p0, p1, p2, t float64) float64 {
 	u := 1 - t
-	return u*u*p0 + 2*u*t*p1 + t*t*p2
+	return float64(u*u*p0) + float64(2*u*t*p1) + float64(t*t*p2)
 }
 
 func cubicAt(p0, p1, p2, p3, t float64) float64 {
 	u := 1 - t
-	return u*u*u*p0 + 3*u*u*t*p1 + 3*u*t*t*p2 + t*t*t*p3
+	return float64(u*u*u*p0) + float64(3*u*u*t*p1) + float64(3*u*t*t*p2) + float64(t*t*t*p3)
 }
 
 // quadExtrema returns where in (0, 1) a quadratic curve's coordinate
 // turns.
-func quadExtrema(p0, p1, p2 float64) []float64 {
-	d := p0 - 2*p1 + p2
+func quadExtrema(p0, p1, p2 float64) (float64, bool) {
+	d := p0 - float64(2*p1) + p2
 	if d == 0 {
-		return nil
+		return 0, false
 	}
 	if t := (p0 - p1) / d; t > 0 && t < 1 {
-		return []float64{t}
+		return t, true
 	}
-	return nil
+	return 0, false
 }
 
 // cubicExtrema returns where in (0, 1) a cubic curve's coordinate turns.
-func cubicExtrema(p0, p1, p2, p3 float64) []float64 {
+func cubicExtrema(p0, p1, p2, p3 float64) (ts [2]float64, n int) {
 	d0, d1, d2 := p1-p0, p2-p1, p3-p2
-	a, b, c := d0-2*d1+d2, 2*(d1-d0), d0
-	var ts []float64
-	keep := func(t float64) {
-		if t > 0 && t < 1 {
-			ts = append(ts, t)
-		}
-	}
+	a, b, c := d0-float64(2*d1)+d2, float64(2*(d1-d0)), d0
 	if math.Abs(a) < 1e-12 {
 		if b != 0 {
-			keep(-c / b)
+			if t := -c / b; t > 0 && t < 1 {
+				ts[0] = t
+				return ts, 1
+			}
 		}
-		return ts
+		return ts, 0
 	}
-	disc := b*b - 4*a*c
+	disc := float64(b*b) - float64(4*a*c)
 	if disc < 0 {
-		return nil
+		return ts, 0
 	}
 	sq := math.Sqrt(disc)
-	keep((-b + sq) / (2 * a))
-	keep((-b - sq) / (2 * a))
-	return ts
+	if t := (-b + sq) / (2 * a); t > 0 && t < 1 {
+		ts[n] = t
+		n++
+	}
+	if t := (-b - sq) / (2 * a); t > 0 && t < 1 {
+		ts[n] = t
+		n++
+	}
+	return ts, n
 }
 
 // cssRule is a rule of a style sheet with one simple selector: a type, a
@@ -578,13 +601,16 @@ func (r *cssRule) matches(n *svgNode) bool {
 	if r.tag != "" && r.tag != n.name {
 		return false
 	}
-	if r.id != "" && strings.TrimSpace(n.attrs["id"]) != r.id {
+	if r.id != "" && strings.TrimSpace(n.attrs.get("id")) != r.id {
 		return false
 	}
 	if len(r.classes) > 0 {
-		classes := strings.Fields(n.attrs["class"])
+		classAttr := n.attrs.get("class")
+		if classAttr == "" {
+			return false
+		}
 		for _, c := range r.classes {
-			if !slices.Contains(classes, c) {
+			if !hasCSSClass(classAttr, c) {
 				return false
 			}
 		}
@@ -592,27 +618,58 @@ func (r *cssRule) matches(n *svgNode) bool {
 	return true
 }
 
+func hasCSSClass(classAttr, target string) bool {
+	s := classAttr
+	for len(s) > 0 {
+		i := 0
+		for i < len(s) && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r' || s[i] == '\f') {
+			i++
+		}
+		s = s[i:]
+		if len(s) == 0 {
+			return false
+		}
+		j := 0
+		for j < len(s) && s[j] != ' ' && s[j] != '\t' && s[j] != '\n' && s[j] != '\r' && s[j] != '\f' {
+			j++
+		}
+		if s[:j] == target {
+			return true
+		}
+		s = s[j:]
+	}
+	return false
+}
+
 // applyCSSRules sets the declarations of the rules that match n on its attributes, the more specific ones last.
 func applyCSSRules(n *svgNode, rules []cssRule) {
-	var matched []*cssRule
+	var matchedBuf [8]*cssRule
+	matched := matchedBuf[:0]
 	for i := range rules {
 		if rules[i].matches(n) {
 			matched = append(matched, &rules[i])
 		}
 	}
-	slices.SortStableFunc(matched, func(a, b *cssRule) int { return a.specificity - b.specificity })
+	if len(matched) == 0 {
+		return
+	}
+	if len(matched) > 1 {
+		slices.SortStableFunc(matched, func(a, b *cssRule) int { return a.specificity - b.specificity })
+	}
 	for _, r := range matched {
 		for _, d := range r.decls {
-			setCSSDeclaration(n.attrs, d[0], d[1])
+			setCSSDeclaration(&n.attrs, d[0], d[1])
 		}
 	}
 }
 
 // setCSSDeclaration sets a style declaration on an element's attributes, over the presentation attribute of its name. The marker shorthand, which only CSS reads, sets marker-start, marker-mid and marker-end, so it and the longhands override each other in the order they are declared.
-func setCSSDeclaration(attrs map[string]string, name, value string) {
+func setCSSDeclaration(attrs *svgAttrList, name, value string) {
 	if name == "marker" {
-		attrs["marker-start"], attrs["marker-mid"], attrs["marker-end"] = value, value, value
+		attrs.set("marker-start", value)
+		attrs.set("marker-mid", value)
+		attrs.set("marker-end", value)
 		return
 	}
-	attrs[name] = value
+	attrs.set(name, value)
 }

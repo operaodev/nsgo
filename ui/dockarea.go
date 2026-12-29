@@ -30,6 +30,7 @@ func (d DockArea) Render(cx *core.Scope) core.Node {
 	out.DropIndicatorStyle = core.Style{BorderWidth: 2, CornerRadius: RadiusControl, Background: core.ColorSelection, BorderColor: ColorInfo}.Merge(d.DropIndicatorStyle)
 	out.HandleStyle = core.Style{Background: core.ColorBorder}.Merge(d.HandleStyle)
 	out.HandleThumbStyle = handleThumbStyled(cx).Merge(d.HandleThumbStyle)
+	out.HandleLabel, out.HandleLabelFunc = textPair(d.HandleLabel, d.HandleLabelFunc)
 	out.DockStyle = core.Style{Background: core.ColorSurface}.Merge(d.DockStyle)
 	out.DrawerStyleFunc = over(func() core.Style { return sheetPanel(cx, core.PlaceLeft) }, d.DrawerStyle, d.DrawerStyleFunc)
 	out.SheetStyle = core.Style{Height: core.Pct(60)}.Merge(d.SheetStyle)
@@ -44,10 +45,12 @@ func (d DockArea) Render(cx *core.Scope) core.Node {
 // DockTabLabel is what a DockArea's tab shows: an icon, the text, and
 // while its panel may close, a button named CloseLabel that closes it.
 type DockTabLabel struct {
-	Tab        dock.Tab
-	Text       string
-	Icon       func() *core.SVG
-	CloseLabel string
+	Tab            dock.Tab
+	Text           string
+	TextFunc       func() string
+	Icon           func() *core.SVG
+	CloseLabel     string
+	CloseLabelFunc func() string
 }
 
 // Render implements core.Node.
@@ -56,10 +59,15 @@ func (l DockTabLabel) Render(_ *core.Scope) core.Node {
 	if l.Icon != nil {
 		out = append(out, core.Icon{SVGFunc: l.Icon, Style: core.Style{Width: core.Pt(iconSize), Height: core.Pt(iconSize)}})
 	}
-	out = append(out, line(l.Text, core.Style{}, 1))
-	if l.CloseLabel != "" && l.Tab.Closable != nil {
-		out = append(out, core.Show{When: l.Tab.Closable, Then: func(cx *core.Scope) core.Node {
-			return base.Button{Label: l.CloseLabel, OnPress: func(core.PressEvent) { l.Tab.Close() },
+	out = append(out, textLine(l.Text, l.TextFunc, core.Style{}, 1))
+	closeLabel, closeLabelFunc := textPair(l.CloseLabel, l.CloseLabelFunc)
+	if (closeLabel != "" || closeLabelFunc != nil) && l.Tab.Closable != nil {
+		when := l.Tab.Closable
+		if closeLabelFunc != nil {
+			when = func() bool { return l.Tab.Closable() && closeLabelFunc() != "" }
+		}
+		out = append(out, core.Show{When: when, Then: func(cx *core.Scope) core.Node {
+			return base.Button{Label: closeLabel, LabelFunc: closeLabelFunc, OnPress: func(core.PressEvent) { l.Tab.Close() },
 				Style: core.Style{Width: core.Pt(iconSize + 2), Height: core.Pt(iconSize + 2), AlignItems: core.AlignCenter,
 					JustifyContent: core.JustifyCenter, CornerRadius: RadiusSmall, Margin: core.Edges{Right: -4},
 					Color: core.ColorTextMuted, Hover: &core.Style{Background: core.ColorSurfacePressed, Color: core.ColorText}},

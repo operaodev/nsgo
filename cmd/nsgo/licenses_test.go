@@ -78,6 +78,42 @@ func TestLicenseNoticesFollowBuildTags(t *testing.T) {
 	}
 }
 
+func TestLicenseNoticesLocalReplacementInsideApp(t *testing.T) {
+	t.Setenv("GOWORK", "off")
+	t.Setenv("GOFLAGS", goFlagsWith())
+	dir := t.TempDir()
+	app := filepath.Join(dir, "app")
+	files := map[string]string{
+		filepath.Join(app, "go.mod"):                      "module go.example/app\ngo 1.27.5\nrequire (\n\tgo.example/stub v0.1.0\n\tgo.example/outside v0.0.0\n)\nreplace go.example/stub => ./internal/stub\nreplace go.example/outside => ../outside\n",
+		filepath.Join(app, "main.go"):                     "package main\nimport _ \"go.example/stub\"\nfunc main() {}\n",
+		filepath.Join(app, "outside.go"):                  "//go:build outside\n\npackage main\nimport _ \"go.example/outside\"\n",
+		filepath.Join(app, "internal", "stub", "go.mod"):  "module go.example/stub\ngo 1.27.5\n",
+		filepath.Join(app, "internal", "stub", "stub.go"): "package stub\n",
+		filepath.Join(dir, "outside", "go.mod"):           "module go.example/outside\ngo 1.27.5\n",
+		filepath.Join(dir, "outside", "outside.go"):       "package outside\n",
+	}
+	for name, data := range files {
+		if err := os.MkdirAll(filepath.Dir(name), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(name, []byte(data), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p := &project{Dir: app}
+	// Only the replacements are under test; some Go distributions omit GOROOT's LICENSE.
+	p.Licenses.Allow = []string{"Go"}
+	if _, err := p.collectLicenseNotices(t.Context(), "", nil, nil, nil, ""); err != nil {
+		t.Fatalf("app's own stub module = %v", err)
+	}
+	if strings.Contains(p.thirdPartyNotices, "go.example/stub") {
+		t.Fatal("listed the app's own stub module as a third party")
+	}
+	if _, err := p.collectLicenseNotices(t.Context(), "", nil, []string{"outside"}, nil, ""); err == nil || !strings.Contains(err.Error(), "go.example/outside has no recognized license text") {
+		t.Fatalf("license-less replacement outside the app = %v", err)
+	}
+}
+
 func TestLicenseNoticesCopyleftPolicy(t *testing.T) {
 	data, err := assets.ReadLicenseFile("License/MPL-2.0/pristine.txt")
 	if err != nil {
@@ -767,6 +803,38 @@ May you share freely, never taking more than you give.
 	}
 	if strings.Contains(text, "License identification incomplete.") {
 		t.Error("modernc.org/sqlite fixture should not be marked incomplete")
+	}
+}
+
+// k8s.io/kube-openapi declares the OpenAPI License object in pkg/validation/spec/license.go.
+func TestLicenseIgnoresGoSource(t *testing.T) {
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	t.Setenv("HOME", t.TempDir())
+	apache, err := assets.ReadLicenseFile("License/Apache-2.0/pristine.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const marker = "LicenseProps"
+	dir := t.TempDir()
+	writeFiles(t, dir, map[string]string{
+		"LICENSE":         string(apache),
+		"spec/license.go": "package spec\n\ntype " + marker + " struct{ Name string }\n",
+		"spec/NOTICE.go":  "package spec\n\nvar notice" + marker + " string\n",
+	})
+	sources := map[string]*licenseSource{
+		"go.example/mod": {name: "go.example/mod", label: "go.example/mod", root: dir, dirs: map[string]bool{dir: true, filepath.Join(dir, "spec"): true}},
+	}
+	text, err := (&project{}).renderLicenseNotices(t.Context(), sources, nil)
+	if err != nil {
+		t.Fatalf("a Go source file was audited as a license: %v", err)
+	}
+	if !strings.Contains(text, "Apache License") || strings.Contains(text, marker) {
+		t.Errorf("notices should hold the license and no Go source:\n%s", text)
+	}
+	for _, name := range []string{"LICENSE", "LICENSE.md", "license.txt", "LICENSE-GO", "LICENSE-GO.txt", "COPYING.LESSER"} {
+		if primary, include := isLicenseDocument(name); !primary || !include {
+			t.Errorf("%s is no longer a license document", name)
+		}
 	}
 }
 

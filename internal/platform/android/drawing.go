@@ -2,6 +2,7 @@ package android
 
 import (
 	"encoding/binary"
+	"strings"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
 )
@@ -11,8 +12,10 @@ import (
 // nodes are in those bytes, which Java writes their values into, then
 // the drawing's nodes. DrawTextAlign and DrawTextBaseline, which only
 // the recorder reads, are left out, and DrawShader, as CanvasNode has no
-// GPU path: an image op that shades draws plain.
-func writeDrawing(w *writer, d *driver.Drawing) {
+// GPU path: an image op that shades draws plain. A text op's Font.Language
+// is appended only when sendLanguage is true (capCanvasTextLanguage), so older
+// prebuilt runtimes keep reading the prior op encoding.
+func writeDrawing(w *writer, d *driver.Drawing, sendLanguage bool) {
 	type slot struct {
 		at    int
 		color bool
@@ -64,7 +67,7 @@ func writeDrawing(w *writer, d *driver.Drawing) {
 			arg(driver.ArgX, op.X)
 			arg(driver.ArgY, op.Y)
 		case driver.DrawRotate, driver.DrawAlpha:
-			arg(driver.ArgA, op.A)
+			arg(driver.ArgA, op.A())
 		case driver.DrawQuadTo:
 			arg(driver.ArgX1, op.X1)
 			arg(driver.ArgY1, op.Y1)
@@ -87,10 +90,10 @@ func writeDrawing(w *writer, d *driver.Drawing) {
 		case driver.DrawArc:
 			arg(driver.ArgX, op.X)
 			arg(driver.ArgY, op.Y)
-			arg(driver.ArgR, op.R)
-			arg(driver.ArgA0, op.A0)
-			arg(driver.ArgA1, op.A1)
-			w.flags(op.CCW)
+			arg(driver.ArgR, op.R())
+			arg(driver.ArgA0, op.A0())
+			arg(driver.ArgA1, op.A1())
+			w.flags(op.CCW())
 		case driver.DrawRect, driver.DrawClear:
 			arg(driver.ArgX, op.X)
 			arg(driver.ArgY, op.Y)
@@ -101,30 +104,30 @@ func writeDrawing(w *writer, d *driver.Drawing) {
 			arg(driver.ArgY, op.Y)
 			arg(driver.ArgW, op.W)
 			arg(driver.ArgH, op.H)
-			arg(driver.ArgR, op.R)
+			arg(driver.ArgR, op.R())
 		case driver.DrawEllipse:
 			arg(driver.ArgX, op.X)
 			arg(driver.ArgY, op.Y)
-			arg(driver.ArgR, op.R)
-			arg(driver.ArgRY, op.RY)
+			arg(driver.ArgR, op.R())
+			arg(driver.ArgRY, op.RY())
 		case driver.DrawFill, driver.DrawClip:
-			w.flags(op.EvenOdd)
+			w.flags(op.EvenOdd())
 		case driver.DrawFillColor, driver.DrawStrokeColor:
 			color(op.Color)
 		case driver.DrawFillGradient, driver.DrawStrokeGradient:
-			writeGradient(w, op.Gradient)
+			writeGradient(w, d.OpGradient(op))
 		case driver.DrawLineWidth, driver.DrawLineDashOffset, driver.DrawMiterLimit:
 			arg(driver.ArgW, op.W)
 		case driver.DrawLineCap:
-			w.byte(byte(op.Cap))
+			w.byte(byte(op.Cap()))
 		case driver.DrawLineJoin:
-			w.byte(byte(op.Join))
+			w.byte(byte(op.Join()))
 		case driver.DrawComposite:
-			w.byte(byte(op.Composite))
+			w.byte(byte(op.Composite()))
 		case driver.DrawLineDash:
 			var dash []float32
-			if op.Dash != nil {
-				dash = *op.Dash
+			if ds := d.OpDash(op); ds != nil {
+				dash = *ds
 			}
 			w.u32(uint32(len(dash)))
 			w.floats(dash...)
@@ -132,27 +135,33 @@ func writeDrawing(w *writer, d *driver.Drawing) {
 			color(op.Color)
 			arg(driver.ArgX, op.X)
 			arg(driver.ArgY, op.Y)
-			arg(driver.ArgR, op.R)
+			arg(driver.ArgR, op.R())
 		case driver.DrawFillText, driver.DrawStrokeText:
-			w.str(op.Text)
+			font := d.OpFont(op)
+			w.str(d.OpText(op))
 			// The point the recorder placed the text at.
 			arg(driver.ArgX, op.X+op.X1)
 			arg(driver.ArgY, op.Y+op.Y1)
-			w.str(op.Font.Family)
-			w.points(op.Font.Size)
-			w.u16(uint16(op.Font.Weight))
-			variations := driver.FontAndroidVariationSettings(op.Font)
+			w.str(font.Family)
+			w.points(font.Size)
+			w.u16(uint16(font.Weight))
+			variations := driver.FontAndroidVariationSettings(font)
 			hasAxes := variations != ""
-			hasFeatures := len(op.Font.Features) > 0
-			precise := op.TextRendering == driver.TextRenderingGeometricPrecision
+			hasFeatures := len(font.Features) > 0
+			precise := op.TextRendering() == driver.TextRenderingGeometricPrecision
+			language := strings.TrimSpace(font.Language)
+			hasLanguage := sendLanguage && language != ""
 			geometric = geometric || precise
-			w.flags(op.Font.Italic, hasAxes, hasFeatures, precise)
-			w.byte(byte(op.Font.Variant))
+			w.flags(font.Italic, hasAxes, hasFeatures, precise, hasLanguage)
+			w.byte(byte(font.Variant))
 			if hasAxes {
 				w.str(variations)
 			}
 			if hasFeatures {
-				w.str(driver.FontAndroidFeatureSettings(op.Font))
+				w.str(driver.FontAndroidFeatureSettings(font))
+			}
+			if hasLanguage {
+				w.str(language)
 			}
 		case driver.DrawAtlas:
 			writeAtlas(w, d, op)
@@ -174,8 +183,8 @@ func writeDrawing(w *writer, d *driver.Drawing) {
 			arg(driver.ArgY1, op.Y1)
 			arg(driver.ArgX2, op.X2)
 			arg(driver.ArgY2, op.Y2)
-			w.flags(op.Sampling == driver.ImageSamplingNearest, op.Tinted)
-			if op.Tinted {
+			w.flags(op.Sampling() == driver.ImageSamplingNearest, op.Tinted())
+			if op.Tinted() {
 				color(op.Color)
 			}
 		case driver.DrawVertices:
@@ -186,7 +195,7 @@ func writeDrawing(w *writer, d *driver.Drawing) {
 				key = eff.Key()
 			}
 			w.str(key)
-			w.flags(op.Sampling == driver.ImageSamplingNearest)
+			w.flags(op.Sampling() == driver.ImageSamplingNearest)
 			vertices := d.MeshVertices(op)
 			w.u32(uint32(len(vertices)))
 			for _, v := range vertices {
@@ -245,7 +254,7 @@ func writeAtlas(w *writer, d *driver.Drawing, op *driver.DrawOp) {
 	eff := *img
 	eff.ColorSpace = d.ImageColorSpace(op)
 	w.str(eff.Key())
-	w.flags(op.Sampling == driver.ImageSamplingNearest)
+	w.flags(op.Sampling() == driver.ImageSamplingNearest)
 	w.u32(uint32(len(sprites)))
 	for _, sprite := range sprites {
 		b, t := sprite.Rect, sprite.Transform

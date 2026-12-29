@@ -103,6 +103,8 @@ func TestTemp(t *testing.T) {
 	}
 	// The run's GOTMPDIR is this test's own, so the first run's cached result is from this test alone.
 	t.Setenv("GOTMPDIR", t.TempDir())
+	// One that stays the same changes nothing.
+	t.Setenv(testTimeoutScaleEnv, "4")
 	var outs []string
 	for range 2 {
 		out := captureStderr(t, func() { err = runTests(t.Context(), p, testOptions{env: []string{"GOWORK=off"}}) })
@@ -145,5 +147,23 @@ func TestTallyCountsCachedPackages(t *testing.T) {
 		if got := out.String(); got != margin+tc.want {
 			t.Errorf("tally %q, want %q", got, margin+tc.want)
 		}
+	}
+}
+
+// A target's tests do not all see the shell's environment, so the tool hands them the scale, which -env overrides.
+func TestTargetTestsGetTheTimeoutScale(t *testing.T) {
+	t.Setenv(testTimeoutScaleEnv, "4")
+	if got := envValues(targetTestEnv(testOptions{target: "web"}, true)); got[testTimeoutScaleEnv] != "4" || got["NSGO_TEST_TARGET"] != "web" {
+		t.Errorf("the tests get %v", got)
+	}
+	opts := testOptions{target: "android", env: []string{testTimeoutScaleEnv + "=2"}}
+	for name, got := range map[string]map[string]string{"HarmonyOS": envValues(targetTestEnv(opts, true)), "Android": androidTestEnv("run", targetTestEnv(opts, true))} {
+		if got[testTimeoutScaleEnv] != "2" {
+			t.Errorf("with -env, %s's tests get %v", name, got)
+		}
+	}
+	t.Setenv(testTimeoutScaleEnv, "")
+	if got := targetTestEnv(testOptions{target: "web"}, false); len(got) != 0 {
+		t.Errorf("without a scale the tests get %q", got)
 	}
 }

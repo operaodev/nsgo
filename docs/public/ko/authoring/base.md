@@ -77,7 +77,7 @@ base.Slider{
 }
 ```
 
-`Axis`로 세로로 하고, `Marks`로 눈금을 더하고, `OnChangeEnd`로 드래그 끝을 보고합니다.
+`Axis`로 세로로 하고, `Marks`로 눈금을 더하고, `OnChangeEnd`로 드래그가 끝나거나 누르고 있던 키를 뗀 때를 보고합니다.
 
 ## Rating
 
@@ -176,3 +176,24 @@ base.EmojiPicker{
 ```
 
 `ui.EmojiPicker`는 테마가 있는 형태입니다. `base.EmojiByShortcode`는 정확한 영어 쇼트코드(`:wave:` 또는 `:wave_tone3:` 등)를 현지화된 `base.Emoji`로 변환합니다.
+
+## 독과 크기 조절 패널
+
+`dock.Area`(`base/dock`, 테마 적용 형태는 `ui.DockArea`)는 선택적인 좌·우·하단 독과 함께 탭 그룹 및 분할을 배치하며, `base.ResizablePanelGroup`은 한 축을 따라 패널 크기를 조절합니다.
+
+```go
+dock.Area{
+	Layout:         layout.Get,
+	OnLayoutChange: layout.Set,
+	HandleStyle:    core.Style{Background: core.ColorBorder},
+	HandleStyleOf: func(h dock.Handle) core.Style {
+		if h.State.Active() {
+			return core.Style{Background: core.ColorAccent}
+		}
+		return core.Style{}
+	},
+	RenderPanel: renderPanel,
+}
+```
+
+`HandleStyleOf`, `HandleThumbStyleOf`, `RenderHandle`, `OnHandleStateChange`는 각 구분선의 `base.ResizeHandleState`(`HandleIdle`, `HandleHovered`, `HandlePressed`, `HandleDragging`)를 따라 포인터가 3포인트 영역을 벗어나도 드래그 중인 구분선의 강조 표시를 유지하며, `OnDividerDrag`는 실시간 크기를 전달합니다.

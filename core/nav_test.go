@@ -75,7 +75,7 @@ func TestScreenSystemHeader(t *testing.T) {
 	c, ok := screenItems(b)[detail.id]
 	want := driver.ScreenConfig{Title: "Detail", CanGoBack: true, BackTitle: "Back to Home",
 		Background: RGB(0x0a141e), TitleColor: RGB(0xffffff), TintColor: RGB(0x0000ff),
-		Right: action.parent.id, HeaderHeight: 84, Header: h.find("drawn-Detail").parent.id}
+		Right: action.parent.id, RightItems: []driver.HeaderItem{{View: action.parent.id}}, HeaderHeight: 84, Header: h.find("drawn-Detail").parent.id}
 	if !ok || !c.Equal(want) {
 		t.Errorf("detail's header = %+v, want %+v", c, want)
 	}
@@ -531,6 +531,46 @@ func TestScreenHeaderSystemItem(t *testing.T) {
 	}
 }
 
+// A back that names a view goes to the stacks in it alone, after the app's handlers: a collapsed split's covered columns keep their pages (#6129).
+func TestBackInAView(t *testing.T) {
+	var popped []string
+	takes := false
+	stack := func(id string, pages int) Node {
+		s := Stack{Style: Style{FlexGrow: 1}}
+		for range pages {
+			s.Children = append(s.Children, Screen{OnDismiss: func() { popped = append(popped, id) }})
+		}
+		return View{TestID: id, Style: Style{FlexGrow: 1}, Children: []Node{s}}
+	}
+	h := newPhone(t, phone, func(cx *Scope) Node {
+		cx.OnBackPress(func() bool { return takes })
+		return View{Style: Style{FlexGrow: 1}, Children: []Node{stack("sidebar", 3), stack("detail", 2)}}
+	})
+	h.commit()
+	back := func(id string) int {
+		ev := driver.Event{Kind: driver.EventBack}
+		if id != "" {
+			ev.Count = uint32(h.find(id).id)
+		}
+		h.tree.Dispatch(ev)
+		return kinds(h.commit())[driver.ItemBackUnhandled]
+	}
+	takes = true
+	if n := back("sidebar"); n != 0 || len(popped) != 0 {
+		t.Errorf("a back the app took popped %q and was unhandled %d times", popped, n)
+	}
+	takes = false
+	for i, want := range []struct {
+		in, popped string
+		unhandled  int
+	}{{"sidebar", "sidebar", 0}, {"detail", "detail", 0}, {"detail", "", 1}, {"", "sidebar", 0}, {"", "", 1}} {
+		popped = nil
+		if n := back(want.in); n != want.unhandled || strings.Join(popped, " ") != want.popped {
+			t.Errorf("back %d in %q popped %q and was unhandled %d times, want %q and %d", i, want.in, popped, n, want.popped, want.unhandled)
+		}
+	}
+}
+
 func TestExitAppLeavesAsBackDoes(t *testing.T) {
 	var scope *Scope
 	h := newPhone(t, phone, func(cx *Scope) Node {
@@ -541,6 +581,38 @@ func TestExitAppLeavesAsBackDoes(t *testing.T) {
 	scope.ExitApp()
 	if k := kinds(h.commit()); k[driver.ItemBackUnhandled] != 1 {
 		t.Errorf("ExitApp sent %v, want one ItemBackUnhandled", k)
+	}
+}
+
+// A back in an app with nothing to go back to leaves it at once, though the back changes nothing else.
+func TestBackThatNothingTakesLeavesAtOnce(t *testing.T) {
+	h := newPhone(t, phone, func(cx *Scope) Node { return View{} })
+	h.commit()
+	h.tree.changed = false // at rest: only what asks for a commit gets one
+	h.tree.Dispatch(driver.Event{Kind: driver.EventBack})
+	if k := kinds(h.commit()); k[driver.ItemBackUnhandled] != 1 {
+		t.Errorf("back sent %v, want one ItemBackUnhandled", k)
+	}
+}
+
+// Android's Escape key goes where back goes, but one that nothing takes leaves the app where it is.
+func TestEscapeKeyNeverLeavesTheApp(t *testing.T) {
+	takes, asked := false, 0
+	h := newPhone(t, phone, func(cx *Scope) Node {
+		cx.OnBackPress(func() bool { asked++; return takes })
+		return View{}
+	})
+	h.commit()
+	for i, tc := range []struct {
+		key    string
+		takes  bool
+		leaves int
+	}{{"escape", true, 0}, {"escape", false, 0}, {"", true, 0}, {"", false, 1}} {
+		takes = tc.takes
+		h.tree.Dispatch(driver.Event{Kind: driver.EventBack, Text: tc.key})
+		if k := kinds(h.commit()); k[driver.ItemBackUnhandled] != tc.leaves || asked != i+1 {
+			t.Errorf("back by %q, taken %v: left the app %d times and asked %d times, want %d and %d", tc.key, tc.takes, k[driver.ItemBackUnhandled], asked, tc.leaves, i+1)
+		}
 	}
 }
 
@@ -561,6 +633,88 @@ func TestScreenHeaderClassAndAnimation(t *testing.T) {
 	h.tree.SetEnvironment(env)
 	if c := screenItems(h.commit())[h.find("Home").id]; c.Background != RGB(0) {
 		t.Errorf("dark header %#x", c.Background)
+	}
+}
+
+// headerRow gives its views one by one, as ui.NavPage's Trailing does.
+type headerRow []Node
+
+func (r headerRow) Render(*Scope) Node  { return View{Style: Style{Direction: Row}, Children: r} }
+func (r headerRow) HeaderItems() []Node { return r }
+
+// The bar of an iPhone or iPad gets the views of a header's end one by one, with which of them fill their own background at rest: not one that a press or a selection fills, nor a row with a filled view in it (#6155).
+func TestScreenHeaderItems(t *testing.T) {
+	var filled, shown *Signal[bool]
+	button := func(id string, style Style, face Node) Node {
+		style.Width, style.Height = Pt(44), Pt(44)
+		return View{TestID: id, Style: style, OnPress: func(PressEvent) {}, Children: []Node{face}}
+	}
+	icon := View{TestID: "glyph", Style: Style{Width: Pt(20), Height: Pt(20)}}
+	app := func(ios IOSScreenProps) func(cx *Scope) Node {
+		return func(cx *Scope) Node {
+			filled, shown = NewSignal(cx, true), NewSignal(cx, false)
+			return Stack{Style: Style{FlexGrow: 1}, Children: []Node{Screen{Title: "Items", TestID: "screen", IOS: ios, HeaderRight: headerRow{
+				button("held", Style{Active: &Style{Background: ColorAccent}, Selected: &Style{Background: ColorAccent}}, icon),
+				View{TestID: "face", Style: Style{Padding: All(2)}, Children: []Node{View{StyleFunc: func() Style {
+					if filled.Get() {
+						return Style{Width: Pt(80), Height: Pt(40), Background: ColorAccent}
+					}
+					return Style{Width: Pt(80), Height: Pt(40), Background: RGBA(0xffffff, 0)}
+				}}}},
+				View{TestID: "row", Style: Style{Direction: Row}, Children: []Node{button("plain", Style{}, icon), button("full", Style{Background: ColorAccent}, icon)}},
+				Show{When: shown.Get, Then: func(*Scope) Node { return button("late", Style{Background: ColorAccent}, icon) }},
+			}}}}
+		}
+	}
+	h := newPhone(t, phone, app(IOSScreenProps{}))
+	screen := func(b *driver.MountBatch) (driver.ScreenConfig, []bool) {
+		t.Helper()
+		c, ok := screenItems(b)[h.find("screen").id]
+		if !ok {
+			t.Fatal("the header was not sent")
+		}
+		var fills []bool
+		for _, it := range c.RightItems {
+			fills = append(fills, it.Fill)
+		}
+		return c, fills
+	}
+	c, fills := screen(h.commit())
+	if want := []bool{false, true, false, false}; !slices.Equal(fills, want) || c.Right != c.RightItems[0].View {
+		t.Errorf("fills = %v with Right %v, want %v and Right the first of %+v", fills, c.Right, want, c.RightItems)
+	}
+	if held := h.find("held"); c.RightItems[0].View != held.parent.id || held.parent.frame.Size != (Size{Width: 44, Height: 44}) {
+		t.Errorf("the first item is %v, want the view around held at its size", c.RightItems[0].View)
+	}
+	h.tree.Dispatch(driver.Event{Kind: driver.EventPressDown, ID: h.find("held").id})
+	if c, ok := screenItems(h.commit())[h.find("screen").id]; ok {
+		t.Errorf("a press sent the header again: %+v", c)
+	}
+	filled.Set(false)
+	if _, fills = screen(h.commit()); fills[1] {
+		t.Error("a view that lost its background still fills it")
+	}
+	filled.Set(true)
+	shown.Set(true)
+	if _, fills = screen(h.commit()); !slices.Equal(fills, []bool{false, true, false, true}) {
+		t.Errorf("fills = %v once filled again with a filled view shown", fills)
+	}
+
+	tv, android := phone, phone
+	tv.Idiom, android.OS = IdiomTV, OSAndroid
+	for name, tc := range map[string]struct {
+		env Environment
+		ios IOSScreenProps
+	}{
+		"tvOS":        {env: tv},
+		"Android":     {env: android},
+		"system item": {env: phone, ios: IOSScreenProps{HeaderRightSystemItem: HeaderItemAdd}},
+		"symbols":     {env: phone, ios: IOSScreenProps{HeaderRightSymbols: func() []HeaderSymbol { return []HeaderSymbol{{Name: "plus", Label: "Add"}} }}},
+	} {
+		h = newPhone(t, tc.env, app(tc.ios))
+		if c, _ := screen(h.commit()); c.RightItems != nil || c.Right == 0 || h.tree.nodes[c.Right].frame.Size.Width != 44+84+88 {
+			t.Errorf("%s: Right %v with items %+v, want one row", name, c.Right, c.RightItems)
+		}
 	}
 }
 
@@ -1107,5 +1261,82 @@ func TestNavPageOutsideStackWarnsAndInsideStackDoesNot(t *testing.T) {
 		}}
 	}); len(warns) != 1 {
 		t.Errorf("Screen inside Stack -> View produced %d warnings (%q), want 1", len(warns), warns)
+	}
+}
+
+func TestScreenHeaderBackgroundOnScrollReachesDriver(t *testing.T) {
+	var onScroll *Signal[bool]
+	h := newPhone(t, phone, func(cx *Scope) Node {
+		onScroll = NewSignal(cx, true)
+		return Stack{Style: Style{FlexGrow: 1}, Children: []Node{
+			Show{
+				When: onScroll.Get,
+				Then: func(*Scope) Node {
+					return Screen{
+						TestID:                   "hero",
+						Title:                    "Hero",
+						HeaderTransparent:        true,
+						HeaderBackgroundOnScroll: true,
+					}
+				},
+				Else: func(*Scope) Node {
+					return Screen{
+						TestID:                   "hero",
+						Title:                    "Hero",
+						HeaderTransparent:        true,
+						HeaderBackgroundOnScroll: false,
+					}
+				},
+			},
+		}}
+	})
+	b1 := h.commit()
+	hero := h.find("hero")
+	cfg1, ok := screenItems(b1)[hero.id]
+	if !ok || !cfg1.HeaderTransparent || !cfg1.HeaderBackgroundOnScroll {
+		t.Fatalf("initial ScreenConfig = %+v (ok=%v), want HeaderTransparent and HeaderBackgroundOnScroll", cfg1, ok)
+	}
+
+	onScroll.Set(false)
+	b2 := h.commit()
+	hero2 := h.find("hero")
+	cfg2, ok := screenItems(b2)[hero2.id]
+	if !ok || cfg2.HeaderBackgroundOnScroll {
+		t.Fatalf("updated ScreenConfig = %+v (ok=%v), want HeaderBackgroundOnScroll=false", cfg2, ok)
+	}
+	if cfg1.Equal(cfg2) {
+		t.Fatalf("ScreenConfig.Equal failed to detect HeaderBackgroundOnScroll change: %+v vs %+v", cfg1, cfg2)
+	}
+}
+
+func TestBackPressDoesNotPopScreenClosedByHandler(t *testing.T) {
+	var open *Signal[bool]
+	dismissed := 0
+	h := newPhone(t, phone, func(cx *Scope) Node {
+		open = NewSignal(cx, true)
+		return Stack{Style: Style{FlexGrow: 1}, Children: []Node{
+			Screen{TestID: "home", Children: []Node{Text{Content: "root"}}},
+			Screen{
+				TestID:          "page",
+				OnBackPress:     func() { open.Set(false) },
+				NoPopOnBackFunc: open.Get,
+				OnDismiss:       func() { dismissed++ },
+				Children:        []Node{Text{Content: "page"}},
+			},
+		}}
+	})
+	h.commit()
+	h.tree.Dispatch(driver.Event{Kind: driver.EventBack})
+	h.commit()
+	if open.Get() {
+		t.Fatal("OnBackPress did not close the inner level")
+	}
+	if dismissed != 0 {
+		t.Fatalf("one back press closed the inner level and dismissed the screen (dismissed=%d)", dismissed)
+	}
+	h.tree.Dispatch(driver.Event{Kind: driver.EventBack})
+	h.commit()
+	if dismissed != 1 {
+		t.Fatalf("next back press dismissed the screen %d times, want 1", dismissed)
 	}
 }

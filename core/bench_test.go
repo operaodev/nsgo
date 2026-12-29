@@ -178,7 +178,12 @@ func BenchmarkBoard(b *testing.B) {
 
 // BenchmarkListScroll scrolls a list of 1000 rows of an avatar, two texts
 // and a bound color 10 points a commit.
-func BenchmarkListScroll(b *testing.B) {
+func BenchmarkListScroll(b *testing.B) { benchListScroll(b, Environment{}) }
+
+// BenchmarkListScrollTreeOrder is BenchmarkListScroll on a platform that takes the order of the rows (Environment.TreeOrder).
+func BenchmarkListScrollTreeOrder(b *testing.B) { benchListScroll(b, Environment{TreeOrder: true}) }
+
+func benchListScroll(b *testing.B, env Environment) {
 	var shade *Signal[int]
 	tree := benchTree(b, Size{Width: 390, Height: 844}, func(cx *Scope) Node {
 		shade = NewSignal(cx, 0)
@@ -195,6 +200,10 @@ func BenchmarkListScroll(b *testing.B) {
 				}}
 			}}
 	})
+	if env.TreeOrder {
+		tree.SetEnvironment(env)
+		tree.Commit()
+	}
 	var list *node
 	for _, n := range tree.nodes {
 		if n != nil && n.list != nil && n.scroll != nil {

@@ -25,6 +25,7 @@ type Rating struct {
 	// "3 stars", the number when nil.
 	ValueText func(value int) string
 	Label     string
+	LabelFunc func() string
 	TestID    string
 	Style     core.Style
 }
@@ -61,7 +62,8 @@ func (r Rating) Render(_ *core.Scope) core.Node {
 	if !r.Readonly {
 		style.FocusVisible = FocusRing(2)
 	}
-	return base.Rating{Value: value, Max: r.Max, Readonly: r.Readonly, Disabled: r.Disabled, ValueText: valueText, Label: r.Label, TestID: r.TestID,
+	label, labelFunc := textPair(r.Label, r.LabelFunc)
+	return base.Rating{Value: value, Max: r.Max, Readonly: r.Readonly, Disabled: r.Disabled, ValueText: valueText, Label: label, LabelFunc: labelFunc, TestID: r.TestID,
 		OnChange: func(v float64) {
 			if r.OnChange != nil {
 				r.OnChange(int(v))

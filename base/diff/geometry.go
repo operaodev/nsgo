@@ -153,10 +153,10 @@ func (v *dv) rowHeight(r row) float32 {
 	return float32(v.lineCount(r)) * v.lh
 }
 
-// lineCount is how many lines row r takes: its wrapped lines with
-// SoftWrap, else one.
+// lineCount is how many lines row r takes: its wrapped lines while they
+// wrap, else one.
 func (v *dv) lineCount(r row) int {
-	if !v.p.SoftWrap || v.wrapCols <= 0 || r.kind == rowSeparator || r.kind == rowFile {
+	if !v.wraps || v.wrapCols <= 0 || r.kind == rowSeparator || r.kind == rowFile {
 		return 1
 	}
 	n := 1
@@ -176,7 +176,9 @@ func (v *dv) wrapped(isOld bool, line int) []int {
 
 // wrapStarts is where text's wrapped lines start at cols columns a line,
 // each character as many columns as width says: each broken after its last
-// white space that fits, else at the edge, white space hanging past it.
+// white space that fits, else at the edge, white space hanging past it. The
+// indentation is no place to break: a first word too long to stand beside it
+// breaks there rather than leaving it a line of its own.
 func wrapStarts(text string, cols int, width func(rune) float32) []int {
 	starts := []int{0}
 	if cols <= 0 {
@@ -185,11 +187,14 @@ func wrapStarts(text string, cols int, width func(rune) float32) []int {
 	limit := float32(cols)
 	col, lastSpace := float32(0), -1
 	start := 0
+	indent := len(text) - len(strings.TrimLeftFunc(text, unicode.IsSpace))
 	for i, r := range text {
 		w := width(r)
 		if unicode.IsSpace(r) {
 			col += w
-			lastSpace = i + utf8.RuneLen(r)
+			if i >= indent {
+				lastSpace = i + utf8.RuneLen(r)
+			}
 			continue
 		}
 		for col+w > limit && i > start {

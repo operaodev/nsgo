@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"fmt"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/nsgo-dev/nsgo/base/toast"
@@ -35,7 +34,7 @@ type ToastContent struct {
 	Title       string
 	Description string
 	Leading     core.Node
-	// Trailing is content after Action and before the optional close button.
+	// Trailing is content after Action and before the optional close button. It moves under the title and description when it does not fit beside them.
 	Trailing core.Node
 	Action   string
 	OnAction func()
@@ -64,7 +63,7 @@ type toastEntry = toast.Entry[string, ToastContent]
 const (
 	toastLimit = 3                     // how many show at once by default
 	toastTick  = 50 * time.Millisecond // how often the lifecycle advances while one shows
-	// toastTextShare is the percentage of a toast's row its title and description keep beside the action.
+	// toastTextShare is the percentage of a toast's row its title and description keep beside the action and the trailing content.
 	toastTextShare = 60
 )
 
@@ -155,6 +154,14 @@ func (t *Toaster) Dismiss(id string) {
 	if t.manager.Dismiss(id, t.cx.Now()) {
 		t.run()
 	}
+}
+
+// pressed closes c, whose action or surface was pressed, unless the callback showed another toast under its ID.
+func (t *Toaster) pressed(c ToastContent) {
+	if now, ok := t.manager.Get(c.ID); ok && now.shown != c.shown {
+		return
+	}
+	t.Dismiss(c.ID)
 }
 
 // DismissAll closes every toast.
@@ -298,12 +305,13 @@ func (s ToastSwipe) direction(p ToastPlacement, rtl bool) toast.SwipeDirection {
 // a shell's header. CloseLabel names each toast's close button for
 // assistive technology.
 type Toasts struct {
-	Toaster    *Toaster
-	Placement  ToastPlacement
-	Reverse    bool
-	Swipe      ToastSwipe
-	Inset      core.Points
-	CloseLabel string
+	Toaster        *Toaster
+	Placement      ToastPlacement
+	Reverse        bool
+	Swipe          ToastSwipe
+	Inset          core.Points
+	CloseLabel     string
+	CloseLabelFunc func() string
 	// Style and StyleFunc style every toast's surface. StyleFunc merges
 	// over Style, and each ToastContent's styles merge over both.
 	Style     core.Style
@@ -347,7 +355,7 @@ func (ts Toasts) Render(cx *core.Scope) core.Node {
 	if motion.ExpandedGap == 0 {
 		motion.ExpandedGap = 8
 	}
-	return core.Overlay{PointerEvents: core.PointerEventsBoxNone, Style: place,
+	return core.Overlay{Topmost: true, PointerEvents: core.PointerEventsBoxNone, Style: place,
 		Children: []core.Node{toast.Stack[toastEntry, string]{TestID: ts.TestID, Placement: anchor, Reverse: ts.Reverse,
 			NoCloseOnEscape: ts.NoCloseOnEscape,
 			Motion:          motion,
@@ -387,7 +395,14 @@ func (ts Toasts) item(cx *core.Scope, e func() toastEntry) core.Node {
 	content := core.NewMemoFunc(cx, func() ToastContent { return e().Value }, func(a, b ToastContent) bool { return a.shown == b.shown })
 	label := func() string {
 		c := content.Get()
-		return strings.Join(slices.DeleteFunc([]string{c.Title, c.Description}, func(s string) bool { return s == "" }), ". ")
+		switch {
+		case c.Title == "":
+			return c.Description
+		case c.Description == "":
+			return c.Title
+		default:
+			return c.Title + ". " + c.Description
+		}
 	}
 	leading := core.Dynamic(func(*core.Scope) core.Node {
 		if lead := toastLeading(content.Get()); lead != nil {
@@ -424,7 +439,7 @@ func (ts Toasts) item(cx *core.Scope, e func() toastEntry) core.Node {
 			texts = append(texts, core.Text{Content: c.Description, Style: TypeCaption,
 				StyleFunc: func() core.Style { return core.Style{Color: detailColor()} }})
 		}
-		// The text keeps at least toastTextShare of the row: an action that needs more than the rest moves under it (body).
+		// The text keeps at least toastTextShare of the row: an action or trailing content that needs more than the rest moves under it (body).
 		return core.View{Style: core.Style{FlexGrow: 1, FlexShrink: core.Shrink(1), FlexBasis: core.Pct(toastTextShare), MinWidth: core.Pt(0), Gap: 2}, Children: texts}
 	})
 	action := core.Dynamic(func(*core.Scope) core.Node {
@@ -436,10 +451,16 @@ func (ts Toasts) item(cx *core.Scope, e func() toastEntry) core.Node {
 			if c.OnAction != nil {
 				c.OnAction()
 			}
-			t.Dismiss(id)
+			t.pressed(c)
 		}}
 	})
-	// body wraps the action onto a line of its own, at the trailing edge, when it does not fit beside the text's share, so that a long label never squeezes the title to a word per line.
+	trailing := core.Dynamic(func(*core.Scope) core.Node {
+		if node := content.Get().Trailing; node != nil {
+			return core.View{Style: core.Style{MaxWidth: core.Pct(100)}, Children: []core.Node{node}}
+		}
+		return nil
+	})
+	// body wraps the action and the trailing content onto a line of their own, at the trailing edge, when they do not fit beside the text's share, so that a long label or two buttons never squeeze the title to a word per line.
 	body := core.View{Style: core.Style{Direction: core.Row, Wrap: core.Wrap, JustifyContent: core.JustifyEnd,
 		FlexGrow: 1, FlexShrink: core.Shrink(1), MinWidth: core.Pt(0), ColumnGap: 12, RowGap: 8},
 		StyleFunc: func() core.Style {
@@ -448,13 +469,11 @@ func (ts Toasts) item(cx *core.Scope, e func() toastEntry) core.Node {
 			}
 			return core.Style{AlignItems: core.AlignCenter}
 		},
-		Children: []core.Node{textBody, action}}
+		Children: []core.Node{textBody, action, trailing}}
 	children := []core.Node{leading, body}
-	if content.Get().Trailing != nil {
-		children = append(children, content.Get().Trailing)
-	}
 	if !content.Get().NoClose && !ts.NoClose {
-		children = append(children, IconButton{Icon: lucide.X, Label: ts.CloseLabel, Size: 24, TestID: id + "-close", OnPress: func() { t.Dismiss(id) }})
+		closeLabel, closeLabelFunc := textPair(ts.CloseLabel, ts.CloseLabelFunc)
+		children = append(children, IconButton{Icon: lucide.X, Label: closeLabel, LabelFunc: closeLabelFunc, Size: 24, TestID: id + "-close", OnPress: func() { t.Dismiss(id) }})
 	}
 	swipe := ts.Swipe.direction(ts.Placement, core.Untracked(cx, cx.Env().RTL))
 	var enter core.Transform
@@ -475,8 +494,12 @@ func (ts Toasts) item(cx *core.Scope, e func() toastEntry) core.Node {
 			if c.OnPress != nil {
 				c.OnPress()
 			}
-			t.Dismiss(id)
+			t.pressed(c)
 		}
+	}
+	var starting core.Style
+	if motion.Duration > 0 {
+		starting = core.Style{Opacity: core.Alpha(0), Transform: enter}
 	}
 	return toast.Toast{TestID: id, SwipeDirection: swipe,
 		PoliteFunc:       func() bool { return ts.Polite && content.Get().Type != ToastError },
@@ -485,7 +508,7 @@ func (ts Toasts) item(cx *core.Scope, e func() toastEntry) core.Node {
 		Status:           func() toast.Status { return e().Status },
 		OnDismissRequest: func() { t.Dismiss(id) },
 		OnPress:          onPress,
-		StartingStyle:    core.Style{Opacity: core.Alpha(0), Transform: enter},
+		StartingStyle:    starting,
 		EndingStyle:      core.Style{Opacity: core.Alpha(0), Transform: core.Transform{Scale: 0.96}},
 		SwipingStyle:     core.Style{Transition: core.Transition{}},
 		StyleFunc: func() core.Style {

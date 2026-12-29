@@ -9,8 +9,8 @@ import (
 )
 
 // call checks a call: a user's function, a type's constructor, bitcast or
-// a built-in function. asStmt allows a function without a result.
-func (c *checker) call(x *callExpr, out *[]shaderir.Stmt, asStmt bool) value {
+// a built-in function. place says where the call is written: only as a statement may its function have no result.
+func (c *checker) call(x *callExpr, out *[]shaderir.Stmt, place callPlace) value {
 	name := x.fn.name
 	if strings.HasPrefix(name, "__") && x.fn.pos < c.user {
 		fail(x.at(), "%s is not declared", name)
@@ -18,7 +18,7 @@ func (c *checker) call(x *callExpr, out *[]shaderir.Stmt, asStmt bool) value {
 	if sym := c.scope.lookup(name); sym != nil {
 		switch sym.kind {
 		case symFn:
-			return c.callFn(sym.fn, x, out, asStmt)
+			return c.callFn(sym.fn, x, out, place)
 		case symType:
 			if sym.alias != nil {
 				c.resolveAlias(sym)
@@ -66,11 +66,17 @@ func (c *checker) call(x *callExpr, out *[]shaderir.Stmt, asStmt bool) value {
 	if strings.HasPrefix(name, "__") && x.fn.pos >= c.user {
 		return c.intrinsic(x, out)
 	}
+	if c.pipeline && fragmentOnlyBuiltins[name] {
+		c.useFragmentOnly(name, x.at())
+	}
 	if f := builtin(name); f != nil {
 		args := c.evalExprList(x.args, out)
 		return f(c, args, x.fn.pos, out)
 	}
 	if c.pipeline {
+		if strings.HasPrefix(name, "texture") || strings.HasPrefix(name, "atomic") {
+			x = c.ordered(x, out)
+		}
 		if v, ok := c.pipelineTextureBuiltin(name, x, out); ok {
 			return v
 		}
@@ -88,7 +94,16 @@ func (c *checker) call(x *callExpr, out *[]shaderir.Stmt, asStmt bool) value {
 	return value{}
 }
 
-func (c *checker) callFn(f *fnInfo, x *callExpr, out *[]shaderir.Stmt, asStmt bool) value {
+// callPlace is where a call is written.
+type callPlace uint8
+
+const (
+	callOperand   callPlace = iota // in an expression, beside what else it evaluates
+	callWhole                      // all its statement evaluates
+	callStatement                  // a statement of its own, whose value is dropped
+)
+
+func (c *checker) callFn(f *fnInfo, x *callExpr, out *[]shaderir.Stmt, place callPlace) value {
 	if c.inInit {
 		fail(x.at(), "a var<private> initializer must be a constant expression")
 	}
@@ -97,6 +112,9 @@ func (c *checker) callFn(f *fnInfo, x *callExpr, out *[]shaderir.Stmt, asStmt bo
 	}
 	if c.cur == nil {
 		fail(x.at(), "the call is not a constant")
+	}
+	if f.state == 0 && f.decl.pos < c.user {
+		c.compiled(f)
 	}
 	args := []shaderir.Expr{{Type: shaderir.FunctionExpr, Index: f.index}}
 	type evalArg struct {
@@ -152,10 +170,19 @@ func (c *checker) callFn(f *fnInfo, x *callExpr, out *[]shaderir.Stmt, asStmt bo
 	}
 	c.cur.info.calls = append(c.cur.info.calls, f)
 	callExpr := mk(shaderir.Expr{Type: shaderir.Call, Exprs: args}, f.ret)
-	if hasPtrParam && !asStmt && f.ret.k != kNone {
-		// Hoist calls with pointer arguments so evaluation order is left-to-right
-		// and backends that lower packed fields or matrix columns via copy-in/copy-out
-		// always see a top-level statement.
+	// Hoist calls with pointer arguments so evaluation order is left-to-right
+	// and backends that lower packed fields or matrix columns via copy-in/copy-out
+	// always see a top-level statement. A call that waits at a barrier is hoisted
+	// as every invocation must make it, and one that writes memory or discards
+	// unless it is all its statement evaluates or loneCall found it may stay: a
+	// select's ?: skips the value it does not choose, HLSL's && and || skip
+	// nothing, and only WGSL orders an expression's reads and writes.
+	if place != callStatement && f.ret.k != kNone && (hasPtrParam || f.waits || (f.writes || f.discards) && place == callOperand && x != c.cur.lone) {
+		h := hoist{memory: f.writes || f.waits}
+		for root := range seenRoots {
+			h.roots = append(h.roots, root)
+		}
+		c.cur.hoists = append(c.cur.hoists, h)
 		tmp := c.newLocal(f.ret)
 		*out = append(*out, assign(local(tmp, f.ret), callExpr))
 		return value{t: f.ret, e: local(tmp, f.ret)}

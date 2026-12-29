@@ -88,6 +88,7 @@ public class MainActivity extends Activity {
                 return true;
             });
             app.setErrorListener(message -> android.util.Log.w("embedhost", "the app failed: " + message));
+            app.setStoppedListener(reason -> android.util.Log.w("embedhost", "the app stopped: " + reason));
             app.registerComponent("host.badge", Badge::new);
             column.addView(app, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
             apps.add(app);

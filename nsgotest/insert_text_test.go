@@ -278,3 +278,24 @@ func TestInputInsertTextRules(t *testing.T) {
 		}
 	})
 }
+
+// TestTypingGoesOnBehindTheValueAnEditIsAnsweredWith types into a field whose app adds a space behind each comma.
+func TestTypingGoesOnBehindTheValueAnEditIsAnsweredWith(t *testing.T) {
+	var last core.TextRange
+	app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+		value := core.NewSignal(cx, "")
+		return core.Input{TestID: "field", Value: value.Get, OnSelectionChange: func(r core.TextRange) { last = r }, OnChange: func(s string) {
+			if strings.HasSuffix(s, ",") {
+				s += " "
+			}
+			value.Set(s)
+		}}
+	})
+	app.Type("id:field", "a,b")
+	if got := app.Find("id:field").Text; got != "a, b" {
+		t.Errorf("the field holds %q, want %q", got, "a, b")
+	}
+	if want := (core.TextRange{Start: 4, End: 4}); last != want {
+		t.Errorf("the caret is at %+v, want %+v", last, want)
+	}
+}

@@ -36,11 +36,12 @@ func (b SkeletonBlock) Render(cx *core.Scope) core.Node {
 // at most 6) as wide as it is, after a round avatar's with Avatar. Screen
 // readers read it as one element named Label, such as "Loading".
 type Skeleton struct {
-	Lines  int
-	Avatar bool
-	Label  string
-	TestID string
-	Style  core.Style
+	Lines     int
+	Avatar    bool
+	Label     string
+	LabelFunc func() string
+	TestID    string
+	Style     core.Style
 }
 
 // Render implements core.Node.
@@ -71,7 +72,8 @@ func (s Skeleton) Render(*core.Scope) core.Node {
 	}
 	children = append(children, core.View{Style: core.Style{FlexGrow: 1, FlexShrink: core.Shrink(1), MinWidth: core.Pt(0), Gap: 10,
 		Padding: core.Edges{Top: 4}}, Children: bars})
-	return core.View{TestID: s.TestID, Accessible: true, Label: s.Label,
+	label, labelFunc := textPair(s.Label, s.LabelFunc)
+	return core.View{TestID: s.TestID, Accessible: true, Label: label, LabelFunc: labelFunc,
 		Style: core.Style{Direction: core.Row, AlignItems: core.AlignStart, Gap: 16}.Merge(s.Style), Children: children}
 }
 

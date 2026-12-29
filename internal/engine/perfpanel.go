@@ -52,10 +52,11 @@ func PerfTrace(s PerfSnapshot, w, h float64) []PerfBar {
 	if s.RefreshRate != nil && *s.RefreshRate > 0 {
 		budget = 1000 / float64(*s.RefreshRate)
 	}
-	bars := []PerfBar{{0, 0, w, h, PerfTraceFill}}
 	scale := h / (2 * budget)
 	bar := w / perfCapacity
 	frames := s.Frames[max(0, len(s.Frames)-perfCapacity):]
+	bars := make([]PerfBar, 0, len(frames)+2)
+	bars = append(bars, PerfBar{0, 0, w, h, PerfTraceFill})
 	start := perfCapacity - len(frames)
 	for i, d := range frames {
 		ms := float64(d) / float64(time.Millisecond)

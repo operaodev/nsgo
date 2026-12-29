@@ -17,6 +17,7 @@ import (
 	"cmp"
 	"embed"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -27,7 +28,37 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/nsgo-dev/nsgo/project"
 )
+
+const (
+	harmonyRuntimeMinSDK = 20
+	harmonyTargetSDK     = 26
+)
+
+// Options are the app's nsgo.yaml settings that shape a HAP's metadata and
+// staged SDK project.
+type Options struct {
+	Permissions []string
+	// MinSDK raises compatibleSdkVersion and minAPIVersion above the runtime's 20, up to 26.
+	MinSDK int
+	// Orientation sets EntryAbility's orientation from a cold launch; empty leaves it out.
+	Orientation string
+}
+
+func validateOptions(opts Options) error {
+	if opts.MinSDK < 0 || (opts.MinSDK > 0 && opts.MinSDK < harmonyRuntimeMinSDK) {
+		return fmt.Errorf("harmonyos.min_sdk: %d is below the HarmonyOS runtime floor %d", opts.MinSDK, harmonyRuntimeMinSDK)
+	}
+	if opts.MinSDK > harmonyTargetSDK {
+		return fmt.Errorf("harmonyos.min_sdk: %d exceeds the HarmonyOS target SDK %d", opts.MinSDK, harmonyTargetSDK)
+	}
+	if opts.Orientation != "" && !slices.Contains(project.HarmonyOrientations, opts.Orientation) {
+		return fmt.Errorf("harmonyos.orientation: %q is not one of %s", opts.Orientation, strings.Join(project.HarmonyOrientations, ", "))
+	}
+	return nil
+}
 
 //go:embed host
 var host embed.FS
@@ -76,12 +107,14 @@ func BundleOf(hap string) (string, error) {
 }
 
 var (
-	reAppBundle = regexp.MustCompile("\"bundleName\":\"([^\"]*)\"")
-	reName      = regexp.MustCompile("\"versionName\":\"[^\"]*\"")
-	reCode      = regexp.MustCompile("\"versionCode\":[0-9]+")
-	reLabel     = regexp.MustCompile("\"label\":\"[^\"]*\"")
-	rePackVer   = regexp.MustCompile("\"version\":\\{\"code\":[0-9]+,\"name\":\"[^\"]*\"\\}")
-	reHookPerm  = regexp.MustCompile(`\{"name":"ohos\.permission\.INTERNET"\}`)
+	reAppBundle      = regexp.MustCompile("\"bundleName\":\"([^\"]*)\"")
+	reName           = regexp.MustCompile("\"versionName\":\"[^\"]*\"")
+	reCode           = regexp.MustCompile("\"versionCode\":[0-9]+")
+	reLabel          = regexp.MustCompile("\"label\":\"[^\"]*\"")
+	reMinAPI         = regexp.MustCompile("\"minAPIVersion\":[0-9]+")
+	rePackVer        = regexp.MustCompile("\"version\":\\{\"code\":[0-9]+,\"name\":\"[^\"]*\"\\}")
+	rePackCompatible = regexp.MustCompile("\"apiVersion\":\\{\"compatible\":[0-9]+")
+	reHookPerm       = regexp.MustCompile(`\{"name":"ohos\.permission\.INTERNET"\}`)
 )
 
 // hostBundle is the fixed placeholder the committed ArkTS bytecode was
@@ -106,20 +139,26 @@ func BundleName(id string) (string, error) {
 // bytecode names each module with the placeholder bundle; Package swaps it
 // for an equally long name derived from the app's id, so one host serves
 // every app without the SDK.
-func Package(dir, site, name, bundle, version string, code int, perms []string) (string, error) {
+func Package(dir, site, name, bundle, version string, code int, opts Options) (string, error) {
+	if err := validateOptions(opts); err != nil {
+		return "", err
+	}
 	padded, err := BundleName(bundle)
 	if err != nil {
 		return "", err
 	}
-	return packageFrom(dir, site, name, padded, version, code, host, "host", true, perms)
+	return packageFrom(dir, site, name, padded, version, code, host, "host", true, opts)
 }
 
 // PackageWithHost writes the HAP for an app into dir from a host built for
 // the app's own bundle, as CompileHost builds one with the SDK: its
 // bytecode already names the modules with the app's bundle, so only the
 // app's version and label change and the installed bundle keeps the id.
-func PackageWithHost(dir, site, hostDir, name, bundle, version string, code int, perms []string) (string, error) {
-	return packageFrom(dir, site, name, bundle, version, code, os.DirFS(hostDir), ".", false, perms)
+func PackageWithHost(dir, site, hostDir, name, bundle, version string, code int, opts Options) (string, error) {
+	if err := validateOptions(opts); err != nil {
+		return "", err
+	}
+	return packageFrom(dir, site, name, bundle, version, code, os.DirFS(hostDir), ".", false, opts)
 }
 
 // jsonString is s as a JSON string, so an app name or version with JSON
@@ -129,11 +168,63 @@ func jsonString(s string) string {
 	return string(b)
 }
 
+func marshalJSONNoEscape(v any) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
+}
+
+func setEntryAbilityOrientation(data []byte, orientation string) ([]byte, error) {
+	var root map[string]json.RawMessage
+	if err := json.Unmarshal(data, &root); err != nil {
+		return nil, fmt.Errorf("harmonyos: parse module.json: %w", err)
+	}
+	modRaw, ok := root["module"]
+	if !ok {
+		return nil, errors.New("harmonyos: module.json has no module object")
+	}
+	var mod map[string]json.RawMessage
+	if err := json.Unmarshal(modRaw, &mod); err != nil {
+		return nil, fmt.Errorf("harmonyos: parse module.json module: %w", err)
+	}
+	abRaw, ok := mod["abilities"]
+	if !ok {
+		return nil, errors.New("harmonyos: module.json has no abilities")
+	}
+	var abilities []map[string]json.RawMessage
+	if err := json.Unmarshal(abRaw, &abilities); err != nil {
+		return nil, fmt.Errorf("harmonyos: parse module.json abilities: %w", err)
+	}
+	found := false
+	for _, a := range abilities {
+		var name string
+		if rawName, ok := a["name"]; ok && json.Unmarshal(rawName, &name) == nil && name == "EntryAbility" {
+			a["orientation"] = json.RawMessage(jsonString(orientation))
+			found = true
+		}
+	}
+	if !found {
+		return nil, errors.New("harmonyos: module.json has no EntryAbility")
+	}
+	var err error
+	if mod["abilities"], err = marshalJSONNoEscape(abilities); err != nil {
+		return nil, err
+	}
+	if root["module"], err = marshalJSONNoEscape(mod); err != nil {
+		return nil, err
+	}
+	return marshalJSONNoEscape(root)
+}
+
 // packageFrom writes the HAP from a host tree and the web build in site.
 // When swap is set, the placeholder bundle is replaced by bundle in every
 // host file, the bytecode included; otherwise the host already carries the
 // app's bundle and only the app's values are patched.
-func packageFrom(dir, site, name, bundle, version string, code int, hfs fs.FS, root string, swap bool, perms []string) (string, error) {
+func packageFrom(dir, site, name, bundle, version string, code int, hfs fs.FS, root string, swap bool, opts Options) (string, error) {
 	hostNames, err := walk(hfs, root)
 	if err != nil {
 		return "", err
@@ -178,14 +269,33 @@ func packageFrom(dir, site, name, bundle, version string, code int, hfs fs.FS, r
 			s = reName.ReplaceAllLiteralString(s, "\"versionName\":"+jsonString(version))
 			s = reCode.ReplaceAllLiteralString(s, "\"versionCode\":"+strconv.Itoa(code))
 			s = reLabel.ReplaceAllLiteralString(s, "\"label\":"+jsonString(name))
-			if len(perms) > 0 {
-				s = addPermissions(s, perms)
+			if opts.MinSDK > 0 {
+				if !reMinAPI.MatchString(s) {
+					return "", errors.New("harmonyos: module.json has no minAPIVersion")
+				}
+				s = reMinAPI.ReplaceAllLiteralString(s, "\"minAPIVersion\":"+strconv.Itoa(opts.MinSDK))
+			}
+			if len(opts.Permissions) > 0 {
+				s = addPermissions(s, opts.Permissions)
 			}
 			data = []byte(s)
+			if opts.Orientation != "" {
+				data, err = setEntryAbilityOrientation(data, opts.Orientation)
+				if err != nil {
+					return "", err
+				}
+			}
 		case "pack.info":
 			s := string(data)
 			s = rePackVer.ReplaceAllLiteralString(s,
 				"\"version\":{\"code\":"+strconv.Itoa(code)+",\"name\":"+jsonString(version)+"}")
+			if opts.MinSDK > 0 {
+				if !rePackCompatible.MatchString(s) {
+					return "", errors.New("harmonyos: pack.info has no apiVersion.compatible")
+				}
+				s = rePackCompatible.ReplaceAllLiteralString(s,
+					"\"apiVersion\":{\"compatible\":"+strconv.Itoa(opts.MinSDK))
+			}
 			data = []byte(s)
 		}
 		if err := add(n, data); err != nil {

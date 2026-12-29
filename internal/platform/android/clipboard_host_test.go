@@ -120,3 +120,72 @@ func TestMountKeepsTheLastClipboardWrite(t *testing.T) {
 		}
 	}
 }
+
+// TestMountClipboardWriteReplyCapability checks that ItemSetClipboard's Count travels on extClipboard only when the runtime advertised capClipboardWriteResult, keeping older prebuilt runtimes on the prior wire format.
+func TestMountClipboardWriteReplyCapability(t *testing.T) {
+	items := []driver.MountItem{
+		{Kind: driver.ItemSetClipboard, Count: 42, Value: "copied", Payload: "<b>copied</b>", On: true},
+		{Kind: driver.ItemSetClipboard, Value: "fire-and-forget"},
+	}
+	for _, capable := range []bool{false, true} {
+		pipe, err := os.Create(filepath.Join(t.TempDir(), "batches"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		s := surface{out: pipe, main: treeView{id: 3, defaultsSent: true}}
+		s.extendedMessages.Store(true)
+		s.protocolFeatures.Store(featClipboard)
+		s.clipboardWriteResultCap.Store(capable)
+		if err := s.mount(&s.main, &driver.MountBatch{Root: 1, Items: items}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pipe.Seek(0, io.SeekStart); err != nil {
+			t.Fatal(err)
+		}
+		wire := bufio.NewReader(pipe)
+		var seen int
+		for {
+			kind, payload, err := readMessage(wire)
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := reader{buf: payload}
+			if kind != msgExtended || r.byte() != extClipboard {
+				continue
+			}
+			op, flags, text := r.byte(), r.byte(), r.str()
+			var html string
+			if flags&2 != 0 {
+				html = r.str()
+			}
+			switch seen {
+			case 0:
+				if op != clipboardSet || text != "copied" || html != "<b>copied</b>" {
+					t.Fatalf("capable=%v first write: op=%d flags=%#x text=%q html=%q", capable, op, flags, text, html)
+				}
+				if capable {
+					if flags != 1|2|4 {
+						t.Fatalf("capable=true first flags=%#x, want 0x7", flags)
+					}
+					if surf, count := r.u32(), r.u32(); surf != 3 || count != 42 || len(r.buf) != 0 {
+						t.Fatalf("capable=true reply tail: surf=%d count=%d rem=%d", surf, count, len(r.buf))
+					}
+				} else if flags != 1|2 || len(r.buf) != 0 {
+					t.Fatalf("capable=false first flags=%#x rem=%d, want 0x3 and 0 trailing bytes", flags, len(r.buf))
+				}
+			case 1:
+				if op != clipboardSet || flags != 0 || text != "fire-and-forget" || len(r.buf) != 0 {
+					t.Fatalf("capable=%v second write without Count: op=%d flags=%#x text=%q rem=%d", capable, op, flags, text, len(r.buf))
+				}
+			}
+			seen++
+		}
+		pipe.Close()
+		if seen != 2 {
+			t.Fatalf("capable=%v saw %d extClipboard messages, want 2", capable, seen)
+		}
+	}
+}

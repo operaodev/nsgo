@@ -33,7 +33,8 @@ core.Scroll{
 - `Horizontal` desplaza en horizontal.
 - `MinZoomScale` y `MaxZoomScale` permiten el zoom con pellizco.
 - `HideIndicator` oculta la barra; `Bar` dibuja la tuya.
-- `Behavior.ScrollbarInset` aparta la barra de las barras que flotan sobre el contenido, que sigue desplazándose por debajo.
+- `FlexContent` deja que los hijos crezcan y se encojan como en una caja normal antes de desplazarse, así que una lista dentro ocupa el espacio restante y se desplaza por sí misma.
+- `Behavior.ScrollbarInset` aparta la barra de las barras que flotan sobre el contenido, que sigue desplazándose por debajo. En iOS la barra ya evita el área segura, la cabecera de navegación y el teclado, y este margen se suma; en las demás plataformas se cuenta desde los bordes de la vista.
 
 ## Tirar para actualizar
 

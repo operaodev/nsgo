@@ -314,6 +314,12 @@ func (p *project) listLicenseSources(ctx context.Context, target string, env, ta
 
 func (p *project) applyLicensePackages(target string, pkgs []licensePackage, sources map[string]*licenseSource) (bool, error) {
 	var hasCore bool
+	var mainDirs []string
+	for _, pkg := range pkgs {
+		if pkg.Module != nil && pkg.Module.Main && pkg.Module.Dir != "" && !slices.Contains(mainDirs, pkg.Module.Dir) {
+			mainDirs = append(mainDirs, pkg.Module.Dir)
+		}
+	}
 	for _, pkg := range pkgs {
 		if pkg.Standard {
 			addGoLicensePackage(sources, pkg)
@@ -337,12 +343,29 @@ func (p *project) applyLicensePackages(target string, pkgs []licensePackage, sou
 			addVendoredLicensePackage(sources, pkg, vendorDir, vendor)
 		} else {
 			addLicensePackage(sources, pkg)
+			if localReplacementWithin(pkg.Module, mainDirs) {
+				// The app's own code standing in for a module, such as a stub, carries the app's license.
+				sources[pkg.Module.Path].firstParty = true
+			}
 		}
 		if err := p.addPackageNatives(pkg, nativeTarget(target), sources); err != nil {
 			return false, err
 		}
 	}
 	return hasCore, nil
+}
+
+// localReplacementWithin reports whether module is replaced by a directory inside one of the main module directories.
+func localReplacementWithin(module *licenseModule, mainDirs []string) bool {
+	if module.Main || module.Replace == nil || module.Replace.Version != "" || module.Replace.Dir == "" {
+		return false
+	}
+	for _, dir := range mainDirs {
+		if rel, err := filepath.Rel(dir, module.Replace.Dir); err == nil && filepath.IsLocal(rel) {
+			return true
+		}
+	}
+	return false
 }
 
 func addGoLicensePackage(sources map[string]*licenseSource, pkg licensePackage) {
@@ -722,8 +745,12 @@ func (source *licenseSource) licenseFiles() (map[string]licenseFile, error) {
 	return files, nil
 }
 
+// isLicenseDocument reports whether a file name is that of a license document, and whether it names a license rather than a notice beside one. A Go file such as kube-openapi's license.go is source, whatever it is called.
 func isLicenseDocument(name string) (primary, include bool) {
 	name = strings.ToUpper(name)
+	if strings.HasSuffix(name, ".GO") {
+		return false, false
+	}
 	prefix, _, _ := strings.Cut(name, ".")
 	prefix, _, _ = strings.Cut(prefix, "-")
 	switch prefix {

@@ -178,14 +178,14 @@ func (p *painter) pushClipPath(c *driver.ClipPath, w, h float32) {
 	g.release()
 }
 
-// withoutClipPath returns s without its clip path, for a view whose clip
-// path its painter pushed already.
-func withoutClipPath(s *driver.ViewStyle) *driver.ViewStyle {
-	if s.ClipPath() == nil {
+// withoutMasks returns s without its clip path and mask, for a view whose
+// painter pushed them already.
+func withoutMasks(s *driver.ViewStyle) *driver.ViewStyle {
+	if s.Effects == nil || s.Effects.ClipPath == nil && s.Effects.Mask == nil {
 		return s
 	}
 	out, e := *s, *s.Effects
-	e.ClipPath = nil
+	e.ClipPath, e.Mask = nil, nil
 	out.Effects = &e
 	return &out
 }
@@ -275,6 +275,77 @@ func (p *painter) gradientBrush(g *driver.GradientPaint, w, h float32) *comObjec
 	return brush
 }
 
+// drawClippedTextBackground paints s's Background and stacked Gradients
+// (the first on top, including conic gradients) inside the visible glyphs
+// of text at (x, y), in the view's w by h box at world.
+func (p *painter) drawClippedTextBackground(world matrix, s *driver.ViewStyle, w, h float32, text drawnText, x, y float32) {
+	if s.Effects == nil || !s.Effects.BackgroundClipText || text == nil || w <= 0 || h <= 0 {
+		return
+	}
+	hasBg := visible(s.Background)
+	grads := s.Effects.Gradients
+	if !hasBg && len(grads) == 0 {
+		return
+	}
+	// Fast path: opaque solid background with no gradients needs no offscreen composite.
+	if len(grads) == 0 && s.Background&0xff == 0xff {
+		text.drawClippedBackground(p, x, y, p.solid(s.Background))
+		return
+	}
+	var maskList, fillList *comObject
+	if failed(p.dc.call(dcCreateCommandList, uintptr(unsafe.Pointer(&maskList)))) {
+		return
+	}
+	defer maskList.release()
+	if failed(p.dc.call(dcCreateCommandList, uintptr(unsafe.Pointer(&fillList)))) {
+		return
+	}
+	defer fillList.release()
+
+	p.flatten(func() {
+		var target *comObject
+		p.dc.call(dcGetTarget, uintptr(unsafe.Pointer(&target)))
+		pushed, split, m, areas := p.pushed, p.split, p.m, p.areas
+
+		p.pushed, p.split, p.areas = nil, nil, nil
+		p.dc.call(dcSetTarget, maskList.ptr())
+		p.setTransform(identity)
+		text.drawClippedBackground(p, x, y, p.solid(driver.RGB(0)))
+		for len(p.pushed) > 0 {
+			p.pop()
+		}
+
+		p.pushed, p.split, p.areas = nil, nil, nil
+		p.dc.call(dcSetTarget, fillList.ptr())
+		p.setTransform(identity)
+		fillBox := box{w: w, h: h}
+		if hasBg {
+			p.fillBox(&fillBox, s.Background, nil)
+		}
+		p.drawGradients(&fillBox, grads)
+		for len(p.pushed) > 0 {
+			p.pop()
+		}
+
+		p.pushed, p.split, p.areas = pushed, split, areas
+		p.dc.call(dcSetTarget, target.ptr())
+		target.release()
+		p.m = m
+	})
+	if failed(maskList.call(commandListClose)) || failed(fillList.call(commandListClose)) {
+		return
+	}
+	c2 := &canvasPlayer{p: p}
+	e, out := c2.effect(&clsidComposite, compositeIn, maskList, fillList)
+	if out == nil {
+		return
+	}
+	defer e.release()
+	defer out.release()
+	p.setTransform(world)
+	p.dc.call(dcDrawImage, out.ptr(), 0, 0, d2dInterpolationLinear, 0)
+}
+
 // drawGradients draws the gradients over the background, the first on
 // top, in the box.
 func (p *painter) drawGradients(b *box, paints []driver.GradientPaint) {
@@ -294,9 +365,23 @@ func (p *painter) drawGradients(b *box, paints []driver.GradientPaint) {
 // drawConic draws a conic gradient, which Direct2D has no brush for, as a
 // bitmap of its pixels, in the box.
 func (p *painter) drawConic(b *box, g *driver.GradientPaint) {
-	pw, ph := int(math.Ceil(float64(b.w*p.scale))), int(math.Ceil(float64(b.h*p.scale)))
-	if pw <= 0 || ph <= 0 || pw*ph > 4<<20 {
+	bmp := p.conicBitmap(g, b.w, b.h)
+	if bmp == nil {
 		return
+	}
+	defer bmp.release()
+	p.pushClipBox(b)
+	dst := rectF{0, 0, b.w, b.h}
+	p.dc.callF(rtDrawBitmap, 0b100, bmp.ptr(), uintptr(unsafe.Pointer(&dst)), f32(1), d2dInterpolationLinear, 0)
+	p.pop()
+}
+
+// conicBitmap returns the pixels of conic gradient g over a w by h box, nil
+// when it cannot be made; the caller releases it.
+func (p *painter) conicBitmap(g *driver.GradientPaint, w, h float32) *comObject {
+	pw, ph := int(math.Ceil(float64(w*p.scale))), int(math.Ceil(float64(h*p.scale)))
+	if pw <= 0 || ph <= 0 || pw*ph > 4<<20 {
+		return nil
 	}
 	pix := make([]byte, pw*ph*4)
 	cx, cy := float64(g.CX)*float64(pw), float64(g.CY)*float64(ph)
@@ -316,13 +401,9 @@ func (p *painter) drawConic(b *box, g *driver.GradientPaint) {
 	var bmp *comObject
 	if failed(p.dc.callSize(dcCreateBitmap, uint32(pw), uint32(ph), uintptr(unsafe.Pointer(&pix[0])), uintptr(pw*4),
 		uintptr(unsafe.Pointer(&props)), uintptr(unsafe.Pointer(&bmp)))) {
-		return
+		return nil
 	}
-	defer bmp.release()
-	p.pushClipBox(b)
-	dst := rectF{0, 0, b.w, b.h}
-	p.dc.callF(rtDrawBitmap, 0b100, bmp.ptr(), uintptr(unsafe.Pointer(&dst)), f32(1), d2dInterpolationLinear, 0)
-	p.pop()
+	return bmp
 }
 
 // boxShadowKey is what one box shadow's drawing depends on.
@@ -724,15 +805,35 @@ func (v *view) pruneShadows() {
 }
 
 // pushMask makes what follows show as much as gradient g's alpha says,
-// over a w by h box.
+// inside a w by h box: nothing shows outside it, as CSS clips a mask to the
+// border box.
 func (p *painter) pushMask(g *driver.GradientPaint, w, h float32) bool {
-	brush := p.gradientBrush(g, w, h)
+	var brush *comObject
+	if g.Kind == driver.GradientConic {
+		brush = p.conicBrush(g, w, h)
+	} else {
+		brush = p.gradientBrush(g, w, h)
+	}
 	if brush == nil {
 		return false
 	}
-	p.pushLayerBrush(1, brush)
+	p.pushLayerBounds(1, nil, brush, rectF{0, 0, w, h})
 	brush.release()
 	return true
+}
+
+// conicBrush returns a brush of conic gradient g's pixels over a w by h box,
+// nil when it cannot be made; the caller releases it.
+func (p *painter) conicBrush(g *driver.GradientPaint, w, h float32) *comObject {
+	bmp := p.conicBitmap(g, w, h)
+	if bmp == nil {
+		return nil
+	}
+	defer bmp.release()
+	props := struct{ x, y, interpolation uint32 }{d2dExtendClamp, d2dExtendClamp, d2dInterpolationLinear}
+	var brush *comObject
+	p.dc.call(rtCreateBitmapBrush, bmp.ptr(), uintptr(unsafe.Pointer(&props)), 0, uintptr(unsafe.Pointer(&brush)))
+	return brush
 }
 
 // drawFiltered draws what record draws, recorded into a command list in

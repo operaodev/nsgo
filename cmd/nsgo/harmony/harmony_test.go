@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/nsgo-dev/nsgo/cmd/nsgo/harmony"
+	"github.com/nsgo-dev/nsgo/project"
 )
 
 // Package names the HAP for the app, keeps the host's entries and adds the
@@ -34,7 +35,7 @@ func TestPackage(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	hap, err := harmony.Package(dir, site, "Hello", "dev.oneo.nsgo.hello", "2.3.4", 7, nil)
+	hap, err := harmony.Package(dir, site, "Hello", "dev.oneo.nsgo.hello", "2.3.4", 7, harmony.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -110,7 +111,7 @@ func TestPackageServesAnotherBundle(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(site, "index.html"), []byte("<html>"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	hap, err := harmony.Package(dir, site, "Other", "com.example.other", "1.0.0", 1, nil)
+	hap, err := harmony.Package(dir, site, "Other", "com.example.other", "1.0.0", 1, harmony.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -149,7 +150,7 @@ func TestPackageRefusesLongBundle(t *testing.T) {
 		t.Fatal(err)
 	}
 	long := strings.Repeat("a", 200)
-	if _, err := harmony.Package(dir, site, "Long", long, "1.0.0", 1, nil); err == nil {
+	if _, err := harmony.Package(dir, site, "Long", long, "1.0.0", 1, harmony.Options{}); err == nil {
 		t.Fatal("Package accepted a bundle name too long for the host")
 	}
 }
@@ -180,7 +181,7 @@ func TestPackageWithHost(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	hap, err := harmony.PackageWithHost(dir, site, hostDir, "Exact", "com.example.exact", "2.0.0", 5, nil)
+	hap, err := harmony.PackageWithHost(dir, site, hostDir, "Exact", "com.example.exact", "2.0.0", 5, harmony.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -230,7 +231,7 @@ func TestBundleOf(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(site, "index.html"), []byte("<html>"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	hap, err := harmony.Package(dir, site, "Hello", "dev.example.hello", "1.0.0", 1, nil)
+	hap, err := harmony.Package(dir, site, "Hello", "dev.example.hello", "1.0.0", 1, harmony.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -260,7 +261,7 @@ func TestPackageDeclaresPermissions(t *testing.T) {
 		t.Fatal(err)
 	}
 	hap, err := harmony.Package(dir, site, "Perms", "dev.example.perms", "1.0.0", 1,
-		[]string{"ohos.permission.CAMERA", "ohos.permission.MICROPHONE"})
+		harmony.Options{Permissions: []string{"ohos.permission.CAMERA", "ohos.permission.MICROPHONE"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -305,7 +306,7 @@ func TestPackageEscapesAppText(t *testing.T) {
 		t.Fatal(err)
 	}
 	name := `My "App" $1`
-	hap, err := harmony.Package(dir, site, name, "dev.example.quotes", "1.0.0", 1, nil)
+	hap, err := harmony.Package(dir, site, name, "dev.example.quotes", "1.0.0", 1, harmony.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -353,5 +354,172 @@ func TestPackageEscapesAppText(t *testing.T) {
 	}
 	if pack.Summary.App.Version.Name != "1.0.0" {
 		t.Errorf("pack.info names version %q, want 1.0.0", pack.Summary.App.Version.Name)
+	}
+}
+
+func readHAPConfigs(t *testing.T, hap string) (minAPI, compatible, target int, orientation string, extHasOrientation bool) {
+	t.Helper()
+	zr, err := zip.OpenReader(hap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer zr.Close()
+	files := map[string][]byte{}
+	for _, f := range zr.File {
+		rc, err := f.Open()
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := io.ReadAll(rc)
+		rc.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		files[f.Name] = data
+	}
+	var module struct {
+		App struct {
+			MinAPIVersion int `json:"minAPIVersion"`
+		} `json:"app"`
+		Module struct {
+			Abilities []struct {
+				Name        string `json:"name"`
+				Orientation string `json:"orientation"`
+			} `json:"abilities"`
+			ExtensionAbilities []map[string]any `json:"extensionAbilities"`
+		} `json:"module"`
+	}
+	if err := json.Unmarshal(files["module.json"], &module); err != nil {
+		t.Fatalf("module.json is not JSON: %v\n%s", err, files["module.json"])
+	}
+	for _, a := range module.Module.Abilities {
+		if a.Name == "EntryAbility" {
+			orientation = a.Orientation
+		}
+	}
+	for _, ext := range module.Module.ExtensionAbilities {
+		if _, ok := ext["orientation"]; ok {
+			extHasOrientation = true
+		}
+	}
+	var pack struct {
+		Summary struct {
+			Modules []struct {
+				APIVersion struct {
+					Compatible int `json:"compatible"`
+					Target     int `json:"target"`
+				} `json:"apiVersion"`
+			} `json:"modules"`
+		} `json:"summary"`
+	}
+	if err := json.Unmarshal(files["pack.info"], &pack); err != nil {
+		t.Fatalf("pack.info is not JSON: %v\n%s", err, files["pack.info"])
+	}
+	if len(pack.Summary.Modules) == 0 {
+		t.Fatalf("pack.info has no modules: %s", files["pack.info"])
+	}
+	return module.App.MinAPIVersion, pack.Summary.Modules[0].APIVersion.Compatible, pack.Summary.Modules[0].APIVersion.Target, orientation, extHasOrientation
+}
+
+func TestPackageMinSDKAndOrientation(t *testing.T) {
+	dir := t.TempDir()
+	site := filepath.Join(dir, "web")
+	if err := os.MkdirAll(site, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(site, "index.html"), []byte("<html>"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Default options preserve the committed host's API 20 floor and omit EntryAbility's orientation.
+	defaultHAP, err := harmony.Package(t.TempDir(), site, "Default", "dev.example.def", "1.0.0", 1, harmony.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	minAPI, compat, target, orient, extOrient := readHAPConfigs(t, defaultHAP)
+	if minAPI != 20 || compat != 20 || target != 26 || orient != "" || extOrient {
+		t.Fatalf("default HAP: minAPI=%d compat=%d target=%d orient=%q extOrient=%v", minAPI, compat, target, orient, extOrient)
+	}
+
+	// Configured options raise minAPIVersion and apiVersion.compatible and set EntryAbility's orientation.
+	customDir := t.TempDir()
+	customHAP, err := harmony.Package(customDir, site, `My "Game" & More`, "dev.example.game", "1.2.0", 3, harmony.Options{
+		Permissions: []string{"ohos.permission.MICROPHONE"},
+		MinSDK:      23,
+		Orientation: "landscape",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	minAPI, compat, target, orient, extOrient = readHAPConfigs(t, customHAP)
+	if minAPI != 23 || compat != 23 || target != 26 || orient != "landscape" || extOrient {
+		t.Fatalf("custom HAP: minAPI=%d compat=%d target=%d orient=%q extOrient=%v", minAPI, compat, target, orient, extOrient)
+	}
+	wantBundle, err := harmony.BundleName("dev.example.game")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotBundle, err := harmony.BundleOf(customHAP); err != nil || gotBundle != wantBundle {
+		t.Fatalf("BundleOf = %q, %v; want %q", gotBundle, err, wantBundle)
+	}
+
+	// PackageWithHost updates both a host without orientation and a host that already declared one.
+	hostDir := filepath.Join(dir, "host")
+	if err := os.MkdirAll(filepath.Join(hostDir, "ets"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, prior := range []string{"", `"orientation":"portrait",`} {
+		if err := os.WriteFile(filepath.Join(hostDir, "module.json"), []byte(
+			`{"app":{"bundleName":"com.example.exact","minAPIVersion":20,"targetAPIVersion":26,"versionName":"0.0.0","versionCode":1,"label":"$string:app_name"},"module":{"abilities":[{`+prior+`"name":"EntryAbility","exported":true}],"extensionAbilities":[{"name":"EntryFormAbility","type":"form"}],"requestPermissions":[{"name":"ohos.permission.INTERNET"}]}}`,
+		), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(hostDir, "pack.info"), []byte(
+			`{"summary":{"app":{"bundleName":"com.example.exact","version":{"code":1,"name":"0.0.0"}},"modules":[{"apiVersion":{"compatible":20,"releaseType":"Release","target":26}}]}}`,
+		), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(hostDir, "resources.index"), []byte("index"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(hostDir, "ets", "modules.abc"), []byte("abc"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		exactHAP, err := harmony.PackageWithHost(t.TempDir(), site, hostDir, "Exact", "com.example.exact", "1.0.0", 1, harmony.Options{
+			MinSDK:      24,
+			Orientation: "auto_rotation_landscape",
+		})
+		if err != nil {
+			t.Fatalf("prior %q: %v", prior, err)
+		}
+		minAPI, compat, target, orient, extOrient = readHAPConfigs(t, exactHAP)
+		if minAPI != 24 || compat != 24 || target != 26 || orient != "auto_rotation_landscape" || extOrient {
+			t.Fatalf("prior %q: minAPI=%d compat=%d target=%d orient=%q extOrient=%v", prior, minAPI, compat, target, orient, extOrient)
+		}
+	}
+
+	for _, orientation := range project.HarmonyOrientations {
+		hapPath, err := harmony.Package(t.TempDir(), site, "Orient", "dev.example.orient", "1.0.0", 1, harmony.Options{Orientation: orientation})
+		if err != nil {
+			t.Fatalf("orientation %s: %v", orientation, err)
+		}
+		if _, _, _, got, _ := readHAPConfigs(t, hapPath); got != orientation {
+			t.Errorf("orientation %s packaged as %q", orientation, got)
+		}
+	}
+
+	for _, bad := range []harmony.Options{
+		{MinSDK: -1},
+		{MinSDK: 19},
+		{MinSDK: 27},
+		{Orientation: "Landscape"},
+		{Orientation: "sensorLandscape"},
+	} {
+		if _, err := harmony.Package(t.TempDir(), site, "Bad", "dev.example.bad", "1.0.0", 1, bad); err == nil {
+			t.Errorf("Package accepted %+v", bad)
+		}
+		if _, err := harmony.PackageWithHost(t.TempDir(), site, hostDir, "Bad", "dev.example.exact", "1.0.0", 1, bad); err == nil {
+			t.Errorf("PackageWithHost accepted %+v", bad)
+		}
 	}
 }

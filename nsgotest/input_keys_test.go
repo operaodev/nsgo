@@ -75,3 +75,34 @@ func TestInputPassesTabAndFunctionKeysToTheViewsAroundIt(t *testing.T) {
 		})
 	}
 }
+
+// Shift or Alt with Return breaks a multiline field's line where Return alone submits, and a single line takes Shift with it as Return.
+func TestShiftReturnBreaksTheLineOfAFieldThatSubmits(t *testing.T) {
+	for _, os := range []driver.OS{driver.OSMacOS, driver.OSWindows, driver.OSLinux, driver.OSWeb, driver.OSAndroid} {
+		t.Run(string(os), func(t *testing.T) {
+			var text string
+			var sent []string
+			a := Start(t, func(cx *core.Scope) core.Node {
+				submit := func(s string) { sent = append(sent, s) }
+				return core.View{Children: []core.Node{
+					core.Input{TestID: "lines", Multiline: true, SubmitBehavior: core.SubmitBehaviorSubmit, OnChange: func(s string) { text = s }, OnSubmit: submit},
+					core.Input{TestID: "line", SubmitBehavior: core.SubmitBehaviorSubmit, OnSubmit: submit},
+				}}
+			}, Environment(driver.Environment{OS: os, Idiom: driver.IdiomDesktop}))
+			a.Focus("id:lines")
+			for _, key := range []string{"a", "shift+enter", "b", "alt+enter", "c"} {
+				a.Key(key)
+			}
+			if text != "a\nb\nc" || len(sent) != 0 {
+				t.Fatalf("text %q, submitted %q; want a, b and c on lines of their own and nothing submitted", text, sent)
+			}
+			a.Key("enter")
+			a.Focus("id:line")
+			a.Key("d")
+			a.Key("shift+enter")
+			if want := []string{"a\nb\nc", "d"}; !slices.Equal(sent, want) || text != "a\nb\nc" {
+				t.Fatalf("submitted %q, text %q; want %q and the text as it was", sent, text, want)
+			}
+		})
+	}
+}

@@ -82,20 +82,16 @@ func (w *window) updateDropTarget() {
 }
 
 // dropDestination returns the view files dropped at the surface point at
-// would reach, or nil.
+// would reach, within the newest modal or above it, or nil.
 func (w *window) dropDestination(at driver.Point) *view {
 	root := w.view(w.root)
 	if root == nil {
 		return nil
 	}
-	scope := topModal(root)
-	if scope != root {
-		origin := w.frameAt(scope.parent)
-		at = driver.Point{X: at.X - origin.X, Y: at.Y - origin.Y}
-	}
-	for v := hit(scope, at, func(*view) bool { return true }); v != nil; v = v.parent {
+	scope := w.focusScope()
+	for v := hit(root, at, func(*view) bool { return true }); v != nil; v = v.parent {
 		if v.events.Has(driver.EventFileDrop) {
-			if v.viewProps().Disabled {
+			if v.viewProps().Disabled || !reaches(scope, v) {
 				return nil
 			}
 			return v
@@ -105,25 +101,6 @@ func (w *window) dropDestination(at driver.Point) *view {
 		}
 	}
 	return nil
-}
-
-// topModal returns the newest modal shown under root, else root.
-func topModal(root *view) *view {
-	scope := root
-	var find func(v *view)
-	find = func(v *view) {
-		if v.viewStyle().Hidden || v.viewStyle().Opacity <= 0 {
-			return
-		}
-		if v.kind == driver.KindModal {
-			scope = v
-		}
-		for _, c := range v.children {
-			find(c)
-		}
-	}
-	find(root)
-	return scope
 }
 
 // setDropOver makes v the destination the drag is over, telling the old

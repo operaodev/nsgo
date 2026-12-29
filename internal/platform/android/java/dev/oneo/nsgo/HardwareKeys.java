@@ -21,6 +21,30 @@ final class HardwareKeys {
         return !altGraph;
     }
 
+    /**
+     * Whether a focused text input passes key on to surrounding views that hear keys (View.OnKeyDown and OnKeyUp),
+     * matching Go's driver.InputPassesKey: F1 to F24 with any modifiers, and Tab or Shift+Tab from a single-line
+     * input, never while an input method composes.
+     */
+    static boolean inputPassesKey(String key, int modifiers, boolean multiline, boolean composing) {
+        if (composing || key == null) return false;
+        int fn = functionKey(key);
+        if (fn >= 1 && fn <= 24) return true;
+        return "tab".equals(key) && !multiline && (modifiers & (1 | 2 | 8)) == 0;
+    }
+
+    private static int functionKey(String key) {
+        int len = key.length();
+        if (len < 2 || len > 3 || key.charAt(0) != 'f' || key.charAt(1) == '0') return 0;
+        int n = 0;
+        for (int i = 1; i < len; i++) {
+            char c = key.charAt(i);
+            if (c < '0' || c > '9') return 0;
+            n = n * 10 + (c - '0');
+        }
+        return n;
+    }
+
     static final class Event {
         /** The physical key, by device and scan code (or key code without one), which pairs a release with its down. */
         final long identity;
@@ -38,8 +62,8 @@ final class HardwareKeys {
     }
 
     interface Host {
-        /** The focused view's node when it hears keys, -1 for a native editor, 0 for neither. */
-        int target();
+        /** The focused view's node when it hears event (with effective modifiers), -1 for a native editor, 0 for neither. */
+        int target(Event event, int modifiers);
         /** Whether the app follows held keys (core.KeysDown) without a focused view hearing them. */
         boolean heldKeys();
         /** Reports event to Go at node target; request 0 is a report alone, any other a down whose consume answer reply takes. */
@@ -68,13 +92,18 @@ final class HardwareKeys {
 
     HardwareKeys(Host host) { this.host = host; }
 
+    /** Whether a focused view or passing text input hears event before the keymap and native handling. */
+    boolean captures(Event event) {
+        return host.target(event, modifiers(event.modifiers)) > 0;
+    }
+
     /** Takes a key, returning false when it has nothing to do with it, so its native handling goes on at once. */
     boolean dispatch(Event event) {
-        int target = host.target();
+        int target = host.target(event, modifiers(event.modifiers));
         event.target = target;
-        event.observe = target != 0 || host.heldKeys();
+        event.observe = target > 0 || (target == 0 && host.heldKeys());
         if (pending == null && queue.isEmpty() && !held.containsKey(event.identity) &&
-                (!event.down || target < 0 || (target == 0 && !host.heldKeys()))) return false;
+                (!event.down || !event.observe)) return false;
         queue.add(event);
         drain();
         return true;

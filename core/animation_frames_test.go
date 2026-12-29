@@ -1,6 +1,7 @@
 package core
 
 import (
+	"slices"
 	"testing"
 	"time"
 )
@@ -161,12 +162,8 @@ func TestAnimateLayoutOnEndAccountsForPhaseDelaysAndDurations(t *testing.T) {
 		},
 	})
 	wide.Set(true)
-	b := h.commit()
-	if b == nil || b.LayoutAnimation == nil {
-		t.Fatal("expected batch with LayoutAnimation")
-	}
-	if b.LayoutAnimation.OnEnd != nil {
-		t.Fatal("MountBatch.LayoutAnimation must not expose app OnEnd closure to backends")
+	if h.commit() == nil {
+		t.Fatal("expected a batch")
 	}
 	if !h.tree.PendingTransitionEnds() {
 		t.Fatal("expected PendingTransitionEnds=true while waiting on LayoutAnimation.OnEnd")
@@ -201,5 +198,116 @@ func TestAnimateLayoutOnEndAccountsForPhaseDelaysAndDurations(t *testing.T) {
 	h.drain()
 	if len(ended) != 1 || ended[0] != 0 {
 		t.Fatalf("reduced-motion OnEnd = %v, want [0]", ended)
+	}
+}
+
+func TestAnimateLayoutRunsEveryOnEnd(t *testing.T) {
+	var wide *Signal[bool]
+	var root, inner *Scope
+	var ended []string
+	var start time.Time
+	h := newHost(t, Size{Width: 200, Height: 200}, func(s *Scope) Node {
+		root = s
+		wide = NewSignal(s, false)
+		return View{
+			StyleFunc: func() Style {
+				if wide.Get() {
+					return Style{Width: Pt(120)}
+				}
+				return Style{Width: Pt(40)}
+			},
+			Children: []Node{Show{When: func() bool { return true }, Then: func(s *Scope) Node {
+				inner = s
+				return View{}
+			}}},
+		}
+	})
+	h.commit()
+	animate := func(s *Scope, name string, d time.Duration) {
+		s.AnimateLayout(LayoutAnimation{
+			Update: &LayoutTransition{Curve: LayoutLinear, Duration: d},
+			OnEnd:  func() { ended = append(ended, name+" "+h.clock.Now().Sub(start).String()) },
+		})
+	}
+	start = h.clock.Now()
+	animate(inner, "first", 500*time.Millisecond)
+	animate(root, "second", 200*time.Millisecond)
+	// One without OnEnd takes over the phases and drops nobody's end.
+	root.AnimateLayout(LayoutAnimation{Update: &LayoutTransition{Curve: LayoutLinear, Duration: 300 * time.Millisecond}})
+	wide.Set(true)
+	h.commit()
+	h.clock.Advance(299 * time.Millisecond)
+	h.drain()
+	if len(ended) != 0 {
+		t.Fatalf("OnEnd ran early: %v", ended)
+	}
+	h.clock.Advance(time.Millisecond)
+	h.drain()
+	if want := []string{"first 300ms", "second 300ms"}; !slices.Equal(ended, want) {
+		t.Fatalf("OnEnd = %v, want %v", ended, want)
+	}
+	// The next commit's animation runs its own end alone.
+	ended = nil
+	start = h.clock.Now()
+	animate(root, "third", 100*time.Millisecond)
+	wide.Set(false)
+	h.commit()
+	h.clock.Advance(time.Second)
+	h.drain()
+	if want := []string{"third 1s"}; !slices.Equal(ended, want) {
+		t.Fatalf("OnEnd = %v, want %v", ended, want)
+	}
+}
+
+func TestAnimateLayoutWithNothingToAnimateIsConsumed(t *testing.T) {
+	var root *Scope
+	var wide *Signal[bool]
+	ended := 0
+	h := newHost(t, Size{Width: 300, Height: 300}, func(cx *Scope) Node {
+		root = cx
+		wide = NewSignal(cx, false)
+		return View{TestID: "box", StyleFunc: func() Style {
+			w := Pt(100)
+			if wide.Get() {
+				w = Pt(200)
+			}
+			return Style{Width: w, Height: Pt(10)}
+		}}
+	})
+	h.commit()
+	root.AnimateLayout(LayoutAnimation{
+		Update: &LayoutTransition{Curve: LayoutLinear, Duration: 400 * time.Millisecond},
+		OnEnd:  func() { ended++ },
+	})
+	if b := h.commit(); b != nil && len(b.Items) != 0 {
+		t.Fatalf("empty layout animation batch has %d items", len(b.Items))
+	}
+	if !h.tree.PendingTransitionEnds() {
+		t.Fatal("expected PendingTransitionEnds while the empty commit's OnEnd waits")
+	}
+	h.clock.Advance(400 * time.Millisecond)
+	h.drain()
+	if ended != 1 {
+		t.Fatalf("OnEnd ran %d times after an empty commit, want 1", ended)
+	}
+	if h.tree.PendingTransitionEnds() {
+		t.Fatal("expected PendingTransitionEnds=false after the empty commit's OnEnd")
+	}
+
+	wide.Set(true)
+	if b := h.commit(); b != nil {
+		for _, it := range b.Items {
+			if tr := it.Transition(); tr != nil {
+				t.Fatalf("a later unrelated change carried a stale layout transition: %+v", tr)
+			}
+		}
+	}
+	if got := h.find("box").frame.Size.Width; got != 200 {
+		t.Fatalf("the later change laid out at width %v, want 200 at once", got)
+	}
+	h.clock.Advance(time.Second)
+	h.drain()
+	if ended != 1 {
+		t.Fatalf("OnEnd ran %d times after the later change, want 1", ended)
 	}
 }

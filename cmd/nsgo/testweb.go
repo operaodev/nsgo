@@ -1,8 +1,10 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -168,12 +170,23 @@ func webTestRunner(ctx context.Context, p *project, dir string) (targetRunner, e
 	}
 	srv := &http.Server{Handler: http.FileServer(http.Dir(dir))}
 	go srv.Serve(ln)
-	browser, err := startBrowser(ctx)
+	var flags []string
+	if p.testWebGPU {
+		flags = webGPUArgs
+	}
+	browser, err := startBrowser(ctx, flags...)
 	if err != nil {
 		srv.Close()
 		return targetRunner{}, err
 	}
 	origin := fmt.Sprintf("http://%s", ln.Addr())
+	if p.testWebGPU {
+		if adapter, err := webGPUAdapter(browser, origin+"/wasm_exec.js"); err != nil {
+			warn("no WebGPU adapter in %s, so the tests of the WebGPU backend fail: %v", browserVersion(browser), err)
+		} else {
+			note("WebGPU adapter: %s, in %s", adapter, browserVersion(browser))
+		}
+	}
 	base := origin + "/test.html"
 	pool := newWebTestPool(browser, origin, origin+"/wasm-cache.html")
 	return targetRunner{
@@ -188,7 +201,53 @@ func webTestRunner(ctx context.Context, p *project, dir string) (targetRunner, e
 			srv.Close()
 		},
 		parallel: webTestWorkers(),
+		origin:   origin,
 	}, nil
+}
+
+// webGPUAdapter names the WebGPU adapter b gives the page at url, which must be a secure context, as 127.0.0.1 is.
+func webGPUAdapter(b *cdp, url string) (string, error) {
+	page, cleanup, err := openWebPage(b, webPageOptions{url: url, width: 1, height: 1})
+	if err != nil {
+		return "", err
+	}
+	defer cleanup()
+	raw, err := b.call(page.session, "Runtime.evaluate", map[string]any{
+		"expression": `(async () => {
+			if (!navigator.gpu) throw "the browser has no navigator.gpu";
+			const adapter = await navigator.gpu.requestAdapter();
+			if (!adapter) throw "requestAdapter gave none";
+			const { vendor, architecture, description } = adapter.info ?? {};
+			return [vendor, architecture, description].filter(Boolean).join(" ") || "unnamed";
+		})()`,
+		"awaitPromise": true, "returnByValue": true,
+	})
+	if err != nil {
+		return "", err
+	}
+	var res struct {
+		Result           struct{ Value string }
+		ExceptionDetails *struct {
+			Exception struct{ Value, Description string }
+		}
+	}
+	if err := json.Unmarshal(raw, &res); err != nil {
+		return "", err
+	}
+	if e := res.ExceptionDetails; e != nil {
+		return "", errors.New(cmp.Or(e.Exception.Value, e.Exception.Description, "requestAdapter failed"))
+	}
+	return res.Result.Value, nil
+}
+
+// browserVersion is b's product and version, such as Chrome/159.0.8154.112.
+func browserVersion(b *cdp) string {
+	raw, err := b.call("", "Browser.getVersion", nil)
+	var version struct{ Product string }
+	if err != nil || json.Unmarshal(raw, &version) != nil || version.Product == "" {
+		return "the browser"
+	}
+	return version.Product
 }
 
 // webTestPool keeps one BrowserContext per concurrent worker so app.wasm is
@@ -463,6 +522,24 @@ type webModifiers struct {
 	Control, Alt, Shift, Platform bool
 }
 
+// flags is m as the DevTools protocol's input events take it.
+func (m webModifiers) flags() int {
+	flags := 0
+	if m.Alt {
+		flags |= 1
+	}
+	if m.Control {
+		flags |= 2
+	}
+	if m.Platform {
+		flags |= 4
+	}
+	if m.Shift {
+		flags |= 8
+	}
+	return flags
+}
+
 // webOp is what the page asks the tool to do.
 type webOp struct {
 	ID        int          `json:"id"`
@@ -478,11 +555,13 @@ type webOp struct {
 	} `json:"path,omitempty"`
 	Scales []float32 `json:"scales,omitempty"`
 	Text   string    `json:"text,omitempty"`
-	Key    string    `json:"key,omitempty"`
-	Button string    `json:"button,omitempty"`
-	Width  float64   `json:"width,omitempty"`
-	Height float64   `json:"height,omitempty"`
-	Code   int       `json:"code,omitempty"`
+	// Selection is the input method's selection in the Text of a compose, in UTF-16 units; the end without one.
+	Selection []int   `json:"selection,omitempty"`
+	Key       string  `json:"key,omitempty"`
+	Button    string  `json:"button,omitempty"`
+	Width     float64 `json:"width,omitempty"`
+	Height    float64 `json:"height,omitempty"`
+	Code      int     `json:"code,omitempty"`
 	// Position is the physical position keyCodeDown and keyCodeUp press, as KeyboardEvent.code names it; Key is then the US layout's key there.
 	Position string `json:"position,omitempty"`
 }
@@ -777,20 +856,7 @@ func (p *webPage) mouse(kind string, x, y float64, button string, buttons, click
 }
 
 func (p *webPage) mouseWith(kind string, x, y float64, button string, buttons, clicks int, mods webModifiers) error {
-	var flags int
-	if mods.Alt {
-		flags |= 1
-	}
-	if mods.Control {
-		flags |= 2
-	}
-	if mods.Platform {
-		flags |= 4
-	}
-	if mods.Shift {
-		flags |= 8
-	}
-	params := map[string]any{"type": kind, "x": x, "y": y, "button": button, "buttons": buttons, "clickCount": clicks, "modifiers": flags}
+	params := map[string]any{"type": kind, "x": x, "y": y, "button": button, "buttons": buttons, "clickCount": clicks, "modifiers": mods.flags()}
 	_, err := p.call("Input.dispatchMouseEvent", params)
 	return err
 }
@@ -977,6 +1043,11 @@ func (p *webPage) do(op webOp, data *any) error {
 			time.Sleep(16 * time.Millisecond)
 		}
 		return nil
+	case "wheel":
+		// One turn of a mouse's wheel, as large as asked.
+		_, err := p.call("Input.dispatchMouseEvent", map[string]any{"type": "mouseWheel", "x": op.X, "y": op.Y,
+			"deltaX": op.DX, "deltaY": op.DY, "modifiers": op.Modifiers.flags()})
+		return err
 	case "type":
 		for _, r := range op.Text {
 			if r == '\n' {
@@ -1001,7 +1072,11 @@ func (p *webPage) do(op webOp, data *any) error {
 		// Chrome's input method path: the page hears the composition
 		// events an IME's marked text makes.
 		n := len(utf16.Encode([]rune(op.Text)))
-		_, err := p.call("Input.imeSetComposition", map[string]any{"text": op.Text, "selectionStart": n, "selectionEnd": n})
+		start, end := n, n
+		if len(op.Selection) == 2 {
+			start, end = op.Selection[0], op.Selection[1]
+		}
+		_, err := p.call("Input.imeSetComposition", map[string]any{"text": op.Text, "selectionStart": start, "selectionEnd": end})
 		return err
 	case "commit":
 		_, err := p.call("Input.insertText", map[string]any{"text": op.Text})
@@ -1032,8 +1107,72 @@ func (p *webPage) do(op webOp, data *any) error {
 		}
 		*data = shot.Data
 		return nil
+	case "nodes":
+		n, err := p.liveNodes()
+		*data = n
+		return err
+	case "spoken":
+		s, err := p.spokenText()
+		*data = s
+		return err
 	}
 	return fmt.Errorf("unknown op %q", op.Op)
+}
+
+// spokenText returns the names of the page's accessibility nodes that hold text, in order, as a screen reader hears them; a line break of the page's own is one named "\n".
+func (p *webPage) spokenText() ([]string, error) {
+	raw, err := p.call("Accessibility.getFullAXTree", nil)
+	if err != nil {
+		return nil, err
+	}
+	var tree struct {
+		Nodes []struct {
+			Ignored    bool
+			Role, Name struct{ Value any }
+		}
+	}
+	if err := json.Unmarshal(raw, &tree); err != nil {
+		return nil, err
+	}
+	names := []string{}
+	for _, n := range tree.Nodes {
+		if name, ok := n.Name.Value.(string); ok && !n.Ignored && (n.Role.Value == "StaticText" || n.Role.Value == "LineBreak") {
+			names = append(names, name)
+		}
+	}
+	return names, nil
+}
+
+// liveNodes collects the page's garbage and returns how many DOM nodes are left, those outside the document included.
+func (p *webPage) liveNodes() (int, error) {
+	if _, err := p.call("Performance.enable", nil); err != nil {
+		return 0, err
+	}
+	// A node can take a second collection, as one frees what another pointed to it from.
+	for range 3 {
+		if _, err := p.call("HeapProfiler.collectGarbage", nil); err != nil {
+			return 0, err
+		}
+	}
+	raw, err := p.call("Performance.getMetrics", nil)
+	if err != nil {
+		return 0, err
+	}
+	var res struct {
+		Metrics []struct {
+			Name  string
+			Value float64
+		}
+	}
+	if err := json.Unmarshal(raw, &res); err != nil {
+		return 0, err
+	}
+	for _, m := range res.Metrics {
+		if m.Name == "Nodes" {
+			return int(m.Value), nil
+		}
+	}
+	return 0, errors.New("the browser counts no DOM nodes")
 }
 
 // cdpKey is a key as the browser's key events name it: its DOM key and code, its Windows key code and the text it types.
@@ -1050,8 +1189,10 @@ var cdpKeys = map[string]cdpKey{
 	"delete": {"Delete", "Delete", 46, ""}, "left": {"ArrowLeft", "ArrowLeft", 37, ""}, "up": {"ArrowUp", "ArrowUp", 38, ""},
 	"right": {"ArrowRight", "ArrowRight", 39, ""}, "down": {"ArrowDown", "ArrowDown", 40, ""},
 	"home": {"Home", "Home", 36, ""}, "end": {"End", "End", 35, ""}, "pageup": {"PageUp", "PageUp", 33, ""},
-	"pagedown": {"PageDown", "PageDown", 34, ""}, "shift": {"Shift", "ShiftLeft", 16, ""},
-	"ctrl": {"Control", "ControlLeft", 17, ""}, "control": {"Control", "ControlLeft", 17, ""},
+	"pagedown": {"PageDown", "PageDown", 34, ""}, "insert": {"Insert", "Insert", 45, ""}, "printscreen": {"PrintScreen", "PrintScreen", 44, ""},
+	"contextmenu": {"ContextMenu", "ContextMenu", 93, ""},
+	"shift":       {"Shift", "ShiftLeft", 16, ""},
+	"ctrl":        {"Control", "ControlLeft", 17, ""}, "control": {"Control", "ControlLeft", 17, ""},
 	"alt": {"Alt", "AltLeft", 18, ""}, "option": {"Alt", "AltLeft", 18, ""},
 	"meta": {"Meta", "MetaLeft", 91, ""}, "cmd": {"Meta", "MetaLeft", 91, ""}, "command": {"Meta", "MetaLeft", 91, ""},
 }
@@ -1187,6 +1328,12 @@ func parseWebKey(key string) (k cdpKey, name string, mods int, err error) {
 			mods |= 8
 		default:
 			return k, "", 0, fmt.Errorf("unknown modifier %q in %q", m, key)
+		}
+	}
+	if name == "mod" {
+		name = "ctrl"
+		if runtime.GOOS == "darwin" {
+			name = "meta"
 		}
 	}
 	k, ok := cdpKeys[name]

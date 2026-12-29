@@ -30,6 +30,20 @@ func TestSavePanelStartFolder(t *testing.T) {
 	}
 }
 
+func TestSavePanelTitleAndButton(t *testing.T) {
+	var message, prompt string
+	onMain(func() {
+		loadAppKit()
+		objc.ID(apple.Class("NSApplication")).Send(sel("sharedApplication"))
+		panel := savePanel(driver.SaveRequest{Name: "report.txt", Title: "Export the report", Button: "Export"})
+		message = apple.GoString(panel.Send(sel("message")))
+		prompt = apple.GoString(panel.Send(sel("prompt")))
+	})
+	if message != "Export the report" || prompt != "Export" {
+		t.Fatalf("the save panel says %q with the button %q", message, prompt)
+	}
+}
+
 func TestSavePanelValidationDelegate(t *testing.T) {
 	dir := t.TempDir()
 	refused := filepath.Join(dir, "report.txt")
@@ -38,7 +52,8 @@ func TestSavePanelValidationDelegate(t *testing.T) {
 	onMain(func() {
 		loadAppKit()
 		_ = objc.ID(apple.Class("NSApplication")).Send(sel("sharedApplication"))
-		s := &surface{}
+		// Mount queues applyFn on the main thread, and a nil one would crash the next test that runs the main loop.
+		s := &surface{applyFn: func() {}}
 		s.engine = engine.Start(actionEngine{}, func(*core.Scope) core.Node { return core.View{} }, engine.Options{
 			Event: func(_ uint32, ev driver.Event) {
 				if ev.Kind != driver.EventSavePreflight {

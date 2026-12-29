@@ -60,6 +60,20 @@ core.Suspense{
 }
 ```
 
+## 시스템 프록시
+
+`net/http`는 환경 변수에서만 프록시를 읽는데, 아이콘으로 실행한 앱에는 대개 그 변수가 없습니다. `github.com/nsgo-dev/nsgo/systemproxy`의 `systemproxy.ForRequest`는 macOS, iOS, Windows, Linux, Android에서 시스템 설정의 프록시를 돌려줍니다:
+
+```go
+transport := http.DefaultTransport.(*http.Transport).Clone()
+transport.Proxy = systemproxy.ForRequest
+client := &http.Client{Transport: transport}
+```
+
+- 설정의 예외, PAC 파일이 `DIRECT`를 돌려주는 호스트, 루프백 주소에는 직접 연결합니다.
+- 설정을 바꾸면 다음 요청부터 적용됩니다.
+- 데스크톱에서는 `HTTPS_PROXY`나 `HTTP_PROXY`가 설정되어 있으면 그것이 우선합니다. 웹에서는 브라우저가 자체 프록시를 사용합니다.
+
 ## 네트워크 상태
 
 `cx.Env().Network()`는 기기가 `Online`인지, 연결이 `Expensive`(데이터 요금제)인지 알려 주고, `cx.OnNetworkChange`는 변화를 받습니다. 온라인이라고 특정 서버가 응답하는 것은 아닙니다.

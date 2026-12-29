@@ -21,14 +21,21 @@ ui.Input{
 }
 ```
 
-- `Masked` hides characters; `Multiline` wraps and grows.
-- `Readonly` allows selecting but not editing; `Disabled` turns it off.
-- `KeyboardType` picks the phone keyboard, such as `core.KeyboardEmail`.
+- `OnSubmit` runs on Return with your `Value`, as `OnChange` last left it, or with the field's text when you set none.
+- `Masked` (`MaskedFunc`) hides characters; `Multiline` wraps and grows.
+- `Readonly` (`ReadonlyFunc`) allows selecting but not editing, and Return still runs `OnSubmit`; `Disabled` turns it off.
+- `KeyboardType` (`KeyboardTypeFunc`) picks the phone keyboard, such as `core.KeyboardEmail`; `ReturnKeyType` (`ReturnKeyTypeFunc`) and `SubmitBehavior` (`SubmitBehaviorFunc`) update what Return shows and does in place without losing focus or selection.
+- `ContinueLists` goes on with a Markdown list as the user breaks the line in a multiline field, and ends it in an item without words; `chat.Composer` has it too.
 - `AutoComplete` tells the system what to autofill.
 - `MaxLength` caps the length.
 - `OnKeyPress` and `OnPaste` hear keys and pastes; with `PasteBehavior: core.PasteReport`, call `Ref.InsertText` to replace the selection or insert at the caret as one edit obeying single-line, `MaxLength`, `Readonly` and `Disabled` rules without firing another paste.
-- `OnContextMenu` replaces the platform's edit menu with your own: on a right-click, Control-click or the menu key, and the touch edit menu on iOS 16 and later and Android. Selection stays native. `Ref.EditActions` says which of `Cut`, `Copy`, `Paste`, `SelectAll`, `Undo` and `Redo` the field offered, and `Ref` runs them. A field in a `ContextMenu`'s trigger opens that menu instead.
-- `Suggest` with a `ui.SuggestList` offers completions after `@` or another trigger.
+- On macOS, Windows, Linux and the web, `Ref.SetSelection` and `Ref.InsertText` reveal the caret while the field has the focus and keep an unfocused field's viewport still. On macOS, a nonempty selection reveals the range's end regardless of selection direction.
+- `OnContextMenu` replaces the platform's edit menu with your own: on a right-click, Control-click or the [context menu key](ui/menu.md#context-menus), and the touch edit menu on iOS 16 and later and Android (`ContextMenuEvent.Anchor` gives the selected lines' or field's vertical band so a menu opens beside the text rather than over it). Selection stays native. `Ref.EditActions` says which of `Cut`, `Copy`, `Paste`, `SelectAll`, `Undo` and `Redo` the field offered, and `Ref` runs them. A field in a `ContextMenu`'s trigger opens that menu instead.
+- `Suggest` with a `ui.SuggestList` offers completions after `@` or another trigger, and with `Several` it stays open for more rows while Command or Control is down.
+
+## Values set while composing
+
+The field holds back a `Value` you set while an input method composes, so it never breaks the composition. If the user cancels, the field shows the last value you set, with no `OnChange`. If they commit text `OnChange` hasn't heard, that edit is newer: `OnChange` hears it made to your value, or on Android and HarmonyOS to the text from before it. On macOS, iOS, Android and the web `OnChange` hears text as it's composed, so your value stays when that text is committed unchanged. On Windows and Linux `OnChange` hears it only on commit.
 
 ## Sending a draft
 
@@ -59,7 +66,9 @@ return core.VStack(core.Style{},
 )
 ```
 
-`chat.Composer` waits for the commit for you, including in drafts with inline tokens. `base.TokenInput.OnCompositionChange` reports the end after updating the token draft.
+`chat.Composer` waits for the commit for you, including in drafts with inline tokens. Return sends its draft on desktops and breaks the line on phones and tablets, unless `SubmitBehavior` says otherwise; `SubmitBehaviorFunc` follows a "Press Return to send" setting while the user writes. `base.TokenInput.OnCompositionChange` reports the end after updating the token draft.
+
+`Variant: chat.ComposerInline` puts the whole composer in one row, 40 points high with a one-line draft: `Accessory`, the text, `Trailing`, then Send or Stop. The buttons stay beside the last line as the draft grows to `MaxLines`, ten by default, and then scrolls. The default, `chat.ComposerStacked`, keeps the controls in a row below the text.
 
 ## Focus and the keyboard
 
@@ -96,8 +105,23 @@ core.Scroll{Behavior: core.ScrollBehavior{
 - `ui.Checkbox`: checked, unchecked or mixed.
 - `ui.RadioGroup` and `ui.Radio`: one of a few.
 - `ui.Select`: one of many, in a dropdown or sheet.
-- `ui.NumberInput`: a number with `Min`, `Max`, `Step` and `Precision`.
+- `ui.NumberInput`: a number with `Min`, `Max`, `Step` and `Precision`; `Live` reports a number in range as it is typed, before the field is left, and `OnSubmit` reports Return.
 - `ui.DatePicker` (`DefaultMonth` is the month an empty one opens on), `ui.TimeField`, `ui.ColorPicker`, `ui.TagInput` and `ui.OtpInput` (`Validation: base.OtpInputAlphanumeric` takes letters as well as digits).
+- `ui.ShortcutInput`: records a keyboard shortcut for a settings page. Focused, the next key pressed with its modifiers is its value, a stroke as the keymap binds it (`"ctrl+shift+t"`), and the app's shortcuts do not run; Escape ends the recording and Backspace clears it.
+
+What is typed in a `ui.TagInput` becomes a tag on Return, at a comma or when the field loses focus, and what `Accept` refuses stays as text. `OnDraftChange` hears that text, so Save can stop on it rather than leave it out:
+
+```go
+draft := core.NewSignal(cx, "")
+ui.TagInput{Label: "Domains", Tags: domains.Get, OnChange: domains.Set, Accept: validDomain, OnDraftChange: draft.Set}
+ui.Button{Text: "Save", OnPress: func() {
+	if draft.Get() != "" {
+		problem.Set("Finish or remove " + draft.Get())
+		return
+	}
+	save(domains.Get())
+}}
+```
 
 ```go
 notifications := core.NewSignal(cx, true)
@@ -119,7 +143,7 @@ ui.NumberInput{Value: gravity.Get, OnChange: gravity.Set, Min: 0, Max: 100, Step
 
 ## Grouped rows
 
-`ui.FormSection` puts rows on a card, with a title above and a footer below, and a divider between rows. `ui.FormRow` is one row: a title, a detail, an icon or a control.
+`ui.FormSection` puts rows on a card, with a title above and a footer below, and a divider between rows. `ui.FormRow` is one row: a title, a detail, an icon or a control. Its `Style` merges over the row's, such as a `Hover` fill, which rows have none of by default.
 
 - `CardStyle` changes the card; `DividerInset` adjusts dividers.
 - `LeadingWidth`, `TileSize` and `MinHeight` size a row.

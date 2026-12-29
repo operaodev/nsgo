@@ -221,17 +221,51 @@ func ShowNotification(n driver.Notification, answer func(bool)) {
 	}
 	attached := notificationAttached(n)
 	if attached.Empty() {
-		postNotification(center, n, "", answer)
+		notificationCalls.do(func() { postNotification(center, n, "", answer) })
 		return
 	}
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), notificationImageTimeout)
 		defer cancel()
-		WithPool(func() {
-			path := stageNotificationImage(ctx, attached)
-			postNotification(center, n, path, answer)
-		})
+		path := ""
+		WithPool(func() { path = stageNotificationImage(ctx, attached) })
+		notificationCalls.do(func() { postNotification(center, n, path, answer) })
 	}()
+}
+
+// notificationCalls are the calls that show and close notifications, in the order the app made them. UserNotifications waits for the system's notification service in some of them, as in removing the pending ones, so they never run on the main thread: a service that is stuck would freeze the app, before its first frame when it closes an old notification as it starts.
+var notificationCalls callQueue
+
+// callQueue runs calls one after the other on a goroutine of its own, which ends when none is left.
+type callQueue struct {
+	mu      sync.Mutex
+	calls   []func()
+	running bool
+}
+
+func (q *callQueue) do(call func()) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.calls = append(q.calls, call)
+	if !q.running {
+		q.running = true
+		go q.run()
+	}
+}
+
+func (q *callQueue) run() {
+	for {
+		q.mu.Lock()
+		if len(q.calls) == 0 {
+			q.calls, q.running = nil, false
+			q.mu.Unlock()
+			return
+		}
+		call := q.calls[0]
+		q.calls = q.calls[1:]
+		q.mu.Unlock()
+		WithPool(call)
+	}
 }
 
 // notificationAttached is the picture n attaches: its Image, else its Icon, as the center has no place for an icon of the notification's own.
@@ -482,14 +516,16 @@ func CloseNotification(id string) {
 	if center == 0 {
 		return
 	}
-	if id == "" {
-		center.Send(sel("removeAllDeliveredNotifications"))
-		center.Send(sel("removeAllPendingNotificationRequests"))
-		return
-	}
-	ids := objc.ID(Class("NSArray")).Send(sel("arrayWithObject:"), NSString(id))
-	center.Send(sel("removeDeliveredNotificationsWithIdentifiers:"), ids)
-	center.Send(sel("removePendingNotificationRequestsWithIdentifiers:"), ids)
+	notificationCalls.do(func() {
+		if id == "" {
+			center.Send(sel("removeAllDeliveredNotifications"))
+			center.Send(sel("removeAllPendingNotificationRequests"))
+			return
+		}
+		ids := objc.ID(Class("NSArray")).Send(sel("arrayWithObject:"), NSString(id))
+		center.Send(sel("removeDeliveredNotificationsWithIdentifiers:"), ids)
+		center.Send(sel("removePendingNotificationRequestsWithIdentifiers:"), ids)
+	})
 }
 
 // SetCenterBadge sets the badge through the center, as iOS 16 and later

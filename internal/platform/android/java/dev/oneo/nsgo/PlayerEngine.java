@@ -26,9 +26,10 @@ interface PlayerEngine {
     /** Reports whether the prepared source has an audio track. */
     boolean hasAudio();
 
-    /** Returns the prepared source's duration in milliseconds. */
+    /** Returns the prepared source's duration in microseconds. */
     long duration();
 
+    /** Returns the position in microseconds. */
     long position();
 
     boolean isPlaying();
@@ -37,7 +38,7 @@ interface PlayerEngine {
 
     void pause();
 
-    /** Seeks to position, in milliseconds, to the closest frame; sought follows. */
+    /** Seeks to position, in microseconds, as closely as the engine can; sought follows. */
     void seekTo(long position);
 
     void setVolume(float volume);

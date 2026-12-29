@@ -3,7 +3,10 @@
 package linux
 
 import (
+	"errors"
 	"os"
+	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -282,4 +285,180 @@ func TestLauncherQuicklistOverDBus(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Error("closed app did not withdraw its quicklist")
 	}
+}
+
+func TestLauncherDynamicShortcutsOverDBusAndWithoutID(t *testing.T) {
+	if testing.Short() || os.Getenv("DBUS_SESSION_BUS_ADDRESS") == "" {
+		t.Skip("needs GTK and a session bus")
+	}
+
+	// Without an app ID, CanSetShortcuts is false and SetShortcuts returns ErrShortcutsUnavailable.
+	var noIDCanSet atomic.Bool
+	noIDReady := make(chan struct{})
+	wNoID := startTestWindow(t, func(cx *core.Scope) core.Node {
+		noIDCanSet.Store(cx.Env().CanSetShortcuts())
+		close(noIDReady)
+		return core.View{}
+	}, Options{Title: "nsgo-shortcuts-noid", Width: 120, Height: 80, Hidden: true})
+	<-noIDReady
+	if noIDCanSet.Load() {
+		t.Fatal("Env.CanSetShortcuts() = true without app ID on Linux")
+	}
+	if err := core.SetShortcuts(); !errors.Is(err, core.ErrShortcutsUnavailable) {
+		t.Fatalf("SetShortcuts without app ID = %v, want ErrShortcutsUnavailable", err)
+	}
+	wNoID.onLoop(t, wNoID.close)
+
+	var (
+		rootScope *core.Scope
+		canSet    atomic.Bool
+		dockHits  atomic.Int32
+		linksMu   sync.Mutex
+		opened    []string
+	)
+	ready := make(chan struct{})
+	w := startTestWindow(t, core.AppRoot(func(cx *core.Scope) {
+		cx.SetShutdownMode(core.ShutdownOnExplicit)
+		rootScope = cx
+		canSet.Store(cx.Env().CanSetShortcuts())
+		cx.OnOpenLinks(func(links []string) {
+			linksMu.Lock()
+			opened = append(opened, links...)
+			linksMu.Unlock()
+		})
+		close(ready)
+	}), Options{Title: "nsgo-shortcuts", ID: "dev.nsgo.shortcutstest", Width: 120, Height: 80, Hidden: true})
+	defer w.onLoop(t, w.close)
+	<-ready
+
+	if !canSet.Load() {
+		t.Fatal("Env.CanSetShortcuts() = false on Linux with app ID and session D-Bus")
+	}
+
+	setErr := make(chan error, 1)
+	rootScope.Post(func() {
+		setErr <- core.SetShortcuts(
+			core.Shortcut{ID: "new", Title: "New_Note", Icon: "document-new", Link: "notes://new"},
+			core.Shortcut{ID: "search", Title: "Search", Link: "notes://search"},
+		)
+	})
+	if err := <-setErr; err != nil {
+		t.Fatalf("core.SetShortcuts: %v", err)
+	}
+
+	wait := func(cond func() bool) {
+		t.Helper()
+		for end := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+			if cond() {
+				return
+			}
+			if time.Now().After(end) {
+				t.Fatal("launcher shortcuts did not reach expected state")
+			}
+		}
+	}
+
+	var path, sender string
+	var firstID, secondID int32
+	wait(func() bool {
+		ok := false
+		w.onLoop(t, func() {
+			m := w.dockMenu
+			if m == nil || len(m.menu.root) != 2 {
+				return
+			}
+			var getName func(uintptr) uintptr
+			purego.RegisterLibFunc(&getName, gioLib, "g_dbus_connection_get_unique_name")
+			path, sender = m.path, goString(getName(m.bus))
+			firstID, secondID = m.menu.root[0], m.menu.root[1]
+			ok = true
+		})
+		return ok
+	})
+
+	bus := sessionBus()
+	call := func(method string, args ...uintptr) uintptr {
+		t.Helper()
+		reply := dbusCall(bus, sender, path, trayMenuInterface, method, args...)
+		if reply == 0 {
+			t.Fatalf("quicklist %s failed", method)
+		}
+		return reply
+	}
+	property := func(id int32, name string) uintptr {
+		t.Helper()
+		reply := call("GetProperty", gVariantNewInt32(id), gVariantNewString(cstr(name)))
+		defer gVariantUnref(reply)
+		v := gVariantGetChildValue(reply, 0)
+		defer gVariantUnref(v)
+		return gVariantGetVariant(v)
+	}
+	click := func(id int32) {
+		t.Helper()
+		gVariantUnref(call("Event", gVariantNewInt32(id), gVariantNewString(cstr("clicked")), gVariantNewVariant(gVariantNewInt32(0)), gVariantNewUint32(0)))
+	}
+
+	label := property(firstID, "label")
+	if got := goString(gVariantGetString(label, 0)); got != "New__Note" {
+		t.Errorf("shortcut label = %q, want New__Note", got)
+	}
+	gVariantUnref(label)
+
+	iconName := property(firstID, "icon-name")
+	if got := goString(gVariantGetString(iconName, 0)); got != "document-new" {
+		t.Errorf("shortcut icon-name = %q, want document-new", got)
+	}
+	gVariantUnref(iconName)
+
+	click(firstID)
+	wait(func() bool {
+		linksMu.Lock()
+		defer linksMu.Unlock()
+		return slices.Equal(opened, []string{"notes://new"})
+	})
+
+	// Coexist with SetDockMenu: dock entry, separator, then dynamic shortcuts.
+	rootScope.Post(func() {
+		rootScope.SetDockMenu([]core.MenuItem{
+			{Label: "New Window", OnSelect: func() { dockHits.Add(1) }},
+		})
+	})
+	var dockID, sepID, sh2ID int32
+	wait(func() bool {
+		ok := false
+		w.onLoop(t, func() {
+			m := w.dockMenu
+			if m != nil && len(m.menu.root) == 4 && m.menu.root[0] > secondID {
+				dockID, sepID, sh2ID = m.menu.root[0], m.menu.root[1], m.menu.root[3]
+				ok = true
+			}
+		})
+		return ok
+	})
+	sepType := property(sepID, "type")
+	if got := goString(gVariantGetString(sepType, 0)); got != "separator" {
+		t.Errorf("separator type = %q, want separator", got)
+	}
+	gVariantUnref(sepType)
+
+	click(dockID)
+	click(sh2ID)
+	wait(func() bool {
+		linksMu.Lock()
+		defer linksMu.Unlock()
+		return dockHits.Load() == 1 && slices.Equal(opened, []string{"notes://new", "notes://search"})
+	})
+
+	// Clearing dynamic shortcuts keeps SetDockMenu intact.
+	rootScope.Post(func() { setErr <- core.SetShortcuts() })
+	if err := <-setErr; err != nil {
+		t.Fatalf("SetShortcuts clear: %v", err)
+	}
+	wait(func() bool {
+		ok := false
+		w.onLoop(t, func() {
+			ok = w.dockMenu != nil && len(w.dockMenu.menu.root) == 1
+		})
+		return ok
+	})
 }

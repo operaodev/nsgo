@@ -135,6 +135,12 @@ func (s *Surface) KeyCommands() []KeyCommand {
 	return s.open().KeyCommands()
 }
 
+// ChooseMenu delegates to App.ChooseMenu in this surface: it chooses from the application menu this window set, or on macOS from the app's one menu bar.
+func (s *Surface) ChooseMenu(path ...string) {
+	s.app.t.Helper()
+	s.open().ChooseMenu(path...)
+}
+
 // Focus delegates to App.Focus in this surface.
 func (s *Surface) Focus(selector string) {
 	s.app.t.Helper()
@@ -235,6 +241,12 @@ func (s *Surface) MouseUpAtWith(selector string, at core.Point, button core.Mous
 func (s *Surface) BlurWindow() {
 	s.app.t.Helper()
 	s.open().BlurWindow()
+}
+
+// FocusWindow delegates to App.FocusWindow in this surface.
+func (s *Surface) FocusWindow() {
+	s.app.t.Helper()
+	s.open().FocusWindow()
 }
 
 // SelectText delegates to App.SelectText in this surface.
@@ -470,6 +482,12 @@ func (s *Surface) EndWebProcess(selector string) {
 	s.open().EndWebProcess(selector)
 }
 
+// StartWebDownload delegates to App.StartWebDownload in this surface.
+func (s *Surface) StartWebDownload(selector string, req core.WebDownloadRequest, body []byte) string {
+	s.app.t.Helper()
+	return s.open().StartWebDownload(selector, req, body)
+}
+
 // PostMessage delegates to App.PostMessage in this surface.
 func (s *Surface) PostMessage(selector, data string) {
 	s.app.t.Helper()
@@ -636,7 +654,7 @@ func (s *Surface) Screenshot(name string) {
 func (s *Surface) Post(fn func()) {
 	s.app.postFromCaller(func() {
 		if t := s.app.target; t != nil && !t.live {
-			deadline := time.Now().Add(settleWait)
+			deadline := time.Now().Add(s.app.realTime(settleWait))
 			// Finish a previous step's barrier before starting one ordered after the graph callbacks already dispatched by this queue.
 			if t.syncing != nil && !t.sync(deadline) || !t.sync(deadline) {
 				s.app.failf("nsgotest: surface %q: timed out waiting to post", s.title())

@@ -64,7 +64,7 @@ func iosKeyboardInfo(p *project, platform map[string]any) map[string]any {
 		"CFBundleShortVersionString":    p.Version,
 		"CFBundleVersion":               p.BundleVersion(),
 		"MinimumOSVersion":              iOS.minimum,
-		"UIDeviceFamily":                []any{int64(1), int64(2)},
+		"UIDeviceFamily":                p.IOSDeviceFamilies(),
 		"NSExtension": map[string]any{
 			"NSExtensionPointIdentifier": "com.apple.keyboard-service",
 			"NSExtensionPrincipalClass":  keyboardPrincipalClass,

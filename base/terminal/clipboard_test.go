@@ -126,6 +126,9 @@ func TestKittyPasteImageSnapshot(t *testing.T) {
 	app.Settle()
 	term.Feed([]byte("\x1b[?5522h"))
 	app.WaitUntil(3*time.Second, func() bool { return ref.v.focused.GetUntracked() })
+	if foreignKeys(app, ref) {
+		pasteKey = "ctrl+shift+v"
+	}
 	app.Key(pasteKey)
 	offer := clipboardReply(t, app, conn, "status=DONE")
 	_, tail, ok := strings.Cut(offer, ":pw=")
@@ -212,13 +215,18 @@ func TestClipboardProgramsRespectViewAccess(t *testing.T) {
 		scope = cx
 		cx.ProvideAccess(clipboardAccessDenied{})
 		return View{Terminal: term, AllowClipboardRead: true, AllowClipboardWrite: true}
-	}, nsgotest.Size(480, 300))
+	}, nsgotest.Size(480, 300), nsgotest.Environment(core.Environment{OS: core.OSLinux, Idiom: core.IdiomDesktop, PrimarySelection: true}))
 	app.Post(func() { scope.SetClipboard("scope-secret") })
 	app.Settle()
 	term.Feed([]byte("\x1b]52;c;cHJvZ3JhbS1jb3B5\x1b\\\x1b]52;c;?\x1b\\"))
 	got := clipboardReply(t, app, conn, "\x1b]52;c;")
 	if got != "\x1b]52;c;\x1b\\" || app.Clipboard != "scope-secret" {
 		t.Fatalf("access gate failed: reply=%q clipboard=%q", got, app.Clipboard)
+	}
+	term.Feed([]byte("\x1b]52;p;cHJpbWFyeQ==\x1b\\\x1b]52;p;?\x1b\\"))
+	got = clipboardReply(t, app, conn, "\x1b]52;p;")
+	if got != "\x1b]52;p;\x1b\\" || app.PrimarySelection != "" {
+		t.Fatalf("primary access gate failed: reply=%q primary=%q", got, app.PrimarySelection)
 	}
 }
 
@@ -229,7 +237,7 @@ func TestClipboardPlainPasteAndPrimary(t *testing.T) {
 	app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
 		scope = cx
 		return View{Terminal: term, Ref: ref, AllowClipboardRead: true, AllowClipboardWrite: true}
-	}, nsgotest.Size(480, 300))
+	}, nsgotest.Size(480, 300), nsgotest.Environment(core.Environment{OS: core.OSLinux, Idiom: core.IdiomDesktop, PrimarySelection: true}))
 	app.Post(func() { scope.SetClipboard("hello\nworld") })
 	app.Settle()
 	term.Feed([]byte("\x1b[?2004h"))
@@ -239,9 +247,9 @@ func TestClipboardPlainPasteAndPrimary(t *testing.T) {
 		t.Fatalf("ordinary paste=%q", got)
 	}
 	term.Feed([]byte("\x1b]52;p;cHJpbWFyeQ==\x1b\\\x1b]52;p;?\x1b\\"))
-	got = clipboardReply(t, app, conn, "\x1b]52;p;")
-	if got != "\x1b]52;p;\x1b\\" || app.Clipboard != "hello\nworld" {
-		t.Fatalf("primary affected native clipboard: %q %q", got, app.Clipboard)
+	got = clipboardReply(t, app, conn, "\x1b]52;p;cHJpbWFyeQ==\x1b\\")
+	if got != "\x1b]52;p;cHJpbWFyeQ==\x1b\\" || app.Clipboard != "hello\nworld" || app.PrimarySelection != "primary" {
+		t.Fatalf("primary=%q regular=%q primary selection=%q", got, app.Clipboard, app.PrimarySelection)
 	}
 }
 

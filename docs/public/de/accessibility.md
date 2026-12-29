@@ -13,6 +13,7 @@ Die Komponenten von `ui` sind bereits barrierefrei. Diese Seite gilt für Views,
 - `Role`: was es ist, etwa `core.RoleButton`, `RoleHeader`, `RoleCheckbox` oder `RoleAdjustable`.
 - `Hint`: was das Aktivieren bewirkt.
 - `LabelFunc` und `HintFunc` folgen Signalen, etwa einem Sprachwechsel.
+- `KeyShortcuts` (`KeyShortcutsFunc`) sagt einem Screenreader, welche Tasten das Steuerelement auslösen, geschrieben wie bei `cx.OnKey`, Alternativen durch Leerzeichen getrennt, etwa `"mod+k"` oder `"3 f5"`. Es bindet keine Taste: Rufen Sie zusätzlich `cx.OnKey` auf. `base.Button`, `base.Toggle`, `base.Checkbox` und `base.MenuItem` nehmen es an, und Steuerelemente von `ui` mit `Shortcut` melden diesen. macOS, Windows, Linux (ab GTK 4.18) und das Web melden es; iOS, Android und die übrigen Plattformen haben keine Eigenschaft dafür.
 
 ```go
 core.View{
@@ -37,6 +38,7 @@ core.View{Accessible: true, Label: "Apples, $1.20 a kilo", Children: []core.Node
 - `AccessibilityValue` gibt einen Wert, etwa die Zahl eines Schiebereglers.
 - `AccessibilityOrientation` sagt, in welche Richtung ein Steuerelement läuft, etwa ein senkrechter Schieberegler; `base.Slider` setzt sie.
 - `Checked`, `Selected`, `Expanded`, `Busy` und `Invalid` melden den Zustand eines Steuerelements.
+- `AccessibilityCurrent` markiert das aktuelle Element einer Menge, etwa die Seite einer Seitennummerierung oder den Schritt eines Assistenten; `base.Pagination`, `base.Link`, `ui.Breadcrumbs` und `ui.Stepper` setzen sie.
 
 ## Sichtbare Labels
 

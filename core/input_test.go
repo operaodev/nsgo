@@ -1,7 +1,9 @@
 package core
 
 import (
+	"fmt"
 	"reflect"
+	"slices"
 	"testing"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
@@ -308,6 +310,60 @@ func TestInputSelectionKeysAndComposition(t *testing.T) {
 	}
 	if len(comps) != 2 || !reflect.DeepEqual(comps[0], Composition{Composing: true, Text: "ni", Clauses: dotted}) || !reflect.DeepEqual(comps[1], Composition{}) {
 		t.Fatalf("compositions %v", comps)
+	}
+}
+
+func TestInputCompositionSelection(t *testing.T) {
+	var comps []Composition
+	h := newHost(t, Size{Width: 200, Height: 200}, func(cx *Scope) Node {
+		return Input{TestID: "in", OnCompositionChange: func(c Composition) { comps = append(comps, c) }}
+	})
+	h.commit()
+	in := h.find("in")
+	clauses := []CompositionClause{
+		{Range: TextRange{Start: 0, End: 5}, Underline: CompositionUnderlineSolid, Thick: true},
+		{Range: TextRange{Start: 5, End: 8}, Underline: CompositionUnderlineSolid},
+	}
+	h.tree.Dispatch(driver.Event{
+		Kind:                    driver.EventCompositionChange,
+		ID:                      in.id,
+		Text:                    "zhongwen",
+		CompositionSelection:    TextRange{Start: 5, End: 5},
+		HasCompositionSelection: true,
+		Clauses:                 clauses,
+	})
+	// Caret explicitly at 0 stays distinct from an unset selection.
+	h.tree.Dispatch(driver.Event{
+		Kind:                    driver.EventCompositionChange,
+		ID:                      in.id,
+		Text:                    "zhongwen",
+		CompositionSelection:    TextRange{Start: 0, End: 0},
+		HasCompositionSelection: true,
+	})
+	// Out-of-range and reversed selections normalize to [0, UTF16Len(text)].
+	h.tree.Dispatch(driver.Event{
+		Kind:                    driver.EventCompositionChange,
+		ID:                      in.id,
+		Text:                    "😀a",
+		CompositionSelection:    TextRange{Start: 9, End: -2},
+		HasCompositionSelection: true,
+	})
+	h.tree.Dispatch(driver.Event{
+		Kind:                    driver.EventCompositionChange,
+		ID:                      in.id,
+		Text:                    "😀a",
+		CompositionSelection:    TextRange{Start: 1, End: 1},
+		HasCompositionSelection: true,
+		Finished:                true,
+	})
+	want := []Composition{
+		{Composing: true, Text: "zhongwen", Selection: TextRange{Start: 5, End: 5}, HasSelection: true, Clauses: clauses},
+		{Composing: true, Text: "zhongwen", Selection: TextRange{Start: 0, End: 0}, HasSelection: true},
+		{Composing: true, Text: "😀a", Selection: TextRange{Start: 0, End: 3}, HasSelection: true},
+		{},
+	}
+	if !reflect.DeepEqual(comps, want) {
+		t.Fatalf("compositions = %+v, want %+v", comps, want)
 	}
 }
 
@@ -648,16 +704,25 @@ func TestInputContextMenuReplacesThePlatformsOnlyWhenSet(t *testing.T) {
 		t.Fatalf("EditActions before a menu = %b, want 0", got)
 	}
 	own := h.find("own")
+	ownBounds := h.tree.surfaceBounds(own)
 	h.tree.Dispatch(driver.Event{Kind: driver.EventContextMenu, ID: own.id, Point: Point{X: 3, Y: 4}, Page: Point{X: 3, Y: 34},
 		Count: uint32(EditCopy | EditPaste | EditUndo)})
-	if len(menus) != 1 || menus[0] != (ContextMenuEvent{Position: Point{X: 3, Y: 4}, PagePosition: Point{X: 3, Y: 34}}) {
+	wantAnchor := Bounds{Origin: Point{X: 3, Y: ownBounds.Origin.Y}, Size: Size{Height: ownBounds.Size.Height}}
+	if len(menus) != 1 || menus[0].Position != (Point{X: 3, Y: 4}) || menus[0].PagePosition != (Point{X: 3, Y: 34}) || menus[0].Modifiers != (Modifiers{}) || menus[0].Anchor != wantAnchor {
 		t.Fatalf("menus = %+v", menus)
 	}
 	if got := ref.EditActions(); got != EditCopy|EditPaste|EditUndo {
 		t.Fatalf("EditActions = %b, want Copy, Paste and Undo", got)
 	}
+	// Platform-reported selection bounds narrow the anchor vertically within the field.
+	h.tree.Dispatch(driver.Event{Kind: driver.EventContextMenu, ID: own.id, Point: Point{X: 5, Y: 6}, Page: Point{X: 5, Y: 25},
+		Bounds: Bounds{Origin: Point{X: 4, Y: ownBounds.Origin.Y + 2}, Size: Size{Width: 40, Height: 10}}})
+	wantSelAnchor := Bounds{Origin: Point{X: 5, Y: ownBounds.Origin.Y + 2}, Size: Size{Height: 10}}
+	if len(menus) != 2 || menus[1].Anchor != wantSelAnchor {
+		t.Fatalf("selection anchor = %+v, want %+v", menus[len(menus)-1].Anchor, wantSelAnchor)
+	}
 	h.tree.Dispatch(driver.Event{Kind: driver.EventContextMenu, ID: h.find("provided").id})
-	if len(menus) != 2 {
+	if len(menus) != 3 {
 		t.Fatalf("the provided menu did not open: %+v", menus)
 	}
 }
@@ -706,5 +771,250 @@ func TestInputEditCommands(t *testing.T) {
 		if it.Kind == driver.ItemEditCommand {
 			t.Fatalf("unmounted input still emitted ItemEditCommand: %+v", it)
 		}
+	}
+}
+
+func TestTextLoupeCommands(t *testing.T) {
+	var ref Ref
+	var show, hidden *Signal[bool]
+	h := newHost(t, Size{Width: 300, Height: 200}, func(cx *Scope) Node {
+		show = NewSignal(cx, true)
+		hidden = NewSignal(cx, false)
+		return Show{When: show.Get, Then: func(*Scope) Node {
+			return View{
+				Ref:    &ref,
+				TestID: "box",
+				StyleFunc: func() Style {
+					if hidden.Get() {
+						return Style{Display: DisplayNone}
+					}
+					return Style{Width: Pt(200), Height: Pt(100)}
+				},
+			}
+		}}
+	})
+	h.commit()
+	box := h.find("box")
+
+	// Multiple ShowTextLoupe calls in one turn coalesce to the latest command.
+	firstCaret := Bounds{Origin: Point{X: 10, Y: 20}, Size: Size{Width: 2, Height: 18}}
+	secondCaret := Bounds{Origin: Point{X: 44, Y: 20}, Size: Size{Width: 2, Height: 18}}
+	ref.ShowTextLoupe(Point{X: 10, Y: 36}, firstCaret)
+	ref.ShowTextLoupe(Point{X: 44, Y: 36}, secondCaret)
+	b := h.commit()
+	if len(b.Items) != 1 || b.Items[0].Kind != driver.ItemTextLoupe || b.Items[0].ID != box.id ||
+		!b.Items[0].On || b.Items[0].Point != (Point{X: 44, Y: 36}) || b.Items[0].Frame != secondCaret {
+		t.Fatalf("show batch = %+v", b.Items)
+	}
+
+	// HideTextLoupe sends ItemTextLoupe with On false.
+	ref.HideTextLoupe()
+	b = h.commit()
+	if len(b.Items) != 1 || b.Items[0].Kind != driver.ItemTextLoupe || b.Items[0].ID != box.id || b.Items[0].On {
+		t.Fatalf("hide batch = %+v", b.Items)
+	}
+
+	// Nil and unmounted refs are safe no-ops.
+	var emptyRef Ref
+	var nilRef *Ref
+	emptyRef.ShowTextLoupe(Point{X: 1, Y: 2}, firstCaret)
+	emptyRef.HideTextLoupe()
+	nilRef.ShowTextLoupe(Point{X: 1, Y: 2}, firstCaret)
+	nilRef.HideTextLoupe()
+	if b := h.commit(); len(b.Items) != 0 {
+		t.Fatalf("unexpected items from nil/empty refs: %+v", b.Items)
+	}
+
+	// Hiding or unmounting the view drops any pending loupe command.
+	ref.ShowTextLoupe(Point{X: 10, Y: 36}, firstCaret)
+	hidden.Set(true)
+	for _, it := range h.commit().Items {
+		if it.Kind == driver.ItemTextLoupe {
+			t.Fatalf("hidden view still emitted ItemTextLoupe: %+v", it)
+		}
+	}
+
+	hidden.Set(false)
+	h.commit()
+	ref.ShowTextLoupe(Point{X: 10, Y: 36}, firstCaret)
+	show.Set(false)
+	for _, it := range h.commit().Items {
+		if it.Kind == driver.ItemTextLoupe {
+			t.Fatalf("unmounted view still emitted ItemTextLoupe: %+v", it)
+		}
+	}
+}
+
+func TestInputContinuesLists(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		old, text string
+		before    TextRange // reported before the edit, unless Start is -1
+		input     Input
+		want      string
+	}{
+		{name: "typed at the end", old: "- a", text: "- a\n", before: TextRange{Start: 3, End: 3}, want: "- a\n- "},
+		{name: "empty item", old: "- a\n- ", text: "- a\n- \n", before: TextRange{Start: 6, End: 6}, want: "- a\n"},
+		{name: "beside other breaks", old: "- a\n\nb", text: "- a\n\n\nb", before: TextRange{Start: 3, End: 3}, want: "- a\n- \n\nb"},
+		{name: "over a selection", old: "- a and b", text: "- a\nb", before: TextRange{Start: 3, End: 8}, want: "- a\n- b"},
+		{name: "nothing reported", old: "1. a", text: "1. a\n", before: TextRange{Start: -1}, want: "1. a\n2. "},
+		{name: "after an emoji", old: "- 😀b", text: "- 😀\nb", before: TextRange{Start: 4, End: 4}, want: "- 😀\n- b"},
+		{name: "a character", old: "- a", text: "- ab", before: TextRange{Start: 3, End: 3}, want: "- ab"},
+		{name: "pasted lines", old: "- a", text: "- a\nb\n", before: TextRange{Start: 3, End: 3}, want: "- a\nb\n"},
+		{name: "a break deleted", old: "- a\n", text: "- a", before: TextRange{Start: 4, End: 4}, want: "- a"},
+		{name: "no room", old: "- a", text: "- a\n", before: TextRange{Start: 3, End: 3}, input: Input{MaxLength: 5}, want: "- a\n"},
+		{name: "off", old: "- a", text: "- a\n", before: TextRange{Start: 3, End: 3}, input: Input{Multiline: true}, want: "- a\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var value *Signal[string]
+			var changes []string
+			h := newHost(t, Size{Width: 200, Height: 200}, func(cx *Scope) Node {
+				value = NewSignal(cx, tc.old)
+				in := tc.input
+				in.TestID, in.Value = "in", value.Get
+				in.ContinueLists, in.Multiline = !in.Multiline, true
+				in.OnChange = func(s string) {
+					changes = append(changes, s)
+					value.Set(s)
+				}
+				return in
+			})
+			h.commit()
+			in := h.find("in")
+			if r := tc.before; r.Start >= 0 {
+				h.tree.Dispatch(driver.Event{Kind: driver.EventSelectionChange, ID: in.id, Index: r.Start, Count: uint32(r.End)})
+			}
+			h.tree.Dispatch(driver.Event{Kind: driver.EventChangeText, ID: in.id, Text: tc.text, Count: 7})
+			if len(changes) != 1 || changes[0] != tc.want {
+				t.Fatalf("OnChange got %q, want %q once", changes, tc.want)
+			}
+			sent := ""
+			for _, it := range h.commit().Items {
+				if it.Kind == driver.ItemInputValue {
+					if it.Count != 7 {
+						t.Fatalf("the value answers edit %d, want 7", it.Count)
+					}
+					sent = it.Value
+				}
+			}
+			if tc.want == tc.text {
+				tc.want = ""
+			}
+			if sent != tc.want {
+				t.Fatalf("the field was sent %q, want %q", sent, tc.want)
+			}
+		})
+	}
+}
+
+// TestInputContinuesListsCaret reports the caret behind the new marker, though the platform reports where the line break put it, and ends the list there while other breaks follow.
+func TestInputContinuesListsCaret(t *testing.T) {
+	var value *Signal[string]
+	var carets []TextRange
+	h := newHost(t, Size{Width: 200, Height: 200}, func(cx *Scope) Node {
+		value = NewSignal(cx, "- a\n\nb")
+		return Input{TestID: "in", Multiline: true, ContinueLists: true, Value: value.Get, OnChange: value.Set, OnSelectionChange: func(r TextRange) { carets = append(carets, r) }}
+	})
+	h.commit()
+	in := h.find("in")
+	count := uint32(0)
+	edit := func(text string, caret int) {
+		count++
+		h.tree.Dispatch(driver.Event{Kind: driver.EventChangeText, ID: in.id, Text: text, Count: count})
+		h.tree.Dispatch(driver.Event{Kind: driver.EventSelectionChange, ID: in.id, Index: caret, Count: uint32(caret)})
+		h.commit()
+	}
+	h.tree.Dispatch(driver.Event{Kind: driver.EventSelectionChange, ID: in.id, Index: 3, Count: 3})
+	edit("- a\n\n\nb", 4)
+	if got := value.Get(); got != "- a\n- \n\nb" {
+		t.Fatalf("the list went on as %q", got)
+	}
+	edit("- a\n- \n\n\nb", 7)
+	if got := value.Get(); got != "- a\n\n\nb" {
+		t.Fatalf("the list ended as %q", got)
+	}
+	edit("- a\nc\n\nb", 5)
+	want := []TextRange{{Start: 3, End: 3}, {Start: 6, End: 6}, {Start: 4, End: 4}, {Start: 5, End: 5}}
+	if !reflect.DeepEqual(carets, want) {
+		t.Fatalf("carets %v, want %v", carets, want)
+	}
+}
+
+func TestInputContinuesNoListWhileComposing(t *testing.T) {
+	var got string
+	h := newHost(t, Size{Width: 200, Height: 200}, func(cx *Scope) Node {
+		return Input{TestID: "in", Multiline: true, ContinueLists: true, DefaultValue: "- a", OnChange: func(s string) { got = s }, OnCompositionChange: func(Composition) {}}
+	})
+	h.commit()
+	in := h.find("in")
+	h.tree.Dispatch(driver.Event{Kind: driver.EventCompositionChange, ID: in.id, Text: "ni"})
+	h.tree.Dispatch(driver.Event{Kind: driver.EventChangeText, ID: in.id, Text: "- a\n", Count: 1})
+	if got != "- a\n" {
+		t.Fatalf("a composition left %q", got)
+	}
+}
+
+// editorEngine lays multiline inputs out in lines of 30 points for every 40 of width, and records what it was asked.
+type editorEngine struct {
+	ApproxTextEngine
+	asked *[]string
+}
+
+type editorText struct {
+	driver.PreparedText
+	text  string
+	ratio float32
+	asked *[]string
+}
+
+func (e editorEngine) PrepareInput(t *driver.AttributedText, ratio float32) driver.PreparedInput {
+	return editorText{e.Prepare(t), t.Text, ratio, e.asked}
+}
+
+func (p editorText) Height(width Points) Points {
+	*p.asked = append(*p.asked, fmt.Sprintf("%s@%vx%v", p.text, width, p.ratio))
+	return 300 - 30*Points(int(width/40))
+}
+
+func (p editorText) Measure(width Points) Size {
+	return Size{Width: width, Height: p.Height(width)}
+}
+
+// TestMultilineInputTakesItsEditorsHeight checks that a multiline input's value is measured by the engine's editor where it has its own rules, at whole pixels, and again for another display, while the placeholder is measured as the text it is drawn as (#5943).
+func TestMultilineInputTakesItsEditorsHeight(t *testing.T) {
+	root := NewRoot(RootOptions{})
+	t.Cleanup(root.Dispose)
+	var asked []string
+	tree := NewTree(root, editorEngine{asked: &asked})
+	tree.Resize(Size{Width: 400, Height: 600}, Geometry{})
+	style := Style{Width: Pt(80.7), FontSize: 16}
+	tree.Mount(func(*Scope) Node {
+		return View{Style: Style{AlignItems: AlignStart}, Children: []Node{
+			Input{Multiline: true, DefaultValue: "v", Style: style},
+			Input{Multiline: true, Placeholder: "p", Style: style},
+			Input{DefaultValue: "l", Style: style},
+		}}
+	})
+	tree.Commit()
+	height := func(value string) Points {
+		for _, n := range tree.nodes {
+			if n != nil && n.input != nil && n.input.value == value {
+				return n.frame.Size.Height
+			}
+		}
+		t.Fatalf("no input holds %q", value)
+		return 0
+	}
+	if got := height("v"); got != 240 {
+		t.Errorf("the value's field is %v tall, want the editor's 240", got)
+	}
+	if got := height(""); got >= 240 {
+		t.Errorf("the placeholder's field is %v tall, want a text's line", got)
+	}
+	tree.SetEnvironment(Environment{PixelRatio: 2})
+	tree.Commit()
+	want := []string{"v@80x1", "v@80.5x2"}
+	if got := slices.Compact(asked); !slices.Equal(got, want) {
+		t.Errorf("the editor was asked for %q, want %q", got, want)
 	}
 }

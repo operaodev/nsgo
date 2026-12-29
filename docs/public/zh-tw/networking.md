@@ -60,6 +60,20 @@ core.Suspense{
 }
 ```
 
+## 系統代理
+
+`net/http` 只從環境變數讀取代理，而從圖示啟動的應用程式通常沒有這些變數。`github.com/nsgo-dev/nsgo/systemproxy` 的 `systemproxy.ForRequest` 在 macOS、iOS、Windows、Linux 和 Android 上傳回系統設定裡的代理：
+
+```go
+transport := http.DefaultTransport.(*http.Transport).Clone()
+transport.Proxy = systemproxy.ForRequest
+client := &http.Client{Transport: transport}
+```
+
+- 設定中的例外、PAC 檔案傳回 `DIRECT` 的主機和回送位址會直接連線。
+- 設定變更後，下一個請求就會生效。
+- 在桌面上，設定了 `HTTPS_PROXY` 或 `HTTP_PROXY` 時以它們為準。Web 上由瀏覽器使用自己的代理。
+
 ## 網路狀態
 
 `cx.Env().Network()` 說明裝置是否 `Online`、連線是否 `Expensive`（按流量計費）。`cx.OnNetworkChange` 接收變化。線上不代表某個伺服器一定能訪問。

@@ -1,9 +1,9 @@
 package android.view;
 
 import android.content.Context;
-import android.content.res.Resources;
 import android.graphics.Canvas;
 import android.graphics.Matrix;
+import android.graphics.Rect;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -22,12 +22,11 @@ public class View {
         void onLayoutChange(View v, int left, int top, int right, int bottom, int oldLeft, int oldTop, int oldRight, int oldBottom);
     }
 
-    private final Resources resources = new Resources();
     private final List<OnLayoutChangeListener> layoutListeners = new ArrayList<>();
     private int visibility = VISIBLE;
     private int overScrollMode = OVER_SCROLL_IF_CONTENT_SCROLLS;
     private Runnable pendingAnimation;
-    private int invalidateCount;
+    private boolean verticalBar, horizontalBar;
 
     private final Context context;
     private int left, top, width, height;
@@ -35,6 +34,7 @@ public class View {
     private int padL, padT, padR, padB;
     private float translationX, translationY, scaleX = 1, scaleY = 1, rotation, pivotX, pivotY;
     ViewParent parent;
+    ViewGroup.LayoutParams params;
 
     public View(Context context) {
         this.context = context;
@@ -130,6 +130,16 @@ public class View {
         translationX = x;
     }
 
+    public void setClipBounds(Rect clip) {}
+
+    public ArrayList<View> getFocusables(int direction) {
+        return new ArrayList<>();
+    }
+
+    public boolean requestFocus(int direction, Rect previouslyFocusedRect) {
+        return false;
+    }
+
     public void setTranslationY(float y) {
         translationY = y;
     }
@@ -169,9 +179,21 @@ public class View {
         return matrix;
     }
 
-    public void setVerticalScrollBarEnabled(boolean enabled) {}
+    public void setVerticalScrollBarEnabled(boolean enabled) {
+        verticalBar = enabled;
+    }
 
-    public void setHorizontalScrollBarEnabled(boolean enabled) {}
+    public boolean isVerticalScrollBarEnabled() {
+        return verticalBar;
+    }
+
+    public void setHorizontalScrollBarEnabled(boolean enabled) {
+        horizontalBar = enabled;
+    }
+
+    public boolean isHorizontalScrollBarEnabled() {
+        return horizontalBar;
+    }
 
     public void setOverScrollMode(int mode) {
         overScrollMode = mode;
@@ -256,10 +278,6 @@ public class View {
         return false;
     }
 
-    public Resources getResources() {
-        return resources;
-    }
-
     public void addOnLayoutChangeListener(OnLayoutChangeListener l) {
         layoutListeners.add(l);
     }
@@ -276,23 +294,13 @@ public class View {
         return visibility;
     }
 
-    public void invalidate() {
-        invalidateCount++;
+    public ViewGroup.LayoutParams getLayoutParams() {
+        return params;
     }
 
-    public int getInvalidateCount() {
-        return invalidateCount;
+    public void setLayoutParams(ViewGroup.LayoutParams params) {
+        this.params = params;
     }
-
-    public void resetInvalidateCount() {
-        invalidateCount = 0;
-    }
-
-    public void setWillNotDraw(boolean willNotDraw) {}
-
-    public void bringToFront() {}
-
-    protected void onDraw(Canvas canvas) {}
 
     public void onDrawForeground(Canvas canvas) {}
 

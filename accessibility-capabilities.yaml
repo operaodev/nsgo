@@ -46,6 +46,7 @@ contract:
     - Expanded
     - Checked
     - Busy
+    - Orientation
     - Live
     - Actions
 
@@ -55,13 +56,13 @@ targets:
     standard_views:
       roles_labels_hints:
         status: supported
-        notes: Maps roles/subroles, dynamic spokenLabel, accessibilityHelp (HelpText), LabelFor/LabelledBy title relations, AXLinkedUIElements (Controls), AXActiveElement (ActiveDescendant), and AccessibilityLevel (AXValue on AXHeading, AXDisclosureLevel on nested items); per-item set position remains partial (docs/roadmap.md).
+        notes: Maps roles/subroles, dynamic spokenLabel, accessibilityHelp (HelpText), LabelFor/LabelledBy title relations, AXLinkedUIElements (Controls), AXActiveElement (ActiveDescendant), AXKeyShortcutsValue (KeyShortcuts), and AccessibilityLevel (AXValue on AXHeading, AXDisclosureLevel on nested items); per-item set position remains partial (tracked in GitHub issues).
       values_and_states:
         status: supported
-        notes: Exposes numeric/range/text values, AXValueDescription, Disabled, Selected, Expanded, tri-state Checked, Busy, AXOrientation, and AXInvalid with AXInvalidStatusChanged notifications.
+        notes: Exposes numeric/range/text values, AXValueDescription, Disabled, Selected, Expanded, tri-state Checked, Busy, AXOrientation, AXARIACurrent with AXCurrentStateChanged notifications, and AXInvalid with AXInvalidStatusChanged notifications.
       focus_and_traversal:
         status: supported
-        notes: Integrates with AppKit key-view loop, modal focus restoration, and ItemAccessibilityFocus.
+        notes: Integrates with AppKit key-view loop, logical tree-ordered VoiceOver traversal under ItemTreeOrder (ZIndex and recycled List rows), modal focus restoration, and ItemAccessibilityFocus.
       actions:
         status: supported
         notes: Maps AXPress, AXIncrement, AXDecrement, AXCancel, and custom NSAccessibilityCustomAction items.
@@ -81,7 +82,7 @@ targets:
         on-demand accessibilityFrame converted through the flipped canvas and
         window (#4123), role/subrole, label, help,
         identifier, min/max/value/valueDescription, tri-state checked, enabled,
-        selected, expanded, AXElementBusy, NSAccessibilityValueChangedNotification
+        selected, expanded, AXOrientation, AXElementBusy, NSAccessibilityValueChangedNotification
         on value/checked updates, press/increment/decrement/cancel plus
         NSAccessibilityCustomAction for scroll, live announcements via
         driver.CanvasLiveChanges, and VoiceOver focus via focusAccessibilityNode.
@@ -90,6 +91,7 @@ targets:
         - internal/driver/canvas_node_test.go
         - internal/platform/macos/canvasnode_test.go
         - internal/platform/macos/access_test.go
+        - internal/platform/macos/treeorder_native_test.go
         - internal/platform/macos/active_descendant_test.go
         - internal/platform/macos/accessibility_env_test.go
         - core/canvas_node_accessibility_test.go
@@ -109,10 +111,10 @@ targets:
         notes: Maps UIAccessibility traits, accessibilityLabel, accessibilityHint (HelpText), accessibilityAttributedLabel heading levels, and LabelFor/LabelledBy resolved names.
       values_and_states:
         status: supported
-        notes: Maps spoken range/text values, selected/disabled/busy traits, and spoken checkable, expandable, level, and invalid states; row/set position metadata is not exposed (docs/roadmap.md), and UIKit has no orientation to report.
+        notes: Maps spoken range/text values, selected/disabled/busy traits, and spoken checkable, expandable, level, current, and invalid states; row/set position metadata is not exposed (tracked in GitHub issues), and UIKit has no orientation to report.
       focus_and_traversal:
         status: supported
-        notes: Supports VoiceOver element order and programmatic ItemAccessibilityFocus via UIAccessibilityLayoutChangedNotification.
+        notes: Supports VoiceOver element order (following ItemTreeOrder under ZIndex and recycled List rows) and programmatic ItemAccessibilityFocus via UIAccessibilityLayoutChangedNotification.
       actions:
         status: supported
         notes: Maps accessibilityActivate, accessibilityIncrement, accessibilityDecrement, accessibilityPerformEscape, accessibilityPerformMagicTap, and UIAccessibilityCustomAction.
@@ -133,7 +135,7 @@ targets:
         identifier, spoken values/states via CanvasNodeViewProps, activate (with
         center-tap fallback), increment, decrement, scroll, and escape actions,
         live announcements via driver.CanvasLiveChanges, and VoiceOver focus via
-        focusAccessibilityNode.
+        focusAccessibilityNode. UIKit has no orientation to report, for views or nodes.
     verification:
       automated_tests:
         - internal/driver/canvas_node_test.go
@@ -161,7 +163,7 @@ targets:
         notes: Shares iOS spoken range/text values and state traits; row/set position metadata is absent.
       focus_and_traversal:
         status: supported
-        notes: UIKit Focus Engine drives Siri Remote directional focus alongside VoiceOver UIAccessibilityLayoutChangedNotification.
+        notes: UIKit Focus Engine drives Siri Remote directional focus alongside VoiceOver tree-ordered accessibilityElements and UIAccessibilityLayoutChangedNotification.
       actions:
         status: supported
         notes: Shares iOS UIAccessibility standard and custom actions.
@@ -196,7 +198,7 @@ targets:
         notes: Maps accessibilityElement, label, hint (HelpText), hidden/modal flags, and core SwiftUI traits (button, link, header, image, staticText, selected, searchField, updatesFrequently, tabBar); table/set positions and full container roles are absent.
       values_and_states:
         status: partial
-        notes: Speaks range percentages, ValueText, disabled flag, and spoken checkable/expandable/invalid states via watchSpokenValue; Busy maps only to UpdatesFrequently trait.
+        notes: Speaks range percentages, ValueText, disabled flag, and spoken checkable/expandable/current/invalid states via watchSpokenValue; Busy maps only to UpdatesFrequently trait.
       focus_and_traversal:
         status: partial
         notes: VoiceOver traverses SwiftUI elements and TextField accepts @FocusState; ItemAccessibilityFocus is not wired in internal/platform/watchos/watchos.go.
@@ -233,13 +235,13 @@ targets:
     standard_views:
       roles_labels_hints:
         status: supported
-        notes: Maps Accessibility.describe classes/localized role descriptions, contentDescription, hintText (API 26+), heading/level metadata, and LabelFor/LabelledBy refs; row/set position metadata is not yet wired (docs/roadmap.md).
+        notes: Maps Accessibility.describe classes/localized role descriptions, contentDescription, hintText (API 26+), heading/level metadata, and LabelFor/LabelledBy refs; row/set position metadata is not yet wired (tracked in GitHub issues).
       values_and_states:
         status: supported
-        notes: Maps RangeInfo, checkable/checked/mixed, selected, disabled, expanded, busy, invalid (setContentInvalid), and localized stateDescription (API 30+); Android has no orientation to report.
+        notes: Maps RangeInfo, checkable/checked/mixed, selected, disabled, expanded, busy, current (behind CAP_ACCESSIBILITY_CURRENT), invalid (setContentInvalid), and localized stateDescription (API 30+, extras below API 30); Android has no orientation to report.
       focus_and_traversal:
         status: supported
-        notes: Supports importantForAccessibility, explore-by-touch, and ItemAccessibilityFocus.
+        notes: Supports importantForAccessibility, explore-by-touch, tree-ordered child traversal behind CAP_TREE_ORDER, and ItemAccessibilityFocus.
       actions:
         status: supported
         notes: Maps click, long-click, scroll forward/backward, expand, collapse, set-progress, and stable-ID custom AccessibilityAction entries (no escape/magicTap on Android).
@@ -264,13 +266,15 @@ targets:
         (CanvasPart.java), TYPE_VIEW_CLICKED once an ACTION_CLICK's new state arrives,
         live regions spoken once from the node's own live-region event, a canvas host
         with nodes reported as a group, and programmatic focusPart with NodeID
-        focus/hover reconciliation across redraws.
+        focus/hover reconciliation across redraws. AccessibilityNodeInfo has no
+        orientation to report, for views or nodes.
     verification:
       automated_tests:
         - internal/driver/canvas_node_test.go
         - internal/platform/android/canvasnode_protocol_test.go
         - internal/platform/android/canvaspart_test.go
         - internal/platform/android/active_descendant_test.go
+        - internal/platform/android/treeorder_test.go
         - core/canvas_node_accessibility_test.go
         - nsgotest/canvas_node_test.go
         - nsgotest/a11y_contract_test.go
@@ -285,10 +289,10 @@ targets:
     standard_views:
       roles_labels_hints:
         status: supported
-        notes: Maps UIA control types, Name, HelpText, FullDescription, AutomationId, LabeledBy, ControllerFor (Controls), HeadingLevel/Level, and PositionInSet/SizeOfSet (GridItem row pattern remains partial per docs/roadmap.md).
+        notes: Maps UIA control types, Name, HelpText, FullDescription, AutomationId, LabeledBy, ControllerFor (Controls), AcceleratorKey (KeyShortcuts), HeadingLevel/Level, and PositionInSet/SizeOfSet (GridItem row pattern remains partial; tracked in GitHub issues).
       values_and_states:
         status: supported
-        notes: Maps Value, RangeValue, Toggle (tri-state), ExpandCollapse, SelectionItem, IsEnabled, IsDataValidForForm, Busy, Orientation, and property-changed notifications.
+        notes: Maps Value, RangeValue, Toggle (tri-state), ExpandCollapse, SelectionItem, IsEnabled, IsDataValidForForm, AriaProperties (current and invalid), Busy, Orientation, and property-changed notifications.
       focus_and_traversal:
         status: supported
         notes: Integrates native keyboard Tab focus and UIA SetFocus / FocusChanged events.
@@ -308,7 +312,7 @@ targets:
       geometry_updates: supported
       notes: >
         Exposes child UIA providers (uia.go) with control types, Name, HelpText,
-        AutomationId, BoundingRectangle, IsEnabled, Busy, LiveSetting/LiveRegionChanged
+        AutomationId, BoundingRectangle, IsEnabled, Busy, Orientation, LiveSetting/LiveRegionChanged
         (canvasLiveChanged), Invoke (with center-press fallback), Toggle,
         ExpandCollapse, SelectionItem, RangeValue (increment/decrement with Value),
         and focusCanvasNode with NodeID focus reconciliation across redraws,
@@ -336,13 +340,13 @@ targets:
     standard_views:
       roles_labels_hints:
         status: partial
-        notes: Maps GTK 4 roles at widget creation, label, description (HelpText), TestID name, labelled-by, controls, active-descendant, level, and row/set relations; GTK 4 has no Accessible grouping API (access.go).
+        notes: Maps GTK 4 roles at widget creation, label, description (HelpText), TestID name, labelled-by, controls, active-descendant, key-shortcuts (KeyShortcuts, on AT-SPI from GTK 4.18), level, and row/set relations; GTK 4 has no Accessible grouping API (access.go).
       values_and_states:
         status: supported
-        notes: Maps GtkAccessible properties/states (disabled, selected, checked/mixed, expanded, busy, invalid, multiselectable, orientation) and GtkAccessibleRange numeric values.
+        notes: Maps GtkAccessible properties/states (disabled, selected, checked/mixed, expanded, busy, invalid, multiselectable, orientation, spoken current state in description) and GtkAccessibleRange numeric values.
       focus_and_traversal:
         status: supported
-        notes: Keeps active Tab stops focusable in GTK/AT-SPI with modal focus restoration and ItemAccessibilityFocus.
+        notes: Keeps active Tab stops focusable in GTK/AT-SPI, orders AT-SPI accessible sibling chains by ItemTreeOrder on GTK 4.10+, and supports modal focus restoration and ItemAccessibilityFocus.
       actions:
         status: partial
         notes: Supports GtkAccessibleRange.set_current_value and keyboard activation/standard key actions; GTK 4 has no custom accessibility actions API (access.go).
@@ -360,7 +364,7 @@ targets:
       notes: >
         Reconciles NsgoView child accessible widgets implementing
         GtkAccessibleRange in place by NodeID and role at node bounds
-        (setCanvasParts), propagating CanvasNodeViewProps states and ranges,
+        (setCanvasParts), propagating CanvasNodeViewProps states, orientation and ranges,
         AT-SPI range updates (rangeSetCurrentValueCallback), keyboard action
         routing for both Tab/AT-SPI-focused and programmatically focused parts
         (Arrow increment/decrement, Return/Space activate with center-press
@@ -387,10 +391,10 @@ targets:
     standard_views:
       roles_labels_hints:
         status: supported
-        notes: Maps WAI-ARIA roles, h1-h6 headings, aria-label, aria-labelledby, aria-description, aria-activedescendant, aria-controls, and aria-rowindex/colindex/posinset/setsize.
+        notes: Maps WAI-ARIA roles, h1-h6 headings, aria-label, aria-labelledby, aria-description, aria-activedescendant, aria-controls, aria-keyshortcuts, and aria-rowindex/colindex/posinset/setsize.
       values_and_states:
         status: supported
-        notes: Maps aria-valuemin/max/now/valuetext, aria-disabled, aria-selected, aria-multiselectable, aria-checked (tri-state), aria-pressed, aria-busy, aria-invalid, aria-expanded, aria-orientation, and aria-modal.
+        notes: Maps aria-valuemin/max/now/valuetext, aria-disabled, aria-selected, aria-multiselectable, aria-checked (tri-state), aria-pressed, aria-busy, aria-invalid, aria-current, aria-expanded, aria-orientation, and aria-modal.
       focus_and_traversal:
         status: supported
         notes: Uses tabindex="0"/"-1", inert modal backgrounds, focus restoration, and focusAccessibility; browsers do not expose screen-reader presence so Env.ScreenReader() remains false.
@@ -413,7 +417,7 @@ targets:
         applyCanvasNodeAttrs) positioned at node bounds with role, aria-label,
         aria-description, data-testid, data-canvas-node-id, aria-selected,
         aria-disabled, aria-expanded, aria-checked (tri-state), aria-busy,
-        aria-valuemin/max/now/valuetext, aria-live, tabindex="0" for interactive
+        aria-valuemin/max/now/valuetext, aria-orientation, aria-live, tabindex="0" for interactive
         nodes, click/Enter/Space activation (with center-press fallback),
         Arrow/Escape/PageUp/PageDown action dispatch (canvasNodeKeyDown), and
         programmatic focus (focusAccessibilityNode).
@@ -479,7 +483,7 @@ targets:
         notes: Emits ARIA-like attributes (role, label, help/hint, heading level, hidden/presentation) via accessJSON on ItemViewProps and ItemAccessibilityLabel.
       values_and_states:
         status: partial
-        notes: Emits disabled, invalid, checked/mixed, selected, pressed, busy, expanded, and orientation attributes; numeric AccessibilityValue ranges are not yet encoded in accessJSON.
+        notes: Emits disabled, invalid, current, checked/mixed, selected, pressed, busy, expanded, and orientation attributes; numeric AccessibilityValue ranges are not yet encoded in accessJSON.
       focus_and_traversal:
         status: unsupported
         notes: Mini-program runtimes do not expose programmatic ItemAccessibilityFocus to logic-layer Wasm.
@@ -558,7 +562,7 @@ targets:
         notes: Maps label (accessibilityText), help/invalid (accessibilityDescription), hidden/accessible/grouping (accessibilityLevel, accessibilityGroup), and ItemAccessibilityLabel via harmonyAccessOf; semantic roles and heading levels are not yet wired.
       values_and_states:
         status: partial
-        notes: Maps Disabled (enabled) and Invalid (appended to accessibilityDescription); numeric ranges, checked, selected, expanded, and busy states are not yet wired.
+        notes: Maps Disabled (enabled), AccessibilityCurrent, and Invalid (appended to accessibilityDescription); numeric ranges, checked, selected, expanded, and busy states are not yet wired.
       focus_and_traversal:
         status: unsupported
         notes: ItemAccessibilityFocus is not yet wired in internal/platform/harmonyos/mount.go or the ArkTS host.

@@ -19,18 +19,32 @@ package lucide
 
 import (
 	"sync"
+	"sync/atomic"
 
 	"github.com/nsgo-dev/nsgo/core"
 )
 
 // Zero-value caches avoid package initializers rooting unused SVG resources.
 type lazyIcon struct {
-	once sync.Once
+	done atomic.Uint32
+	mu   sync.Mutex
 	svg  *core.SVG
 }
 
 //go:noinline
 func (i *lazyIcon) get(data string) *core.SVG {
-	i.once.Do(func() { i.svg = core.MustParseSVG([]byte(data)) })
+	if i.done.Load() == 1 {
+		return i.svg
+	}
+	return i.init(data)
+}
+
+func (i *lazyIcon) init(data string) *core.SVG {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	if i.done.Load() == 0 {
+		i.svg = core.MustParseSVG([]byte(data))
+		i.done.Store(1)
+	}
 	return i.svg
 }

@@ -60,7 +60,8 @@ func (v *view) canvasNodesEqual(nodes []driver.CanvasNode) bool {
 
 // setCanvasNodes reconciles v's drawing's nodes as its accessibility children
 // in place (so VoiceOver keeps focus across value, state, bounds, and sibling
-// updates), posts value-changed notifications, and announces live-region changes.
+// updates) and posts value-changed notifications. The batch announces their
+// live-region changes once applied (viewtree.AnnounceCanvasLive).
 func (v *view) setCanvasNodes(nodes []driver.CanvasNode) {
 	if v.canvasNodesEqual(nodes) {
 		return
@@ -112,10 +113,10 @@ func (v *view) setCanvasNodes(nodes []driver.CanvasNode) {
 	for _, el := range valueChanged {
 		axPost()(el, apple.Global(appKitPath, "NSAccessibilityValueChangedNotification"), 0)
 	}
-	for _, a := range driver.CanvasLiveChanges(prev, nodes) {
-		announceWith(a.Text, a.Live)
-	}
 }
+
+// announceCanvasLive has VoiceOver say a live node's change.
+func announceCanvasLive(_ *view, a driver.CanvasLiveAnnouncement) { announceWith(a.Text, a.Live) }
 
 func canvasNodeValueChanged(prev, next driver.CanvasNode) bool {
 	return prev.Value != next.Value || prev.ValueText != next.ValueText || prev.Checked != next.Checked
@@ -134,6 +135,7 @@ func applyCanvasNode(el objc.ID, v *view, n driver.CanvasNode) {
 	el.Send(selSetAccessibilityEnabled, !n.Disabled)
 	el.Send(selSetAccessibilitySelected, n.Selected)
 	el.Send(selSetAccessibilityExpanded, n.Expanded == driver.ExpandedTrue)
+	el.Send(sel("setAccessibilityOrientation:"), axOrientations[n.Orientation])
 	switch {
 	case n.HasRange() || n.Role == driver.RoleAdjustable || n.Role == driver.RoleProgressBar:
 		el.Send(sel("setAccessibilityMinValue:"), nsNumber(float64(n.Min)))

@@ -15,6 +15,7 @@ import (
 	"testing"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
+	"github.com/nsgo-dev/nsgo/internal/exif"
 )
 
 // withOrientation returns a JPEG of m carrying EXIF orientation turn.
@@ -92,7 +93,7 @@ func TestPhotoEncodesTheFrame(t *testing.T) {
 
 func TestPrepare(t *testing.T) {
 	photo := withOrientation(t, picture(40, 20), 6)
-	if got := orientation(photo); got != 6 {
+	if got := exif.Orientation(bytes.NewReader(photo)); got != 6 {
 		t.Fatalf("orientation = %d", got)
 	}
 	var shot bytes.Buffer
@@ -111,7 +112,7 @@ func TestPrepare(t *testing.T) {
 	if len(files) != 1 || files[0].MIME != "image/jpeg" || files[0].Size != (driver.Size{Width: 5, Height: 10}) {
 		t.Fatalf("scaled = %+v", files)
 	}
-	m, err := jpeg.Decode(bytes.NewReader(files[0].Data))
+	m, _, err := image.Decode(bytes.NewReader(files[0].Data))
 	if err != nil || m.Bounds().Dx() != 5 || m.Bounds().Dy() != 10 {
 		t.Fatalf("decoded %v, %v", m.Bounds(), err)
 	}
@@ -130,53 +131,28 @@ func TestPrepare(t *testing.T) {
 	}
 }
 
-func TestExifOrientationLargeOffsets(t *testing.T) {
-	// Truncated TIFF headers must return 1 without panicking.
-	for _, short := range [][]byte{nil, {}, []byte("MM"), []byte("II\x2a\x00\x00\x00")} {
-		if got := exifOrientation(short); got != 1 {
-			t.Fatalf("exifOrientation(%x) = %d, want 1", short, got)
-		}
+// TestPrepareKeepsLossyWebPColors scales a lossy WebP to half and expects its black, white and red patches unchanged.
+func TestPrepareKeepsLossyWebPColors(t *testing.T) {
+	data, err := os.ReadFile("../imagedecode/testdata/patches-lossy-80x16.webp")
+	if err != nil {
+		t.Fatal(err)
 	}
-
-	// Offsets at or above 0x80000000 become negative ints on 32-bit builds if
-	// converted before bounds checking; both byte orders must return 1 safely.
-	offsets := []uint32{0x80000000, 0x80000001, 0xFFFFFFF0, 0xFFFFFFFF}
-	for _, endian := range []struct {
-		magic string
-		order binary.ByteOrder
-	}{
-		{"II", binary.LittleEndian},
-		{"MM", binary.BigEndian},
-	} {
-		for _, off := range offsets {
-			tiff := make([]byte, 24)
-			copy(tiff[:2], endian.magic)
-			endian.order.PutUint16(tiff[2:4], 0x002a)
-			endian.order.PutUint32(tiff[4:8], off)
-			if got := exifOrientation(tiff); got != 1 {
-				t.Fatalf("%s offset %#x: exifOrientation = %d, want 1", endian.magic, off, got)
-			}
-
-			// Also exercise via JPEG APP1 parsing.
-			seg := append([]byte("Exif\x00\x00"), tiff...)
-			app1 := []byte{0xFF, 0xE1, 0, 0}
-			binary.BigEndian.PutUint16(app1[2:], uint16(len(seg)+2))
-			jpegBytes := append([]byte{0xFF, 0xD8}, append(app1, seg...)...)
-			jpegBytes = append(jpegBytes, 0xFF, 0xD9)
-			if got := orientation(jpegBytes); got != 1 {
-				t.Fatalf("%s offset %#x via JPEG: orientation = %d, want 1", endian.magic, off, got)
+	files := Prepare(driver.PickRequest{Limit: 1, MaxDimension: 40, Quality: 1}, []driver.PickedFile{{Name: "a.webp", Data: data}})
+	if len(files) != 1 || files[0].MIME == "image/webp" {
+		t.Fatalf("files = %+v, want one encoded again", files)
+	}
+	m, _, err := image.Decode(bytes.NewReader(files[0].Data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for x, want := range map[int]color.NRGBA{3: {A: 255}, 11: {R: 255, G: 255, B: 255, A: 255}, 27: {R: 255, A: 255}} {
+		got := color.NRGBAModel.Convert(m.At(x, 4)).(color.NRGBA)
+		for _, d := range []int{int(got.R) - int(want.R), int(got.G) - int(want.G), int(got.B) - int(want.B)} {
+			if d < -4 || d > 4 {
+				t.Errorf("pixel %d = %v, want %v", x, got, want)
+				break
 			}
 		}
-	}
-
-	// Valid IFD0 offset with an entry count whose entry offset runs past len(t).
-	tiff := make([]byte, 20)
-	copy(tiff[:2], "MM")
-	binary.BigEndian.PutUint16(tiff[2:4], 0x002a)
-	binary.BigEndian.PutUint32(tiff[4:8], 8)
-	binary.BigEndian.PutUint16(tiff[8:10], 0xFFFF)
-	if got := exifOrientation(tiff); got != 1 {
-		t.Fatalf("huge IFD entry count: exifOrientation = %d, want 1", got)
 	}
 }
 
@@ -210,11 +186,11 @@ func pngHeaderOnly(w, h uint32) []byte {
 }
 
 func TestPrepareSkipsDecodeOverPixelBudget(t *testing.T) {
-	if !withinPixelBudget(8192, 8192) {
-		t.Fatal("8192x8192 should fit within maxBitmapPixels")
+	if !withinPixelBudget(12032, 9024) {
+		t.Fatal("12032x9024 should fit within maxBitmapPixels")
 	}
 	for _, bad := range [][2]int{
-		{8193, 8192},
+		{12033, 9024},
 		{60000, 60000},
 		{0, 100},
 		{100, 0},

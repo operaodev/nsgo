@@ -4,7 +4,9 @@ package macos
 
 import (
 	"math"
+	"slices"
 	"strings"
+	"sync"
 	"unicode"
 
 	"github.com/ebitengine/purego/objc"
@@ -86,6 +88,7 @@ var rawHit bool
 var selMenuChosen = sel("nsgoMenuChosen:")
 var selMenuRoleChosen = sel("nsgoMenuRoleChosen:")
 var selDockMenuChosen = sel("nsgoDockMenuChosen:")
+var selDockShortcutChosen = sel("nsgoDockShortcutChosen:")
 
 // The action of the full screen role's item, in place of AppKit's
 // toggleFullScreen:, whose validation titles the item in the language of
@@ -128,7 +131,49 @@ func recentFile(path string, clearRecent bool) {
 	}
 }
 
+// command applies a window command, deferring commands whose AppKit call
+// resizes the window synchronously inside the call (and any command queued
+// behind them) to the main queue's next turn outside the mount batch (#5258).
 func (s *surface) command(c *driver.WindowCommand) {
+	if !s.windowCmds.empty() || (s.applying && windowCommandLeavesBatch(c, s.kind)) {
+		if s.windowCmds.enqueue(*c) {
+			apple.OnMain(s.drainWindowCommands)
+		}
+		return
+	}
+	s.applyWindowCommand(c)
+}
+
+func (s *surface) drainWindowCommands() {
+	if s.closed {
+		s.windowCmds.clear()
+		return
+	}
+	if s.applying {
+		apple.OnMain(s.drainWindowCommands)
+		return
+	}
+	for {
+		if s.closed {
+			s.windowCmds.clear()
+			return
+		}
+		if s.applying {
+			apple.OnMain(s.drainWindowCommands)
+			return
+		}
+		cmd, ok := s.windowCmds.front()
+		if !ok {
+			return
+		}
+		// Keep cmd at the front while it applies so any command arriving from
+		// a batch applied inside AppKit's animation run loop queues behind it.
+		s.applyWindowCommand(&cmd)
+		s.windowCmds.pop()
+	}
+}
+
+func (s *surface) applyWindowCommand(c *driver.WindowCommand) {
 	w := s.window
 	switch c.Action {
 	case driver.WindowSetTitleBar:
@@ -154,6 +199,11 @@ func (s *surface) command(c *driver.WindowCommand) {
 	case driver.WindowSetFullScreen:
 		s.setFullScreen(c.On, c.DisplayID)
 	case driver.WindowClose:
+		if s.kind == driver.SurfacePanel {
+			// performClose: only beeps in a panel, which has no close button. Its close can be canceled as a window's.
+			s.engine.Dispatch(driver.Event{Kind: driver.EventWindowClose})
+			break
+		}
 		s.panelMotion.Stop()
 		w.Send(sel("performClose:"), objc.ID(0))
 	case driver.WindowSetFrame:
@@ -167,6 +217,7 @@ func (s *surface) command(c *driver.WindowCommand) {
 			s.blurTray = c.BlurTray
 			s.showPanel(s.anchor, s.anchorBounds, s.placement, s.align)
 		} else {
+			s.fullScreenTransition.hide = false
 			s.orderFront()
 		}
 	case driver.WindowShow:
@@ -174,6 +225,7 @@ func (s *surface) command(c *driver.WindowCommand) {
 			s.blurTray = c.BlurTray
 			s.showPanel(c.Anchor, c.AnchorBounds, c.Placement, c.Align)
 		} else {
+			s.fullScreenTransition.hide = false
 			s.show(c.Anchor)
 		}
 	case driver.WindowHide:
@@ -181,14 +233,16 @@ func (s *surface) command(c *driver.WindowCommand) {
 			// A request queued for the first show goes with it.
 			s.fullScreenTransition.next = nil
 		}
+		waited := s.showFirst
 		s.showFirst = false
 		if s.kind == driver.SurfacePanel {
 			s.hidePanel(false)
 		} else {
-			s.childShown = false
-			s.attachChildWindow(false)
-			w.Send(sel("orderOut:"), objc.ID(0))
-			s.syncChildWindows()
+			s.hideWindow()
+			if waited {
+				// It was to open as the key window (opensKey), and AppKit reports nothing for one that never showed.
+				s.reportFrameWindow(s.env)
+			}
 		}
 	case driver.WindowSetControls:
 		hidden := s.controls.Hidden
@@ -368,7 +422,10 @@ func (s *surface) applyTitleBarLook() {
 			look = driver.AppearanceDark
 		}
 	}
-	bar.Send(sel("setAppearance:"), nsAppearance(look))
+	// macOS 27 writes the bar's own appearance in the next display cycle after it turns opaque or transparent, clearing the one set here, but leaves alone its container's, which the bar inherits then.
+	for _, v := range []objc.ID{bar, bar.Send(selSuperview)} {
+		v.Send(selSetAppearance, nsAppearance(look))
+	}
 }
 
 // layoutTrafficLights puts the traffic lights in the app's bar: the
@@ -511,6 +568,9 @@ func (s *surface) takePress(event objc.ID) bool {
 // WindowDrag decides; an input, a scroll view or a view with press or
 // gesture handlers nearer than it keeps the press.
 func (s *surface) dragWindow(event objc.ID) bool {
+	if s.kind == driver.SurfacePanel && !s.floating {
+		return false
+	}
 	loc := eventLocation(event)
 	up := s.native.Send(selSuperview)
 	if up == 0 {
@@ -520,8 +580,12 @@ func (s *surface) dragWindow(event objc.ID) bool {
 	if !dragsWindow(hit, up) {
 		return false
 	}
-	// A transparent window has no title bar whose double-click zooms or minimizes it, as a desktop pet's must not: it drags as for one click.
-	if objc.Send[int](event, sel("clickCount")) == 2 && !s.transparent {
+	if s.test != nil && s.test.offscreen != nil {
+		// A window never on screen has nowhere to go, and a double click could still minimize it into the Dock.
+		return true
+	}
+	// A transparent window or a panel has no title bar whose double-click zooms or minimizes it, as a desktop pet's must not: it drags as for one click.
+	if objc.Send[int](event, sel("clickCount")) == 2 && s.kind == driver.SurfaceWindow && !s.transparent {
 		defaults := objc.ID(apple.Class("NSUserDefaults")).Send(sel("standardUserDefaults"))
 		switch apple.GoString(defaults.Send(sel("stringForKey:"), apple.NSString("AppleActionOnDoubleClick"))) {
 		case "Minimize":
@@ -532,7 +596,83 @@ func (s *surface) dragWindow(event objc.ID) bool {
 		}
 		return true
 	}
-	s.window.Send(sel("performWindowDragWithEvent:"), event)
+	if s.kind == driver.SurfacePanel {
+		s.panelFramed = true
+		s.anchor, s.placement = 0, driver.WindowPlaceDefault
+	}
+	s.startWindowDrag(event)
+	return true
+}
+
+// panelDrag tracks a pointer drag on a non-activating panel directly via
+// setFrameOrigin:, since the window server ignores performWindowDragWithEvent:
+// on NSWindowStyleMaskNonactivatingPanel windows (#4476).
+type panelDrag struct {
+	surface *surface
+	window  objc.ID
+	origin  apple.CGPoint
+	mouse   apple.CGPoint
+}
+
+func (s *surface) startWindowDrag(event objc.ID) {
+	w := s.window
+	if w == 0 {
+		return
+	}
+	mask := objc.Send[uint](w, selStyleMask)
+	if !followsPointerItself(mask) {
+		w.Send(sel("performWindowDragWithEvent:"), event)
+		return
+	}
+	frame := objc.Send[apple.CGRect](w, sel("frame"))
+	mouse := objc.Send[apple.CGPoint](objc.ID(apple.Class("NSEvent")), sel("mouseLocation"))
+	s.panelDrag = &panelDrag{
+		surface: s,
+		window:  w,
+		origin:  frame.Origin,
+		mouse:   mouse,
+	}
+}
+
+func (d *panelDrag) moved() bool {
+	if d == nil || d.window == 0 || d.surface == nil || d.surface.closed {
+		return false
+	}
+	if objc.Send[uint](objc.ID(apple.Class("NSEvent")), sel("pressedMouseButtons"))&1 == 0 {
+		return false
+	}
+	mouse := objc.Send[apple.CGPoint](objc.ID(apple.Class("NSEvent")), sel("mouseLocation"))
+	frame := objc.Send[apple.CGRect](d.window, sel("frame"))
+	tx := d.origin.X + (mouse.X - d.mouse.X)
+	ty := d.origin.Y + (mouse.Y - d.mouse.Y)
+	var area *rectBox
+	screens := objc.ID(apple.Class("NSScreen")).Send(sel("screens"))
+	for i := range objc.Send[uint](screens, sel("count")) {
+		sc := screens.Send(sel("objectAtIndex:"), i)
+		r := objc.Send[apple.CGRect](sc, sel("frame"))
+		if rectContainsPoint(rectBox{X: r.Origin.X, Y: r.Origin.Y, W: r.Size.Width, H: r.Size.Height}, mouse.X, mouse.Y) {
+			vf := objc.Send[apple.CGRect](sc, sel("visibleFrame"))
+			area = &rectBox{X: vf.Origin.X, Y: vf.Origin.Y, W: vf.Size.Width, H: vf.Size.Height}
+			break
+		}
+	}
+	if area == nil {
+		if sc := d.window.Send(sel("screen")); sc != 0 {
+			vf := objc.Send[apple.CGRect](sc, sel("visibleFrame"))
+			area = &rectBox{X: vf.Origin.X, Y: vf.Origin.Y, W: vf.Size.Width, H: vf.Size.Height}
+		}
+	}
+	if area != nil {
+		tx, ty = belowMenuBarOrigin(tx, ty, frame.Size.Width, frame.Size.Height, *area)
+	}
+	target := apple.CGPoint{X: tx, Y: ty}
+	if target != frame.Origin {
+		if d.surface.kind == driver.SurfacePanel {
+			d.surface.panelFramed = true
+			d.surface.anchor, d.surface.placement = 0, driver.WindowPlaceDefault
+		}
+		d.window.Send(selSetFrameOrigin, target)
+	}
 	return true
 }
 
@@ -551,18 +691,11 @@ func dragsWindow(hit, stop objc.ID) bool {
 		case driver.WindowDragOff:
 			return false
 		}
-		if v.takesPointer() {
+		if driver.TakesPress(v.kind, v.events, v.viewProps()) {
 			return false
 		}
 	}
 	return false
-}
-
-// takesPointer reports whether presses on v are the app's.
-func (v *view) takesPointer() bool {
-	return v.kind == driver.KindInput || v.kind == driver.KindScroll || v.kind == driver.KindWeb || v.pressable() ||
-		v.events.Has(driver.EventPan) || v.events.Has(driver.EventPinch) || v.events.Has(driver.EventRotation) ||
-		v.events.Has(driver.EventContextMenu) || v.dragsFiles()
 }
 
 // setMenu makes entries the menu bar, or restores the default one.
@@ -595,7 +728,7 @@ func (s *surface) setMenu(entries []driver.MenuEntry) {
 			// A top-level action gets a menu of its own.
 			items = []driver.MenuEntry{e}
 		}
-		holder := s.holder(e.Role, menutext.Label(s.language, &e, s.name()), e.Disabled, e.Icon, items)
+		holder := s.holder(e.Role, menutext.Label(s.language, &e, s.name()), e.Disabled, e.Icon, "", items)
 		bar.Send(sel("addItem:"), holder)
 		holder.Send(selRelease)
 	}
@@ -638,29 +771,68 @@ func (s *surface) restoreMainMenu() {
 	mainMenuSurface = nil
 }
 
-// dockMenu is the menu applicationDockMenu: hands AppKit, the one a surface set last (core.Scope.SetDockMenu), and that surface, whose engine hears its items.
+// dockMenu is the menu applicationDockMenu: hands AppKit, combining the surface
+// menu set last via core.Scope.SetDockMenu with static (nsgo.yaml shortcuts)
+// and dynamic (core.SetShortcuts) app shortcuts.
 var dockMenu struct {
-	menu   objc.ID
-	target *surface
+	mu       sync.Mutex
+	active   bool
+	dirty    bool
+	menu     objc.ID
+	target   *surface
+	entries  []driver.MenuEntry
+	static   []driver.AppShortcut
+	dynamic  []driver.AppShortcut
+	shTarget objc.ID
 }
 
-// setDockMenu makes entries the app's Dock menu, nil none. AppKit asks for it as the Dock shows the menu, so it is built here, ahead of time.
+// setDockMenu makes entries the app's Dock menu items (alongside any static or
+// dynamic app shortcuts), nil clearing the surface's items. AppKit asks for it
+// as the Dock shows the menu, so it is built here, ahead of time.
 func (s *surface) setDockMenu(entries []driver.MenuEntry) {
-	clearDockMenu()
+	if entries != nil {
+		s.ensureMenuTarget()
+	}
+	dockMenu.mu.Lock()
 	if entries == nil {
+		dockMenu.entries, dockMenu.target = nil, nil
+	} else {
+		dockMenu.entries, dockMenu.target = slices.Clone(entries), s
+	}
+	dockMenu.dirty = true
+	dockMenu.mu.Unlock()
+	syncDockMenu()
+}
+
+// clearSurfaceDockMenu drops s's SetDockMenu entries when s closes while
+// preserving any static or dynamic app shortcuts in the Dock menu.
+func (s *surface) clearSurfaceDockMenu() {
+	dockMenu.mu.Lock()
+	if dockMenu.target != s {
+		dockMenu.mu.Unlock()
 		return
 	}
-	s.ensureMenuTarget()
-	dockMenu.menu, dockMenu.target = s.dockSubmenu("", entries), s
-	s.directMenu(dockMenu.menu)
+	dockMenu.entries, dockMenu.target = nil, nil
+	dockMenu.dirty = true
+	dockMenu.mu.Unlock()
+	syncDockMenu()
 }
 
-// clearDockMenu leaves the app with the system's Dock items alone.
+// clearDockMenu leaves the app with the system's Dock items alone, resetting
+// both SetDockMenu items and app shortcuts.
 func clearDockMenu() {
-	if dockMenu.menu != 0 {
-		dockMenu.menu.Send(selRelease)
+	dockMenu.mu.Lock()
+	old := dockMenu.menu
+	dockMenu.menu = 0
+	dockMenu.target = nil
+	dockMenu.entries = nil
+	dockMenu.static = nil
+	dockMenu.dynamic = nil
+	dockMenu.dirty = false
+	dockMenu.mu.Unlock()
+	if old != 0 {
+		old.Send(selRelease)
 	}
-	dockMenu.menu, dockMenu.target = 0, nil
 }
 
 // dockSubmenu returns a new menu of Dock items: as submenu builds the application menu's, but its actions report EventDockMenu, and roles and shortcuts, which a Dock menu has none of, are left out.
@@ -698,7 +870,7 @@ func (s *surface) dockSubmenu(title string, items []driver.MenuEntry) objc.ID {
 			}
 			it.Send(sel("setState:"), state)
 		}
-		applyMenuIcon(it, e.Icon)
+		applyMenuImage(it, e.Symbol, e.Icon)
 		if e.Subtitle != "" && len(e.Items) == 0 && objc.Send[bool](it, sel("respondsToSelector:"), sel("setSubtitle:")) {
 			it.Send(sel("setSubtitle:"), apple.NSString(e.Subtitle))
 		}
@@ -836,8 +1008,25 @@ func (s *surface) relabelMenus() {
 // them as it validates the menu.
 var selMenuDisabled = sel("nsgoMenuItemDisabled:")
 
+// applyMenuImage attaches an SF Symbol or custom icon to an NSMenuItem.
+// Symbol takes precedence over icon; an unknown symbol name falls back to icon.
+func applyMenuImage(it objc.ID, symbol string, icon driver.MenuIcon) {
+	if symbol != "" {
+		if img := objc.ID(apple.Class("NSImage")).Send(sel("imageWithSystemSymbolName:accessibilityDescription:"),
+			apple.NSString(symbol), objc.ID(0)); img != 0 {
+			it.Send(sel("setImage:"), img)
+			// AppKit 27’s automatic policy can hide an assigned image.
+			if objc.Send[bool](it, sel("respondsToSelector:"), sel("setPreferredImageVisibility:")) {
+				it.Send(sel("setPreferredImageVisibility:"), 1) // NSMenuItemImageVisibilityVisible
+			}
+			return
+		}
+	}
+	applyMenuIcon(it, icon)
+}
+
 // holder returns a new item holding a submenu of items.
-func (s *surface) holder(role driver.MenuRole, label string, disabled bool, icon driver.MenuIcon, items []driver.MenuEntry) objc.ID {
+func (s *surface) holder(role driver.MenuRole, label string, disabled bool, icon driver.MenuIcon, symbol string, items []driver.MenuEntry) objc.ID {
 	var action objc.SEL
 	if disabled {
 		action = selMenuDisabled
@@ -849,7 +1038,7 @@ func (s *surface) holder(role driver.MenuRole, label string, disabled bool, icon
 		// The tag marks the role, which registerMenus finds in the bar shown; a holder's tag is otherwise unused.
 		it.Send(sel("setTag:"), -int(role))
 	}
-	applyMenuIcon(it, icon)
+	applyMenuImage(it, symbol, icon)
 	sub := s.submenu(label, items)
 	it.Send(sel("setSubmenu:"), sub)
 	sub.Send(selRelease)
@@ -927,7 +1116,7 @@ func (s *surface) submenu(title string, items []driver.MenuEntry) objc.ID {
 			}
 			continue
 		case len(e.Items) > 0 || e.Role.HoldsMenu():
-			holder := s.holder(e.Role, menutext.Label(s.language, &e, s.name()), e.Disabled, e.Icon, e.Items)
+			holder := s.holder(e.Role, menutext.Label(s.language, &e, s.name()), e.Disabled, e.Icon, e.Symbol, e.Items)
 			m.Send(sel("addItem:"), holder)
 			holder.Send(selRelease)
 		default:
@@ -1098,9 +1287,9 @@ func (s *surface) validateRoleMenuItem(item objc.ID, role driver.MenuRole) bool 
 	if action == 0 {
 		return true
 	}
-	w := s.roleWindow()
+	w, ws := s.roleWindow(item)
 	var target objc.ID
-	if ws := windowSurface(w); ws != nil {
+	if ws != nil {
 		if !ws.edits(action) {
 			return true
 		}
@@ -1182,10 +1371,18 @@ func (s *surface) keyField() objc.ID {
 	return w
 }
 
-// validateFullScreen enables a full screen item while a window has the
-// keyboard focus, and titles it by what choosing it does there.
+// fullScreenWindow is the window a full screen item toggles: the one a context menu opened in, else the window with the keyboard focus, 0 for none.
+func (s *surface) fullScreenWindow(item objc.ID) objc.ID {
+	if s != nil && s.window != 0 && s.inPopup(item) {
+		return s.window
+	}
+	return appKeyWindow()
+}
+
+// validateFullScreen enables a full screen item while there is a window for
+// it, and titles it by what choosing it does there.
 func (s *surface) validateFullScreen(item objc.ID) bool {
-	w := objc.ID(apple.Class("NSApplication")).Send(sel("sharedApplication")).Send(sel("keyWindow"))
+	w := s.fullScreenWindow(item)
 	if w == 0 {
 		return false
 	}
@@ -1201,9 +1398,9 @@ func (s *surface) validateFullScreen(item objc.ID) bool {
 	return true
 }
 
-// menuFullScreen toggles the window with the keyboard focus.
-func menuFullScreen(objc.ID, objc.SEL, objc.ID) {
-	objc.ID(apple.Class("NSApplication")).Send(sel("sharedApplication")).Send(sel("keyWindow")).Send(sel("toggleFullScreen:"), objc.ID(0))
+// menuFullScreen toggles the item's window.
+func menuFullScreen(self objc.ID, _ objc.SEL, item objc.ID) {
+	menuTargets[self].fullScreenWindow(item).Send(sel("toggleFullScreen:"), objc.ID(0))
 }
 
 // menuChosen reports a chosen menu item's ID to its surface, or, for an item whose key is an editing role's chosen by that key while a field or a web view has the keyboard focus, sends the role's action to it in the item's place (validateMenu).
@@ -1234,8 +1431,7 @@ func menuRoleChosen(self objc.ID, _ objc.SEL, item objc.ID) {
 		return
 	}
 	app := nsApp()
-	w := s.roleWindow()
-	ws := windowSurface(w)
+	w, ws := s.roleWindow(item)
 	switch {
 	case ws == nil:
 		// A window of AppKit's own, such as a panel, edits by its responder.
@@ -1251,10 +1447,15 @@ func menuRoleChosen(self objc.ID, _ objc.SEL, item objc.ID) {
 	s.engine.Dispatch(driver.Event{Kind: driver.EventMenu, Count: id})
 }
 
-// roleWindow is the window whose editor takes a menu role, for both validation and dispatch. While the app is inactive, use the menu's own window.
-func (s *surface) roleWindow() objc.ID {
+// roleWindow is the window whose editor takes the role of a menu's item, for both validation and dispatch, and its surface, nil for a window of AppKit's or a host's. A context menu's is the one it opened in: AppKit makes that the key window as it sends a chosen item's action, but not yet as it validates the items. The menu bar's is the key window, or the menu's own while the app is inactive.
+func (s *surface) roleWindow(item objc.ID) (objc.ID, *surface) {
+	if s.inPopup(item) {
+		if w := s.focusWindow(); w != 0 {
+			return w, s
+		}
+	}
 	app := nsApp()
-	w := app.Send(sel("keyWindow"))
+	w := appKeyWindow()
 	if w == 0 && panelMenuKeyEvent != 0 {
 		w = panelMenuKeyEvent.Send(selWindow)
 	}
@@ -1264,7 +1465,58 @@ func (s *surface) roleWindow() objc.ID {
 	if w == 0 && !s.embedded {
 		w = s.window
 	}
-	return w
+	return w, windowSurface(w)
+}
+
+// inPopup reports whether item is in the surface's context menu or a submenu of it.
+func (s *surface) inPopup(item objc.ID) bool {
+	if s.popup == 0 {
+		return false
+	}
+	for m := item.Send(sel("menu")); m != 0; m = m.Send(sel("supermenu")) {
+		if m == s.popup {
+			return true
+		}
+	}
+	return false
+}
+
+// aimPopup sends the text and window actions of a context menu's items with no target to the window it opens in, text ones to its responders: to enable them, AppKit would look for one from the key window, which may be another.
+func (s *surface) aimPopup(menu objc.ID) {
+	w := s.focusWindow()
+	if w == 0 {
+		return
+	}
+	for i := range objc.Send[int](menu, sel("numberOfItems")) {
+		it := menu.Send(selItemAtIndex, i)
+		if sub := it.Send(sel("submenu")); sub != 0 {
+			s.aimPopup(sub)
+			continue
+		}
+		if it.Send(sel("target")) != 0 {
+			continue
+		}
+		switch action := objc.Send[objc.SEL](it, sel("action")); {
+		case isTextAction(action):
+			target := windowResponder(w, action)
+			if target == 0 {
+				target = w // answers no such action, which disables the item
+			}
+			it.Send(selSetTarget, target)
+		case action == sel("performClose:") || action == sel("performMiniaturize:") || action == sel("performZoom:"):
+			it.Send(selSetTarget, s.window)
+		}
+	}
+}
+
+// isTextAction reports whether action is that of a role on the text with the keyboard focus.
+func isTextAction(action objc.SEL) bool {
+	for role, name := range roleActions {
+		if (role.EditsText() || role == driver.MenuPasteAndMatchStyle || role == driver.MenuStartSpeaking || role == driver.MenuStopSpeaking) && sel(name) == action {
+			return true
+		}
+	}
+	return false
 }
 
 // edits reports whether an editor in the surface's window takes an editing role's action: a field or a web view with the keyboard focus, or the surface's text selection for Copy (when something is selected) and Select All. A responder for the action does not settle it, since every window answers undo: and redo: and the surface answers copy: and selectAll: with no selection.
@@ -1456,22 +1708,30 @@ func resolveMenuItemTarget(window, item objc.ID, action objc.SEL) objc.ID {
 		return t
 	}
 	if window != 0 {
-		for r := window.Send(sel("firstResponder")); r != 0; r = r.Send(sel("nextResponder")) {
-			if objc.Send[bool](r, sel("respondsToSelector:"), action) {
-				return r
-			}
-		}
-		if objc.Send[bool](window, sel("respondsToSelector:"), action) {
-			return window
-		}
-		if d := window.Send(sel("delegate")); d != 0 && objc.Send[bool](d, sel("respondsToSelector:"), action) {
-			return d
+		if r := windowResponder(window, action); r != 0 {
+			return r
 		}
 	}
 	if objc.Send[bool](app, sel("respondsToSelector:"), action) {
 		return app
 	}
 	if d := app.Send(sel("delegate")); d != 0 && objc.Send[bool](d, sel("respondsToSelector:"), action) {
+		return d
+	}
+	return 0
+}
+
+// windowResponder is what takes action in window: the first of its responders from the focused one up, the window or its delegate, or 0.
+func windowResponder(window objc.ID, action objc.SEL) objc.ID {
+	for r := window.Send(sel("firstResponder")); r != 0; r = r.Send(sel("nextResponder")) {
+		if objc.Send[bool](r, sel("respondsToSelector:"), action) {
+			return r
+		}
+	}
+	if objc.Send[bool](window, sel("respondsToSelector:"), action) {
+		return window
+	}
+	if d := window.Send(sel("delegate")); d != 0 && objc.Send[bool](d, sel("respondsToSelector:"), action) {
 		return d
 	}
 	return 0

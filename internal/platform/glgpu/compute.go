@@ -72,9 +72,15 @@ type glComputeAPI interface {
 	MemoryBarrier(barriers uint32)
 	BindImageTexture(unit, texture uint32, level int32, layered bool, layer int32, access, format uint32)
 	TexStorage2D(target uint32, levels int32, internalFormat uint32, width, height int32)
-	MapBufferRangeRead(target uint32, offset, length int) ([]byte, bool)
+	TexStorage3D(target uint32, levels int32, internalFormat uint32, width, height, depth int32)
+	glBufferMapper
 	GetIntegeri_v(target, index uint32) int32
 	GetInteger64v(pname uint32) int64
+}
+
+// glBufferMapper is implemented by glAPI providers that read a bound buffer back, which OpenGL and OpenGL ES do from 3.0 on.
+type glBufferMapper interface {
+	MapBufferRangeRead(target uint32, offset, length int) ([]byte, bool)
 }
 
 type glStorageBufferSlot struct {
@@ -123,6 +129,7 @@ func probeGLComputeFeatures(gl glAPI, compute glComputeAPI, lim driver.GPULimits
 	feat.Compute = true
 	feat.StorageBuffers = true
 	feat.StorageTextures = gl.GetIntegerv(gpuGLMaxComputeImageUniforms) > 0 && gl.GetIntegerv(gpuGLMaxImageUnits) > 0
+	feat.StorageSubresources = feat.StorageTextures
 
 	const maxGLBufferSize = uint64(1<<31 - 4)
 	if maxSSBO := compute.GetInteger64v(gpuGLMaxShaderStorageBlockSize); maxSSBO > 0 {
@@ -407,10 +414,8 @@ func (c *glGPUContext) bindStorageImages(imgs []glStorageImageSlot, bindGroups m
 		case shaderir.StorageAccessWrite:
 			access = gpuGLWriteOnly
 		}
-		c.compute.BindImageTexture(si.Slot, tex.glID, 0, false, 0, access, tex.internalFmt)
-		if access != gpuGLReadOnly {
-			tex.rendered = false
-		}
+		// The entry's mip level binds; a 3D texture binds layered so the shader addresses every depth slice, and an array or cube texture binds the one layer the entry names.
+		c.compute.BindImageTexture(si.Slot, tex.glID, int32(entry.MipLevel), tex.dim == driver.GPUDim3D, int32(entry.ArrayLayer), access, tex.internalFmt)
 	}
 }
 

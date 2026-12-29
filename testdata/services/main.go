@@ -15,6 +15,15 @@ func (allowAll) WebHosts() []string             { return nil }
 
 func main() {
 	go core.DecodeImage(context.Background(), []byte{0x89, 'P', 'N', 'G'}, core.DecodeImageOptions{})
+	go func() {
+		d, err := core.DecodeImageFrames(context.Background(), []byte("GIF89a"), core.DecodeImageOptions{})
+		if err != nil {
+			return
+		}
+		for range d.Frames {
+			break
+		}
+	}()
 	go core.ExtractVideoFrame(context.Background(), "clip.mp4", core.VideoFrameOptions{})
 	nsgo.Run(func(cx *core.Scope) core.Node {
 		cx.AuthSession(func(redirect string) string { return "https://example.test/?r=" + redirect }, core.AuthSessionOptions{}, nil)
@@ -28,6 +37,7 @@ func main() {
 		cx.WatchMotion(core.MotionOptions{}, func(core.MotionSample) {}, nil)
 		cx.SetApplicationMenu([]core.MenuItem{{Label: "Open", Icon: core.MenuIcon{Data: []byte{0x89, 'P', 'N', 'G'}}}})
 		cx.NewTray(core.TrayOptions{Title: "Tray"})
+		cx.OnDownloadUpdate(func(core.DownloadProgress) {})
 		cx.ProvideAccess(allowAll{})
 		cx.Restart()
 		return core.Image{Source: core.ImageSource{URI: "asset:icon.png"}}

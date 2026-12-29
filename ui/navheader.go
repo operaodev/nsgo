@@ -199,11 +199,11 @@ func renderNavHeaderSearch(cx *core.Scope, hs core.HeaderSearch) (core.Node, cor
 			},
 			core.Show{When: func() bool { return getText() != "" }, Then: func(cx *core.Scope) core.Node {
 				return IconButton{
-					Icon:    lucide.X,
-					Label:   locales.ListClear(cx),
-					Size:    22,
-					Variant: IconButtonGhost,
-					OnPress: onCancel,
+					Icon:      lucide.X,
+					LabelFunc: func() string { return locales.ListClear(cx) },
+					Size:      22,
+					Variant:   IconButtonGhost,
+					OnPress:   onCancel,
 				}
 			}},
 		},

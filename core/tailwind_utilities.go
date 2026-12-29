@@ -16,21 +16,24 @@ import (
 
 // utility parses a utility without variants; nil when it is unknown. env
 // reports that what it sets depends on the environment.
-func (t *tailwindTheme) utility(u string) (decls []classDecl, env bool) {
+func (t *tailwindTheme) utility(u string) (decl classDecl, env bool) {
 	if d, ok := t.keyword(u); ok {
-		return []classDecl{d}, u == "text-left" || u == "text-right"
+		return d, u == "text-left" || u == "text-right"
 	}
 	neg := false
 	if rest, ok := strings.CutPrefix(u, "-"); ok {
 		u, neg = rest, true
 	}
-	for _, f := range getUtilityFamilies() {
+	if u == "" {
+		return nil, false
+	}
+	for _, f := range getUtilityFamiliesByByte()[u[0]] {
 		v, ok := strings.CutPrefix(u, f.prefix)
 		if !ok || (neg && !f.negative) {
 			continue
 		}
 		if d, env := f.parse(t, v, neg); d != nil {
-			return []classDecl{d}, env
+			return d, env
 		}
 	}
 	return nil, false
@@ -41,24 +44,18 @@ func set1(f func(s *Style)) classDecl { return func(s *Style, _ *classProps, _ *
 
 // keyword parses the utilities that take no value.
 func (t *tailwindTheme) keyword(u string) (classDecl, bool) {
-	if f, ok := getKeywords()[u]; ok {
-		return set1(f), true
+	if d, ok := getKeywords()[u]; ok {
+		return d, true
 	}
 	switch u {
 	case "flex", "inline-flex":
 		// A flex container is a row unless a direction says otherwise,
 		// wherever it is in the string.
-		return func(s *Style, p *classProps, _ *classEnv) { s.Display, p.flexRow = DisplayFlex, true }, true
-	case "text-left", "text-right":
-		// Physical: the other side right to left.
-		left := u == "text-left"
-		return func(s *Style, _ *classProps, env *classEnv) {
-			if left != env.rtl {
-				s.TextAlign = TextAlignStart
-			} else {
-				s.TextAlign = TextAlignEnd
-			}
-		}, true
+		return declFlexRow, true
+	case "text-left":
+		return declTextLeft, true
+	case "text-right":
+		return declTextRight, true
 	case "inset-ring":
 		return t.insetRing("1")
 	case "inset-shadow":
@@ -69,37 +66,43 @@ func (t *tailwindTheme) keyword(u string) (classDecl, bool) {
 		}
 		return func(_ *Style, p *classProps, _ *classEnv) { p.insetShadows = sh }, true
 	case "truncate":
-		return func(s *Style, p *classProps, _ *classEnv) {
-			// One line, ellipsized: core's no-wrap would lay the text out
-			// past its box instead.
-			s.NumberOfLines, s.TextOverflow = 1, EllipsizeTail
-			s.Overflow = Hidden
-		}, true
+		return declTruncate, true
 	case "text-ellipsis":
-		return func(s *Style, _ *classProps, _ *classEnv) { s.TextOverflow = EllipsizeTail }, true
+		return declTextEllipsis, true
 	case "text-clip":
-		return func(s *Style, _ *classProps, _ *classEnv) { s.TextOverflow = EllipsizeClip }, true
+		return declTextClip, true
 	case "line-clamp-none":
-		return func(s *Style, _ *classProps, _ *classEnv) { s.NumberOfLines = NoLineLimit }, true
+		return declLineClampNone, true
 	case "pointer-events-none":
-		return func(s *Style, _ *classProps, _ *classEnv) { s.PointerEvents = PointerEventsNone }, true
+		return declPointerEventsNone, true
 	case "pointer-events-auto":
-		return func(s *Style, _ *classProps, _ *classEnv) { s.PointerEvents = PointerEventsOn }, true
+		return declPointerEventsAuto, true
+	case "pointer-events-box-none":
+		// NSH's class, not Tailwind's: the view lets the pointer through to
+		// what is under it, and the views inside it take it.
+		return declPointerEventsBox, true
 	case "space-x-reverse":
-		return func(_ *Style, p *classProps, _ *classEnv) { p.reverseX = true }, true
+		return declSpaceXReverse, true
 	case "space-y-reverse":
-		return func(_ *Style, p *classProps, _ *classEnv) { p.reverseY = true }, true
+		return declSpaceYReverse, true
 	case "transition", "transition-all", "transition-colors", "transition-opacity", "transition-shadow",
 		"transition-transform":
-		props := map[string]TransitionProperty{
-			"transition":           TransitionOpacity | TransitionBackground | TransitionTransform | TransitionBorder | TransitionShadow | TransitionFilter,
-			"transition-all":       TransitionOpacity | TransitionBackground | TransitionTransform | TransitionBorder | TransitionShadow | TransitionFilter | TransitionClipPath | TransitionLayout,
-			"transition-colors":    TransitionBackground | TransitionBorder,
-			"transition-opacity":   TransitionOpacity,
-			"transition-shadow":    TransitionShadow,
-			"transition-transform": TransitionTransform,
-		}[u]
-		return set1(func(s *Style) {
+		var props TransitionProperty
+		switch u {
+		case "transition":
+			props = TransitionOpacity | TransitionBackground | TransitionTransform | TransitionBorder | TransitionShadow | TransitionFilter
+		case "transition-all":
+			props = TransitionOpacity | TransitionBackground | TransitionTransform | TransitionBorder | TransitionShadow | TransitionFilter | TransitionClipPath | TransitionLayout
+		case "transition-colors":
+			props = TransitionBackground | TransitionBorder
+		case "transition-opacity":
+			props = TransitionOpacity
+		case "transition-shadow":
+			props = TransitionShadow
+		case "transition-transform":
+			props = TransitionTransform
+		}
+		return func(s *Style, _ *classProps, _ *classEnv) {
 			s.Transition.Properties = props
 			if s.Transition.Duration == 0 {
 				s.Transition.Duration = t.duration
@@ -107,36 +110,41 @@ func (t *tailwindTheme) keyword(u string) (classDecl, bool) {
 			if s.Transition.Easing == (Curve{}) {
 				s.Transition.Easing = t.curve
 			}
-		}), true
+		}, true
 	case "transition-none":
-		return set1(func(s *Style) { s.Transition = Transition{} }), true
+		return declTransitionNone, true
 	case "border":
-		return set1(func(s *Style) { s.BorderWidth = 1 }), true
+		return declBorder1, true
 	case "outline":
-		return set1(func(s *Style) { s.OutlineWidth = 1 }), true
-	case "outline-none", "outline-hidden", "outline-solid", "outline-dashed", "outline-dotted":
-		// outline-style: var(--tw-outline-style), which a style utility
-		// sets wherever it is in the string.
-		style := map[string]BorderStyle{"outline-none": BorderNone, "outline-hidden": BorderNone,
-			"outline-solid": BorderSolid, "outline-dashed": BorderDashed, "outline-dotted": BorderDotted}[u]
-		return func(_ *Style, p *classProps, _ *classEnv) { p.outlineStyle = style }, true
+		return declOutline1, true
+	case "outline-none", "outline-hidden":
+		return declOutlineNone, true
+	case "outline-solid":
+		return declOutlineSolid, true
+	case "outline-dashed":
+		return declOutlineDashed, true
+	case "outline-dotted":
+		return declOutlineDotted, true
 	case "ring":
 		return t.ring("1")
 	case "ring-inset":
-		return func(_ *Style, p *classProps, _ *classEnv) { p.ringInset = true }, true
+		return declRingInset, true
 	case "shadow-none":
-		return func(s *Style, p *classProps, _ *classEnv) { p.shadows, p.hasShadow = nil, true }, true
+		return declShadowNone, true
 	case "blur-none":
-		return func(_ *Style, p *classProps, _ *classEnv) { p.filter(FilterBlur, 0, false) }, true
-	case "grayscale", "invert", "sepia":
-		kind := map[string]FilterKind{"grayscale": FilterGrayscale, "invert": FilterInvert, "sepia": FilterSepia}[u]
-		return func(_ *Style, p *classProps, _ *classEnv) { p.filter(kind, 1, false) }, true
+		return declBlurNone, true
+	case "grayscale":
+		return declGrayscale, true
+	case "invert":
+		return declInvert, true
+	case "sepia":
+		return declSepia, true
 	case "bg-none":
-		return func(_ *Style, p *classProps, _ *classEnv) { p.gradient = gradientParts{none: true} }, true
+		return declBgNone, true
 	case "bg-radial":
-		return func(_ *Style, p *classProps, _ *classEnv) { p.gradient.kind, p.gradient.set = GradientRadial, true }, true
+		return declBgRadial, true
 	case "bg-conic":
-		return func(_ *Style, p *classProps, _ *classEnv) { p.gradient.kind, p.gradient.set = GradientConic, true }, true
+		return declBgConic, true
 	}
 	if corner, ok := strings.CutPrefix(u, "bg-linear-to-"); ok || strings.HasPrefix(u, "bg-gradient-to-") {
 		if !ok {
@@ -152,6 +160,57 @@ func (t *tailwindTheme) keyword(u string) (classDecl, bool) {
 	}
 	return nil, false
 }
+
+var (
+	declFlexRow  classDecl = func(s *Style, p *classProps, _ *classEnv) { s.Display, p.flexRow = DisplayFlex, true }
+	declTextLeft classDecl = func(s *Style, _ *classProps, env *classEnv) {
+		if env.rtl {
+			s.TextAlign = TextAlignEnd
+		} else {
+			s.TextAlign = TextAlignStart
+		}
+	}
+	declTextRight classDecl = func(s *Style, _ *classProps, env *classEnv) {
+		if env.rtl {
+			s.TextAlign = TextAlignStart
+		} else {
+			s.TextAlign = TextAlignEnd
+		}
+	}
+	declTruncate classDecl = func(s *Style, _ *classProps, _ *classEnv) {
+		s.NumberOfLines, s.TextOverflow, s.Overflow = 1, EllipsizeTail, Hidden
+	}
+	declTextEllipsis      classDecl = func(s *Style, _ *classProps, _ *classEnv) { s.TextOverflow = EllipsizeTail }
+	declTextClip          classDecl = func(s *Style, _ *classProps, _ *classEnv) { s.TextOverflow = EllipsizeClip }
+	declLineClampNone     classDecl = func(s *Style, _ *classProps, _ *classEnv) { s.NumberOfLines = NoLineLimit }
+	declPointerEventsNone classDecl = func(s *Style, _ *classProps, _ *classEnv) { s.PointerEvents = PointerEventsNone }
+	declPointerEventsAuto classDecl = func(s *Style, _ *classProps, _ *classEnv) { s.PointerEvents = PointerEventsOn }
+	declPointerEventsBox  classDecl = func(s *Style, _ *classProps, _ *classEnv) { s.PointerEvents = PointerEventsBoxNone }
+	declSpaceXReverse     classDecl = func(_ *Style, p *classProps, _ *classEnv) { p.reverseX = true }
+	declSpaceYReverse     classDecl = func(_ *Style, p *classProps, _ *classEnv) { p.reverseY = true }
+	declTransitionNone    classDecl = func(s *Style, _ *classProps, _ *classEnv) { s.Transition = Transition{} }
+	declBorder1           classDecl = func(s *Style, _ *classProps, _ *classEnv) { s.BorderWidth = 1 }
+	declOutline1          classDecl = func(s *Style, _ *classProps, _ *classEnv) { s.OutlineWidth = 1 }
+	declOutlineNone       classDecl = func(_ *Style, p *classProps, _ *classEnv) { p.outlineStyle = BorderNone }
+	declOutlineSolid      classDecl = func(_ *Style, p *classProps, _ *classEnv) { p.outlineStyle = BorderSolid }
+	declOutlineDashed     classDecl = func(_ *Style, p *classProps, _ *classEnv) { p.outlineStyle = BorderDashed }
+	declOutlineDotted     classDecl = func(_ *Style, p *classProps, _ *classEnv) { p.outlineStyle = BorderDotted }
+	declRingInset         classDecl = func(_ *Style, p *classProps, _ *classEnv) { p.ringInset = true }
+	declShadowNone        classDecl = func(_ *Style, p *classProps, _ *classEnv) { p.shadows, p.hasShadow = nil, true }
+	declBlurNone          classDecl = func(_ *Style, p *classProps, _ *classEnv) { p.filter(FilterBlur, 0, false) }
+	declGrayscale         classDecl = func(_ *Style, p *classProps, _ *classEnv) { p.filter(FilterGrayscale, 1, false) }
+	declInvert            classDecl = func(_ *Style, p *classProps, _ *classEnv) { p.filter(FilterInvert, 1, false) }
+	declSepia             classDecl = func(_ *Style, p *classProps, _ *classEnv) { p.filter(FilterSepia, 1, false) }
+	declBgNone            classDecl = func(_ *Style, p *classProps, _ *classEnv) { p.gradient = gradientParts{none: true} }
+	declBgRadial          classDecl = func(_ *Style, p *classProps, _ *classEnv) { p.gradient.kind, p.gradient.set = GradientRadial, true }
+	declBgConic           classDecl = func(_ *Style, p *classProps, _ *classEnv) { p.gradient.kind, p.gradient.set = GradientConic, true }
+	declBorderX1          classDecl = func(s *Style, _ *classProps, _ *classEnv) { s.Borders.Left, s.Borders.Right = 1, 1 }
+	declBorderY1          classDecl = func(s *Style, _ *classProps, _ *classEnv) { s.Borders.Top, s.Borders.Bottom = 1, 1 }
+	declBorderT1          classDecl = func(s *Style, _ *classProps, _ *classEnv) { s.Borders.Top = 1 }
+	declBorderR1          classDecl = func(s *Style, _ *classProps, _ *classEnv) { s.Borders.Right = 1 }
+	declBorderB1          classDecl = func(s *Style, _ *classProps, _ *classEnv) { s.Borders.Bottom = 1 }
+	declBorderL1          classDecl = func(s *Style, _ *classProps, _ *classEnv) { s.Borders.Left = 1 }
+)
 
 func gradientDirection(d string) (float32, GradientCorner, bool) {
 	switch d {
@@ -179,12 +238,12 @@ func gradientDirection(d string) (float32, GradientCorner, bool) {
 // so apps that never use Tailwind pay no init or binary-size cost.
 var (
 	keywordsOnce sync.Once
-	keywordsMap  map[string]func(s *Style)
+	keywordsMap  map[string]classDecl
 )
 
-func getKeywords() map[string]func(s *Style) {
+func getKeywords() map[string]classDecl {
 	keywordsOnce.Do(func() {
-		keywordsMap = map[string]func(s *Style){
+		raw := map[string]func(s *Style){
 			"transform-none": func(s *Style) {
 				// transform: none; translate, rotate and scale are properties of
 				// their own.
@@ -197,6 +256,8 @@ func getKeywords() map[string]func(s *Style) {
 			"scale-none":            func(s *Style) { s.Transform.Scale, s.Transform.ScaleX, s.Transform.ScaleY = 0, 0, 0 },
 			"rotate-none":           func(s *Style) { s.Transform.Rotate = 0 },
 			"perspective-none":      func(s *Style) { s.Perspective = 0 },
+			"bg-clip-text":          func(s *Style) { s.BackgroundClip = BackgroundClipText },
+			"bg-clip-border":        func(s *Style) { s.BackgroundClip = BackgroundClipBorderBox },
 			"justify-items-normal":  func(s *Style) { s.JustifyItems = 0 },
 			"self-auto":             func(s *Style) { s.AlignSelf = 0 },
 			"justify-self-auto":     func(s *Style) { s.JustifySelf = 0 },
@@ -375,6 +436,10 @@ func getKeywords() map[string]func(s *Style) {
 			"fill-none":            func(s *Style) { s.Fill = PaintNone },
 			"stroke-none":          func(s *Style) { s.Stroke = PaintNone },
 		}
+		keywordsMap = make(map[string]classDecl, len(raw))
+		for k, fn := range raw {
+			keywordsMap[k] = set1(fn)
+		}
 	})
 	return keywordsMap
 }
@@ -387,19 +452,21 @@ type family struct {
 }
 
 // utilityFamilies are tried in order, so a longer prefix comes before
-// one it starts with.
+// one it starts with. utilityFamiliesByByte indexes them by first byte.
 var (
-	utilityFamiliesOnce sync.Once
-	utilityFamilies     []family
+	utilityFamiliesOnce   sync.Once
+	utilityFamilies       []family
+	utilityFamiliesByByte [256][]family
 )
 
-func getUtilityFamilies() []family {
+func getUtilityFamiliesByByte() *[256][]family {
 	utilityFamiliesOnce.Do(initUtilityFamilies)
-	return utilityFamilies
+	return &utilityFamiliesByByte
 }
 
 func initUtilityFamilies() {
 	edges := func(prefix string, neg bool, set func(s *Style, v Points)) family {
+		clear := clearEnv(set)
 		return family{prefix, neg, func(t *tailwindTheme, v string, n bool) (classDecl, bool) {
 			if d, ok, isEnv := envSpacing(prefix, v, n, set); isEnv {
 				return d, ok
@@ -415,8 +482,7 @@ func initUtilityFamilies() {
 			if n {
 				p = -p
 			}
-			clear := clearEnv(set)
-			return set1(func(s *Style) { set(s, p); clear(s) }), false
+			return func(s *Style, _ *classProps, _ *classEnv) { set(s, p); clear(s) }, false
 		}}
 	}
 	// Layout swaps left and right right to left, as React Native does, so
@@ -424,6 +490,7 @@ func initUtilityFamilies() {
 	// and follows the direction. physical sets a side of the padding, or
 	// of the margin with a sign, that mirrored sets right to left.
 	physical := func(prefix string, signed bool, set, mirrored func(s *Style, v Points)) family {
+		clearSet, clearMirrored := clearEnv(set), clearEnv(mirrored)
 		return family{prefix, signed, func(t *tailwindTheme, v string, neg bool) (classDecl, bool) {
 			if d, ok, isEnv := envSpacing(prefix, v, neg, set); isEnv {
 				if !ok {
@@ -449,7 +516,6 @@ func initUtilityFamilies() {
 			if neg {
 				p = -p
 			}
-			clearSet, clearMirrored := clearEnv(set), clearEnv(mirrored)
 			return func(s *Style, _ *classProps, env *classEnv) {
 				if env.rtl {
 					mirrored(s, p)
@@ -755,14 +821,19 @@ func initUtilityFamilies() {
 			func(s *Style, c Color) { s.BorderColor = c })},
 		{"border", false, func(t *tailwindTheme, v string, _ bool) (classDecl, bool) {
 			// border-t, border-x: one point on those sides.
-			sides := map[string]func(s *Style){
-				"-x": func(s *Style) { s.Borders.Left, s.Borders.Right = 1, 1 },
-				"-y": func(s *Style) { s.Borders.Top, s.Borders.Bottom = 1, 1 },
-				"-t": func(s *Style) { s.Borders.Top = 1 }, "-r": func(s *Style) { s.Borders.Right = 1 },
-				"-b": func(s *Style) { s.Borders.Bottom = 1 }, "-l": func(s *Style) { s.Borders.Left = 1 },
-			}
-			if f, ok := sides[v]; ok {
-				return set1(f), false
+			switch v {
+			case "-x":
+				return declBorderX1, false
+			case "-y":
+				return declBorderY1, false
+			case "-t":
+				return declBorderT1, false
+			case "-r":
+				return declBorderR1, false
+			case "-b":
+				return declBorderB1, false
+			case "-l":
+				return declBorderL1, false
 			}
 			return nil, false
 		}},
@@ -976,6 +1047,18 @@ func initUtilityFamilies() {
 			return set1(func(s *Style) { s.ObjectPosition = o }), false
 		}},
 	}
+	for _, f := range utilityFamilies {
+		if len(f.prefix) > 0 {
+			b := f.prefix[0]
+			utilityFamiliesByByte[b] = append(utilityFamiliesByByte[b], f)
+			continue
+		}
+		// Empty-prefix family is filterDecl (blur, brightness, contrast,
+		// drop-shadow, grayscale, hue-rotate, invert, saturate, sepia).
+		for _, b := range []byte{'b', 'c', 'd', 'g', 'h', 'i', 's'} {
+			utilityFamiliesByByte[b] = append(utilityFamiliesByByte[b], f)
+		}
+	}
 }
 
 func cmpOr[T comparable](a, b T) T {
@@ -1122,13 +1205,27 @@ func (t *tailwindTheme) sizeOf(v string, neg, signed bool) (Length, bool) {
 // and the like.
 func (t *tailwindTheme) sizeDecl(v string, axis byte, set func(s *Style, l Length)) (classDecl, bool) {
 	if v == "screen" {
-		v = map[byte]string{'w': "dvw", 'h': "dvh"}[axis]
+		switch axis {
+		case 'w':
+			v = "dvw"
+		case 'h':
+			v = "dvh"
+		default:
+			v = ""
+		}
 	}
 	switch v {
 	case "svw", "lvw", "dvw":
 		return func(s *Style, _ *classProps, env *classEnv) { set(s, Pt(env.window.Width)) }, true
 	case "svh", "lvh", "dvh":
 		return func(s *Style, _ *classProps, env *classEnv) { set(s, Pt(env.window.Height)) }, true
+	}
+	if name, ok := token(v); ok {
+		return func(s *Style, _ *classProps, env *classEnv) {
+			if p, ok := t.tokenLength(env, name); ok && p >= 0 {
+				set(s, Pt(p))
+			}
+		}, true
 	}
 	l, ok := t.size(v, false)
 	if !ok {
@@ -2015,31 +2112,89 @@ func (t *tailwindTheme) tokenLength(env *classEnv, name string) (Points, bool) {
 	return 0, false
 }
 
+var (
+	cornersAll = []int{0, 1, 2, 3}
+	cornersT   = []int{0, 1}
+	cornersR   = []int{1, 2}
+	cornersB   = []int{2, 3}
+	cornersL   = []int{0, 3}
+	cornersTL  = []int{0}
+	cornersTR  = []int{1}
+	cornersBR  = []int{2}
+	cornersBL  = []int{3}
+)
+
+func roundedSide(v string) (which []int, size string, physical, ok bool) {
+	if v == "" {
+		return cornersAll, "", false, true
+	}
+	if v[0] != '-' {
+		return nil, "", false, false
+	}
+	rest := v[1:]
+	// Check 2-char sides first (tl, tr, br, bl, ss, se, ee, es).
+	if len(rest) >= 2 && (len(rest) == 2 || rest[2] == '-') {
+		var w []int
+		phys := false
+		switch rest[:2] {
+		case "tl":
+			w, phys = cornersTL, true
+		case "tr":
+			w, phys = cornersTR, true
+		case "br":
+			w, phys = cornersBR, true
+		case "bl":
+			w, phys = cornersBL, true
+		case "ss":
+			w = cornersTL
+		case "se":
+			w = cornersTR
+		case "ee":
+			w = cornersBR
+		case "es":
+			w = cornersBL
+		}
+		if w != nil {
+			if len(rest) > 2 {
+				return w, rest[3:], phys, true
+			}
+			return w, "", phys, true
+		}
+	}
+	// Check 1-char sides (t, r, b, l, s, e).
+	if len(rest) >= 1 && (len(rest) == 1 || rest[1] == '-') {
+		var w []int
+		phys := false
+		switch rest[0] {
+		case 't':
+			w, phys = cornersT, true
+		case 'r':
+			w, phys = cornersR, true
+		case 'b':
+			w, phys = cornersB, true
+		case 'l':
+			w, phys = cornersL, true
+		case 's':
+			w = cornersL
+		case 'e':
+			w = cornersR
+		}
+		if w != nil {
+			if len(rest) > 1 {
+				return w, rest[2:], phys, true
+			}
+			return w, "", phys, true
+		}
+	}
+	return cornersAll, rest, false, true
+}
+
 // rounded parses rounded, rounded-lg, rounded-t-lg, rounded-tl-[6px].
 func (t *tailwindTheme) rounded(v string, _ bool) (classDecl, bool) {
-	corners := map[string][]int{"": {0, 1, 2, 3}, "-t": {0, 1}, "-r": {1, 2}, "-b": {2, 3}, "-l": {0, 3},
-		"-s": {0, 3}, "-e": {1, 2}, "-tl": {0}, "-tr": {1}, "-br": {2}, "-bl": {3}, "-ss": {0}, "-se": {1},
-		"-ee": {2}, "-es": {3}}
-	side, size := "", ""
-	matchedSide := false
-	for s := range corners {
-		if s == "" {
-			continue
-		}
-		if v == s || strings.HasPrefix(v, s+"-") {
-			if !matchedSide || len(s) > len(side) {
-				side, size, matchedSide = s, strings.TrimPrefix(strings.TrimPrefix(v, s), "-"), true
-			}
-		}
+	which, size, physical, ok := roundedSide(v)
+	if !ok {
+		return nil, false
 	}
-	if !matchedSide {
-		if v != "" && v[0] != '-' {
-			return nil, false
-		}
-		side, size = "", strings.TrimPrefix(v, "-")
-	}
-	which := corners[side]
-	physical := side != "" && !strings.ContainsAny(side[1:2], "se")
 	if name, ok := token(size); ok {
 		return func(s *Style, _ *classProps, env *classEnv) {
 			if r, ok := t.tokenLength(env, name); ok {
@@ -2082,13 +2237,13 @@ func (t *tailwindTheme) rounded(v string, _ bool) (classDecl, bool) {
 
 func roundedStatic(which []int, physical bool, r Points) (classDecl, bool) {
 	if len(which) == 4 {
-		return set1(func(s *Style) { s.CornerRadius, s.CornerRadii = r, Corners{} }), false
+		return func(s *Style, _ *classProps, _ *classEnv) { s.CornerRadius, s.CornerRadii = r, Corners{} }, false
 	}
 	// Physical corners swap right to left, as layout swaps them back.
 	if physical {
 		return func(s *Style, _ *classProps, env *classEnv) { setCorners(s, which, r, env.rtl) }, true
 	}
-	return set1(func(s *Style) { setCorners(s, which, r, false) }), false
+	return func(s *Style, _ *classProps, _ *classEnv) { setCorners(s, which, r, false) }, false
 }
 
 // setCorners sets the corners which, 0 to 3 from the top left clockwise,
@@ -2107,7 +2262,16 @@ func setCorners(s *Style, which []int, r Points, mirrored bool) {
 		if mirrored {
 			i = [4]int{1, 0, 3, 2}[i]
 		}
-		*[]*Points{&c.TopLeft, &c.TopRight, &c.BottomRight, &c.BottomLeft}[i] = r
+		switch i {
+		case 0:
+			c.TopLeft = r
+		case 1:
+			c.TopRight = r
+		case 2:
+			c.BottomRight = r
+		case 3:
+			c.BottomLeft = r
+		}
 	}
 }
 
@@ -2226,17 +2390,14 @@ func (t *tailwindTheme) colorDecl(v string, style func(s *Style, c Color), props
 		}
 		alpha = a
 	}
-	apply := func(s *Style, p *classProps, c Color) {
-		c = withAlpha(c, alpha)
-		if style != nil {
-			style(s, c)
+	makeStatic := func(c Color) classDecl {
+		if len(props) == 0 && style != nil {
+			return func(s *Style, _ *classProps, _ *classEnv) { style(s, c) }
 		}
-		for _, f := range props {
-			f(p, c)
+		if len(props) == 1 && style == nil {
+			pf := props[0]
+			return func(_ *Style, p *classProps, _ *classEnv) { pf(p, c) }
 		}
-	}
-	if name == "current" {
-		c := CurrentColor.Faded(alpha)
 		return func(s *Style, p *classProps, _ *classEnv) {
 			if style != nil {
 				style(s, c)
@@ -2244,10 +2405,13 @@ func (t *tailwindTheme) colorDecl(v string, style func(s *Style, c Color), props
 			for _, f := range props {
 				f(p, c)
 			}
-		}, false
+		}
+	}
+	if name == "current" {
+		return makeStatic(CurrentColor.Faded(alpha)), false
 	}
 	if c, ok := t.colors[name]; ok {
-		return func(s *Style, p *classProps, _ *classEnv) { apply(s, p, c) }, false
+		return makeStatic(withAlpha(c, alpha)), false
 	}
 	if a, ok := arbitrary(name); ok {
 		a = strings.TrimPrefix(a, "color:")
@@ -2261,7 +2425,7 @@ func (t *tailwindTheme) colorDecl(v string, style func(s *Style, c Color), props
 		if c == 0 {
 			c = clearColor
 		}
-		return func(s *Style, p *classProps, _ *classEnv) { apply(s, p, c) }, false
+		return makeStatic(withAlpha(c, alpha)), false
 	}
 	// A color of the theme's palette: one of Palette's roles by its
 	// kebab-case name (bg-accent, text-text-muted), a color a theme named
@@ -2281,25 +2445,56 @@ func (t *tailwindTheme) colorDecl(v string, style func(s *Style, c Color), props
 		}
 		role = name
 	}
+	if len(props) == 0 && style != nil {
+		return func(s *Style, _ *classProps, env *classEnv) {
+			if env.palette == nil {
+				return
+			}
+			if c, ok := env.palette.Color(role); ok && c != 0 {
+				style(s, withAlpha(c, alpha))
+			}
+		}, true
+	}
 	return func(s *Style, p *classProps, env *classEnv) {
 		if env.palette == nil {
 			return
 		}
 		if c, ok := env.palette.Color(role); ok && c != 0 {
-			apply(s, p, c)
+			c = withAlpha(c, alpha)
+			if style != nil {
+				style(s, c)
+			}
+			for _, f := range props {
+				f(p, c)
+			}
 		}
 	}, true
 }
 
 // camel is a kebab-case name in camelCase: text-muted as textMuted.
 func camel(s string) string {
-	parts := strings.Split(s, "-")
-	for i := 1; i < len(parts); i++ {
-		if parts[i] != "" {
-			parts[i] = strings.ToUpper(parts[i][:1]) + parts[i][1:]
-		}
+	idx := strings.IndexByte(s, '-')
+	if idx < 0 {
+		return s
 	}
-	return strings.Join(parts, "")
+	var b strings.Builder
+	b.Grow(len(s))
+	b.WriteString(s[:idx])
+	upper := true
+	for i := idx + 1; i < len(s); i++ {
+		c := s[i]
+		if c == '-' {
+			upper = true
+			continue
+		}
+		if upper && c >= 'a' && c <= 'z' {
+			b.WriteByte(c - ('a' - 'A'))
+		} else {
+			b.WriteByte(c)
+		}
+		upper = false
+	}
+	return b.String()
 }
 
 // withAlpha multiplies c's alpha by a.
@@ -2310,7 +2505,8 @@ func withAlpha(c Color, a float32) Color {
 	if c.IsDeferred() {
 		return c.Faded(a)
 	}
-	alpha := float32(c&0xff) * a
+	// The float32 conversion rounds the product before the add, so arm64 cannot fuse them into a multiply-add and the alpha matches amd64's (#6079).
+	alpha := float32(float32(c&0xff) * a)
 	out := Color(uint32(c)&^0xff) | Color(uint32(alpha+0.5))
 	if out == 0 {
 		return clearColor

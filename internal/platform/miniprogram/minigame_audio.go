@@ -44,9 +44,9 @@ type gameAudio struct {
 	sounds  map[uint32]*gameSound
 	voices  []*gameVoice
 	players map[uint32]*gamePlayer
-	// clockGo and clockAt anchor the output's currentTime to the Go clock, as the web's do.
-	clockGo time.Time
-	clockAt float64
+	// clock anchors the output's currentTime to the Go clock for scheduled starts, as the web's does; clockWatch updates it while starts wait on a pending anchor.
+	clock      driver.AudioClock
+	clockWatch *time.Timer
 	// hidden says the game is in the background.
 	hidden bool
 	// files numbers the files players' bytes are written to.
@@ -118,6 +118,12 @@ type gameVoice struct {
 	pendingDelay       float64
 	paused             bool
 	restricted         bool
+	// startAt is the scheduled start on the Go clock, and clockPending marks a start scheduled on a pending anchor, which moves once the clock runs.
+	startAt      time.Time
+	clockPending bool
+	// fade is the gain node between source and gain that ramps a voice played with a FadeIn from 0 to 1 over fadeIn seconds, from fadeStart on the context's clock; undefined for a voice without one. fadeDone is how far a paused voice's ramp got, from 0 to 1.
+	fade                        js.Value
+	fadeIn, fadeStart, fadeDone float64
 }
 
 // gameAssetFinder is what players need of gameAssets: a resource's package path, and its subpackage loaded before the player's src names it.
@@ -516,6 +522,11 @@ func (a *gameAudio) play(id uint32, r *driver.AudioRequest) {
 		a.playbackEnded(id, r.Playback)
 		return
 	}
+	loopStart, loopEnd, offset, ok := gamePlayRegion(sound.buffer, r)
+	if !ok {
+		a.playbackEnded(id, r.Playback)
+		return
+	}
 	if r.Restricted {
 		oldestPlaying, oldestPaused, n := -1, -1, 0
 		for i, v := range a.voices {
@@ -546,11 +557,18 @@ func (a *gameAudio) play(id uint32, r *driver.AudioRequest) {
 	voice := &gameVoice{
 		sound: id, playback: r.Playback, buffer: sound.buffer, source: source, gain: gain,
 		volume: r.Volume, rate: r.Rate, pan: r.Pan, loop: r.Loop, restricted: r.Restricted,
+		loopStart: loopStart, loopEnd: loopEnd, offset: offset,
 	}
-	voice.loopStart, voice.loopEnd = gameLoopRegion(sound.buffer, r.LoopStart, r.LoopEnd)
 	voice.setSource(source)
 	gain.Get("gain").Set("value", r.Volume)
-	source.Call("connect", gain)
+	// The ramp has a gain node of its own, so a volume change during it moves where it leads, as on the web.
+	if r.FadeIn > 0 {
+		voice.fade, voice.fadeIn = a.output.Call("createGain"), r.FadeIn.Seconds()
+		voice.fade.Call("connect", gain)
+		source.Call("connect", voice.fade)
+	} else {
+		source.Call("connect", gain)
+	}
 	dest := a.destination()
 	// A host without StereoPannerNode plays every voice centered.
 	if a.output.Get("createStereoPanner").Type() == js.TypeFunction {
@@ -576,21 +594,91 @@ func (a *gameAudio) play(id uint32, r *driver.AudioRequest) {
 	now := a.output.Get("currentTime").Float()
 	if !r.StartAt.IsZero() && time.Until(r.StartAt) > 0 {
 		when := a.contextTime(r.StartAt)
-		voice.startedAt = when
-		source.Call("start", when)
+		voice.startedAt, voice.startAt, voice.clockPending = when, r.StartAt, a.clock.Pending()
+		voice.rampFade(when)
+		source.Call("start", when, offset)
+		if voice.clockPending {
+			a.watchClock()
+		}
 	} else {
 		voice.startedAt = now
-		source.Call("start")
+		voice.rampFade(now)
+		source.Call("start", 0, offset)
 	}
 }
 
-// contextTime is the output's time for t on the Go clock, re-anchored when currentTime strays from the anchor by more than a render callback.
-func (a *gameAudio) contextTime(t time.Time) float64 {
-	now, current := time.Now(), a.output.Get("currentTime").Float()
-	if a.clockGo.IsZero() || math.Abs(a.clockAt+now.Sub(a.clockGo).Seconds()-current) > 0.05 {
-		a.clockGo, a.clockAt = now, current
+// rampFade schedules what is left of the voice's fade, from fadeDone, to run from when, the context time its source starts at. A host whose AudioParam has no automation plays it at full gain at once.
+func (v *gameVoice) rampFade(when float64) {
+	if !v.fade.Truthy() {
+		return
 	}
-	return a.clockAt + t.Sub(a.clockGo).Seconds()
+	param := v.fade.Get("gain")
+	v.fadeStart = when - v.fadeDone*v.fadeIn
+	ramps := true
+	for _, method := range []string{"cancelScheduledValues", "setValueAtTime", "linearRampToValueAtTime"} {
+		ramps = ramps && param.Get(method).Type() == js.TypeFunction
+	}
+	if !ramps || v.fadeDone >= 1 {
+		if ramps {
+			param.Call("cancelScheduledValues", 0)
+		}
+		param.Set("value", 1)
+		return
+	}
+	param.Call("cancelScheduledValues", 0)
+	param.Set("value", v.fadeDone)
+	param.Call("setValueAtTime", v.fadeDone, when)
+	param.Call("linearRampToValueAtTime", 1, v.fadeStart+v.fadeIn)
+}
+
+// contextTime is the output's time for t on the Go clock (driver.AudioClock).
+func (a *gameAudio) contextTime(t time.Time) float64 {
+	a.updateClock()
+	return a.clock.Time(t)
+}
+
+// updateClock updates the clock from the output's, and once a pending anchor gives way to the running clock, moves each start scheduled on it that has not come yet to its time on the running clock. A host whose context has no state counts as running.
+func (a *gameAudio) updateClock() {
+	now, current := time.Now(), a.output.Get("currentTime").Float()
+	state := a.output.Get("state")
+	if !a.clock.Update(now, current, state.Type() != js.TypeString || state.String() == "running") {
+		return
+	}
+	for _, v := range a.voices {
+		if !v.clockPending {
+			continue
+		}
+		v.clockPending = false
+		if v.paused || current >= v.startedAt {
+			continue
+		}
+		// A source starts only once, so the voice moves as a pause and a resume at its new time.
+		a.pauseVoice(v)
+		if v.paused {
+			// A time on the context's clock, not a delay: the audio thread moves currentTime on while Go runs, so a delay counted from a later read would start late.
+			v.pendingDelay = 0
+			a.resumeVoice(v, a.clock.Time(v.startAt))
+		}
+	}
+}
+
+// watchClock updates the clock every few milliseconds while starts wait on a pending anchor and the game shows, so they move as soon as the clock runs rather than at the next schedule; showing the game starts it again.
+func (a *gameAudio) watchClock() {
+	if a.clockWatch == nil && !a.hidden {
+		a.clockWatch = time.AfterFunc(5*time.Millisecond, a.checkClock)
+	}
+}
+
+func (a *gameAudio) checkClock() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.clockWatch = nil
+	if !a.output.Truthy() || !a.clock.Pending() || !slices.ContainsFunc(a.voices, func(v *gameVoice) bool { return v.clockPending }) {
+		return
+	}
+	if a.updateClock(); a.clock.Pending() {
+		a.watchClock()
+	}
 }
 
 // outputLatency is the running output's base and output latency, zero where the host reports none.
@@ -609,14 +697,19 @@ func (a *gameAudio) outputLatency() time.Duration {
 	return audioTime(js.ValueOf(seconds))
 }
 
-// gameLoopRegion is the region of buffer a looping voice repeats, in seconds: from start to end as driver.AudioLoopFrames keeps them inside it.
-func gameLoopRegion(buffer js.Value, start, end time.Duration) (float64, float64) {
+// gamePlayRegion is where in buffer a playback of r plays, in seconds, as the web's playRegion says: the region a looping voice repeats and the offset it starts at, driver.AudioStartFrame's. ok is false for a playback that starts past the end of a buffer it does not loop.
+func gamePlayRegion(buffer js.Value, r *driver.AudioRequest) (loopStart, loopEnd, offset float64, ok bool) {
 	rate := buffer.Get("sampleRate").Float()
 	if !(rate > 0) {
-		return 0, buffer.Get("duration").Float()
+		return 0, buffer.Get("duration").Float(), 0, true
 	}
-	from, to := driver.AudioLoopFrames(start, end, buffer.Get("length").Int(), int(rate))
-	return float64(from) / rate, float64(to) / rate
+	total := buffer.Get("length").Int()
+	from, to := 0, total
+	if r.Loop {
+		from, to = driver.AudioLoopFrames(r.LoopStart, r.LoopEnd, total, int(rate))
+	}
+	start, ok := driver.AudioStartFrame(r.Position, r.Loop, from, to, total, int(rate))
+	return float64(from) / rate, float64(to) / rate, float64(start) / rate, ok
 }
 
 // setSource plays the voice's buffer on source, a new buffer source node, repeating its region when it loops; the region is set whole, as a loopStart with a loopEnd of 0 loops the whole buffer from 0.
@@ -656,6 +749,9 @@ func (a *gameAudio) pauseVoice(voice *gameVoice) {
 		voice.pendingDelay = 0
 		voice.offset = voice.offsetAt(now)
 	}
+	if voice.fade.Truthy() {
+		voice.fadeDone = min(max((now-voice.fadeStart)/voice.fadeIn, voice.fadeDone), 1)
+	}
 	if dur := voice.buffer.Get("duration").Float(); !voice.loop && dur > 0 && voice.offset >= dur {
 		a.endVoice(voice, true)
 		return
@@ -673,13 +769,18 @@ func (a *gameAudio) pauseVoice(voice *gameVoice) {
 	voice.paused = true
 }
 
-func (a *gameAudio) resumeVoice(voice *gameVoice) {
+// resumeVoice starts a paused voice again once what is left of its delay has passed, and no earlier than notBefore on the context's clock.
+func (a *gameAudio) resumeVoice(voice *gameVoice, notBefore float64) {
 	if !voice.paused || !a.output.Truthy() {
 		return
 	}
 	source := a.output.Call("createBufferSource")
 	voice.setSource(source)
-	source.Call("connect", voice.gain)
+	if voice.fade.Truthy() {
+		source.Call("connect", voice.fade)
+	} else {
+		source.Call("connect", voice.gain)
+	}
 	voice.source = source
 	voice.paused = false
 	voice.ended = js.FuncOf(func(js.Value, []js.Value) any {
@@ -690,9 +791,10 @@ func (a *gameAudio) resumeVoice(voice *gameVoice) {
 	})
 	source.Set("onended", voice.ended)
 	now := a.output.Get("currentTime").Float()
-	when := now + voice.pendingDelay
+	when := max(now+voice.pendingDelay, notBefore)
 	voice.startedAt = when
 	voice.pendingDelay = 0
+	voice.rampFade(when)
 	if when > now {
 		source.Call("start", when, voice.offset)
 	} else {
@@ -712,7 +814,7 @@ func (a *gameAudio) controlPlayback(id uint32, r *driver.AudioRequest) {
 			case driver.AudioPlaybackPause:
 				a.pauseVoice(voice)
 			case driver.AudioPlaybackResume:
-				a.resumeVoice(voice)
+				a.resumeVoice(voice, 0)
 			default:
 				if !voice.paused && a.output.Truthy() {
 					if now := a.output.Get("currentTime").Float(); now > voice.startedAt {
@@ -761,6 +863,9 @@ func (a *gameAudio) endVoice(voice *gameVoice, stop bool) {
 	if voice.ended.Truthy() {
 		voice.ended.Release()
 		voice.ended = js.Func{}
+	}
+	if voice.fade.Truthy() {
+		voice.fade.Call("disconnect")
 	}
 	voice.gain.Call("disconnect")
 	if voice.panner.Truthy() {
@@ -811,6 +916,9 @@ func (a *gameAudio) lifecycle(shown bool) {
 		} else {
 			p.hide()
 		}
+	}
+	if shown && a.clock.Pending() && slices.ContainsFunc(a.voices, func(v *gameVoice) bool { return v.clockPending }) {
+		a.watchClock()
 	}
 	a.outputsMu.Lock()
 	a.outputsHidden = !shown

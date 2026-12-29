@@ -1,8 +1,6 @@
 package glgpu
 
 import (
-	"strings"
-
 	"github.com/nsgo-dev/nsgo/internal/driver"
 )
 
@@ -88,6 +86,9 @@ type ProgramBinaryAPI = glProgramBinaryAPI
 // ExternalImporter is optionally implemented by EGL hosts supporting DMA-BUF texture imports.
 type ExternalImporter = glExternalImporter
 
+// CUDAInterop registers textures with CUDA and copies CUDA planes into them for hosts whose context a CUDA device drives.
+type CUDAInterop = glCUDAInterop
+
 // Context owns retained OpenGL resources and executes driver.GPUFrame batches.
 type Context = glGPUContext
 
@@ -118,13 +119,21 @@ func (c *glGPUContext) Limits() driver.GPULimits                           { ret
 func (c *glGPUContext) Features() driver.GPUFeatures                       { return c.features }
 func (c *glGPUContext) SetHasDrawIndirect(v bool)                          { c.hasDrawIndirect = v }
 func (c *glGPUContext) SetImporter(imp ExternalImporter)                   { c.importer = imp }
+func (c *glGPUContext) SetCUDA(cu CUDAInterop)                             { c.cuda = cu }
 func (c *glGPUContext) SetDefaultBlobCache(bc driver.GPUPipelineBlobCache) { c.defaultBlobCache = bc }
 
-// ImportedTextureCount reports how many currently live textures hold an imported EGLImage.
+// SetSurfaceFormat sets the swapchain color format used for internal surface-color targets.
+func (c *glGPUContext) SetSurfaceFormat(f driver.GPUTextureFormat) {
+	if f != driver.GPUFormatUndefined {
+		c.surfaceFormat = f
+	}
+}
+
+// ImportedTextureCount reports how many currently live textures GPUOpImportTexture opened.
 func (c *glGPUContext) ImportedTextureCount() int {
 	n := 0
 	for _, t := range c.textures {
-		if t.eglImage != 0 {
+		if t.imported {
 			n++
 		}
 	}
@@ -132,11 +141,12 @@ func (c *glGPUContext) ImportedTextureCount() int {
 }
 
 func (c *glGPUContext) ExecuteFrame(frame driver.GPUFrame, defaultFBO uint32, surfaceW, surfaceH int32) ([]Readback, []Error) {
-	return c.ExecuteFrameResolved(frame, defaultFBO, defaultFBO, surfaceW, surfaceH)
+	return c.ExecuteFrameResolved(frame, nil, defaultFBO, surfaceW, surfaceH)
 }
 
-func (c *glGPUContext) ExecuteFrameResolved(frame driver.GPUFrame, drawFBO, resolveFBO uint32, surfaceW, surfaceH int32) ([]Readback, []Error) {
-	rbs, errs := c.executeFrameResolved(frame, drawFBO, resolveFBO, surfaceW, surfaceH)
+// ExecuteFrameResolved executes frame, drawing the swapchain's passes into msaa and resolving it into resolveFBO. They draw into resolveFBO while msaa has no framebuffer.
+func (c *glGPUContext) ExecuteFrameResolved(frame driver.GPUFrame, msaa *SwapchainMSAA, resolveFBO uint32, surfaceW, surfaceH int32) ([]Readback, []Error) {
+	rbs, errs := c.executeFrameResolved(frame, msaa, resolveFBO, surfaceW, surfaceH)
 	var outRB []Readback
 	if len(rbs) > 0 {
 		outRB = make([]Readback, len(rbs))
@@ -154,6 +164,19 @@ func (c *glGPUContext) ExecuteFrameResolved(frame driver.GPUFrame, drawFBO, reso
 	return outRB, outErr
 }
 
+// RanOutOfMemory reports whether OpenGL ran out of memory at any time so far, in a frame or in what the host allocated itself. c draws nothing from there on, so the host reports the device lost.
+func (c *glGPUContext) RanOutOfMemory() bool { return c.ranOutOfMemory() }
+
+// HasMemory reports whether OpenGL has memory left, by filling a small buffer. A host asks before making a new context's first framebuffer: without any, NVIDIA's driver reports no error for a texture and crashes attaching it (#5489).
+func (c *glGPUContext) HasMemory() bool {
+	buf := c.gl.GenBuffer()
+	c.gl.BindBuffer(gpuGLArrayBuffer, buf)
+	c.gl.BufferData(gpuGLArrayBuffer, len(glZeroBytes), glZeroBytes[:], gpuGLStaticDraw)
+	c.gl.BindBuffer(gpuGLArrayBuffer, 0)
+	c.gl.DeleteBuffer(buf)
+	return !c.ranOutOfMemory()
+}
+
 func (c *glGPUContext) DrainTimings(force bool) [][]driver.GPUPassTiming {
 	return c.drainTimings(force)
 }
@@ -165,11 +188,15 @@ func (c *glGPUContext) DestroyAll() {
 func (m *glSwapchainMSAA) FBO() uint32    { return m.fbo }
 func (m *glSwapchainMSAA) Reset()         { m.reset() }
 func (m *glSwapchainMSAA) Release(gl API) { m.release(gl) }
-func (m *glSwapchainMSAA) Ensure(gl API, width, height int32, samples int, colorFmt, depthFmt driver.GPUTextureFormat) uint32 {
-	return m.ensure(gl, width, height, samples, colorFmt, depthFmt)
+
+// Ensure readies m at width × height and reports whether it has a framebuffer. Where OpenGL refuses it, it tries again only once an argument changes.
+func (m *glSwapchainMSAA) Ensure(c *Context, width, height int32, samples int, colorFmt, depthFmt driver.GPUTextureFormat) bool {
+	return m.ensure(c, width, height, samples, colorFmt, depthFmt) != 0
 }
-func (m *glSwapchainMSAA) ResolveTo(gl API, dstFBO uint32, width, height int32) {
-	m.resolveTo(gl, dstFBO, width, height)
+
+// ResolveTo resolves m into dstFBO again, as a host does whose framebuffer lost the last frame. Context.RanOutOfMemory says whether it could.
+func (m *glSwapchainMSAA) ResolveTo(c *Context, dstFBO uint32, width, height int32) {
+	_ = m.resolveTo(c, dstFBO, width, height)
 }
 
 // MergeLimits combines driver-queried GL limits with NSGo defaults.
@@ -214,21 +241,26 @@ func ProbeCompressionFeatures(exts map[string]bool, major, minor int32, es bool)
 	hasS3TC := exts["GL_EXT_texture_compression_s3tc"]
 	hasS3TCSRGB := exts["GL_EXT_texture_compression_s3tc_srgb"] || exts["GL_EXT_texture_sRGB"]
 	hasBPTC := (!es && (major > 4 || (major == 4 && minor >= 2))) || exts["GL_ARB_texture_compression_bptc"] || exts["GL_EXT_texture_compression_bptc"]
+	hasRGTC := !es || exts["GL_EXT_texture_compression_rgtc"] // Core in OpenGL 3.0.
 	bc = hasS3TC && hasS3TCSRGB && hasBPTC
-	if !bc && (hasS3TC || hasBPTC) {
+	if !(bc && hasRGTC) && (hasS3TC || hasBPTC || hasRGTC) {
 		if hasS3TC {
 			formats = append(formats, driver.GPUFormatBC1RGBAUnorm, driver.GPUFormatBC3RGBAUnorm)
 			if hasS3TCSRGB {
 				formats = append(formats, driver.GPUFormatBC1RGBAUnormSRGB, driver.GPUFormatBC3RGBAUnormSRGB)
 			}
 		}
+		if hasRGTC {
+			formats = append(formats, driver.GPUFormatBC4RUnorm, driver.GPUFormatBC5RGUnorm)
+		}
 		if hasBPTC {
-			formats = append(formats, driver.GPUFormatBC7RGBAUnorm, driver.GPUFormatBC7RGBAUnormSRGB)
+			formats = append(formats, driver.GPUFormatBC6HRGBUfloat, driver.GPUFormatBC6HRGBFloat, driver.GPUFormatBC7RGBAUnorm, driver.GPUFormatBC7RGBAUnormSRGB)
 		}
 		if etc2 {
 			formats = append(formats,
 				driver.GPUFormatETC2RGB8Unorm, driver.GPUFormatETC2RGB8UnormSRGB,
 				driver.GPUFormatETC2RGBA8Unorm, driver.GPUFormatETC2RGBA8UnormSRGB,
+				driver.GPUFormatEACR11Unorm, driver.GPUFormatEACRG11Unorm,
 			)
 		}
 		if astc {
@@ -236,18 +268,4 @@ func ProbeCompressionFeatures(exts map[string]bool, major, minor int32, es bool)
 		}
 	}
 	return bc, etc2, astc, formats
-}
-
-// softwareRenderers names CPU OpenGL rasterizers that are not hardware GPUs.
-var softwareRenderers = []string{"llvmpipe", "softpipe", "swrast", "software rasterizer", "swiftshader", "gdi generic", "microsoft basic render"}
-
-// IsSoftwareRenderer reports whether GL_RENDERER describes a software rasterizer rather than a hardware GPU.
-func IsSoftwareRenderer(renderer string) bool {
-	low := strings.ToLower(renderer)
-	for _, name := range softwareRenderers {
-		if strings.Contains(low, name) {
-			return true
-		}
-	}
-	return false
 }

@@ -740,3 +740,154 @@ func TestMiniGameSoundLoopsARegion(t *testing.T) {
 	h.do(1, driver.AudioRequest{Command: driver.AudioPlay, Playback: 2, Volume: 1, Rate: 1, Loop: true})
 	region("a playback without a region", sources.Index(sources.Length()-1), 0, 3)
 }
+
+// TestMiniGameSchedulesStartsOnTheRunningClock schedules two sounds 500 ms apart, the second 70 ms after the first, on a context whose clock stands still until after both: one that reports running before it renders, and one suspended in the background after it ran. Once the clock runs, both start where it reaches their times, still 500 ms apart.
+func TestMiniGameSchedulesStartsOnTheRunningClock(t *testing.T) {
+	for _, suspended := range []bool{false, true} {
+		h := newAudioHarness(t)
+		h.do(1, loadData(make([]byte, 10)))
+		h.wait(1, driver.AudioLoaded)
+		ctx := h.api.Get("contexts").Index(0)
+		stopped := 0.0
+		if suspended {
+			// The clock ran to 5 s and has an anchor from a running clock when the game goes to the background.
+			stopped = 5
+			ctx.Set("currentTime", stopped)
+			h.do(1, driver.AudioRequest{Command: driver.AudioPlay, Playback: 1, Volume: 1, Rate: 1, StartAt: time.Now().Add(10 * time.Millisecond)})
+			h.mu.Lock()
+			h.a.lifecycle(false)
+			h.mu.Unlock()
+		}
+		first := time.Now().Add(600 * time.Millisecond)
+		h.do(1, driver.AudioRequest{Command: driver.AudioPlay, Playback: 2, Volume: 1, Rate: 1, StartAt: first})
+		time.Sleep(70 * time.Millisecond)
+		h.do(1, driver.AudioRequest{Command: driver.AudioPlay, Playback: 3, Volume: 1, Rate: 1, StartAt: first.Add(500 * time.Millisecond)})
+		if suspended {
+			// The context reports running again before its clock moves.
+			h.mu.Lock()
+			h.a.lifecycle(true)
+			h.mu.Unlock()
+		}
+		time.Sleep(20 * time.Millisecond)
+		h.mu.Lock()
+		ran := time.Now()
+		ctx.Set("currentTime", stopped+0.01)
+		h.mu.Unlock()
+		time.Sleep(50 * time.Millisecond)
+		h.mu.Lock()
+		starts := map[uint32]float64{}
+		for _, v := range h.a.voices {
+			starts[v.playback] = v.source.Get("started").Index(0).Float()
+		}
+		h.mu.Unlock()
+		if gap := starts[3] - starts[2]; math.Abs(gap-0.5) > 1e-9 {
+			t.Errorf("suspended %v: starts %.4fs apart, want 0.5s", suspended, gap)
+		}
+		// The clock reads 10 ms past where it stood from ran on, give or take the few milliseconds before the backend sees it.
+		if want := stopped + 0.01 + first.Sub(ran).Seconds(); starts[2] > want+0.001 || starts[2] < want-0.05 {
+			t.Errorf("suspended %v: first start at context time %.4f, want %.4f, where the running clock reaches its time", suspended, starts[2], want)
+		}
+	}
+}
+
+// TestMiniGameMovesAStartToItsTime schedules a sound on a stopped clock and runs it with a currentTime that the audio thread moves on by a render quantum at every read: the start still moves to its time on the running clock.
+func TestMiniGameMovesAStartToItsTime(t *testing.T) {
+	h := newAudioHarness(t)
+	h.do(1, loadData(make([]byte, 10)))
+	h.wait(1, driver.AudioLoaded)
+	ctx := h.api.Get("contexts").Index(0)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.a.handle(1, &driver.AudioRequest{Command: driver.AudioPlay, Playback: 1, Volume: 1, Rate: 1, StartAt: time.Now().Add(time.Second)})
+	voice := h.a.voices[0]
+	if !voice.clockPending {
+		t.Fatal("the start is not waiting for the clock")
+	}
+	js.Global().Get("Function").New("ctx", `let time = 0; Object.defineProperty(ctx, 'currentTime', { get: () => time += 128 / 48000 })`).Invoke(ctx)
+	h.a.updateClock()
+	if n := ctx.Get("sources").Length(); n != 2 {
+		t.Fatalf("%d sources started, want the first and the moved one", n)
+	}
+	if got, want := voice.source.Get("started").Index(0).Float(), h.a.clock.Time(voice.startAt); got != want {
+		t.Errorf("moved to %v, want %v: %.2f ms late", got, want, (got-want)*1000)
+	}
+}
+
+// TestMiniGameSoundFadesIn plays a voice with a FadeIn through a gain of its own between its source and its volume, which ramps from 0 to 1 from its start and, after a pause halfway, from halfway on; on a host whose AudioParam has no automation that gain holds 1.
+func TestMiniGameSoundFadesIn(t *testing.T) {
+	h := newAudioHarness(t)
+	h.do(1, loadData(make([]byte, 30))) // 3.0s
+	h.wait(1, driver.AudioLoaded)
+	ctx := h.api.Get("contexts").Index(0)
+	ctx.Set("currentTime", 10.0)
+	fade := func(playback uint32) js.Value {
+		t.Helper()
+		h.do(1, driver.AudioRequest{Command: driver.AudioPlay, Playback: playback, Volume: 0.5, Rate: 1, FadeIn: 10 * time.Millisecond})
+		sources := ctx.Get("sources")
+		fade := sources.Index(sources.Length() - 1).Get("connected").Index(0)
+		if fade.Get("kind").String() != "gain" || fade.Get("connected").Index(0).Get("gain").Get("value").Float() != 0.5 {
+			t.Fatal("the voice's source does not play through a fade gain into its volume")
+		}
+		return fade.Get("gain")
+	}
+	if v := fade(1).Get("value").Float(); v != 1 {
+		t.Fatalf("a fade without automation holds %v, want 1", v)
+	}
+	js.Global().Get("Function").New("ctx", `const make = ctx.createGain
+ctx.createGain = () => {
+  const g = make()
+  g.gain.calls = []
+  for (const m of ['cancelScheduledValues', 'setValueAtTime', 'linearRampToValueAtTime']) g.gain[m] = (...a) => { g.gain.calls.push(m + ' ' + a.map((x) => +x.toFixed(6)).join(' ')) }
+  return g
+}`).Invoke(ctx)
+	param := fade(2)
+	calls := func() []string {
+		var got []string
+		for i := range param.Get("calls").Length() {
+			got = append(got, param.Get("calls").Index(i).String())
+		}
+		param.Set("calls", js.Global().Get("Array").New())
+		return got
+	}
+	if got, want := calls(), []string{"cancelScheduledValues 0", "setValueAtTime 0 10", "linearRampToValueAtTime 1 10.01"}; !slices.Equal(got, want) || param.Get("value").Float() != 0 {
+		t.Fatalf("the fade from the start scheduled %q from %v, want %q from 0", got, param.Get("value"), want)
+	}
+	ctx.Set("currentTime", 10.005)
+	h.do(1, driver.AudioRequest{Command: driver.AudioPlaybackPause, Playback: 2})
+	ctx.Set("currentTime", 12.0)
+	h.do(1, driver.AudioRequest{Command: driver.AudioPlaybackResume, Playback: 2})
+	if got, want := calls(), []string{"cancelScheduledValues 0", "setValueAtTime 0.5 12", "linearRampToValueAtTime 1 12.005"}; !slices.Equal(got, want) {
+		t.Fatalf("the fade after a pause halfway scheduled %q, want %q", got, want)
+	}
+}
+
+// TestMiniGameSoundStartsAtItsOffset starts playbacks of a 3 s sound inside it: the buffer source starts 1.2 s in and resumes from there plus what it played, a looping one 2.6 s in over 0.5 s to 2 s starts 1.1 s in, inside its loop, and one at the end that does not loop ends without a source.
+func TestMiniGameSoundStartsAtItsOffset(t *testing.T) {
+	h := newAudioHarness(t)
+	h.do(1, loadData(make([]byte, 30))) // 3.0s
+	h.wait(1, driver.AudioLoaded)
+	ctx := h.api.Get("contexts").Index(0)
+	ctx.Set("currentTime", 10.0)
+	sources := ctx.Get("sources")
+	startedAt := func(what string, source js.Value, want float64) {
+		t.Helper()
+		if started := source.Get("started"); started.Length() < 2 || math.Abs(started.Index(1).Float()-want) > 1e-9 {
+			t.Fatalf("%s started at %v, want %v s in", what, started, want)
+		}
+	}
+	h.do(1, driver.AudioRequest{Command: driver.AudioPlay, Playback: 1, Volume: 1, Rate: 1, Position: 1200 * time.Millisecond})
+	startedAt("the playback", sources.Index(0), 1.2)
+	ctx.Set("currentTime", 10.5)
+	h.do(1, driver.AudioRequest{Command: driver.AudioPlaybackPause, Playback: 1})
+	h.do(1, driver.AudioRequest{Command: driver.AudioPlaybackResume, Playback: 1})
+	startedAt("the resumed playback", sources.Index(sources.Length()-1), 1.7)
+
+	h.do(1, driver.AudioRequest{Command: driver.AudioPlay, Playback: 2, Volume: 1, Rate: 1, Loop: true, LoopStart: 500 * time.Millisecond, LoopEnd: 2 * time.Second, Position: 2600 * time.Millisecond})
+	startedAt("the looping playback", sources.Index(sources.Length()-1), 1.1)
+
+	n := sources.Length()
+	h.do(1, driver.AudioRequest{Command: driver.AudioPlay, Playback: 3, Volume: 1, Rate: 1, Position: 3 * time.Second})
+	if e := h.wait(1, driver.AudioPlaybackEnded); e.Playback != 3 || sources.Length() != n {
+		t.Fatalf("a playback at the end of its sound reported %+v and started %d sources, want it ended with none", e, sources.Length()-n)
+	}
+}

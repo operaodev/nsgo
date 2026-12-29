@@ -136,24 +136,46 @@ type measureSub struct {
 	closed         bool
 }
 
+var emptyPathMeasure pathMeasure
+
 // measured returns p's measure, made again when p has grown.
 func (p *Path) measured() *pathMeasure {
 	if p == nil {
-		return &pathMeasure{}
+		return &emptyPathMeasure
 	}
-	if p.measure == nil || p.measure.n != len(p.ops) {
-		p.measure = measurePath(p.ops)
+	if p.measure != nil && p.measure.n == len(p.ops) {
+		return p.measure
 	}
+	return p.remeasure()
+}
+
+func (p *Path) remeasure() *pathMeasure {
+	p.measure = measurePath(p.ops)
 	return p.measure
 }
 
 func measurePath(ops []DrawOp) *pathMeasure {
 	m := &pathMeasure{n: len(ops)}
-	var w segWriter
+	if len(ops) == 0 {
+		return m
+	}
+	w := segWriter{segs: make([]PathSegment, 0, len(ops))}
 	for i := range ops {
 		w.add(&ops[i])
 	}
 	m.segs = w.segs
+	nMoves := 0
+	for i := range m.segs {
+		if m.segs[i].Kind == PathMoveTo {
+			nMoves++
+		}
+	}
+	if nPieces := len(m.segs) - nMoves; nPieces > 0 {
+		m.pieces = make([]measurePiece, 0, nPieces)
+	}
+	if nMoves > 0 {
+		m.subs = make([]measureSub, 0, nMoves)
+	}
 	var cur, start cpoint
 	sub := -1
 	endSub := func() {
@@ -162,16 +184,8 @@ func measurePath(ops []DrawOp) *pathMeasure {
 			s.end, s.piece1 = m.total, len(m.pieces)
 		}
 	}
-	addPiece := func(deg int, pts ...cpoint) {
-		pc := measurePiece{deg: deg, start: m.total}
-		pc.p[0] = cur
-		copy(pc.p[1:], pts)
-		pc.len = pc.length(0, 1)
-		m.pieces = append(m.pieces, pc)
-		m.total += pc.len
-		cur = pts[len(pts)-1]
-	}
-	for i, s := range m.segs {
+	for i := range m.segs {
+		s := m.segs[i]
 		pt := cpoint{float64(s.X), float64(s.Y)}
 		switch s.Kind {
 		case PathMoveTo:
@@ -183,13 +197,29 @@ func measurePath(ops []DrawOp) *pathMeasure {
 			sub = len(m.subs) - 1
 			cur, start = pt, pt
 		case PathLineTo:
-			addPiece(1, pt)
+			pc := measurePiece{deg: 1, p: [4]cpoint{cur, pt}, start: m.total}
+			pc.len = hypotFast(pt.x-cur.x, pt.y-cur.y)
+			m.pieces = append(m.pieces, pc)
+			m.total += pc.len
+			cur = pt
 		case PathQuadTo:
-			addPiece(2, cpoint{float64(s.X1), float64(s.Y1)}, pt)
+			pc := measurePiece{deg: 2, p: [4]cpoint{cur, {float64(s.X1), float64(s.Y1)}, pt}, start: m.total}
+			pc.len = pc.length(0, 1)
+			m.pieces = append(m.pieces, pc)
+			m.total += pc.len
+			cur = pt
 		case PathCubicTo:
-			addPiece(3, cpoint{float64(s.X1), float64(s.Y1)}, cpoint{float64(s.X2), float64(s.Y2)}, pt)
+			pc := measurePiece{deg: 3, p: [4]cpoint{cur, {float64(s.X1), float64(s.Y1)}, {float64(s.X2), float64(s.Y2)}, pt}, start: m.total}
+			pc.len = pc.length(0, 1)
+			m.pieces = append(m.pieces, pc)
+			m.total += pc.len
+			cur = pt
 		case PathClose:
-			addPiece(1, start)
+			pc := measurePiece{deg: 1, p: [4]cpoint{cur, start}, start: m.total}
+			pc.len = hypotFast(start.x-cur.x, start.y-cur.y)
+			m.pieces = append(m.pieces, pc)
+			m.total += pc.len
+			cur = start
 			m.subs[sub].closed = true
 		}
 		if sub >= 0 {
@@ -207,19 +237,27 @@ func (m *pathMeasure) at(l float64) (*measurePiece, float64, bool) {
 		return nil, 0, false
 	}
 	l = min(max(l, 0), m.total)
-	var last *measurePiece
-	for i := range m.pieces {
-		pc := &m.pieces[i]
-		if pc.len <= 0 {
-			continue
+	lo, hi := 0, len(m.pieces)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		pc := &m.pieces[mid]
+		if pc.start+pc.len < l {
+			lo = mid + 1
+		} else {
+			hi = mid
 		}
-		last = pc
-		if l <= pc.start+pc.len {
+	}
+	for i := lo; i < len(m.pieces); i++ {
+		pc := &m.pieces[i]
+		if pc.len > 0 {
 			return pc, pc.paramAt(l - pc.start), true
 		}
 	}
-	if last != nil {
-		return last, 1, true
+	for i := lo - 1; i >= 0; i-- {
+		pc := &m.pieces[i]
+		if pc.len > 0 {
+			return pc, 1, true
+		}
 	}
 	return &m.pieces[0], 0, true
 }
@@ -227,6 +265,36 @@ func (m *pathMeasure) at(l float64) (*measurePiece, float64, bool) {
 // trim adds to out the part of the path from a to b, the first part
 // continuing out's last subpath when join is set.
 func (m *pathMeasure) trim(out *Path, a, b float64, join bool) {
+	est := 0
+	j := join
+	for _, s := range m.subs {
+		if s.piece1 == s.piece0 {
+			continue
+		}
+		if !j && s.start >= a && s.end <= b {
+			est += s.seg1 - s.seg0
+			j = false
+			continue
+		}
+		lo, hi := max(a, s.start), min(b, s.end)
+		if hi <= lo {
+			continue
+		}
+		moved := false
+		for i := s.piece0; i < s.piece1; i++ {
+			pc := &m.pieces[i]
+			if min(hi, pc.start+pc.len) <= max(lo, pc.start) {
+				continue
+			}
+			if !moved && !j {
+				est++
+			}
+			moved = true
+			est++
+		}
+		j = false
+	}
+	out.Grow(est)
 	for _, s := range m.subs {
 		if s.piece1 == s.piece0 {
 			continue
@@ -294,35 +362,71 @@ func (p *Path) piece(pc *measurePiece) {
 	}
 }
 
+// hypotFast computes sqrt(x*x + y*y) inline for finite values in normal
+// float64 range (which covers every finite float32 coordinate), falling back
+// to math.Hypot for extreme or non-finite values.
+func hypotFast(x, y float64) float64 {
+	s := x*x + y*y
+	if s == 0 {
+		return 0
+	}
+	if s > 1e-200 && s < 1e200 {
+		return math.Sqrt(s)
+	}
+	return math.Hypot(x, y)
+}
+
 func (pc *measurePiece) point(t float64) cpoint {
-	var q [4]cpoint
-	copy(q[:], pc.p[:pc.deg+1])
-	for n := pc.deg; n > 0; n-- {
-		for i := range n {
-			q[i] = cpoint{q[i].x + (q[i+1].x-q[i].x)*t, q[i].y + (q[i+1].y-q[i].y)*t}
+	switch pc.deg {
+	case 1:
+		return cpoint{
+			pc.p[0].x + (pc.p[1].x-pc.p[0].x)*t,
+			pc.p[0].y + (pc.p[1].y-pc.p[0].y)*t,
+		}
+	case 2:
+		u := 1 - t
+		a, b, c := u*u, 2*u*t, t*t
+		return cpoint{
+			a*pc.p[0].x + b*pc.p[1].x + c*pc.p[2].x,
+			a*pc.p[0].y + b*pc.p[1].y + c*pc.p[2].y,
+		}
+	case 3:
+		u := 1 - t
+		u2, t2 := u*u, t*t
+		a, b, c, d := u2*u, 3*u2*t, 3*u*t2, t2*t
+		return cpoint{
+			a*pc.p[0].x + b*pc.p[1].x + c*pc.p[2].x + d*pc.p[3].x,
+			a*pc.p[0].y + b*pc.p[1].y + c*pc.p[2].y + d*pc.p[3].y,
 		}
 	}
-	return q[0]
+	return pc.p[0]
 }
 
 // derivative returns the curve's derivative at t.
 func (pc *measurePiece) derivative(t float64) cpoint {
-	n := pc.deg
-	var q [3]cpoint
-	for i := range n {
-		q[i] = cpoint{float64(n) * (pc.p[i+1].x - pc.p[i].x), float64(n) * (pc.p[i+1].y - pc.p[i].y)}
-	}
-	for k := n - 1; k > 0; k-- {
-		for i := range k {
-			q[i] = cpoint{q[i].x + (q[i+1].x-q[i].x)*t, q[i].y + (q[i+1].y-q[i].y)*t}
+	switch pc.deg {
+	case 1:
+		return cpoint{pc.p[1].x - pc.p[0].x, pc.p[1].y - pc.p[0].y}
+	case 2:
+		u := 1 - t
+		return cpoint{
+			2 * (u*(pc.p[1].x-pc.p[0].x) + t*(pc.p[2].x-pc.p[1].x)),
+			2 * (u*(pc.p[1].y-pc.p[0].y) + t*(pc.p[2].y-pc.p[1].y)),
+		}
+	case 3:
+		u := 1 - t
+		a, b, c := 3*u*u, 6*u*t, 3*t*t
+		return cpoint{
+			a*(pc.p[1].x-pc.p[0].x) + b*(pc.p[2].x-pc.p[1].x) + c*(pc.p[3].x-pc.p[2].x),
+			a*(pc.p[1].y-pc.p[0].y) + b*(pc.p[2].y-pc.p[1].y) + c*(pc.p[3].y-pc.p[2].y),
 		}
 	}
-	return q[0]
+	return cpoint{}
 }
 
 func (pc *measurePiece) speed(t float64) float64 {
 	d := pc.derivative(t)
-	return math.Hypot(d.x, d.y)
+	return hypotFast(d.x, d.y)
 }
 
 // tangent returns the unit direction at t; where the derivative
@@ -336,12 +440,12 @@ func (pc *measurePiece) tangent(t float64) cpoint {
 			u += dt
 		}
 		d := pc.derivative(u)
-		if l := math.Hypot(d.x, d.y); l > 1e-12 {
+		if l := hypotFast(d.x, d.y); l > 1e-12 {
 			return cpoint{d.x / l, d.y / l}
 		}
 	}
 	d := cpoint{pc.p[pc.deg].x - pc.p[0].x, pc.p[pc.deg].y - pc.p[0].y}
-	if l := math.Hypot(d.x, d.y); l > 0 {
+	if l := hypotFast(d.x, d.y); l > 0 {
 		return cpoint{d.x / l, d.y / l}
 	}
 	return cpoint{}
@@ -360,7 +464,7 @@ var gauss = [...][2]float64{
 // until the quadrature agrees with its halves.
 func (pc *measurePiece) length(t0, t1 float64) float64 {
 	if pc.deg == 1 {
-		return (t1 - t0) * math.Hypot(pc.p[1].x-pc.p[0].x, pc.p[1].y-pc.p[0].y)
+		return (t1 - t0) * hypotFast(pc.p[1].x-pc.p[0].x, pc.p[1].y-pc.p[0].y)
 	}
 	return pc.adaptive(t0, t1, pc.quad(t0, t1), 0)
 }
@@ -368,8 +472,31 @@ func (pc *measurePiece) length(t0, t1 float64) float64 {
 func (pc *measurePiece) quad(t0, t1 float64) float64 {
 	h, c := (t1-t0)/2, (t1+t0)/2
 	var s float64
-	for _, g := range gauss {
-		s += g[1] * (pc.speed(c-h*g[0]) + pc.speed(c+h*g[0]))
+	switch pc.deg {
+	case 2:
+		ax := 2 * (pc.p[2].x - 2*pc.p[1].x + pc.p[0].x)
+		ay := 2 * (pc.p[2].y - 2*pc.p[1].y + pc.p[0].y)
+		bx := 2 * (pc.p[1].x - pc.p[0].x)
+		by := 2 * (pc.p[1].y - pc.p[0].y)
+		for _, g := range gauss {
+			tm, tp := c-h*g[0], c+h*g[0]
+			s += g[1] * (hypotFast(ax*tm+bx, ay*tm+by) + hypotFast(ax*tp+bx, ay*tp+by))
+		}
+	case 3:
+		ax := 3 * (pc.p[3].x - 3*pc.p[2].x + 3*pc.p[1].x - pc.p[0].x)
+		ay := 3 * (pc.p[3].y - 3*pc.p[2].y + 3*pc.p[1].y - pc.p[0].y)
+		bx := 6 * (pc.p[2].x - 2*pc.p[1].x + pc.p[0].x)
+		by := 6 * (pc.p[2].y - 2*pc.p[1].y + pc.p[0].y)
+		cx := 3 * (pc.p[1].x - pc.p[0].x)
+		cy := 3 * (pc.p[1].y - pc.p[0].y)
+		for _, g := range gauss {
+			tm, tp := c-h*g[0], c+h*g[0]
+			s += g[1] * (hypotFast((ax*tm+bx)*tm+cx, (ay*tm+by)*tm+cy) + hypotFast((ax*tp+bx)*tp+cx, (ay*tp+by)*tp+cy))
+		}
+	default:
+		for _, g := range gauss {
+			s += g[1] * (pc.speed(c-h*g[0]) + pc.speed(c+h*g[0]))
+		}
 	}
 	return s * h
 }
@@ -505,7 +632,7 @@ func (w *segWriter) add(op *DrawOp) {
 		w.begin(op.X1, op.Y1)
 		w.emit(PathSegment{Kind: PathCubicTo, X1: op.X1, Y1: op.Y1, X2: op.X2, Y2: op.Y2, X: op.X, Y: op.Y})
 	case DrawArc:
-		w.expanded = appendEllipseArc(w.expanded[:0], w.has, op.X, op.Y, op.R, op.R, 0, op.A0, op.A1, op.CCW)
+		w.expanded = appendEllipseArc(w.expanded[:0], w.has, op.X, op.Y, op.R(), op.R(), 0, op.A0(), op.A1(), op.CCW())
 		w.addAll(w.expanded)
 	case DrawRect:
 		x, y, wd, h := op.X, op.Y, op.W, op.H
@@ -516,11 +643,11 @@ func (w *segWriter) add(op *DrawOp) {
 		w.closePath()
 		w.moveTo(x, y)
 	case DrawRoundRect:
-		r := op.R
+		r := op.R()
 		w.expanded = appendRoundRect(w.expanded[:0], op.X, op.Y, op.W, op.H, [4]float32{r, r, r, r})
 		w.addAll(w.expanded)
 	case DrawEllipse:
-		w.expanded = appendEllipse(w.expanded[:0], op.X, op.Y, op.R, op.RY)
+		w.expanded = appendEllipse(w.expanded[:0], op.X, op.Y, op.R(), op.RY())
 		w.addAll(w.expanded)
 	case DrawClosePath:
 		w.closePath()

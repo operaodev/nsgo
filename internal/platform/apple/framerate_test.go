@@ -3,6 +3,7 @@
 package apple
 
 import (
+	"math"
 	"testing"
 
 	"github.com/ebitengine/purego/objc"
@@ -53,5 +54,32 @@ func TestScreenRateWithoutAWindow(t *testing.T) {
 	layer := objc.ID(Class("CALayer")).Send(sel("layer"))
 	if got := ScreenRate(layer); got != 0 {
 		t.Fatalf("ScreenRate of a layer = %d, want 0", got)
+	}
+}
+
+func TestSetAnimationFrameRateCap(t *testing.T) {
+	anim := objc.ID(Class("CAKeyframeAnimation")).Send(sel("animationWithKeyPath:"), NSString("opacity"))
+	if anim == 0 {
+		t.Fatal("failed to allocate CAKeyframeAnimation")
+	}
+	if !objc.Send[bool](anim, sel("respondsToSelector:"), selSetPreferredFrameRateRange) {
+		t.Skip("preferredFrameRateRange unavailable on this OS")
+	}
+	rangeOf := func() CAFrameRateRange { return objc.Send[CAFrameRateRange](anim, sel("preferredFrameRateRange")) }
+
+	system := rangeOf()
+	for _, ignored := range []float64{0, -10, math.NaN(), math.Inf(1), math.Inf(-1), 1e300} {
+		SetAnimationFrameRateCap(anim, ignored)
+		if got := rangeOf(); got != system {
+			t.Fatalf("SetAnimationFrameRateCap(%v) = %+v, want unchanged %+v", ignored, got, system)
+		}
+	}
+	for _, rate := range []float64{15, 24, 30, 45, 60, 120} {
+		SetAnimationFrameRateCap(anim, rate)
+		hz := float32(rate)
+		want := CAFrameRateRange{Minimum: hz, Maximum: hz, Preferred: hz}
+		if got := rangeOf(); got != want {
+			t.Fatalf("SetAnimationFrameRateCap(%v) = %+v, want %+v", rate, got, want)
+		}
 	}
 }

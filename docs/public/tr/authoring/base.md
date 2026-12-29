@@ -77,7 +77,7 @@ base.Slider{
 }
 ```
 
-`Axis` onu dikey yapar, `Marks` çentikler ekler ve `OnChangeEnd` bir sürükleme bittiğinde bildirir.
+`Axis` onu dikey yapar, `Marks` çentikler ekler ve `OnChangeEnd` bir sürükleme bittiğinde veya basılı tutulan bir tuş bırakıldığında bildirir.
 
 ## Rating
 
@@ -176,3 +176,24 @@ base.EmojiPicker{
 ```
 
 `ui.EmojiPicker` temalı biçimdir. `base.EmojiByShortcode`, tam bir İngilizce kısa kodu (`:wave:` veya `:wave_tone3:` gibi) yerelleştirilmiş `base.Emoji` değerine çözümler.
+
+## Dock ve yeniden boyutlandırılabilir paneller
+
+`dock.Area` (`base/dock`, temalı biçimi `ui.DockArea`), isteğe bağlı sol, sağ ve alt dock'larla sekme gruplarını ve bölmeleri düzenler; `base.ResizablePanelGroup` ise panelleri tek bir eksen boyunca yeniden boyutlandırır:
+
+```go
+dock.Area{
+	Layout:         layout.Get,
+	OnLayoutChange: layout.Set,
+	HandleStyle:    core.Style{Background: core.ColorBorder},
+	HandleStyleOf: func(h dock.Handle) core.Style {
+		if h.State.Active() {
+			return core.Style{Background: core.ColorAccent}
+		}
+		return core.Style{}
+	},
+	RenderPanel: renderPanel,
+}
+```
+
+`HandleStyleOf`, `HandleThumbStyleOf`, `RenderHandle` ve `OnHandleStateChange`, sürüklenen ayırıcının 3 noktalı şeridinin dışına çıkıldığında da vurgulu kalması için her ayırıcının `base.ResizeHandleState` durumunu (`HandleIdle`, `HandleHovered`, `HandlePressed`, `HandleDragging`) izlerken `OnDividerDrag` canlı boyutları bildirir.

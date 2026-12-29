@@ -86,12 +86,12 @@ func TestSimulatorsArePickedByName(t *testing.T) {
 		t.Fatal(err)
 	}
 	for wanted, udid := range map[string]string{"": "C", "iphone 15": "A", "B": "B", "iPad Air": "C"} {
-		s, err := pickSimulator(iOS, sims, wanted)
+		s, err := pickSimulator(iOS, iOS.device, sims, wanted)
 		if err != nil || s.UDID != udid {
 			t.Errorf("pick %q = %v, %v; want %s", wanted, s, err, udid)
 		}
 	}
-	if _, err := pickSimulator(iOS, sims, "Vision"); err == nil {
+	if _, err := pickSimulator(iOS, iOS.device, sims, "Vision"); err == nil {
 		t.Error("an unknown name picked a simulator")
 	}
 }
@@ -105,10 +105,10 @@ func TestTVSimulatorsArePickedApart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if s, err := pickSimulator(tvOS, sims, ""); err != nil || s.UDID != "B" {
+	if s, err := pickSimulator(tvOS, tvOS.device, sims, ""); err != nil || s.UDID != "B" {
 		t.Errorf("pick an Apple TV = %v, %v; want the newest, B", s, err)
 	}
-	if _, err := pickSimulator(tvOS, sims, "iPhone 18 Pro"); err == nil {
+	if _, err := pickSimulator(tvOS, tvOS.device, sims, "iPhone 18 Pro"); err == nil {
 		t.Error("an iPhone was picked as an Apple TV")
 	}
 }

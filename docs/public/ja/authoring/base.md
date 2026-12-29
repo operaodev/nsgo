@@ -77,7 +77,7 @@ base.Slider{
 }
 ```
 
-`Axis` で縦にし、`Marks` で目盛りを加え、`OnChangeEnd` でドラッグの終わりを報告します。
+`Axis` で縦にし、`Marks` で目盛りを加え、`OnChangeEnd` でドラッグの終わりや、押し続けたキーを離したことを報告します。
 
 ## Rating
 
@@ -176,3 +176,24 @@ base.EmojiPicker{
 ```
 
 `ui.EmojiPicker` はテーマ付きの形です。`base.EmojiByShortcode` は完全一致の英語ショートコード（`:wave:` や `:wave_tone3:` など）をローカライズされた `base.Emoji` に解決します。
+
+## ドックとリサイズ可能なパネル
+
+`dock.Area`（`base/dock`、テーマ付きは `ui.DockArea`）はタブグループと分割に任意の左・右・下ドックを組み合わせ、`base.ResizablePanelGroup` は単一軸に沿ってパネルのサイズを変更します。
+
+```go
+dock.Area{
+	Layout:         layout.Get,
+	OnLayoutChange: layout.Set,
+	HandleStyle:    core.Style{Background: core.ColorBorder},
+	HandleStyleOf: func(h dock.Handle) core.Style {
+		if h.State.Active() {
+			return core.Style{Background: core.ColorAccent}
+		}
+		return core.Style{}
+	},
+	RenderPanel: renderPanel,
+}
+```
+
+`HandleStyleOf`、`HandleThumbStyleOf`、`RenderHandle`、`OnHandleStateChange` は各ハンドルの `base.ResizeHandleState`（`HandleIdle`、`HandleHovered`、`HandlePressed`、`HandleDragging`）を追跡し、ポインターが 3 ポイント帯の外へ出てもドラッグ中の境界線の強調表示を保ちます。`OnDividerDrag` はライブサイズを通知します。

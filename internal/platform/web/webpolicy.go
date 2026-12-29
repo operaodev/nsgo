@@ -43,9 +43,9 @@ func sameWebFrame(a, b *driver.WebConfig) bool {
 func webFrameSandbox(c *driver.WebConfig, src driver.WebSource, pageOrigin string, isSrcdoc bool) string {
 	var sandbox []string
 	if c.Restricted {
-		sandbox = []string{"allow-forms", "allow-modals"}
+		sandbox = []string{"allow-forms", "allow-modals", "allow-pointer-lock"}
 	} else {
-		sandbox = []string{"allow-forms", "allow-popups", "allow-popups-to-escape-sandbox", "allow-modals", "allow-downloads"}
+		sandbox = []string{"allow-forms", "allow-popups", "allow-popups-to-escape-sandbox", "allow-modals", "allow-pointer-lock", "allow-downloads"}
 	}
 	if !c.NoJavaScript {
 		sandbox = append(sandbox, "allow-scripts")
@@ -296,7 +296,15 @@ func webRestrictedBridge(token string, exposeBridge bool, c *driver.WebConfig, r
         if (p === "*") return true;
         if (startsWith.call(p, "*.")) {
           const suffix = slice.call(p, 1);
-          if (endsWith.call(host, suffix) && host.length > suffix.length) return true;
+          if (endsWith.call(host, suffix) && host.length > suffix.length) {
+            const sub = slice.call(host, 0, host.length - suffix.length);
+            const labels = sub.split(".");
+            let valid = labels.length > 0;
+            for (let j = 0; j < labels.length; j++) {
+              if (labels[j] === "") { valid = false; break; }
+            }
+            if (valid) return true;
+          }
         } else if (p === host) {
           return true;
         }
@@ -474,9 +482,10 @@ func webRestrictedBridge(token string, exposeBridge bool, c *driver.WebConfig, r
   addWinListener("beforeunload", onUncheckedLeave, true);
   if (` + expose + `) {
     window.nsgo = { postMessage(data) { post(String(data)); } };
+    ` + webRun + `
     port.onmessage = (m) => {
       const d = m.data;
-      if (d && d.eval != null) { try { (0, eval)(String(d.eval)); } catch (err) { console.error(err); } }
+      if (d && d.eval != null) run(String(d.eval), d.marker, d.refused);
       else if (d && d.go) history.go(d.go);
     };
   }
@@ -493,6 +502,22 @@ func webRestrictedBridge(token string, exposeBridge bool, c *driver.WebConfig, r
   parent.postMessage(` + strconv.Quote(token) + `, "*", [channel.port2]);
 })();`
 }
+
+// webRun is run, which runs the app's code in a page that has post: by eval or, where the page's Content Security Policy refuses that, as an inline script. An Evaluate's first script, which comes with its marker, leaves the marker's property in the page; without one the page refused both, and the Evaluate gets refused as its answer.
+const webRun = `const run = (code, marker, refused) => {
+    let evals = true;
+    try { (0, eval)("0"); } catch (_) { evals = false; }
+    try {
+      if (evals) (0, eval)(code);
+      else {
+        const s = document.createElement("script");
+        s.textContent = code;
+        (document.head || document.documentElement).appendChild(s);
+        s.remove();
+      }
+    } catch (err) { console.error(err); }
+    if (marker && !window[marker]) post(refused);
+  };`
 
 // buildRestrictedSrcdoc prepares rawHTML for a restricted srcdoc iframe:
 // it strips disallowed <meta http-equiv="refresh"> redirects, neutralizes

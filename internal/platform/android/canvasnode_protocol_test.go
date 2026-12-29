@@ -28,7 +28,7 @@ func TestCanvasNodeWireAndActionDecode(t *testing.T) {
 		Actions:   driver.CanvasActionIncrement | driver.CanvasActionDecrement | driver.CanvasActionScroll,
 	})
 	var w writer
-	writeDrawing(&w, d)
+	writeDrawing(&w, d, true)
 	r := reader{buf: w.buf}
 	opsLen := int(r.u32())
 	r.buf = r.buf[opsLen:]

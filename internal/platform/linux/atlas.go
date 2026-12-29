@@ -34,13 +34,13 @@ func (p *canvasPlayer) atlas(op *driver.DrawOp) {
 	}
 	src := slot.surfaceOf(0)
 	nat := natural(slot)
-	if src == 0 || nat.Width <= 0 {
+	if src == 0 || nat.Width <= 0 || nat.Height <= 0 {
 		return
 	}
 	makePattern := func(surf uintptr) uintptr {
 		pat := cairoPatternCreateForSurface(surf)
 		cairoPatternSetExtend(pat, 3) // CAIRO_EXTEND_PAD
-		if op.Sampling == driver.ImageSamplingNearest {
+		if op.Sampling() == driver.ImageSamplingNearest {
 			const cairoFilterNearest = 3
 			cairoPatternSetFilter(pat, cairoFilterNearest)
 		}
@@ -66,7 +66,7 @@ func (p *canvasPlayer) atlas(op *driver.DrawOp) {
 
 	cr := p.cr
 	path := cairoCopyPath(cr)
-	k := float64(slot.pic.width) / float64(nat.Width)
+	kx, ky := float64(slot.pic.width)/float64(nat.Width), float64(slot.pic.height)/float64(nat.Height)
 	for _, sprite := range sprites {
 		rgbTint, spriteAlpha := atlasColorParts(sprite.Color)
 		if spriteAlpha == 0 {
@@ -102,13 +102,13 @@ func (p *canvasPlayer) atlas(op *driver.DrawOp) {
 		b := sprite.Rect
 		cairoNewPath(cr)
 		cairoRectangle(cr, 0, 0, float64(b.Size.Width), float64(b.Size.Height))
-		source := cairoMatrix{xx: k, yy: k, x0: k * float64(b.Origin.X), y0: k * float64(b.Origin.Y)}
+		source := cairoMatrix{xx: kx, yy: ky, x0: kx * float64(b.Origin.X), y0: ky * float64(b.Origin.Y)}
 		cairoPatternSetMatrix(pat, &source)
 		p.shadowed(func(cr uintptr) {
 			cairoSave(cr)
 			cairoClip(cr)
 			cairoSetSource(cr, pat)
-			cairoPaintWithAlpha(cr, p.st.alpha*spriteAlpha)
+			p.paintClipped(cr, p.st.alpha*spriteAlpha)
 			cairoRestore(cr)
 		})
 		cairoRestore(cr)
@@ -132,9 +132,8 @@ func (p *canvasPlayer) atlasImages(op *driver.DrawOp, sprites driver.AtlasSprite
 		cairoTransform(p.cr, &m)
 		p.st.alpha = alpha * spriteAlpha
 		w, h := float32(b.Size.Width), float32(b.Size.Height)
-		p.image(&driver.DrawOp{Kind: driver.DrawImage, ImageIndex: op.ImageIndex, Sampling: op.Sampling,
-			Tinted: rgbTint != 0xffffffff, Color: rgbTint, W: w, H: h,
-			X1: float32(b.Origin.X), Y1: float32(b.Origin.Y), X2: w, Y2: h})
+		imgOp := p.drawing.AtlasSpriteImageOp(op, float32(b.Origin.X), float32(b.Origin.Y), w, h, 0, 0, w, h, rgbTint != 0xffffffff, rgbTint)
+		p.image(&imgOp)
 		cairoRestore(p.cr)
 	}
 	p.st.alpha = alpha

@@ -11,16 +11,18 @@ import (
 	"github.com/nsgo-dev/nsgo/internal/driver"
 )
 
-// The caret and pastes of text inputs. The caret is GTK's own: the entry's text widget computes its extents, a text view its cursor locations. A paste is heard from the editor's paste-clipboard signal; GDK reads clipboards asynchronously, so the paste is reported after the text it inserts, with the clipboard's local files, else its image, its HTML (text/html), and its text.
+// The caret and pastes of text inputs. The caret is GTK's own: the entry's text widget computes its extents, a text view its cursor locations. A paste is heard from the editor's paste-clipboard signal or its middle click; GDK reads clipboards asynchronously, so the paste is reported after the text it inserts, with the clipboard's local files, else its image, its HTML (text/html), and its text.
 
 type gdkRectangle struct{ x, y, w, h int32 }
 
-// pasting is the paste being read.
+// pasting is a paste whose clipboard is being read, or done and waiting for those before it.
 type pasting struct {
+	done    bool
 	v       *view
 	clip    uintptr
 	ev      *driver.PasteEvent
 	hasHTML bool
+	noText  bool
 	html    []byte
 }
 
@@ -47,6 +49,7 @@ var (
 	gBytesGetData                    func(uintptr, *uintptr) uintptr
 	gBytesUnref                      func(uintptr)
 	cbPasteClipboard                 uintptr
+	cbPrimaryPaste                   uintptr
 )
 
 func bindPaste() {
@@ -73,11 +76,12 @@ func bindPaste() {
 	purego.RegisterLibFunc(&gBytesGetData, glibLib, "g_bytes_get_data")
 	purego.RegisterLibFunc(&gBytesUnref, glibLib, "g_bytes_unref")
 	cbPasteClipboard = newCallback(pasteClipboardCallback)
+	cbPrimaryPaste = newCallback(primaryPasteCallback)
 }
 
 // caretMoved reports where v's caret is, while its editor has the focus.
 func (w *window) caretMoved(v *view) {
-	if w.focus != v || v.entry == 0 || !v.events.Has(driver.EventCaretMove) {
+	if w.focus != v || v.entry == 0 || w.resting[v] != nil || !v.events.Has(driver.EventCaretMove) {
 		return
 	}
 	var at grapheneRect
@@ -102,32 +106,85 @@ func (w *window) caretMoved(v *view) {
 	w.engine.Dispatch(ev)
 }
 
+// lacksText reports whether formats, a clipboard's, name what it has and no text among it. GTK and gdk_clipboard_read_text_async ask an X11 clipboard for text without looking, and some owners, such as xclip, answer every request with the one thing they have, as a picture's bytes. An owner that names nothing is asked.
+func lacksText(formats uintptr) bool {
+	if formats == 0 || gdkContentFormatsContainGtype(formats, gTypeString) {
+		return false
+	}
+	var n uintptr
+	gdkContentFormatsGetMimeTypes(formats, &n)
+	return n > 0
+}
+
 // pasteClipboardCallback hears the user paste into an editor: it keeps
 // the text out when the input only reports pastes, and reads the
 // clipboard to report it.
 func pasteClipboardCallback(widget uintptr, data uintptr) {
 	w, v := editorOf(widget, data)
-	if v == nil || !v.events.Has(driver.EventPaste) {
-		return
-	}
-	if v.fs.Config.PasteBehavior == driver.PasteReport {
+	clip := gtkWidgetGetClipboard(widget)
+	noText := clip != 0 && lacksText(gdkClipboardGetFormats(clip))
+	if noText {
 		gSignalStopEmissionByName(widget, cstr("paste-clipboard"))
 	}
-	clip := gtkWidgetGetClipboard(widget)
-	if clip == 0 {
+	// A field that takes no text takes no paste either.
+	if v == nil || v.inputConfig().Readonly || v.inputConfig().Disabled {
+		return
+	}
+	if !noText && v.fs.Config.PasteBehavior == driver.PasteReport {
+		gSignalStopEmissionByName(widget, cstr("paste-clipboard"))
+	}
+	w.reportPaste(v, clip, noText)
+}
+
+// setupPrimaryPaste hears the middle click before GTK's own gesture, which
+// inserts the primary selection without emitting paste-clipboard.
+func (w *window) setupPrimaryPaste(v *view, widget uintptr) {
+	click := gtkGestureClickNew()
+	// Count all buttons as GTK's own click gesture does.
+	gtkGestureSingleSetButton(click, 0)
+	gtkEventControllerSetPropagationPhase(click, propagationPhaseCapture)
+	gSignalConnect(click, "pressed", cbPrimaryPaste, w.handle)
+	gtkWidgetAddController(widget, click)
+	w.entries[click] = v
+}
+
+func primaryPasteCallback(gesture uintptr, n int32, x, y float64, data uintptr) {
+	w, v := editorOf(gesture, data)
+	if v == nil || gtkGestureSingleGetCurrentButton(gesture) != 2 || v.inputConfig().Readonly || v.inputConfig().Disabled {
+		return
+	}
+	// GtkText pastes only on the first press; GtkTextView pastes on each.
+	if n != 1 && v.textView == 0 {
+		return
+	}
+	if settings := gtkSettingsGetDefault(); settings != 0 && !settingBool(settings, "gtk-enable-primary-paste") {
+		return
+	}
+	clip := displayPrimaryClipboard()
+	noText := clip != 0 && lacksText(gdkClipboardGetFormats(clip))
+	if noText || v.fs.Config.PasteBehavior == driver.PasteReport {
+		gtkGestureSetState(gesture, gestureClaimed)
+		w.focusEntry(v) // Claiming the gesture also skips GTK's usual focus grab.
+	}
+	w.reportPaste(v, clip, noText)
+}
+
+// reportPaste shares the ordered asynchronous read for both clipboards.
+func (w *window) reportPaste(v *view, clip uintptr, noText bool) {
+	if clip == 0 || !v.events.Has(driver.EventPaste) {
 		return
 	}
 	formats := gdkClipboardGetFormats(clip)
 	hasHTML := formats != 0 && hasPasteHTMLFormat(func(mime string) bool {
 		return gdkContentFormatsContainMimeType(formats, cstr(mime)) != 0
 	})
-	p := &pasting{v: v, clip: clip, ev: &driver.PasteEvent{}, hasHTML: hasHTML}
-	w.paste = p
+	p := &pasting{v: v, clip: clip, ev: &driver.PasteEvent{}, hasHTML: hasHTML, noText: noText}
+	w.pastes = append(w.pastes, p)
 	switch {
 	case formats != 0 && gdkContentFormatsContainGtype(formats, gdkFileListGetType()):
 		gdkClipboardReadValueAsync(clip, gdkFileListGetType(), 0, 0, cbAsync, async(func(source, result uintptr) {
 			value := gdkClipboardReadValueFinish(source, result, 0)
-			if w.closing.Load() || w.paste != p {
+			if w.closing.Load() {
 				return
 			}
 			if value != 0 {
@@ -141,7 +198,7 @@ func pasteClipboardCallback(widget uintptr, data uintptr) {
 			if texture != 0 {
 				defer gObjectUnref(texture)
 			}
-			if w.closing.Load() || w.paste != p {
+			if w.closing.Load() {
 				return
 			}
 			if texture != 0 {
@@ -158,7 +215,7 @@ func pasteClipboardCallback(widget uintptr, data uintptr) {
 
 // pasteHTMLOrText reads text/html asynchronously when offered, then reads plain text and dispatches EventPaste.
 func (w *window) pasteHTMLOrText(p *pasting) {
-	if w.closing.Load() || w.paste != p {
+	if w.closing.Load() {
 		return
 	}
 	if !p.hasHTML {
@@ -172,7 +229,7 @@ func (w *window) pasteHTMLOrText(p *pasting) {
 			w.readPasteText(p)
 			return
 		}
-		if w.closing.Load() || w.paste != p {
+		if w.closing.Load() {
 			closePasteStream(stream)
 			return
 		}
@@ -191,7 +248,7 @@ func (w *window) readPasteHTMLChunk(p *pasting, stream uintptr) {
 		}
 		var n uintptr
 		ptr := gBytesGetData(b, &n)
-		if w.closing.Load() || w.paste != p {
+		if w.closing.Load() {
 			gBytesUnref(b)
 			closePasteStream(stream)
 			return
@@ -224,7 +281,11 @@ func closePasteStream(stream uintptr) {
 }
 
 func (w *window) readPasteText(p *pasting) {
-	if w.closing.Load() || w.paste != p {
+	if w.closing.Load() {
+		return
+	}
+	if p.noText {
+		w.pasteRead(p)
 		return
 	}
 	gdkClipboardReadTextAsync(p.clip, 0, cbAsync, async(func(source, result uintptr) {
@@ -232,15 +293,24 @@ func (w *window) readPasteText(p *pasting) {
 		if s != 0 {
 			defer gFree(s)
 		}
-		if w.closing.Load() || w.paste != p {
+		if w.closing.Load() {
 			return
 		}
-		w.paste = nil
 		if s != 0 {
 			p.ev.Text = goString(s)
 		}
-		if !p.v.deleted {
-			w.engine.Dispatch(driver.Event{Kind: driver.EventPaste, ID: p.v.id, Data: p.ev})
-		}
+		w.pasteRead(p)
 	}))
+}
+
+// pasteRead reports p, whose clipboard is read, once those before it are.
+func (w *window) pasteRead(p *pasting) {
+	p.done = true
+	for len(w.pastes) > 0 && w.pastes[0].done {
+		first := w.pastes[0]
+		w.pastes = w.pastes[1:]
+		if !first.v.deleted {
+			w.engine.Dispatch(driver.Event{Kind: driver.EventPaste, ID: first.v.id, Data: first.ev})
+		}
+	}
 }

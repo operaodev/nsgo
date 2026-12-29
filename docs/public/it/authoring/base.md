@@ -77,7 +77,7 @@ base.Slider{
 }
 ```
 
-`Axis` lo mette in verticale, `Marks` aggiunge tacche, e `OnChangeEnd` segnala la fine di un trascinamento.
+`Axis` lo mette in verticale, `Marks` aggiunge tacche, e `OnChangeEnd` segnala la fine di un trascinamento o il rilascio di un tasto tenuto premuto.
 
 ## Rating
 
@@ -176,3 +176,24 @@ base.EmojiPicker{
 ```
 
 `ui.EmojiPicker` è la forma con tema. `base.EmojiByShortcode` risolve uno shortcode inglese esatto (come `:wave:` o `:wave_tone3:`) nel corrispondente `base.Emoji` localizzato.
+
+## Dock e pannelli ridimensionabili
+
+`dock.Area` (`base/dock`, con tema come `ui.DockArea`) organizza gruppi di schede e suddivisioni con dock opzionali a sinistra, a destra e in basso, mentre `base.ResizablePanelGroup` ridimensiona i pannelli lungo un asse:
+
+```go
+dock.Area{
+	Layout:         layout.Get,
+	OnLayoutChange: layout.Set,
+	HandleStyle:    core.Style{Background: core.ColorBorder},
+	HandleStyleOf: func(h dock.Handle) core.Style {
+		if h.State.Active() {
+			return core.Style{Background: core.ColorAccent}
+		}
+		return core.Style{}
+	},
+	RenderPanel: renderPanel,
+}
+```
+
+`HandleStyleOf`, `HandleThumbStyleOf`, `RenderHandle` e `OnHandleStateChange` seguono il `base.ResizeHandleState` di ciascun divisore (`HandleIdle`, `HandleHovered`, `HandlePressed`, `HandleDragging`) così il divisore trascinato resta evidenziato anche fuori dalla sua fascia di 3 punti, mentre `OnDividerDrag` riporta le dimensioni in tempo reale.

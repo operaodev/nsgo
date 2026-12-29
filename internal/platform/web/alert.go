@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"slices"
 	"syscall/js"
+	"time"
 	"unicode/utf16"
 
 	"github.com/nsgo-dev/nsgo/desktop/locales"
@@ -19,8 +20,10 @@ type alert struct {
 	cancel int // the action Escape chooses, or -1
 	// cancelable: Escape and a press outside close it without an action.
 	cancelable bool
-	layer      js.Value
-	buttons    []js.Value
+	// streak marks the presses it opened on, whose next one does not close it.
+	streak  uint64
+	layer   js.Value
+	buttons []js.Value
 	// input is its text field, undefined without one.
 	input     js.Value
 	order     []int    // the action of each button
@@ -30,17 +33,15 @@ type alert struct {
 
 // showAlert draws c over the page and its app, which keep running.
 func (s *surface) showAlert(c *driver.AlertConfig) {
-	ink, panel, line, muted, danger := "#1f2328", "#ffffff", "#d0d7de", "#59636e", "#cf222e"
-	if s.env.Dark {
-		ink, panel, line, muted, danger = "#e6edf3", "#2d333b", "#444c56", "#9198a1", "#ff7b72"
-	}
+	pal := alertPalette(s.env.Dark)
+	ink, panel, line, muted, danger := pal.ink, pal.panel, pal.line, pal.muted, pal.danger
 	add := func(tag string, parent js.Value, style map[string]string) js.Value {
 		el := s.doc.Call("createElement", tag)
 		setStyle(el, style)
 		parent.Call("appendChild", el)
 		return el
 	}
-	a := &alert{id: c.ID, cancel: -1, cancelable: c.Cancelable, restore: s.doc.Get("activeElement")}
+	a := &alert{id: c.ID, cancel: -1, cancelable: c.Cancelable, streak: s.streak.Open(time.Now(), 0), restore: s.doc.Get("activeElement")}
 	// An action sheet rises from the bottom with its actions stacked.
 	align, direction, justify := "center", "row", "flex-end"
 	if c.Sheet {
@@ -159,7 +160,8 @@ func (s *surface) showAlert(c *driver.AlertConfig) {
 		}
 	})
 	a.listeners.on(a.layer, "click", func(e js.Value) {
-		if e.Get("target").Equal(a.layer) && a.cancelable {
+		// A click with no detail is no pointer's.
+		if e.Get("target").Equal(a.layer) && a.cancelable && (e.Get("detail").Int() == 0 || !s.streak.Carried(a.streak)) {
 			s.answer(a, a.cancel)
 		}
 	})
@@ -247,7 +249,7 @@ func (s *surface) alertField(a *alert, c *driver.AlertConfig, actions []driver.A
 	enable()
 	a.listeners.on(a.input, "input", func(js.Value) { enable() })
 	a.listeners.on(a.input, "keydown", func(e js.Value) {
-		if e.Get("key").String() != "Enter" || e.Get("isComposing").Bool() || enter < 0 || a.buttons[enter].Get("disabled").Bool() {
+		if e.Get("key").String() != "Enter" || composingKey(e) || enter < 0 || a.buttons[enter].Get("disabled").Bool() {
 			return
 		}
 		e.Call("preventDefault")

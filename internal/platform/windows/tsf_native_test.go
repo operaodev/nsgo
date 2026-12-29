@@ -95,7 +95,6 @@ type tsfTestService struct {
 
 func newTSFTestService() (*tsfTestService, error) {
 	s := &tsfTestService{sink: &tsfTestSession{vtbl: &tsfTestCompSinkVtbl, iid: iidTfCompositionSink}}
-	s.pin.Pin(s.sink)
 	if hr, _, _ := coCreateInstance.Call(uintptr(unsafe.Pointer(&clsidTFThreadMgr)), 0, clsctxInprocServer,
 		uintptr(unsafe.Pointer(&iidTfThreadMgr)), uintptr(unsafe.Pointer(&s.threadMgr))); failed(hr) || s.threadMgr == nil {
 		return nil, fmt.Errorf("no TSF thread manager: %#x", uint32(hr))
@@ -104,7 +103,42 @@ func newTSFTestService() (*tsfTestService, error) {
 		s.threadMgr.release()
 		return nil, fmt.Errorf("ITfThreadMgr::Activate: %#x", uint32(hr))
 	}
+	// Pin last: only close unpins, and a failure returns no service to close.
+	s.pin.Pin(s.sink)
 	return s, nil
+}
+
+// startTSFTestService returns a new service. Where TSF is unavailable it
+// skips the test if the session has no desktop, as over SSH, and fails it
+// on a desktop, which always has TSF.
+func startTSFTestService(t *testing.T) *tsfTestService {
+	t.Helper()
+	s, err := newTSFTestService()
+	if err != nil {
+		if !hasVisibleDesktop() {
+			t.Skipf("the session has no desktop: %v", err)
+		}
+		t.Fatal(err)
+	}
+	return s
+}
+
+// hasVisibleDesktop reports whether the process's window station can show
+// windows, which a service's, and so an SSH session's, cannot. It reports
+// true when Windows does not say.
+func hasVisibleDesktop() bool {
+	const (
+		uoiFlags   = 1 // UOI_FLAGS
+		wsfVisible = 1 // WSF_VISIBLE
+	)
+	var flags struct { // USEROBJECTFLAGS
+		inherit, reserved int32
+		flags             uint32
+	}
+	station, _, _ := user32.NewProc("GetProcessWindowStation").Call()
+	ok, _, _ := user32.NewProc("GetUserObjectInformationW").Call(station, uoiFlags,
+		uintptr(unsafe.Pointer(&flags)), unsafe.Sizeof(flags), 0)
+	return ok == 0 || flags.flags&wsfVisible != 0
 }
 
 func (s *tsfTestService) close() {
@@ -238,15 +272,14 @@ func TestTSFCompositionReachesField(t *testing.T) {
 			}
 			hwnd := startApp(t, title, app, 320, 80)
 			waitForTitle(t, hwnd, title+"||focus", 5*time.Second)
+			waitForIME(t, hwnd)
 			var service *tsfTestService
 			step := func(desc string, fn func(w *window) error) {
 				t.Helper()
 				var err error
 				onMain(t, hwnd, func(w *window) {
 					if service == nil {
-						if service, err = newTSFTestService(); err != nil {
-							return
-						}
+						service = startTSFTestService(t)
 					}
 					err = fn(w)
 				})
@@ -333,6 +366,7 @@ func TestTSFCompositionBox(t *testing.T) {
 	}
 	hwnd := startApp(t, title, app, 320, 80)
 	waitForTitle(t, hwnd, title+"|focus", 5*time.Second)
+	waitForIME(t, hwnd)
 	var service *tsfTestService
 	var want rect
 	defer onMain(t, hwnd, func(*window) {
@@ -347,10 +381,7 @@ func TestTSFCompositionBox(t *testing.T) {
 				t.Fatal("no focused RichEdit field")
 			}
 			if service == nil {
-				var err error
-				if service, err = newTSFTestService(); err != nil {
-					t.Fatal(err)
-				}
+				service = startTSFTestService(t)
 				in.re.setSel(1<<20, 1<<20)
 				topLeft, bottomRight, ok := in.compositionBox()
 				if !ok {

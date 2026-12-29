@@ -417,6 +417,9 @@ const (
 	ExpandSelection, ShrinkSelection                   Command = "expandSelection", "shrinkSelection"
 	UndoSelection, RedoSelection                       Command = "undoSelection", "redoSelection"
 	SplitSelectionIntoLines                            Command = "splitSelectionIntoLines"
+	// ToggleTabMovesFocus gives Tab and Shift+Tab to the keyboard focus, so
+	// that it can leave the editor, and back to indenting.
+	ToggleTabMovesFocus Command = "toggleTabMovesFocus"
 )
 
 // Styles are the styles of the editor's parts, its whole look. A state's
@@ -501,14 +504,17 @@ type Editor struct {
 	// string joins on every keystroke.
 	OnEdit func(EditEvent)
 	// Language is a language's name, alias, extension or file name ("go",
-	// "rs", "main.ts", "Dockerfile"): its comments, brackets, indentation
+	// "rs", "main.ts", "query.sql", "Dockerfile"): its comments, brackets, indentation
 	// and colors. Plain text without one.
 	Language string
 	// LanguageFunc replaces Language and updates highlighting and language
 	// rules in place when the signals it reads change.
 	LanguageFunc func() string
 	Placeholder  string
-	ReadOnly     bool
+	// ReadOnly keeps the text as it is, while moves, selections, copying and
+	// search go on. Tab and Shift+Tab then move the focus, as they do in an
+	// editable editor after ToggleTabMovesFocus.
+	ReadOnly bool
 	// ReadOnlyFunc replaces ReadOnly and updates editability in place when
 	// the signals it reads change, dismissing active completions, inline
 	// completions and snippet sessions while read-only.
@@ -517,6 +523,10 @@ type Editor struct {
 	// NoLineNumbers hides the numbers; SoftWrap wraps long lines at the
 	// editor's width.
 	NoLineNumbers, SoftWrap bool
+	// SoftWrapFunc replaces SoftWrap and wraps or unwraps in place when the
+	// signals it reads change: the line at the top of the viewport stays
+	// there, and undo steps, selections and folds stay.
+	SoftWrapFunc func() bool
 	// TabSize is the columns of a tab and of an indentation level, and
 	// HardTabs indents with tabs; the language's when 0 and false.
 	TabSize  int
@@ -539,10 +549,14 @@ type Editor struct {
 	// lines; NoActiveLine and NoIndentGuides those parts.
 	NoHighlighting, NoAutoClose, NoAutoIndent bool
 	NoActiveLine, NoIndentGuides              bool
-	// FontFamily (the monospaced font when empty), FontSize (13) and
-	// LineHeight (20): the editor measures its text in them.
+	// FontFamily (the monospaced font when empty), FontSize (13) and LineHeight (20): the editor measures its text in them. Both sizes, and those a LineStyle sets, follow the user's text size as a core.Text's do.
+	// FontSizeFunc and LineHeightFunc replace FontSize and LineHeight while set.
+	// They are tracked, and a change lays the mounted editor out again with the
+	// new size, keeping its place.
 	FontFamily           string
 	FontSize, LineHeight core.Points
+	FontSizeFunc         func() core.Points
+	LineHeightFunc       func() core.Points
 	// ShowWhitespaces marks spaces and tabs; Rulers draws a line at each
 	// of its columns.
 	ShowWhitespaces bool

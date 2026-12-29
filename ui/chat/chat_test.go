@@ -379,6 +379,49 @@ func TestComposer(t *testing.T) {
 	})
 }
 
+func TestComposerLabelsFollowTheirFuncs(t *testing.T) {
+	for _, tokens := range []bool{false, true} {
+		var german, running *core.Signal[bool]
+		app := start(t, desktopEnv, func(cx *core.Scope) core.Node {
+			german, running = core.NewSignal(cx, false), core.NewSignal(cx, false)
+			draft := core.NewSignal(cx, "")
+			in := func(en, de string) func() string {
+				return func() string {
+					if german.Get() {
+						return de
+					}
+					return en
+				}
+			}
+			c := Composer{
+				Draft: draft.Get, OnDraftChange: draft.Set, Running: running.Get,
+				LabelFunc: in("Message", "Nachricht"), SendLabelFunc: in("Send", "Senden"), StopLabelFunc: in("Stop", "Anhalten"),
+			}
+			if tokens {
+				tokenDraft := core.NewSignalFunc(cx, Draft{}, Draft.Equal)
+				c.Draft, c.OnDraftChange, c.Tokens, c.OnTokensChange = nil, nil, tokenDraft.Get, tokenDraft.Set
+			}
+			return c
+		})
+		for _, want := range []struct {
+			german            bool
+			label, send, stop string
+		}{{false, "Message", "Send", "Stop"}, {true, "Nachricht", "Senden", "Anhalten"}} {
+			app.Post(func() { german.Set(want.german); running.Set(false) })
+			app.Settle()
+			if got := app.Find("id:composer").Props.Label; got != want.label {
+				t.Errorf("tokens %v: the editor's label = %q, want %q", tokens, got, want.label)
+			}
+			app.Find("role:button " + want.send)
+			app.Find("text:" + want.send)
+			app.Post(func() { running.Set(true) })
+			app.Settle()
+			app.Find("role:button " + want.stop)
+			app.Find("text:" + want.stop)
+		}
+	}
+}
+
 func TestComposerSendsComposedWord(t *testing.T) {
 	var sent []string
 	app := start(t, desktopEnv, func(cx *core.Scope) core.Node {
@@ -921,7 +964,7 @@ func startTriggers(t *testing.T) (*nsgotest.App, *triggerStage) {
 	}
 	app := start(t, desktopEnv, func(cx *core.Scope) core.Node {
 		s.draft, s.attached = core.NewSignal(cx, ""), core.NewSignal(cx, "")
-		return Composer{Draft: s.draft.Get, OnDraftChange: func(v string) { s.changes++; s.draft.Set(v) }, Label: "Message", SendLabel: "Send", SuggestLabel: "Files",
+		return Composer{Draft: s.draft.Get, OnDraftChange: func(v string) { s.changes++; s.draft.Set(v) }, Label: "Message", SendLabel: "Send", SuggestLabel: "Files", SuggestSeveral: true,
 			OnSend:         func() { s.sent = append(s.sent, s.draft.GetUntracked()); s.draft.Set("") },
 			Suggest:        matching(file("readme", "README.md")),
 			Attachments:    func(*core.Scope) core.Node { return core.Text{ContentFunc: s.attached.Get} },
@@ -1014,6 +1057,22 @@ func TestComposerTriggerOnAccept(t *testing.T) {
 	}
 }
 
+// TestComposerTakesSeveralRows attaches two issues and inserts a file for one query each time the command key is down, and sends nothing.
+func TestComposerTakesSeveralRows(t *testing.T) {
+	app, s := startTriggers(t)
+	app.Type("id:composer", "fix #1")
+	app.Key("mod+enter")
+	app.Key("down")
+	app.Key("mod+enter")
+	if want := []string{"issue-12@0", "issue-13@1"}; !slices.Equal(s.accepted, want) || s.draft.GetUntracked() != "fix #1" || len(s.sent) != 0 || !app.Exists("id:composer-suggestions") {
+		t.Fatalf("accepted %q, draft %q, sent %q, list shown %v", s.accepted, s.draft.GetUntracked(), s.sent, app.Exists("id:composer-suggestions"))
+	}
+	app.Key("enter")
+	if s.draft.GetUntracked() != "fix " || app.Exists("id:composer-suggestions") {
+		t.Fatalf("draft %q, list shown %v after Return", s.draft.GetUntracked(), app.Exists("id:composer-suggestions"))
+	}
+}
+
 // TestComposerFooterHidesWithKeyboard leaves the footer out while the
 // software keyboard shows.
 func TestComposerFooterHidesWithKeyboard(t *testing.T) {
@@ -1089,6 +1148,22 @@ func TestEffortStaysOpen(t *testing.T) {
 	app.Advance(time.Second)
 	if chosen != "low" || !app.Exists("id:effort-bar") {
 		t.Fatalf("chose %q, want the middle level with the panel open", chosen)
+	}
+}
+
+// TestEffortNamesFitAtFontScale gives each level's name the room it takes at the user's text size.
+func TestEffortNamesFitAtFontScale(t *testing.T) {
+	e := desktopEnv
+	e.FontScale = 2
+	var needed float32
+	app := start(t, e, func(cx *core.Scope) core.Node {
+		needed = cx.MeasureText("Extended", core.Font{Size: 23, Weight: ui.Semibold}).Width
+		return EffortPicker{Label: "Effort", Selected: func() string { return "low" }, TestID: "effort", Levels: []Option{{ID: "low", Label: "Low"}, {ID: "long", Label: "Extended"}, {ID: "max", Label: "Top"}}}
+	})
+	app.Press("id:effort")
+	app.Settle()
+	if got := app.Find("text:Extended").Frame.Size.Width; float32(got) < needed {
+		t.Fatalf("a name that takes %v has %v of room", needed, got)
 	}
 }
 
@@ -1407,6 +1482,61 @@ func TestConversationKeepsTheTurnReadAsOlderTurnsArrive(t *testing.T) {
 	h.app.Settle()
 	if got := h.app.Find(read).WindowFrame(); math.Abs(float64(got.Origin.Y-before.Origin.Y)) > 1 {
 		t.Fatalf("%s moved from %v to %v as older turns arrived", read, before.Origin.Y, got.Origin.Y)
+	}
+}
+
+// A transcript that follows its end stays there as what is below it, such as a composer, grows and shrinks, and one the user scrolled up keeps its place.
+func TestConversationKeepsTheEndAsItsViewportChanges(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		build func(s *ConversationState, turns []core.Node) core.Node
+	}{
+		{"plain", func(s *ConversationState, turns []core.Node) core.Node {
+			return Conversation{State: s, JumpLabel: "Latest", TestID: "transcript", Children: turns}
+		}},
+		{"floating", func(s *ConversationState, turns []core.Node) core.Node {
+			return FloatingConversation{State: s, JumpLabel: "Latest", TestID: "transcript", Children: turns}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var state *ConversationState
+			var dock *core.Signal[core.Points]
+			app := start(t, desktopEnv, func(cx *core.Scope) core.Node {
+				state, dock = NewConversationState(cx), core.NewSignal(cx, core.Points(80))
+				turns := make([]core.Node, 20)
+				for i := range turns {
+					turns[i] = core.View{TestID: "turn-" + strconv.Itoa(i), Style: core.Style{Height: core.Pt(160)}}
+				}
+				return core.View{Style: core.Style{Height: core.Pt(600)}, Children: []core.Node{
+					tc.build(state, turns),
+					core.View{Style: core.Style{FlexShrink: core.NoShrink}, StyleFunc: func() core.Style { return core.Style{Height: core.Pt(dock.Get())} }},
+				}}
+			})
+			below := func() core.Points {
+				last, viewport := app.Find("id:turn-19").WindowFrame(), app.Find("id:transcript").WindowFrame()
+				return viewport.Origin.Y + viewport.Size.Height - last.Origin.Y - last.Size.Height
+			}
+			resize := func(height core.Points) {
+				app.Post(func() { dock.Set(height) })
+				app.Settle()
+			}
+			room := below()
+			if room < 0 {
+				t.Fatalf("the last turn ends %v below the viewport as the transcript opens", -room)
+			}
+			for _, height := range []core.Points{240, 400, 80} {
+				resize(height)
+				if got := below(); math.Abs(float64(got-room)) > 1 || !state.AtLatest() {
+					t.Fatalf("with %v below the transcript its last turn has %v of room, want %v; at the latest turn: %v", height, got, room, state.AtLatest())
+				}
+			}
+			app.Scroll("id:transcript", -900)
+			top := app.Find("id:turn-10").WindowFrame().Origin.Y
+			resize(240)
+			if got := app.Find("id:turn-10").WindowFrame().Origin.Y; math.Abs(float64(got-top)) > 1 || state.AtLatest() {
+				t.Fatalf("a transcript scrolled up moved from %v to %v; at the latest turn: %v", top, got, state.AtLatest())
+			}
+		})
 	}
 }
 

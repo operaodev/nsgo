@@ -5,6 +5,7 @@ import (
 	"math"
 	"strings"
 
+	"github.com/nsgo-dev/nsgo/desktop/locales"
 	"github.com/nsgo-dev/nsgo/internal/driver"
 )
 
@@ -41,6 +42,10 @@ type watchAccess struct {
 // watchAccessOf maps a view's kind, props, events and plain text to the
 // accessibility state Host.swift applies to its SwiftUI node.
 func watchAccessOf(kind driver.ViewKind, p *driver.ViewProps, events driver.EventMask, plainText string, inputDisabled bool) watchAccess {
+	return watchAccessOfIn(kind, p, events, plainText, inputDisabled, "")
+}
+
+func watchAccessOfIn(kind driver.ViewKind, p *driver.ViewProps, events driver.EventMask, plainText string, inputDisabled bool, lang string) watchAccess {
 	var a watchAccess
 	if p.ElementsHidden {
 		a.flags |= accessHidden
@@ -56,16 +61,20 @@ func watchAccessOf(kind driver.ViewKind, p *driver.ViewProps, events driver.Even
 		a.label = plainText
 	}
 	a.hint = p.HelpText()
-	a.value = watchSpokenValue(p)
+	a.value = watchSpokenValueIn(p, lang)
 
 	role := p.Role
-	if role == driver.RoleStatus && kind == driver.KindText {
+	switch {
+	case (role == driver.RoleStatus || role == driver.RoleTimer) && kind == driver.KindText:
 		role = driver.RoleText
+	case role == driver.RoleListItem:
+		// SwiftUI has no list item; one is a plain view, whose contents VoiceOver reads one by one.
+		role = driver.RoleNone
 	}
 	switch role {
-	case driver.RoleRadioGroup, driver.RoleTabList, driver.RoleMenu, driver.RoleDialog, driver.RoleAlertDialog, driver.RoleAlert, driver.RoleStatus,
+	case driver.RoleRadioGroup, driver.RoleTabList, driver.RoleMenu, driver.RoleDialog, driver.RoleAlertDialog, driver.RoleAlert, driver.RoleStatus, driver.RoleTimer,
 		driver.RoleTable, driver.RoleGrid, driver.RoleTreeGrid, driver.RoleRowGroup, driver.RoleRow, driver.RoleListbox, driver.RoleGroup,
-		driver.RoleRegion, driver.RoleNavigation, driver.RoleTree, driver.RoleToolbar:
+		driver.RoleRegion, driver.RoleNavigation, driver.RoleTree, driver.RoleToolbar, driver.RoleTabPanel, driver.RoleList:
 		if p.Role == driver.RoleTabList {
 			a.traits |= traitTabBar
 		}
@@ -99,11 +108,11 @@ func watchAccessOf(kind driver.ViewKind, p *driver.ViewProps, events driver.Even
 	if p.Selected || p.Pressed {
 		a.traits |= traitSelected
 	}
-	if p.Busy {
+	if p.Busy || p.Role == driver.RoleTimer {
 		a.traits |= traitUpdatesFrequently
 	}
 
-	element := p.Role != driver.RoleNone || kind == driver.KindText || pressable || a.label != "" || p.Accessible == driver.AccessibleYes
+	element := role != driver.RoleNone || kind == driver.KindText || pressable || a.label != "" || p.Accessible == driver.AccessibleYes || p.Current != driver.AccessibilityCurrentNone
 	if p.Accessible == driver.AccessibleNo || p.Role == driver.RoleTextField || kind == driver.KindInput {
 		element = false
 	}
@@ -116,18 +125,22 @@ func watchAccessOf(kind driver.ViewKind, p *driver.ViewProps, events driver.Even
 // watchSpokenValue is the value VoiceOver reads: the value's text or range
 // percentage followed by states SwiftUI has no dedicated trait for.
 func watchSpokenValue(p *driver.ViewProps) string {
+	return watchSpokenValueIn(p, "")
+}
+
+func watchSpokenValueIn(p *driver.ViewProps, lang string) string {
 	var parts []string
 	val := p.Value
 	switch {
 	case val.Text != "":
 		parts = append(parts, val.Text)
-	case val.IsRange():
+	case val.IsRange() && !val.NoNow:
 		parts = append(parts, fmt.Sprintf("%g%%", math.Round(float64((val.Now-val.Min)/(val.Max-val.Min)*100))))
 	}
-	return strings.Join(append(parts, watchSpokenStates(p)...), ", ")
+	return strings.Join(append(parts, watchSpokenStatesIn(p, lang)...), locales.In(lang).SpokenSeparator())
 }
 
-func watchSpokenStates(p *driver.ViewProps) []string {
+func watchSpokenStatesIn(p *driver.ViewProps, lang string) []string {
 	var parts []string
 	switch p.Role {
 	case driver.RoleCheckbox, driver.RoleSwitch, driver.RoleRadio, driver.RoleMenuItemCheckbox, driver.RoleMenuItemRadio:
@@ -146,6 +159,9 @@ func watchSpokenStates(p *driver.ViewProps) []string {
 		} else {
 			parts = append(parts, "collapsed")
 		}
+	}
+	if cur := locales.CurrentState(lang, p.Current); cur != "" {
+		parts = append(parts, cur)
 	}
 	if p.Invalid {
 		parts = append(parts, "invalid data")

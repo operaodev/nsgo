@@ -2,6 +2,7 @@ package core
 
 import (
 	"fmt"
+	"slices"
 	"testing"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
@@ -33,6 +34,38 @@ func TestScopeTextMeasurementsFollowFontChanges(t *testing.T) {
 	h.commit()
 	if measurements != 2 {
 		t.Fatal("idle commit measured the text again")
+	}
+}
+
+func TestScopeNewDrawingAlignsTextAsACanvas(t *testing.T) {
+	// The tree's engine lays text out twice as wide as the approximation, so a drawing that approximated would place centered text elsewhere.
+	registered := true
+	font := Font{Size: 32}
+	// record draws the label and returns its text op, the last.
+	record := func(d *Drawing) driver.DrawOp {
+		d.SetTextAlign(TextAlignCenter).SetTextBaseline(BaselineMiddle).FillText("WIiiiil 1200", 300, 50, font)
+		return d.Ops[len(d.Ops)-1]
+	}
+	var scope *Scope
+	h := newHost(t, Size{Width: 600, Height: 100}, nil)
+	h.tree = NewTree(h.root, fontEngine{&registered})
+	h.tree.Resize(Size{Width: 600, Height: 100}, Geometry{})
+	h.tree.Mount(func(cx *Scope) Node {
+		scope = cx
+		return Canvas{TestID: "c", Style: Style{Width: Pt(600), Height: Pt(100)}, Draw: func(d *Drawing, _ Size) { record(d) }}
+	})
+	h.commit()
+	ops := h.find("c").canvas.drawing.Ops
+	want := ops[len(ops)-1]
+	got := record(scope.NewDrawing())
+	if got.X1 != want.X1 || got.Y1 != want.Y1 {
+		t.Fatalf("Scope.NewDrawing placed the text at (%v, %v), want the canvas's (%v, %v)", got.X1, got.Y1, want.X1, want.Y1)
+	}
+	if approx := record(NewDrawing(nil)); approx.X1 == want.X1 {
+		t.Fatalf("the approximation's X1 %v equals the engine's, so the test cannot tell them apart", approx.X1)
+	}
+	if got := record(NewRoot(RootOptions{}).NewDrawing()); got.X1 != record(NewDrawing(nil)).X1 {
+		t.Fatalf("Scope.NewDrawing outside a tree placed the text at %v, want the approximation's", got.X1)
 	}
 }
 
@@ -431,7 +464,7 @@ func TestCanvasSemanticColorsFollowThemeAndInkWithoutRedraw(t *testing.T) {
 		if want := pal.Text.Faded(0.25); d.Ops[2].Color != want {
 			t.Errorf("%s: shadow = %#x, want %#x", label, d.Ops[2].Color, want)
 		}
-		if g := d.Ops[4].Gradient; g.Stops[0].Color != pal.Accent || g.Stops[1].Color != current {
+		if g := d.OpGradient(&d.Ops[4]); g.Stops[0].Color != pal.Accent || g.Stops[1].Color != current {
 			t.Errorf("%s: gradient stops = (%#x, %#x), want (%#x, %#x)", label, g.Stops[0].Color, g.Stops[1].Color, pal.Accent, current)
 		}
 		if d.Ops[5].Color != pal.Danger {
@@ -516,5 +549,31 @@ func TestCanvasSemanticColorsFollowThemeAndInkWithoutRedraw(t *testing.T) {
 	b = h.commit()
 	if emitted(b, "root-canvas") != nil {
 		t.Fatal("literal-only canvas re-emitted on appearance switch")
+	}
+}
+
+func TestPathGrowAndReset(t *testing.T) {
+	p := (&Path{}).Grow(8).MoveTo(0, 0).LineTo(30, 0).LineTo(30, 40)
+	if got := p.Length(); got != 70 {
+		t.Fatalf("Length = %v, want 70", got)
+	}
+	if x, y := p.PointAt(30); x != 30 || y != 0 {
+		t.Fatalf("PointAt(30) = (%v, %v), want (30, 0)", x, y)
+	}
+	if segs := slices.Collect(p.Segments()); len(segs) != 3 {
+		t.Fatalf("len(Segments) = %d, want 3", len(segs))
+	}
+
+	p.Reset().MoveTo(0, 0).LineTo(0, 12).LineTo(5, 12)
+	if got := p.Length(); got != 17 {
+		t.Fatalf("Length after Reset = %v, want 17", got)
+	}
+	if x, y := p.PointAt(12); x != 0 || y != 12 {
+		t.Fatalf("PointAt(12) after Reset = (%v, %v), want (0, 12)", x, y)
+	}
+	d := NewDrawing(nil)
+	d.FillPath(p, NonZero)
+	if !d.PathContains(p, 1, 11, NonZero) {
+		t.Fatal("expected point inside reset+rebuilt core.Path")
 	}
 }

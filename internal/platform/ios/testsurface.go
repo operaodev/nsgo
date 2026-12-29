@@ -96,7 +96,6 @@ func init() {
 		if event == 0 {
 			return
 		}
-		const eventTypeTouches = 0 // UIEventTypeTouches
 		if objc.Send[int](event, sel("type")) != eventTypeTouches {
 			return
 		}
@@ -388,7 +387,7 @@ func (t *testSurface) dispatchSyntheticTouch(touchID int, phase driver.GesturePh
 		}},
 		Time: time.Since(t.s.epoch),
 	}
-	t.s.captureTouches(&ev)
+	t.s.captureTouches(&ev, t.s.native)
 	t.s.engine.Dispatch(ev)
 }
 
@@ -842,6 +841,25 @@ func (t *testSurface) dragDevice(w objc.ID, path []driver.Point) error {
 				t.dispatchSyntheticTouch(touchID, driver.GestureChanged, curSurface)
 			}
 			if panView != nil && int(panView.id) < len(t.s.views) && t.s.views[panView.id] == panView {
+				if t.s.fingers.keepsFrom(panView) {
+					if panning {
+						d := driver.Point{X: curSurface.X - startSurface.X, Y: curSurface.Y - startSurface.Y}
+						local, page := t.viewPointAndPage(w, panView, pt)
+						panView.report(driver.Event{
+							Kind:           driver.EventPan,
+							Phase:          driver.GestureCancelled,
+							Point:          d,
+							Position:       driver.Point{X: driver.Points(local.X), Y: driver.Points(local.Y)},
+							PagePosition:   driver.Point{X: driver.Points(page.X), Y: driver.Points(page.Y)},
+							ScreenPosition: pt,
+							Pointer:        driver.PointerTouch,
+						})
+					}
+					panning = false
+					panView = nil
+				}
+			}
+			if panView != nil && int(panView.id) < len(t.s.views) && t.s.views[panView.id] == panView {
 				d := driver.Point{X: curSurface.X - startSurface.X, Y: curSurface.Y - startSurface.Y}
 				if !panning {
 					switch panView.viewProps().PanActivation.Decide(d) {
@@ -920,7 +938,9 @@ func (t *testSurface) Scroll(at driver.Point, delta driver.Point) error {
 		return err
 	}
 	if t.useSimulatorHID() {
-		fingerAlong(w, []driver.Point{at, {X: at.X - delta.X, Y: at.Y - delta.Y}}, 0)
+		if path := testhost.TouchScroll(at, delta); path != nil {
+			fingerAlong(w, path, 0)
+		}
 		return nil
 	}
 	return t.scrollDevice(w, at, delta)
@@ -961,13 +981,21 @@ func (t *testSurface) scrollDevice(w objc.ID, at, delta driver.Point) error {
 			if !objc.Send[bool](n, selIsKindOf, scrollClass) || !objc.Send[bool](n, sel("isScrollEnabled")) {
 				continue
 			}
+			d := delta
+			if sv := scrollView(n); sv != nil {
+				var ok bool
+				d, ok = deviceScrollAxisDelta(delta, !sv.sc.config.Zooms(), sv.sc.config.Behavior.NoScroll, sv.sc.config.Horizontal)
+				if !ok {
+					continue
+				}
+			}
 			cur := objc.Send[apple.CGPoint](n, selContentOffset)
 			size := objc.Send[apple.CGSize](n, sel("contentSize"))
 			in := objc.Send[edgeInsets](n, sel("adjustedContentInset"))
 			seen := objc.Send[apple.CGRect](n, selBounds).Size
 			to, canMove := clampScrollOffset(
 				driver.Point{X: driver.Points(cur.X), Y: driver.Points(cur.Y)},
-				delta,
+				d,
 				driver.Size{Width: driver.Points(size.Width), Height: driver.Points(size.Height)},
 				driver.Size{Width: driver.Points(seen.Width), Height: driver.Points(seen.Height)},
 				driver.Points(in.Top), driver.Points(in.Left), driver.Points(in.Bottom), driver.Points(in.Right),
@@ -1118,7 +1146,13 @@ func (t *testSurface) Commit(text string) error {
 // usages are the USB HID keyboard usages of the keys tests name.
 var usages = map[string]uint32{
 	"enter": 0x28, "return": 0x28, "escape": 0x29, "backspace": 0x2a, "tab": 0x2b, "space": 0x2c,
-	"right": 0x4f, "left": 0x50, "down": 0x51, "up": 0x52, "delete": 0x4c,
+	"printscreen": 0x46, "insert": 0x49, "home": 0x4a, "pageup": 0x4b, "delete": 0x4c, "end": 0x4d, "pagedown": 0x4e,
+	"right": 0x4f, "left": 0x50, "down": 0x51, "up": 0x52,
+	"f1": 0x3a, "f2": 0x3b, "f3": 0x3c, "f4": 0x3d, "f5": 0x3e, "f6": 0x3f,
+	"f7": 0x40, "f8": 0x41, "f9": 0x42, "f10": 0x43, "f11": 0x44, "f12": 0x45,
+	"f13": 0x68, "f14": 0x69, "f15": 0x6a, "f16": 0x6b, "f17": 0x6c, "f18": 0x6d,
+	"f19": 0x6e, "f20": 0x6f, "f21": 0x70, "f22": 0x71, "f23": 0x72, "f24": 0x73,
+	"-": 0x2d, "=": 0x2e, "[": 0x2f, "]": 0x30, "\\": 0x31, ";": 0x33, "'": 0x34, "`": 0x35, ",": 0x36, ".": 0x37, "/": 0x38,
 	"+":     0x57, // keypad plus
 	"shift": 0xe1, "ctrl": 0xe0, "control": 0xe0, "alt": 0xe2, "option": 0xe2, "mod": 0xe3, "cmd": 0xe3, "command": 0xe3, "meta": 0xe3,
 }
@@ -1339,7 +1373,12 @@ func (t *testSurface) keyDevice(w objc.ID, key string) error {
 		consumed := false
 		var keyDownTarget driver.NodeID
 		keyDownSent := false
-		if !t.s.editing() {
+		if t.s.editing() {
+			if v := t.s.passingField(parsed, mods); v != nil {
+				keyDownTarget = v.id
+				consumed, keyDownSent, _ = t.s.engine.DispatchKeyDownTimeout(driver.Event{Kind: driver.EventKeyDown, ID: v.id, Text: parsed, Modifiers: mods}, apple.KeyDownWait)
+			}
+		} else {
 			v := t.s.focused
 			if v != nil && (int(v.id) >= len(t.s.views) || t.s.views[v.id] != v || !v.events.Has(driver.EventKeyDown)) {
 				v = nil
@@ -1457,7 +1496,13 @@ func (t *testSurface) holdKeyDevice(key, code string, isDown bool) error {
 			}
 			var targetID driver.NodeID
 			reportKey := false
-			if !t.s.editing() {
+			heldMods, _ := st.modifiers()
+			effMods, _ := applyDeviceModifier(heldMods, 0, parsed, true)
+			if t.s.editing() {
+				if v := t.s.passingField(parsed, effMods); v != nil {
+					targetID, reportKey = v.id, true
+				}
+			} else {
 				v := t.s.focused
 				if v != nil && int(v.id) < len(t.s.views) && t.s.views[v.id] == v && v.events.Has(driver.EventKeyDown) {
 					targetID, reportKey = v.id, true
@@ -1498,18 +1543,64 @@ func (t *testSurface) holdKeyDevice(key, code string, isDown bool) error {
 			return
 		}
 		prevID, wasHeld, mods, _ := st.up(parsed)
-		if wasHeld && !t.s.editing() && (prevID != 0 || t.s.heldKeys) {
+		if wasHeld && (prevID != 0 || !t.s.editing() && t.s.heldKeys) {
 			t.s.engine.Dispatch(driver.Event{Kind: driver.EventKeyUp, ID: prevID, Text: parsed, KeyCode: code, Modifiers: mods})
 		}
 	})
 	return nil
 }
 
-// Back is the escape the screen reader's gesture makes: the core goes
-// back from the topmost overlay, modal or stack.
+// Back is the escape the screen reader's gesture makes: the core goes back from the topmost overlay, modal or stack. Of a collapsed split's stacks it goes back in the shown column's only, as the system's back button does.
 func (t *testSurface) Back() error {
-	t.s.engine.Dispatch(driver.Event{Kind: driver.EventBack})
+	ev := driver.Event{Kind: driver.EventBack}
+	onMainSync(func() {
+		if sp := t.splitOverColumn(); sp != nil {
+			ev.Count = uint32(sp.boxes[sp.columnsShown()[sp.compactCount-1]])
+		}
+	})
+	t.s.engine.Dispatch(ev)
 	return nil
+}
+
+// splitOverColumn returns the split on screen that shows a column over the one before, nil for none. Call it on the main thread.
+func (t *testSurface) splitOverColumn() *splitView {
+	for sp := range t.s.splits {
+		if sp.collapsed && sp.compactCount > 1 && sp.holder.Send(sel("window")) != 0 {
+			return sp
+		}
+	}
+	return nil
+}
+
+// CoveredColumns implements testhost.SplitSurface: a collapsed split shows the page on top of its stack alone.
+func (t *testSurface) CoveredColumns() []driver.NodeID {
+	var ids []driver.NodeID
+	onMainSync(func() {
+		for sp := range t.s.splits {
+			if !sp.collapsed {
+				continue
+			}
+			top := sp.compactNav.Send(sel("topViewController"))
+			for _, at := range sp.columnsShown() {
+				if sp.pages[at] != top {
+					ids = append(ids, sp.boxes[at])
+				}
+			}
+		}
+	})
+	return ids
+}
+
+// BackColumn implements testhost.SplitSurface.
+func (t *testSurface) BackColumn() bool {
+	went := false
+	scriptedMainSync(func() {
+		if sp := t.splitOverColumn(); sp != nil && sp.canGoBackColumn() {
+			sp.goBackColumn()
+			went = true
+		}
+	})
+	return went
 }
 
 // SelectTab selects the native tab bar's item at index, as tapping it would.
@@ -1528,6 +1619,31 @@ func (t *testSurface) SelectTab(id driver.NodeID, index int) error {
 		}
 	})
 	return err
+}
+
+// PlacedViews implements testhost.PlacedViewsSurface: the header views, where the screen's UINavigationBar put them. A view shows while a window holds it and no view around it is hidden or transparent.
+func (t *testSurface) PlacedViews(ids []driver.NodeID) (map[driver.NodeID]driver.Point, error) {
+	places := map[driver.NodeID]driver.Point{}
+	onMainSync(func() {
+		if t.s.closed || t.s.ending {
+			return
+		}
+		for _, id := range ids {
+			if int(id) >= len(t.s.views) || t.s.views[id] == nil {
+				continue
+			}
+			native := t.s.views[id].native
+			shown := native.Send(sel("window")) != 0
+			for n := native; n != 0 && shown; n = n.Send(selSuperview) {
+				shown = !objc.Send[bool](n, sel("isHidden")) && objc.Send[float64](n, sel("alpha")) > 0.01
+			}
+			if shown {
+				p := objc.Send[apple.CGPoint](native, sel("convertPoint:toView:"), apple.CGPoint{}, t.s.native)
+				places[id] = driver.Point{X: driver.Points(p.X), Y: driver.Points(p.Y)}
+			}
+		}
+	})
+	return places, nil
 }
 
 // AnswerInput implements testhost.AlertInputSurface: it puts text in the alert's field, as typing would, then answers it.
@@ -1680,7 +1796,7 @@ func (t *testSurface) Animating() bool {
 			hidPresses.clear()
 			t.pressID = 0
 		}
-		windowAnimating := t.s.window != 0 && (layersAnimating(t.s.window.Send(sel("layer"))) || gliding(t.s.window))
+		windowAnimating := t.s.window != 0 && (t.s.sheets.busy() || layersAnimating(t.s.window.Send(sel("layer"))) || gliding(t.s.window))
 		busy = testSurfaceBusy(t.s.batches.Len(), t.s.animator.Ending() || len(t.s.transitions) > 0, len(t.s.motions), len(t.s.ghosts), hidPresses.pending(t.pressID), windowAnimating)
 	})
 	return busy
@@ -1705,9 +1821,8 @@ func layersAnimating(layer objc.ID) bool {
 					}
 				}
 			}
-			// A caret's blink repeats "forever" as a huge count.
-			repeat, duration := objc.Send[float32](a, sel("repeatCount")), objc.Send[float64](a, sel("duration"))
-			if repeat < 1e6 && duration < 1e6 && !math.IsInf(duration, 0) {
+			// A caret's blink repeats "forever" as a huge count, and Core Animation can retain completed animations in animationKeys until the next commit.
+			if apple.AnimationEnding(layer, a) {
 				return true
 			}
 		}
@@ -1784,9 +1899,75 @@ func (t *testSurface) ReceiveShare(items []driver.SharedItem) {
 // ChooseDockMenu implements testhost.Surface: iOS has no app icon menu.
 func (t *testSurface) ChooseDockMenu(uint32) error { return testhost.ErrNoMenu }
 
-// ChoosePopup implements testhost.Surface: the core shows no native
-// context menus here.
-func (t *testSurface) ChoosePopup(uint32) error { return testhost.ErrNoMenu }
+// ChoosePopup implements testhost.Surface: it chooses item id of the UIMenu a long press or a menu button's tap shows, or dismisses it for 0.
+func (t *testSurface) ChoosePopup(id uint32) error {
+	// UIKit asks for a menu before it shows it.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		var pending bool
+		onMainSync(func() {
+			if t.s == nil || t.s.shownContextMenu != nil {
+				return
+			}
+			for _, st := range contextMenuConfigs {
+				if st.view != nil && st.view.surface == t.s {
+					pending = true
+					return
+				}
+			}
+		})
+		if !pending || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	var err error
+	onMainSync(func() {
+		if t.s == nil {
+			err = testhost.ErrNoMenu
+			return
+		}
+		shown := t.s.shownContextMenu
+		if shown == nil {
+			if id != 0 {
+				err = testhost.ErrNoMenu
+			}
+			return
+		}
+		t.s.shownContextMenu = nil
+		delete(contextMenuConfigs, shown.config)
+		if id == 0 {
+			if shown.interaction != 0 {
+				shown.interaction.Send(sel("dismissMenu"))
+			}
+			return
+		}
+		var find func([]driver.MenuEntry) (driver.MenuEntry, bool)
+		find = func(items []driver.MenuEntry) (driver.MenuEntry, bool) {
+			for _, e := range items {
+				if e.ID == id && !e.Separator && len(e.Items) == 0 {
+					return e, true
+				}
+				if found, ok := find(e.Items); ok {
+					return found, true
+				}
+			}
+			return driver.MenuEntry{}, false
+		}
+		e, ok := find(shown.entries)
+		if !ok || e.Disabled {
+			err = fmt.Errorf("context menu has no enabled item %d", id)
+			return
+		}
+		if shown.interaction != 0 {
+			shown.interaction.Send(sel("dismissMenu"))
+		}
+		if !t.s.closed {
+			t.s.engine.Dispatch(driver.Event{Kind: driver.EventMenu, Count: id})
+		}
+	})
+	return err
+}
 
 // EndWebProcess ends WebKit's content process showing the page of the web view id, as the system does to reclaim memory.
 func (t *testSurface) EndWebProcess(id driver.NodeID) error {

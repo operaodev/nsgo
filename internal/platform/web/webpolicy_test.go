@@ -13,7 +13,7 @@ func TestWebFrameSandbox(t *testing.T) {
 
 	// Unrestricted HTML keeps existing sandbox tokens without allow-same-origin or allow-top-navigation.
 	got := webFrameSandbox(open, driver.WebSource{HTML: "<p>hi</p>"}, "https://app.example", true)
-	for _, want := range []string{"allow-forms", "allow-popups", "allow-popups-to-escape-sandbox", "allow-modals", "allow-downloads", "allow-scripts"} {
+	for _, want := range []string{"allow-forms", "allow-popups", "allow-popups-to-escape-sandbox", "allow-modals", "allow-pointer-lock", "allow-downloads", "allow-scripts"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("unrestricted html sandbox %q missing %q", got, want)
 		}
@@ -26,7 +26,7 @@ func TestWebFrameSandbox(t *testing.T) {
 
 	// Restricted HTML omits allow-popups, allow-popups-to-escape-sandbox, allow-downloads, allow-same-origin, allow-top-navigation.
 	got = webFrameSandbox(restricted, driver.WebSource{HTML: "<p>hi</p>"}, "https://app.example", true)
-	for _, want := range []string{"allow-forms", "allow-modals", "allow-scripts"} {
+	for _, want := range []string{"allow-forms", "allow-modals", "allow-pointer-lock", "allow-scripts"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("restricted html sandbox %q missing %q", got, want)
 		}
@@ -321,5 +321,12 @@ func TestWebFrameUnsupportedBoundaries(t *testing.T) {
 	}
 	if _, _, bad := webFrameSourceUnsupportedReason(allowAll, driver.WebSource{Src: "https://any.example/page"}, pageOrigin, false); bad {
 		t.Error("allowAll external URL unexpectedly rejected")
+	}
+}
+
+func TestWebRestrictedBridgeRefusesEmptySubdomainLabels(t *testing.T) {
+	bridge := webRestrictedBridge("tok", false, &driver.WebConfig{Restricted: true, Hosts: "*.shop.example"}, nil)
+	if !strings.Contains(bridge, `const labels = sub.split(".")`) || !strings.Contains(bridge, `labels[j] === ""`) {
+		t.Fatalf("restricted bridge wildcard matcher does not validate subdomain labels:\n%s", bridge)
 	}
 }

@@ -101,7 +101,7 @@ func TestIOSSimulatorDevEndToEnd(t *testing.T) {
 		t.Skip("set NSGO_SIMULATOR_E2E=1 to run tests in an iPhone simulator")
 	}
 	ctx := t.Context()
-	udid, err := bootSimulator(ctx, iOS, os.Getenv("NSGO_SIMULATOR_DEVICE"))
+	udid, err := bootSimulator(ctx, iOS, iOS.device, os.Getenv("NSGO_SIMULATOR_DEVICE"))
 	if err != nil {
 		t.Fatal(err)
 	}

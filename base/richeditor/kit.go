@@ -155,9 +155,9 @@ func IsMarkActive(s *State, t *MarkType, attrs Attrs) bool {
 	return found && all
 }
 
-// IsNodeActive says the selection is in a node of t with attrs.
+// IsNodeActive says the selection is in a node of t with attrs, or is one.
 func IsNodeActive(s *State, t *NodeType, attrs Attrs) bool {
-	return FindParentNode(s, func(n *Node) bool {
+	match := func(n *Node) bool {
 		if n.Type != t {
 			return false
 		}
@@ -167,12 +167,11 @@ func IsNodeActive(s *State, t *NodeType, attrs Attrs) bool {
 			}
 		}
 		return true
-	}) >= 0 || isNodeSelected(s, t)
-}
-
-func isNodeSelected(s *State, t *NodeType) bool {
-	n, ok := s.Selection.(*NodeSelection)
-	return ok && n.Node.Type == t
+	}
+	if sel, ok := s.Selection.(*NodeSelection); ok && match(sel.Node) {
+		return true
+	}
+	return FindParentNode(s, match) >= 0
 }
 
 // FindParentNode is the position before the nearest ancestor of the
@@ -518,6 +517,9 @@ func StarterKit(o StarterOptions) []Extension {
 			Rules: func(s *Schema) []InputRule {
 				t := s.Nodes["horizontalRule"]
 				return []InputRule{{Match: levelRe(`^(?:---|—-|___\s|\*\*\*\s)$`), Handler: func(st *State, _ []string, start, end int) *Transaction {
+					if inSummary(st.Doc.Resolve(start)) {
+						return nil
+					}
 					return insertBlock(st, t, start, end)
 				}}}
 			},
@@ -606,7 +608,7 @@ func insertBlock(s *State, t *NodeType, start, end int) *Transaction {
 	tr := s.Tr()
 	r := s.Doc.Resolve(start)
 	node := t.Create(nil, nil, nil)
-	if r.ParentOffset == 0 && r.Depth > 0 && end == r.End(r.Depth) {
+	if r.ParentOffset == 0 && r.Depth > 0 && end == r.End(r.Depth) && !inSummary(r) {
 		before := r.Before(r.Depth)
 		tr.ReplaceRangeWith(before, r.After(r.Depth), node)
 	} else {
@@ -692,6 +694,11 @@ type TableOptions struct {
 	CellMinWidth float64
 	// NotResizable keeps tables from resizing by their handles.
 	NotResizable, LastColumnNotResizable bool
+	// FullWidth keeps a table at least as wide as the text around it once
+	// every column has a width of its own: the last one takes the room the
+	// others leave. Without it such a table is as wide as its columns; one
+	// with a column of no width always fills the room.
+	FullWidth bool
 }
 
 // TableKit is tables with their commands and keys, outside StarterKit.

@@ -59,6 +59,22 @@ var (
 // a directory to write the bitmap to.
 func play(t *testing.T, name string, d *driver.Drawing, w, h int, flipped bool) *image.RGBA {
 	t.Helper()
+	img := playLayer(w, h, flipped, false, func(ctx uintptr, baseUp bool) {
+		Play(ctx, d, d.Ops, CanvasHost{Ratio: canvastest.Scale, BaseUp: baseUp})
+	})
+	if dir := os.Getenv("NSGO_CANVAS_PNG"); dir != "" {
+		if f, err := os.Create(fmt.Sprintf("%s/apple-%s-flipped-%v.png", dir, name, flipped)); err == nil {
+			png.Encode(f, img)
+			f.Close()
+		}
+	}
+	return img
+}
+
+// playLayer displays a w by h content layer at canvastest.Scale, drawn top
+// down by draw, at once or on Core Animation's threads, and renders it into
+// a white bitmap.
+func playLayer(w, h int, flipped, async bool, draw func(ctx uintptr, baseUp bool)) *image.RGBA {
 	ctx, img := bitmap(w, h)
 	defer Release(ctx)
 	if layerDrawer == 0 {
@@ -72,11 +88,10 @@ func play(t *testing.T, name string, d *driver.Drawing, w, h int, flipped bool) 
 	layer.Send(sel("setBounds:"), Rect(0, 0, float64(w), float64(h)))
 	layer.Send(sel("setContentsScale:"), float64(canvastest.Scale))
 	layer.Send(sel("setGeometryFlipped:"), flipped)
+	layer.Send(sel("setDrawsAsynchronously:"), async)
 	layer.Send(sel("setDelegate:"), layerDrawer)
 	layerDraw = func(lctx uintptr) {
-		DrawTopDown(lctx, float64(h), !MsgBool(layer, sel("contentsAreFlipped")), func(baseUp bool) {
-			Play(lctx, d, d.Ops, CanvasHost{Ratio: canvastest.Scale, BaseUp: baseUp})
-		})
+		DrawTopDown(lctx, float64(h), !MsgBool(layer, sel("contentsAreFlipped")), func(baseUp bool) { draw(lctx, baseUp) })
 	}
 	layer.Send(sel("display"))
 	if flipped {
@@ -85,12 +100,6 @@ func play(t *testing.T, name string, d *driver.Drawing, w, h int, flipped bool) 
 		cgContextScaleCTM(ctx, 1, -1)
 	}
 	layer.Send(sel("renderInContext:"), ctx)
-	if dir := os.Getenv("NSGO_CANVAS_PNG"); dir != "" {
-		if f, err := os.Create(fmt.Sprintf("%s/apple-%s-flipped-%v.png", dir, name, flipped)); err == nil {
-			png.Encode(f, img)
-			f.Close()
-		}
-	}
 	return img
 }
 
@@ -100,6 +109,7 @@ func TestCanvasSamples(t *testing.T) {
 	if logo == nil {
 		t.Fatal("no logo")
 	}
+	isolatedCanvasImages(t) // or the image is there already when the test runs again
 	loaded := make(chan bool, 1)
 	canvasImage(driver.ImageSource{Data: logo}, CanvasHost{Ratio: 2, Redraw: func() { loaded <- true }, Owner: t})
 	deadline := time.Now().Add(5 * time.Second)
@@ -133,7 +143,7 @@ func TestAtlasBatchMatchesImages(t *testing.T) {
 	}
 }
 
-// BenchmarkPlayChart plays the Stocks demo's intraday chart five hours
+// BenchmarkPlayChart plays an intraday stock chart five hours
 // into its session: an area, its line, the average and 300 volume bars
 // under a pulsing point, clipped to the point as its animation's frames
 // draw it again.

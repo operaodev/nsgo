@@ -107,6 +107,17 @@ func notifyCapabilities() map[string]bool {
 	return notifyCapabilitiesVal
 }
 
+// markupText escapes what a notification's markup reads, in the entities GNOME Shell takes, which are fewer than HTML's.
+var markupText = strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;")
+
+// noticeBody returns the body to send a server of these capabilities. An app's body is plain text, but a server listing "body-markup" reads tags and entities in it; a summary is always text.
+func noticeBody(body string, caps map[string]bool) string {
+	if caps["body-markup"] {
+		return markupText.Replace(body)
+	}
+	return body
+}
+
 func noticeScheduler() *linuxNotificationScheduler {
 	notices.mu.Lock()
 	defer notices.mu.Unlock()
@@ -200,10 +211,12 @@ func (w *window) notify(it *driver.MountItem) {
 				cstr(notifyPath), nil, 0, cbNotificationReplied, 0, 0)
 			gDBusConnectionSignalSubscribe(bus, cstr(notifyName), cstr(notifyIface), cstr("NotificationClosed"),
 				cstr(notifyPath), nil, 0, cbNotificationClosed, 0, 0)
+			gDBusConnectionSignalSubscribe(bus, cstr(notifyName), cstr(notifyIface), cstr("ActivationToken"),
+				cstr(notifyPath), nil, 0, cbNotificationToken, 0, 0)
 		}
 	}
 	notices.mu.Unlock()
-	item, e, appID := *it, w.engine, w.opts.ID
+	item, e, appID := *it, w.engine, desktopAppID(w.opts.ID)
 	switch item.Kind {
 	case driver.ItemBadge:
 		count := item.Count
@@ -383,7 +396,7 @@ func showNotice(bus uintptr, appID string, n driver.Notification) bool {
 		actions = append(actions, str(notifyActionKey+a.ID), str(a.Title))
 	}
 	reply := dbusCall(bus, notifyName, notifyPath, notifyIface, "Notify",
-		str(appID), gVariantNewUint32(replaces), str(appID), str(n.Title), str(n.Body),
+		str(appID), gVariantNewUint32(replaces), str(appID), str(n.Title), str(noticeBody(n.Body, caps)),
 		gVariantNewArray(0, &actions[0], uintptr(len(actions))),
 		gVariantNewArray(0, &hints[0], uintptr(len(hints))),
 		gVariantNewInt32(-1))
@@ -416,13 +429,20 @@ func noticeOf(params uintptr) (uint32, string) {
 	return id, notices.app[id]
 }
 
-// notificationActionCallback hears ActionInvoked: the default action is a press, which brings the window to the front, and another the choice of one of the notification's actions, which leaves it where it is.
+// notificationTokenCallback hears ActivationToken, which servers send ahead of ActionInvoked: the token lets the app take the focus for the user's act on its notification.
+func notificationTokenCallback(conn, sender, path, iface, signal, params, data uintptr) {
+	if _, appID := noticeOf(params); appID != "" {
+		grantActivation(variantString(params, 1))
+	}
+}
+
+// notificationActionCallback hears ActionInvoked: the default action is a press, which reopens the app as a second launch does, so the core shows its main window or runs OnReopen rather than the hidden root an app of its own windows runs on, and another the choice of one of the notification's actions, which leaves its windows where they are.
 func notificationActionCallback(conn, sender, path, iface, signal, params, data uintptr) {
 	key := variantString(params, 1)
 	if key == "default" {
 		if w, appID := takeNotice(params); w != nil {
-			gtkWindowPresent(w.win)
 			w.engine.Dispatch(driver.Event{Kind: driver.EventNotificationPress, Text: appID})
+			w.engine.Dispatch(driver.Event{Kind: driver.EventReopen})
 		}
 	} else if action, ok := strings.CutPrefix(key, notifyActionKey); ok {
 		if w, appID := takeNotice(params); w != nil {

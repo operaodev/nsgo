@@ -31,4 +31,4 @@ mobile.PlayHapticPattern(cx, mobile.HapticPattern{
 })
 ```
 
-`cx.Env().CanPlayHapticPattern()` sagt, ob es funktioniert: auf iOS, Android und Android-Browsern. Ein leeres Muster stoppt die Wiedergabe. Tests lesen `app.HapticPatterns`.
+`cx.Env().CanPlayHapticPattern()` sagt, ob es funktioniert: auf iOS, Android und Android-Browsern. Ein leeres Muster stoppt die Wiedergabe. Tests lesen `app.Haptics` und `app.HapticPatterns`.

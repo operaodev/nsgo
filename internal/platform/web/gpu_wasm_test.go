@@ -7,7 +7,6 @@ import (
 	"math"
 	"syscall/js"
 	"testing"
-	"time"
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
 	"github.com/nsgo-dev/nsgo/internal/platform/webgl"
@@ -292,136 +291,65 @@ func TestWebGPUViewWebGL2FallbackAndTeardown(t *testing.T) {
 	}
 }
 
-// TestWebGPUPrimaryOrAutoFallbackReadback exercises the unforced default path: WebGPU primary when navigator.gpu yields an adapter+device, or automatic WebGL 2 fallback otherwise, verifying offscreen render + readback and clean js.Func release on unmount.
-func TestWebGPUPrimaryOrAutoFallbackReadback(t *testing.T) {
-	doc := js.Global().Get("document")
-	if !doc.Truthy() {
-		t.Skip("no document here: run with nsgo test -target web")
-	}
-	if !webGPUAvailable() {
-		t.Skip("neither WebGPU nor WebGL 2 is available in this browser environment")
-	}
+// TestWebGPUClearsAndReadsBack checks that a view names its adapter, clears a texture, reads it back and leaves no js.Func or listener once released.
+func TestWebGPUClearsAndReadsBack(t *testing.T) {
+	onEachGPUBackend(t, func(t *testing.T, backend webgl.BackendKind) {
+		g := newTestGPU(t, backend)
+		if a := g.ready.Adapter; a.Vendor == "" && a.Architecture == "" && a.Description == "" {
+			t.Errorf("empty Adapter: %+v", a)
+		}
+		checkClearAndRelease(t, g)
+	})
+}
 
-	prevForce := gpuForceWebGL2
-	gpuForceWebGL2 = false
-	defer func() { gpuForceWebGL2 = prevForce }()
-
-	s := &surface{doc: doc}
+// TestWebGPUFallsBackWithoutAnAdapter checks that a view draws on WebGL 2 in a browser that has navigator.gpu and gives no adapter, as headless Chromium does by default.
+func TestWebGPUFallsBackWithoutAnAdapter(t *testing.T) {
+	requireDocument(t)
+	if !hasNavigatorGPU() {
+		t.Fatal("no navigator.gpu")
+	}
+	navGPU := js.Global().Get("navigator").Get("gpu")
+	navGPU.Set("requestAdapter", js.Global().Get("Function").New("return Promise.resolve(null)"))
+	defer navGPU.Delete("requestAdapter")
+	s := &surface{doc: js.Global().Get("document")}
 	s.env.PixelRatio = 1
-	v := s.create(2, driver.KindGPU)
-	v.size = driver.Size{Width: 32, Height: 32}
-	doc.Get("body").Call("appendChild", v.el)
-	defer func() {
-		if v.gpu != nil {
-			v.gpu.release()
-		}
-		v.el.Call("remove")
-	}()
-
-	readyCh := make(chan *driver.GPUEvent, 1)
-	readbackCh := make(chan *driver.GPUEvent, 1)
-	errCh := make(chan *driver.GPUEvent, 4)
-
-	g := v.gpu
-	g.onEvent = func(ev *driver.GPUEvent) {
-		switch ev.Kind {
-		case driver.GPUEventDeviceReady:
-			select {
-			case readyCh <- ev:
-			default:
-			}
-		case driver.GPUEventReadback:
-			select {
-			case readbackCh <- ev:
-			default:
-			}
-		case driver.GPUEventError:
-			select {
-			case errCh <- ev:
-			default:
-			}
-		}
+	g, err := openTestGPU(s, 2, webgl.BackendNone, driver.GPUViewConfig{ColorFormat: driver.GPUFormatRGBA8Unorm, SampleCount: 1}, 16, 16)
+	if err != nil {
+		t.Fatal(err)
 	}
-
-	s.configureGPU(v, driver.GPUViewConfig{
-		ColorFormat: driver.GPUFormatRGBA8Unorm,
-		DepthFormat: driver.GPUFormatDepth24Plus,
-		SampleCount: 1,
-	})
-	s.initPendingGPUs()
-
-	var readyEv *driver.GPUEvent
-	select {
-	case readyEv = <-readyCh:
-	case errEv := <-errCh:
-		t.Fatalf("GPU init failed: code=%d msg=%q", errEv.ErrorCode, errEv.Message)
-	case <-time.After(5 * time.Second):
-		t.Fatalf("timed out waiting for GPUEventDeviceReady (state=%v)", g.ctrl.State)
+	t.Cleanup(g.close)
+	if got := g.v.gpu.ctrl.Backend; got != webgl.BackendWebGL2 {
+		t.Fatalf("the view draws on %s, want webgl2", got)
 	}
-	t.Logf("initialized web GPU backend=%s format=%d limits=%+v adapter=%+v", g.ctrl.Backend, readyEv.SurfaceFormat, readyEv.Limits, readyEv.Adapter)
-	if readyEv.Adapter.Vendor == "" && readyEv.Adapter.Architecture == "" && readyEv.Adapter.Description == "" {
-		t.Errorf("web GPU backend=%s reported empty Adapter: %+v", g.ctrl.Backend, readyEv.Adapter)
-	}
+	checkClearAndRelease(t, g)
+}
 
-	s.SubmitGPU(driver.GPUFrame{
-		ViewID:     v.id,
-		Generation: readyEv.Generation,
+func checkClearAndRelease(t *testing.T, g *testGPU) {
+	t.Helper()
+	g.submit(driver.GPUFrame{
 		Ops: []driver.GPUResourceOp{
-			{
-				Kind: driver.GPUOpCreateTexture,
-				ID:   1,
-				Texture: &driver.GPUTextureDesc{
-					Dimension: driver.GPUDim2D,
-					Width:     8,
-					Height:    8,
-					Format:    driver.GPUFormatRGBA8Unorm,
-					Usage:     driver.GPUTextureRenderAttachment | driver.GPUTextureCopySrc,
-				},
-			},
-			{
-				Kind:       driver.GPUOpReadTexture,
-				ID:         1,
-				ReadbackID: 201,
-			},
-		},
-		Passes: []driver.GPUPass{{
-			ColorAttachments: []driver.GPUColorAttachment{{
-				Texture:    1,
-				LoadOp:     driver.GPULoadClear,
-				StoreOp:    driver.GPUStoreStore,
-				ClearColor: driver.RGBA(0x10c040, 1),
+			{Kind: driver.GPUOpCreateTexture, ID: 1, Texture: &driver.GPUTextureDesc{
+				Dimension: driver.GPUDim2D, Width: 8, Height: 8, Format: driver.GPUFormatRGBA8Unorm,
+				Usage: driver.GPUTextureRenderAttachment | driver.GPUTextureCopySrc,
 			}},
-		}},
-		Present: false,
+			{Kind: driver.GPUOpReadTexture, ID: 1, ReadbackID: 201},
+		},
+		Passes: []driver.GPUPass{{ColorAttachments: []driver.GPUColorAttachment{{
+			Texture: 1, LoadOp: driver.GPULoadClear, StoreOp: driver.GPUStoreStore, ClearColor: driver.RGBA(0x10c040, 1),
+		}}}},
 	})
-
-	var rbEv *driver.GPUEvent
-	select {
-	case rbEv = <-readbackCh:
-	case errEv := <-errCh:
-		t.Fatalf("GPU error during render/readback: code=%d msg=%q", errEv.ErrorCode, errEv.Message)
-	case <-time.After(5 * time.Second):
-		t.Fatal("timed out waiting for GPUEventReadback")
+	ev := g.next(t, driver.GPUEventReadback)
+	if ev.Message != "" || len(ev.Pixels) != 8*8*4 {
+		t.Fatalf("read back %d bytes (%s), want %d", len(ev.Pixels), ev.Message, 8*8*4)
 	}
-	if rbEv.Message != "" {
-		t.Fatalf("readback failed: %s", rbEv.Message)
+	if center := [4]byte(ev.Pixels[(4*8+4)*4:]); center != [4]byte{0x10, 0xc0, 0x40, 0xff} {
+		t.Fatalf("center pixel = %v, want [16 192 64 255]", center)
 	}
-	if len(rbEv.Pixels) != 8*8*4 {
-		t.Fatalf("readback pixels len = %d, want %d", len(rbEv.Pixels), 8*8*4)
-	}
-	off := (4*8 + 4) * 4
-	if rbEv.Pixels[off] != 0x10 || rbEv.Pixels[off+1] != 0xc0 || rbEv.Pixels[off+2] != 0x40 || rbEv.Pixels[off+3] != 0xff {
-		t.Fatalf("offscreen clear center pixel = %v, want [16 192 64 255]", rbEv.Pixels[off:off+4])
-	}
-
-	g.release()
-	// Allow WebGPU device.lost microtask to settle and release its promise js.Funcs.
-	deadline := time.Now().Add(2 * time.Second)
-	for len(g.pendingFuncs) > 0 && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
-	}
-	if len(g.pendingFuncs) != 0 || len(g.listeners) != 0 || g.backend != nil {
-		t.Fatalf("leaked resources after release: pendingFuncs=%d listeners=%d backend=%v",
-			len(g.pendingFuncs), len(g.listeners), g.backend)
+	v := g.v.gpu
+	v.release()
+	// device.lost settles in a later turn, which releases its js.Funcs.
+	waitFor(t, "the view's js.Funcs to go", func() bool { return len(v.pendingFuncs) == 0 })
+	if len(v.listeners) != 0 || v.backend != nil {
+		t.Fatalf("leaked after release: %d listeners, backend %v", len(v.listeners), v.backend)
 	}
 }

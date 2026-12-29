@@ -8,6 +8,7 @@ import (
 
 	"github.com/nsgo-dev/nsgo/core"
 	"github.com/nsgo-dev/nsgo/icons/lucide"
+	"github.com/nsgo-dev/nsgo/nsgotest"
 )
 
 // TestIconButtonActivation presses every variant with and without OnPress, by pointer and by keyboard, and keeps a face's press from opening its menu.
@@ -277,4 +278,98 @@ func TestIconButtonTooltipShowsPlatformShortcutAndHidesOnTouch(t *testing.T) {
 			t.Fatal("touch tooltip showed a keyboard shortcut")
 		}
 	})
+}
+
+// TestIconButtonStateTransitions gives every IconButton variant the shared
+// quick state transition for its fill and edge, and none under ReduceMotion,
+// including when the setting changes while mounted.
+func TestIconButtonStateTransitions(t *testing.T) {
+	headless(t)
+	quickState := core.Transition{Duration: 120 * time.Millisecond, Easing: core.EaseOut,
+		Properties: core.TransitionBackground | core.TransitionBorder}
+	build := func(t *testing.T, e core.Environment) *nsgotest.App {
+		app, _ := start(t, e, func(cx *core.Scope) core.Node {
+			return core.View{Style: core.Style{AlignItems: core.AlignStart}, Children: []core.Node{
+				IconButton{Icon: lucide.Plus, TestID: "ghost", OnPress: func() {}},
+				IconButton{Icon: lucide.Bold, TestID: "selected", Selected: func() bool { return true }, OnPress: func() {}},
+				IconButton{Icon: lucide.Play, TestID: "primary", Variant: IconButtonPrimary, OnPress: func() {}},
+				IconButton{Icon: lucide.Bell, TestID: "raised", Variant: IconButtonRaised, OnPress: func() {}},
+				IconButton{Icon: lucide.Trash, TestID: "filled", Variant: IconButtonFilled, OnPress: func() {}},
+				IconButton{Icon: lucide.Star, TestID: "custom", Variant: IconButtonFilled, OnPress: func() {},
+					Fill: func() core.Color { return core.RGB(0x123456) }},
+			}}
+		})
+		return app
+	}
+	check := func(t *testing.T, app *nsgotest.App, want core.Transition) {
+		t.Helper()
+		for _, id := range []string{"ghost", "selected"} {
+			if got := app.Find(id).Style.Transition; got != want {
+				t.Errorf("%s transition = %+v, want %+v", id, got, want)
+			}
+		}
+		for _, id := range []string{"primary", "raised", "filled", "custom"} {
+			if got := app.Find(id).Children[0].Style.Transition; got != want {
+				t.Errorf("%s face transition = %+v, want %+v", id, got, want)
+			}
+		}
+	}
+	t.Run("normal", func(t *testing.T) {
+		app := build(t, desktopEnv)
+		check(t, app, quickState)
+		reduced := desktopEnv
+		reduced.ReduceMotion = true
+		app.SetEnvironment(reduced)
+		app.Settle()
+		check(t, app, core.Transition{})
+		app.SetEnvironment(desktopEnv)
+		app.Settle()
+		check(t, app, quickState)
+	})
+	t.Run("reduced-at-mount", func(t *testing.T) {
+		reduced := desktopEnv
+		reduced.ReduceMotion = true
+		check(t, build(t, reduced), core.Transition{})
+	})
+}
+
+// TestIconButtonStyleWinsOverItsLook restyles every look, a selected one's states and the transition included.
+func TestIconButtonStyleWinsOverItsLook(t *testing.T) {
+	red, green := core.RGB(0xcc2200), core.RGB(0x118833)
+	slow := core.Transition{Duration: 400 * time.Millisecond, Easing: core.EaseIn, Properties: core.TransitionBackground}
+	off := func() bool { return false }
+	fill := func() core.Color { return core.RGB(0x335577) }
+	looks := map[string]IconButton{
+		"ghost":    {},
+		"selected": {Selected: off},
+		"primary":  {Variant: IconButtonPrimary},
+		"raised":   {Variant: IconButtonRaised},
+		"filled":   {Variant: IconButtonFilled},
+		"custom":   {Variant: IconButtonFilled, Fill: fill},
+	}
+	app, _ := start(t, desktopEnv, func(cx *core.Scope) core.Node {
+		var children []core.Node
+		for id, b := range looks {
+			b.Icon, b.Label, b.TestID = lucide.Plus, "Add", id
+			b.Style = core.Style{Background: red, CornerRadius: 3, Transition: slow, Hover: &core.Style{Background: green}}
+			children = append(children, b)
+		}
+		return core.View{Style: core.Style{Gap: 8}, Children: children}
+	})
+	for id, b := range looks {
+		face := func() nsgotest.ViewStyle {
+			if b.Variant == IconButtonGhost {
+				return app.Find("id:" + id).Style
+			}
+			return app.Find("id:" + id).Children[0].Style
+		}
+		if st := face(); st.Background != red || st.CornerRadius != 3 || st.Transition != slow {
+			t.Errorf("%s is %x with radius %v and transition %+v", id, st.Background, st.CornerRadius, st.Transition)
+		}
+		app.Hover("id:" + id)
+		if st := face(); b.Variant == IconButtonGhost && st.Background != green {
+			t.Errorf("under the pointer %s is %x", id, st.Background)
+		}
+		app.HoverOut()
+	}
 }

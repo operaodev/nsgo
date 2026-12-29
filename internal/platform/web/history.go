@@ -35,15 +35,27 @@ func (s *surface) listenHistory(ls *listeners, whole bool) {
 	win := js.Global().Get("window")
 	if !whole || !ownsHistory(win) {
 		ls.on(s.host, "mouseup", func(e js.Value) {
-			if e.Get("button").Int() == 3 {
+			switch e.Get("button").Int() {
+			case 3:
 				e.Call("preventDefault")
-				s.engine.Dispatch(driver.Event{Kind: driver.EventBack})
+				if s.mouseHeld[driver.MouseButtonBack].v == nil { // else a view heard it go down
+					s.engine.Dispatch(driver.Event{Kind: driver.EventBack})
+				}
+			case 4:
+				e.Call("preventDefault")
+				if s.mouseHeld[driver.MouseButtonForward].v == nil {
+					s.engine.Dispatch(driver.Event{Kind: driver.EventForward})
+				}
 			}
 		})
 		ls.on(s.doc, "keydown", func(e js.Value) {
-			if e.Get("key").String() == "BrowserBack" {
+			switch e.Get("key").String() {
+			case "BrowserBack":
 				e.Call("preventDefault")
 				s.engine.Dispatch(driver.Event{Kind: driver.EventBack})
+			case "BrowserForward":
+				e.Call("preventDefault")
+				s.engine.Dispatch(driver.Event{Kind: driver.EventForward})
 			}
 		})
 		return
@@ -67,7 +79,9 @@ func (h *history) start(win js.Value, ls *listeners, notify func(driver.PageAddr
 		h.baseIndex = nav.Get("currentEntry").Get("index").Int()
 	}
 	h.browser().Call("replaceState", h.state(), "")
-	ls.on(win, "popstate", func(e js.Value) { h.popState(e.Get("state")) })
+	ls.on(win, "popstate", func(e js.Value) {
+		h.popState(e.Get("state"), e.Get("hasUAVisualTransition").Bool())
+	})
 	ls.on(win, "hashchange", func(js.Value) {
 		if h.owned && h.url() != h.entries[h.index].url {
 			h.addressEntry()
@@ -88,13 +102,18 @@ func (h *history) url() string       { return h.win.Get("location").Get("href").
 func (h *history) state() map[string]any {
 	return map[string]any{"nsgo": h.entries[h.index].depth, "session": h.session, "index": h.index}
 }
-func (h *history) tell(reason string) {
+func (h *history) tell(reason string, visual bool) {
 	if h.notify != nil {
-		h.notify(driver.PageAddressChange{URL: h.url(), Reason: reason, Depth: h.entries[h.index].depth})
+		h.notify(driver.PageAddressChange{
+			URL:              h.url(),
+			Reason:           reason,
+			Depth:            h.entries[h.index].depth,
+			VisualTransition: visual && reason == "back",
+		})
 	}
 }
 
-func (h *history) popState(state js.Value) {
+func (h *history) popState(state js.Value, visual bool) {
 	if !h.owned {
 		return
 	}
@@ -128,7 +147,7 @@ func (h *history) popState(state js.Value) {
 		explicit := h.pending != nil
 		h.sync()
 		if !h.moving && !explicit {
-			h.tell("")
+			h.tell("", false)
 		}
 		return
 	}
@@ -138,14 +157,14 @@ func (h *history) popState(state js.Value) {
 	if index > old {
 		reason = "forward"
 	}
-	h.tell(reason)
+	h.tell(reason, visual)
 }
 func withoutHash(raw string) string { head, _, _ := strings.Cut(raw, "#"); return head }
 func (h *history) addressEntry() {
 	h.entries = append(h.entries[:h.index+1], historyEntry{depth: h.depth, url: h.url()})
 	h.index++
 	h.browser().Call("replaceState", h.state(), "")
-	h.tell("address")
+	h.tell("address", false)
 }
 func (h *history) goTo(index int) {
 	if index == h.index {
@@ -220,7 +239,7 @@ func (h *history) sync() {
 			h.entries[h.index].url = h.url()
 		}
 		if h.url() != p.URL {
-			h.tell("")
+			h.tell("", false)
 		}
 	}
 }

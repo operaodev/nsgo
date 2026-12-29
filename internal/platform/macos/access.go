@@ -4,6 +4,7 @@ package macos
 
 import (
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"unsafe"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/nsgo-dev/nsgo/internal/driver"
 	"github.com/nsgo-dev/nsgo/internal/platform/apple"
+	"github.com/nsgo-dev/nsgo/internal/platform/viewtree"
 )
 
 // Accessibility: VoiceOver reads each view's NSAccessibility attributes,
@@ -31,26 +33,38 @@ import (
 // - Invalid views, switches and input editors expose AXInvalid ("true" or
 //   "false") through accessibilityAttributeNames and
 //   accessibilityAttributeValue:, posting AXInvalidStatusChanged as it
-//   changes.
+//   changes; views marking a current item expose AXARIACurrent and post
+//   AXCurrentStateChanged as it changes.
+// - Views with KeyShortcuts expose AXKeyShortcutsValue, which WebKit gives
+//   aria-keyshortcuts, with the names Apple's keyboards have; AppKit has no
+//   attribute of its own for a control's shortcut.
 // - An input's editor is its element and answers for the input (editorAccessMethods); one with RoleCombobox is an editable combobox, AXComboBox, where a view with RoleCombobox is a select's pop-up button, and one with RoleSpinButton an editable AXIncrementor with the input's actions, where a view with RoleSpinButton is an incrementor of its own.
 
 const (
-	appKitPath             = "/System/Library/Frameworks/AppKit.framework/AppKit"
-	axAttrInvalid          = "AXInvalid"
-	axAttrActiveElement    = "AXActiveElement"
-	axAttrLinkedUIElements = "AXLinkedUIElements"
-	axInvalidStatusChanged = "AXInvalidStatusChanged"
+	appKitPath                      = "/System/Library/Frameworks/AppKit.framework/AppKit"
+	axAttrChildren                  = "AXChildren"
+	axAttrChildrenInNavigationOrder = "AXChildrenInNavigationOrder"
+	axAttrInvalid                   = "AXInvalid"
+	axAttrARIACurrent               = "AXARIACurrent"
+	axAttrKeyShortcuts              = "AXKeyShortcutsValue"
+	axAttrActiveElement             = "AXActiveElement"
+	axAttrLinkedUIElements          = "AXLinkedUIElements"
+	axInvalidStatusChanged          = "AXInvalidStatusChanged"
+	axCurrentStateChanged           = "AXCurrentStateChanged"
 )
 
 var (
-	selSetAccessibilityHidden       = sel("setAccessibilityHidden:")
-	selSetAccessibilityHelp         = sel("setAccessibilityHelp:")
-	selSetAccessibilityExpanded     = sel("setAccessibilityExpanded:")
-	selSetAppearance                = sel("setAppearance:")
-	selAccessibilityDisclosureLevel = sel("accessibilityDisclosureLevel")
-	selAccessibilityIndex           = sel("accessibilityIndex")
-	selAccessibilityRowCount        = sel("accessibilityRowCount")
-	selCustomAction                 = sel("nsgoAccessibilityAction:")
+	selAccessibilityAttributeValue            = sel("accessibilityAttributeValue:")
+	selAccessibilityChildren                  = sel("accessibilityChildren")
+	selAccessibilityChildrenInNavigationOrder = sel("accessibilityChildrenInNavigationOrder")
+	selSetAccessibilityHidden                 = sel("setAccessibilityHidden:")
+	selSetAccessibilityHelp                   = sel("setAccessibilityHelp:")
+	selSetAccessibilityExpanded               = sel("setAccessibilityExpanded:")
+	selSetAppearance                          = sel("setAppearance:")
+	selAccessibilityDisclosureLevel           = sel("accessibilityDisclosureLevel")
+	selAccessibilityIndex                     = sel("accessibilityIndex")
+	selAccessibilityRowCount                  = sel("accessibilityRowCount")
+	selCustomAction                           = sel("nsgoAccessibilityAction:")
 
 	axPerform = map[objc.SEL]string{
 		sel("accessibilityPerformIncrement"): driver.ActionIncrement,
@@ -138,7 +152,8 @@ func accessMethods() []objc.MethodDef {
 		{Cmd: sel("isAccessibilitySelectorAllowed:"), Fn: accessibilityAllowed},
 		{Cmd: selCustomAction, Fn: accessibilityCustom},
 		{Cmd: sel("accessibilityLabel"), Fn: accessibilityLabel},
-		{Cmd: sel("accessibilityChildren"), Fn: accessibilityChildren},
+		{Cmd: selAccessibilityChildren, Fn: accessibilityChildren},
+		{Cmd: selAccessibilityChildrenInNavigationOrder, Fn: accessibilityChildren},
 		{Cmd: sel("accessibilityAttributeNames"), Fn: func(self objc.ID, cmd objc.SEL) objc.ID {
 			return accessOnMainID(func() objc.ID {
 				names := apple.SendSuper[objc.ID](self, cmd)
@@ -147,6 +162,12 @@ func accessMethods() []objc.MethodDef {
 					return names
 				}
 				names = axAddAttr(names, axAttrInvalid)
+				if v.viewProps().Current.String() != "" {
+					names = axAddAttr(names, axAttrARIACurrent)
+				}
+				if v.viewProps().KeyShortcuts != "" {
+					names = axAddAttr(names, axAttrKeyShortcuts)
+				}
 				if v.activeDescendantElement() != 0 {
 					names = axAddAttr(names, axAttrActiveElement)
 				}
@@ -158,10 +179,19 @@ func accessMethods() []objc.MethodDef {
 		}},
 		{Cmd: sel("accessibilityAttributeValue:"), Fn: func(self objc.ID, cmd objc.SEL, name objc.ID) objc.ID {
 			return accessOnMainID(func() objc.ID {
+				attr := apple.GoString(name)
+				switch attr {
+				case axAttrChildren, axAttrChildrenInNavigationOrder:
+					return viewAccessibilityChildren(self)
+				}
 				if v := views[self]; v != nil && v.axElement {
-					switch apple.GoString(name) {
+					switch attr {
 					case axAttrInvalid:
 						return axInvalidValue(v.viewProps().Invalid)
+					case axAttrARIACurrent:
+						return axCurrentValue(v.viewProps().Current)
+					case axAttrKeyShortcuts:
+						return nsOrNil(driver.SpellKeyShortcuts(v.viewProps().KeyShortcuts, axKeyNames))
 					case axAttrActiveElement:
 						return v.activeDescendantElement()
 					case axAttrLinkedUIElements:
@@ -175,7 +205,7 @@ func accessMethods() []objc.MethodDef {
 			return accessOnMain(func() bool {
 				if v := views[self]; v != nil && v.axElement {
 					switch apple.GoString(name) {
-					case axAttrInvalid, axAttrActiveElement, axAttrLinkedUIElements:
+					case axAttrInvalid, axAttrARIACurrent, axAttrKeyShortcuts, axAttrActiveElement, axAttrLinkedUIElements:
 						return false
 					}
 				}
@@ -290,6 +320,7 @@ var roles = map[driver.Role][2]string{
 	driver.RoleAlertDialog: {"AXGroup", "AXApplicationAlertDialog"},
 	// And for status; a search field is its editor (editorAttribute), as a text field is.
 	driver.RoleStatus: {"AXGroup", "AXApplicationStatus"},
+	driver.RoleTimer:  {"AXGroup", "AXApplicationTimer"},
 	// A listbox and a tree are lists, as WebKit maps ARIA's. Their items
 	// are static text that reports its state: AppKit's rows need a
 	// table's columns, and its menu items a menu.
@@ -298,6 +329,10 @@ var roles = map[driver.Role][2]string{
 	driver.RoleOption:   {"AXStaticText", ""},
 	driver.RoleTreeItem: {"AXStaticText", ""},
 	driver.RoleGroup:    {"AXGroup", ""},
+	// ARIA's list, listitem and tabpanel, as WebKit and Chromium map them: VoiceOver reads a content list with the number of items in it.
+	driver.RoleList:     {"AXList", "AXContentList"},
+	driver.RoleListItem: {"AXGroup", ""},
+	driver.RoleTabPanel: {"AXGroup", "AXTabPanel"},
 	// ARIA's landmark subroles, as WebKit maps them.
 	driver.RoleRegion:           {"AXGroup", "AXLandmarkRegion"},
 	driver.RoleNavigation:       {"AXGroup", "AXLandmarkNavigation"},
@@ -312,6 +347,9 @@ func (v *view) axRole() [2]string {
 	if len(v.axNodes) > 0 {
 		// A canvas with named parts holds them.
 		return [2]string{"AXGroup", ""}
+	}
+	if p.Accessible == driver.AccessibleNo {
+		return [2]string{}
 	}
 	if p.Role == driver.RoleButton && p.Pressed {
 		// A button that stays on, as browsers make ARIA's aria-pressed.
@@ -330,11 +368,11 @@ func (v *view) axRole() [2]string {
 	switch {
 	case v.kind == driver.KindText:
 		return roles[driver.RoleText]
-	case p.Accessible == driver.AccessibleNo || p.Role == driver.RoleTextField:
+	case p.Role == driver.RoleTextField:
 		return [2]string{}
 	case !p.LabelPress && (v.events.Has(driver.EventPress) || v.events.Has(driver.EventLongPress)):
 		return roles[driver.RoleButton]
-	case p.Label != "" || p.Accessible == driver.AccessibleYes:
+	case p.Label != "" || p.Accessible == driver.AccessibleYes || p.Current != driver.AccessibilityCurrentNone:
 		return [2]string{"AXGroup", ""}
 	}
 	return [2]string{}
@@ -352,6 +390,16 @@ func axInvalidValue(invalid bool) objc.ID {
 	}
 	return apple.NSString("false")
 }
+
+func axCurrentValue(current driver.AccessibilityCurrent) objc.ID {
+	if tok := current.String(); tok != "" {
+		return apple.NSString(tok)
+	}
+	return apple.NSString("false")
+}
+
+// axKeyNames are the names of keys in AXKeyShortcutsValue over ARIA's, as WebKit writes them.
+var axKeyNames = map[string]string{"meta": "Command", "alt": "Option"}
 
 func axAddAttr(names objc.ID, name string) objc.ID {
 	if ns := apple.NSString(name); !objc.Send[bool](names, sel("containsObject:"), ns) {
@@ -515,6 +563,9 @@ func (v *view) setProps(p *driver.ViewProps) {
 			axPost()(el, apple.NSString(axInvalidStatusChanged), 0)
 		}
 	}
+	if v.propsSet && p.Current != old.Current && v.axElement {
+		axPost()(v.native, apple.NSString(axCurrentStateChanged), 0)
+	}
 	if v.propsSet && p.Label != old.Label {
 		v.announceLive(p.Label)
 	}
@@ -560,12 +611,93 @@ func (v *view) spokenLabel() string {
 }
 
 func collectText(native objc.ID, out *[]string) {
-	apple.CollectText(native, out, func(child objc.ID) (string, bool) {
+	apple.CollectTextIn(native, out, orderedNativeChildren, func(child objc.ID) (string, bool) {
 		if v := views[child]; v != nil && v.kind == driver.KindText {
 			return v.label(), true
 		}
 		return "", false
 	})
+}
+
+func orderedNativeChildren(native objc.ID) []objc.ID {
+	if v := views[native]; v != nil && v.native == native && v.surface != nil && len(v.surface.treeOrders[v]) > 0 {
+		return v.inWindowTreeSubviews()
+	}
+	return apple.Subviews(native)
+}
+
+// treeChildren returns v's logical child views in the tree's order (driver.ItemTreeOrder),
+// including any pinned scroll bar lifted to v.native and any overlay panels whose
+// logical parent is v.
+func (v *view) treeChildren() []*view {
+	var kids []*view
+	appendFrom := func(host objc.ID) {
+		if host == 0 {
+			return
+		}
+		subs := host.Send(selSubviews)
+		for i := range objc.Send[uint](subs, sel("count")) {
+			sub := subs.Send(sel("objectAtIndex:"), i)
+			if c := views[sub]; c != nil && c.native == sub && c.up == v {
+				kids = append(kids, c)
+			}
+		}
+	}
+	host := v.childHost()
+	appendFrom(host)
+	if host != v.native {
+		appendFrom(v.native)
+	}
+	if s := v.surface; s != nil {
+		for _, p := range overlayPanels {
+			if p.s == s && p.v != nil && p.v.up == v && !slices.Contains(kids, p.v) {
+				kids = append(kids, p.v)
+			}
+		}
+		if order := s.treeOrders[v]; len(order) > 0 {
+			return driver.InTreeOrder(kids, order, func(c *view) driver.NodeID { return c.id })
+		}
+	}
+	return kids
+}
+
+// inWindowTreeSubviews returns the visible in-window native subviews of v's logical
+// children in tree order, filtering hidden views before NSAccessibilityUnignoredChildren
+// as NSView's accessibilityChildren does.
+func (v *view) inWindowTreeSubviews() []objc.ID {
+	ordered := v.treeChildren()
+	host := v.childHost()
+	out := make([]objc.ID, 0, len(ordered))
+	for _, c := range ordered {
+		if c == nil || c.native == 0 || c.nsHidden || c.axHidden || objc.Send[bool](c.native, sel("isHidden")) {
+			continue
+		}
+		if sup := c.native.Send(selSuperview); sup == host || sup == v.native {
+			out = append(out, c.native)
+		}
+	}
+	return out
+}
+
+// axUnignoredChildren is AppKit's NSAccessibilityUnignoredChildren.
+var (
+	axUnignoredOnce sync.Once
+	axUnignoredVal  func(children objc.ID) objc.ID
+)
+
+func axUnignoredChildren() func(children objc.ID) objc.ID {
+	axUnignoredOnce.Do(func() {
+		axUnignoredVal = func() func(children objc.ID) objc.ID {
+			lib, err := purego.Dlopen(appKitPath, purego.RTLD_NOW|purego.RTLD_GLOBAL)
+			if err != nil {
+				return func(children objc.ID) objc.ID { return children }
+			}
+			var fn func(children objc.ID) objc.ID
+			purego.RegisterLibFunc(&fn, lib, "NSAccessibilityUnignoredChildren")
+			return fn
+		}()
+	})
+	return axUnignoredVal
 }
 
 // accessibilityLabel answers VoiceOver with spokenLabel, read when asked
@@ -579,22 +711,89 @@ func accessibilityLabel(self objc.ID, cmd objc.SEL) objc.ID {
 	})
 }
 
-// accessibilityChildren hides a group's or a hidden view's subtree.
-func accessibilityChildren(self objc.ID, cmd objc.SEL) objc.ID {
+// accessibilityChildren hides a group's or a hidden view's subtree and keeps
+// children in the tree's order when a ZIndex or list recycling stacks subviews
+// in another.
+func accessibilityChildren(self objc.ID, _ objc.SEL) objc.ID {
 	return accessOnMainID(func() objc.ID {
-		if v := views[self]; v != nil && v.axGrouped {
+		return viewAccessibilityChildren(self)
+	})
+}
+
+func viewAccessibilityChildren(self objc.ID) objc.ID {
+	v := views[self]
+	if v == nil {
+		return apple.SendSuper[objc.ID](self, selAccessibilityAttributeValue, apple.NSString(axAttrChildren))
+	}
+	if v.axGrouped {
+		return nsArray(nil)
+	}
+	if len(v.axNodes) > 0 {
+		if self != v.native {
 			return nsArray(nil)
-		} else if v != nil && len(v.axNodes) > 0 {
-			return nsArray(v.axNodes)
-		} else if v != nil && v.sc != nil && v.axElement {
-			// A scroll area's bar goes with its content.
-			kids := apple.SendSuper[objc.ID](self, cmd)
-			if kids == 0 {
-				return nsArray([]objc.ID{v.axScrollBar()})
-			}
-			return kids.Send(sel("arrayByAddingObject:"), v.axScrollBar())
 		}
-		return apple.SendSuper[objc.ID](self, cmd)
+		return nsArray(v.axNodes)
+	}
+	var kids objc.ID
+	if v.surface != nil && len(v.surface.treeOrders[v]) > 0 {
+		if self != v.native && self != v.childHost() {
+			return nsArray(nil)
+		}
+		kids = axUnignoredChildren()(nsArray(v.inWindowTreeSubviews()))
+	} else {
+		kids = apple.SendSuper[objc.ID](self, selAccessibilityAttributeValue, apple.NSString(axAttrChildren))
+	}
+	if v.sc != nil && v.axElement && self == v.native {
+		// A scroll area's bar goes with its content.
+		if kids == 0 {
+			return nsArray([]objc.ID{v.axScrollBar()})
+		}
+		return kids.Send(sel("arrayByAddingObject:"), v.axScrollBar())
+	}
+	return kids
+}
+
+// windowNavigationChildren keeps a window's or panel's chrome where AppKit
+// places it while preserving its contentView's elements in NSGo's tree order
+// rather than AppKit's geometric sort.
+func windowNavigationChildren(self objc.ID, cmd objc.SEL) objc.ID {
+	return accessOnMainID(func() objc.ID {
+		nav := apple.SendSuper[objc.ID](self, cmd)
+		content := self.Send(sel("contentView"))
+		if nav == 0 || content == 0 {
+			return nav
+		}
+		ordered := content.Send(selAccessibilityChildren)
+		m := objc.Send[int](ordered, sel("count"))
+		if m <= 1 {
+			return nav
+		}
+		inContent := make(map[objc.ID]struct{}, m)
+		contentItems := make([]objc.ID, m)
+		for i := range m {
+			el := ordered.Send(sel("objectAtIndex:"), i)
+			contentItems[i] = el
+			inContent[el] = struct{}{}
+		}
+		n := objc.Send[int](nav, sel("count"))
+		out := make([]objc.ID, n)
+		at := 0
+		for i := range n {
+			el := nav.Send(sel("objectAtIndex:"), i)
+			if _, ok := inContent[el]; ok {
+				if at >= m {
+					return nav
+				}
+				out[i] = contentItems[at]
+				at++
+			} else {
+				out[i] = el
+			}
+		}
+		if at != m {
+			return nav
+		}
+		return nsArray(out)
 	})
 }
 
@@ -894,32 +1093,93 @@ func boolArg(b bool) uintptr {
 	return 0
 }
 
+// coverAccessibility hides the views the newest modal shown covers, and all in them, from VoiceOver, and shows those no modal covers any longer. What is above the modal, such as a sheet the page opened over it, stays.
+func (s *surface) coverAccessibility() {
+	if len(s.modals) == 0 && len(s.axCovers) == 0 {
+		return
+	}
+	was := s.axCovers
+	s.axCovers = nil
+	if modal := s.newestModal(); modal != nil {
+		viewtree.Covered(modal, func(v *view) *view { return v.up }, (*view).shownChildren, func(v *view) { s.axCovers = append(s.axCovers, v) })
+	}
+	for _, v := range was {
+		v.axCovered = false
+	}
+	for _, v := range s.axCovers {
+		v.axCovered = true
+		if !slices.Contains(was, v) {
+			v.updateAccessibility()
+		}
+	}
+	for _, v := range was {
+		if !v.axCovered && s.views[v.id] == v {
+			v.updateAccessibility()
+		}
+	}
+}
+
+// CanvasDrawing implements viewtree.LiveNode.
+func (v *view) CanvasDrawing() *driver.Drawing { return v.drawing }
+
+// AccessParent implements viewtree.LiveNode.
+func (v *view) AccessParent() *view { return v.up }
+
+// HidesAccess implements viewtree.LiveNode.
+func (v *view) HidesAccess() bool {
+	return v.viewProps().ElementsHidden || v.viewStyle().Hidden || v.axCovered
+}
+
+// shownChildren are v's children from back to front, those in panels over the window last.
+func (v *view) shownChildren() []*view {
+	var out []*view
+	subs := v.childHost().Send(selSubviews)
+	for i := range apple.Msg(subs, selCount) {
+		if c := views[subs.Send(selObjectAtIndex, i)]; c != nil && c.up == v {
+			out = append(out, c)
+		}
+	}
+	for _, p := range overlayPanels {
+		if p.v.up == v && !slices.Contains(out, p.v) {
+			out = append(out, p.v)
+		}
+	}
+	return out
+}
+
+// axOrientations are the NSAccessibilityOrientation of each orientation, unknown without one.
+var axOrientations = [...]uintptr{driver.AccessibilityHorizontal: 2, driver.AccessibilityVertical: 1}
+
 // updateAccessibility sets v's attributes from its props, events and text,
 // sending AppKit only those that changed since the last call (axSet).
 func (v *view) updateAccessibility() {
 	native, p := v.native, v.viewProps()
 	if sw := switchViewOf(v.component); sw != 0 {
+		hidden := p.ElementsHidden || v.axCovered
 		if !v.axSet || v.axElement {
 			apple.Msg(native, selSetAccessibilityElement, 0)
 			v.axElement = false
 			v.axSet = true
 		}
+		v.axHidden, v.axGrouped = hidden, hidden
+		apple.Msg(sw, selSetAccessibilityHidden, boolArg(hidden))
 		setSwitchInvalid(v.component, p.Invalid)
 		apple.Msg(sw, sel("setAccessibilityLabel:"), uintptr(nsOrNil(p.Label)))
 		apple.Msg(sw, sel("setAccessibilityTitleUIElement:"), uintptr(v.titleUIElement()))
 		return
 	}
 	role := v.axRole()
-	element := role[0] != "" && !p.ElementsHidden
+	hidden := p.ElementsHidden || v.axCovered
+	element := role[0] != "" && !hidden
 	if !v.axSet || element != v.axElement {
 		apple.Msg(native, selSetAccessibilityElement, boolArg(element))
 		v.axElement = element
 	}
-	if !v.axSet || p.ElementsHidden != v.axHidden {
-		apple.Msg(native, selSetAccessibilityHidden, boolArg(p.ElementsHidden))
-		v.axHidden = p.ElementsHidden
+	if !v.axSet || hidden != v.axHidden {
+		apple.Msg(native, selSetAccessibilityHidden, boolArg(hidden))
+		v.axHidden = hidden
 	}
-	v.axGrouped = p.ElementsHidden || (p.Accessible == driver.AccessibleYes && v.kind != driver.KindText)
+	v.axGrouped = hidden || (p.Accessible == driver.AccessibleYes && v.kind != driver.KindText)
 	if !element {
 		v.axSet = true
 		return
@@ -949,9 +1209,7 @@ func (v *view) updateAccessibility() {
 		v.axExpandedSet, v.axExpanded = true, p.Expanded
 	}
 	if !v.axSet || p.Orientation != v.axOrientation {
-		// NSAccessibilityOrientation: unknown 0, vertical 1, horizontal 2.
-		orientation := [...]uintptr{driver.AccessibilityHorizontal: 2, driver.AccessibilityVertical: 1}[p.Orientation]
-		apple.Msg(native, sel("setAccessibilityOrientation:"), orientation)
+		apple.Msg(native, sel("setAccessibilityOrientation:"), axOrientations[p.Orientation])
 		v.axOrientation = p.Orientation
 	}
 	val := p.Value
@@ -960,7 +1218,11 @@ func (v *view) updateAccessibility() {
 		v.axValKind = 1
 		apple.Msg(native, sel("setAccessibilityMinValue:"), uintptr(nsNumber(float64(val.Min))))
 		apple.Msg(native, sel("setAccessibilityMaxValue:"), uintptr(nsNumber(float64(val.Max))))
-		apple.Msg(native, selSetAccessibilityValue, uintptr(nsNumber(float64(val.Now))))
+		now := nsNumber(float64(val.Now))
+		if val.NoNow {
+			now = 0 // an indeterminate progress bar has no AXValue
+		}
+		apple.Msg(native, selSetAccessibilityValue, uintptr(now))
 		apple.Msg(native, sel("setAccessibilityValueDescription:"), uintptr(nsOrNil(val.Text)))
 	case p.Role == driver.RoleCheckbox || p.Role == driver.RoleSwitch || p.Role == driver.RoleRadio ||
 		p.Role == driver.RoleMenuItemCheckbox || p.Role == driver.RoleMenuItemRadio || p.Pressed:

@@ -1,7 +1,9 @@
 package driver
 
 import (
+	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/nsgo-dev/nsgo/internal/shaderir"
@@ -35,13 +37,13 @@ const (
 	GPUFormatETC2RGBA8Unorm
 	GPUFormatASTC4x4Unorm
 	GPUFormatASTC4x4UnormSRGB
-	// The extended formats below are appended so the numeric values above, which the Android backend sends over the wire, keep their meaning. Devices accept them only when GPUFeatures.ExtendedFormats is set.
+	// The extended formats below are appended so the numeric values above, which the Android backend sends over the wire, keep their meaning. Devices accept them only as GPUFeatures.ExtendedFormatUsage tells.
 	GPUFormatBGRA8UnormSRGB
 	GPUFormatRG11B10Float
 	GPUFormatR32Float
 	GPUFormatRGBA32Float
 	GPUFormatStencil8
-	// The 16-bit normalized formats below exist only for imported textures, such as the planes of a P010 video frame; no device creates them (IsImportOnly).
+	// The 16-bit normalized formats, which imported textures such as the planes of a P010 video frame have even where the device creates none.
 	GPUFormatR16Unorm
 	GPUFormatRG16Unorm
 	// GPUFormatRGB10A2Unorm is a 10-bit-per-channel RGB + 2-bit alpha normalized format used for HDR10 (PQ/HLG) swapchains and render targets.
@@ -49,6 +51,18 @@ const (
 	// sRGB ETC2 compressed formats, appended after existing wire values.
 	GPUFormatETC2RGB8UnormSRGB
 	GPUFormatETC2RGBA8UnormSRGB
+	// BC6H compressed HDR formats (unsigned and signed half floats, RGB only), appended after existing wire values.
+	GPUFormatBC6HRGBUfloat
+	GPUFormatBC6HRGBFloat
+	// One- and two-channel block formats, appended after existing wire values: BC4 and BC5 (RGTC) and EAC R11 and RG11, unsigned.
+	GPUFormatBC4RUnorm
+	GPUFormatBC5RGUnorm
+	GPUFormatEACR11Unorm
+	GPUFormatEACRG11Unorm
+	// The rest of the 16-bit formats, appended after existing wire values.
+	GPUFormatRGBA16Unorm
+	GPUFormatR16Float
+	GPUFormatRG16Float
 )
 
 // GPUColorSpace selects the color space and transfer function of a GPU view's swapchain.
@@ -68,6 +82,18 @@ const (
 	GPUColorSpaceHDR10HLG
 	// GPUColorSpaceDisplayP3 is Display P3 primaries with sRGB transfer.
 	GPUColorSpaceDisplayP3
+)
+
+// GPUPresentMode is how a presenting GPUFrame reaches the display (gpu.PresentMode).
+type GPUPresentMode uint8
+
+const (
+	// GPUPresentVSync waits for the display's refresh; every device supports it.
+	GPUPresentVSync GPUPresentMode = iota
+	// GPUPresentMailbox shows the newest frame at the next refresh, replacing one still waiting, without tearing (GPUFeatures.PresentMailbox).
+	GPUPresentMailbox
+	// GPUPresentImmediate shows a frame as soon as it is ready, which may tear (GPUFeatures.PresentImmediate).
+	GPUPresentImmediate
 )
 
 // IsHDR reports whether c is an HDR / extended dynamic range color space.
@@ -112,22 +138,36 @@ func (f GPUTextureFormat) IsDepthStencil() bool {
 
 // IsFloat reports whether f is a floating-point color format (HDR/unclamped).
 func (f GPUTextureFormat) IsFloat() bool {
-	return f == GPUFormatRGBA16Float || f == GPUFormatRG11B10Float || f == GPUFormatR32Float || f == GPUFormatRGBA32Float
-}
-
-// IsExtended reports whether f is one of the extended formats gated by GPUFeatures.ExtendedFormats.
-func (f GPUTextureFormat) IsExtended() bool {
 	switch f {
-	case GPUFormatBGRA8UnormSRGB, GPUFormatRG11B10Float, GPUFormatR32Float, GPUFormatRGBA32Float, GPUFormatStencil8:
+	case GPUFormatRGBA16Float, GPUFormatRG11B10Float, GPUFormatR32Float, GPUFormatRGBA32Float, GPUFormatR16Float, GPUFormatRG16Float:
 		return true
 	default:
 		return false
 	}
 }
 
-// IsImportOnly reports whether f is a format only imported textures have (GPUOpImportTexture).
-func (f GPUTextureFormat) IsImportOnly() bool {
-	return f == GPUFormatR16Unorm || f == GPUFormatRG16Unorm
+// IsExtended reports whether f is one of the extended formats, which a device may lack or support in some usages only (GPUFeatures.ExtendedFormatUsage).
+func (f GPUTextureFormat) IsExtended() bool {
+	switch f {
+	case GPUFormatBGRA8UnormSRGB, GPUFormatRG11B10Float, GPUFormatR32Float, GPUFormatRGBA32Float, GPUFormatStencil8:
+		return true
+	default:
+		return f.is16Bit()
+	}
+}
+
+// GPU16BitFormats returns the extended formats of 16 bits a channel, whose usages GPUFeatures.FormatUsages alone tells.
+func GPU16BitFormats() []GPUTextureFormat {
+	return []GPUTextureFormat{GPUFormatR16Unorm, GPUFormatRG16Unorm, GPUFormatRGBA16Unorm, GPUFormatR16Float, GPUFormatRG16Float}
+}
+
+func (f GPUTextureFormat) is16Bit() bool {
+	return f.IsUnorm16() || f == GPUFormatR16Float || f == GPUFormatRG16Float
+}
+
+// IsUnorm16 reports whether f stores 16-bit normalized channels.
+func (f GPUTextureFormat) IsUnorm16() bool {
+	return f == GPUFormatR16Unorm || f == GPUFormatRG16Unorm || f == GPUFormatRGBA16Unorm
 }
 
 // IsCompressed reports whether f is a block-compressed GPU texture format.
@@ -135,14 +175,32 @@ func (f GPUTextureFormat) IsCompressed() bool {
 	switch f {
 	case GPUFormatBC1RGBAUnorm, GPUFormatBC1RGBAUnormSRGB,
 		GPUFormatBC3RGBAUnorm, GPUFormatBC3RGBAUnormSRGB,
+		GPUFormatBC4RUnorm, GPUFormatBC5RGUnorm,
+		GPUFormatBC6HRGBUfloat, GPUFormatBC6HRGBFloat,
 		GPUFormatBC7RGBAUnorm, GPUFormatBC7RGBAUnormSRGB,
 		GPUFormatETC2RGB8Unorm, GPUFormatETC2RGB8UnormSRGB,
 		GPUFormatETC2RGBA8Unorm, GPUFormatETC2RGBA8UnormSRGB,
+		GPUFormatEACR11Unorm, GPUFormatEACRG11Unorm,
 		GPUFormatASTC4x4Unorm, GPUFormatASTC4x4UnormSRGB:
 		return true
 	default:
 		return false
 	}
+}
+
+// IsBGRA reports whether f stores its bytes as B, G, R, A, which uploads and buffer copies pass as they are and readbacks reorder to R, G, B, A.
+func (f GPUTextureFormat) IsBGRA() bool {
+	return f == GPUFormatBGRA8Unorm || f == GPUFormatBGRA8UnormSRGB
+}
+
+// GPUSwapRB returns a copy of the 4-byte pixels pix with their first and third channels swapped, which turns RGBA into BGRA and back.
+func GPUSwapRB(pix []byte) []byte {
+	out := make([]byte, len(pix))
+	copy(out, pix)
+	for i := 0; i+3 < len(out); i += 4 {
+		out[i], out[i+2] = out[i+2], out[i]
+	}
+	return out
 }
 
 // IsSRGB reports whether f stores sRGB-encoded RGB channels decoded to linear on sample.
@@ -166,16 +224,19 @@ func (f GPUTextureFormat) BlockSize() (width, height uint32) {
 	switch f {
 	case GPUFormatBC1RGBAUnorm, GPUFormatBC1RGBAUnormSRGB,
 		GPUFormatBC3RGBAUnorm, GPUFormatBC3RGBAUnormSRGB,
+		GPUFormatBC4RUnorm, GPUFormatBC5RGUnorm,
+		GPUFormatBC6HRGBUfloat, GPUFormatBC6HRGBFloat,
 		GPUFormatBC7RGBAUnorm, GPUFormatBC7RGBAUnormSRGB,
 		GPUFormatETC2RGB8Unorm, GPUFormatETC2RGB8UnormSRGB,
 		GPUFormatETC2RGBA8Unorm, GPUFormatETC2RGBA8UnormSRGB,
+		GPUFormatEACR11Unorm, GPUFormatEACRG11Unorm,
 		GPUFormatASTC4x4Unorm, GPUFormatASTC4x4UnormSRGB:
 		return 4, 4
 	case GPUFormatRGBA8Unorm, GPUFormatRGBA8UnormSRGB, GPUFormatBGRA8Unorm,
 		GPUFormatRG8Unorm, GPUFormatR8Unorm, GPUFormatRGBA16Float,
 		GPUFormatDepth24Plus, GPUFormatDepth24PlusStencil8, GPUFormatDepth32Float,
 		GPUFormatBGRA8UnormSRGB, GPUFormatRG11B10Float, GPUFormatR32Float, GPUFormatRGBA32Float, GPUFormatStencil8,
-		GPUFormatR16Unorm, GPUFormatRG16Unorm, GPUFormatRGB10A2Unorm:
+		GPUFormatR16Unorm, GPUFormatRG16Unorm, GPUFormatRGBA16Unorm, GPUFormatR16Float, GPUFormatRG16Float, GPUFormatRGB10A2Unorm:
 		return 1, 1
 	default:
 		return 0, 0
@@ -186,11 +247,16 @@ func (f GPUTextureFormat) BlockSize() (width, height uint32) {
 func (f GPUTextureFormat) BytesPerBlock() uint32 {
 	switch f {
 	case GPUFormatBC1RGBAUnorm, GPUFormatBC1RGBAUnormSRGB,
-		GPUFormatETC2RGB8Unorm, GPUFormatETC2RGB8UnormSRGB:
+		GPUFormatBC4RUnorm,
+		GPUFormatETC2RGB8Unorm, GPUFormatETC2RGB8UnormSRGB,
+		GPUFormatEACR11Unorm:
 		return 8
 	case GPUFormatBC3RGBAUnorm, GPUFormatBC3RGBAUnormSRGB,
+		GPUFormatBC5RGUnorm,
+		GPUFormatBC6HRGBUfloat, GPUFormatBC6HRGBFloat,
 		GPUFormatBC7RGBAUnorm, GPUFormatBC7RGBAUnormSRGB,
 		GPUFormatETC2RGBA8Unorm, GPUFormatETC2RGBA8UnormSRGB,
+		GPUFormatEACRG11Unorm,
 		GPUFormatASTC4x4Unorm, GPUFormatASTC4x4UnormSRGB:
 		return 16
 	default:
@@ -238,11 +304,11 @@ func (f GPUTextureFormat) BytesPerPixel() uint32 {
 	switch f {
 	case GPUFormatR8Unorm:
 		return 1
-	case GPUFormatRG8Unorm, GPUFormatR16Unorm:
+	case GPUFormatRG8Unorm, GPUFormatR16Unorm, GPUFormatR16Float:
 		return 2
-	case GPUFormatRGBA8Unorm, GPUFormatRGBA8UnormSRGB, GPUFormatBGRA8Unorm, GPUFormatBGRA8UnormSRGB, GPUFormatRG11B10Float, GPUFormatR32Float, GPUFormatRG16Unorm, GPUFormatRGB10A2Unorm:
+	case GPUFormatRGBA8Unorm, GPUFormatRGBA8UnormSRGB, GPUFormatBGRA8Unorm, GPUFormatBGRA8UnormSRGB, GPUFormatRG11B10Float, GPUFormatR32Float, GPUFormatRG16Unorm, GPUFormatRG16Float, GPUFormatRGB10A2Unorm:
 		return 4
-	case GPUFormatRGBA16Float:
+	case GPUFormatRGBA16Float, GPUFormatRGBA16Unorm:
 		return 8
 	case GPUFormatRGBA32Float:
 		return 16
@@ -282,6 +348,18 @@ func (f GPUTextureFormat) String() string {
 		return "BC3RGBAUnorm"
 	case GPUFormatBC3RGBAUnormSRGB:
 		return "BC3RGBAUnormSRGB"
+	case GPUFormatBC4RUnorm:
+		return "BC4RUnorm"
+	case GPUFormatBC5RGUnorm:
+		return "BC5RGUnorm"
+	case GPUFormatEACR11Unorm:
+		return "EACR11Unorm"
+	case GPUFormatEACRG11Unorm:
+		return "EACRG11Unorm"
+	case GPUFormatBC6HRGBUfloat:
+		return "BC6HRGBUfloat"
+	case GPUFormatBC6HRGBFloat:
+		return "BC6HRGBFloat"
 	case GPUFormatBC7RGBAUnorm:
 		return "BC7RGBAUnorm"
 	case GPUFormatBC7RGBAUnormSRGB:
@@ -312,6 +390,12 @@ func (f GPUTextureFormat) String() string {
 		return "R16Unorm"
 	case GPUFormatRG16Unorm:
 		return "RG16Unorm"
+	case GPUFormatRGBA16Unorm:
+		return "RGBA16Unorm"
+	case GPUFormatR16Float:
+		return "R16Float"
+	case GPUFormatRG16Float:
+		return "RG16Float"
 	case GPUFormatRGB10A2Unorm:
 		return "RGB10A2Unorm"
 	default:
@@ -752,6 +836,8 @@ func DefaultGPULimits() GPULimits {
 
 // GPUFeatures reports optional GPU capabilities supported by the active device.
 type GPUFeatures struct {
+	// ComputeOnly reports that the device runs no render passes, so it makes no render pipelines either.
+	ComputeOnly            bool
 	StorageBuffers         bool
 	StorageTextures        bool
 	Compute                bool
@@ -766,20 +852,65 @@ type GPUFeatures struct {
 	CompressedFormats []GPUTextureFormat
 	// ExtendedFormats reports support for GPUFormatBGRA8UnormSRGB, GPUFormatRG11B10Float, GPUFormatR32Float, GPUFormatRGBA32Float and GPUFormatStencil8.
 	ExtendedFormats bool
+	// FormatUsages is what the device does with each 16-bit format (GPU16BitFormats), and with the other extended formats when ExtendedFormats is false. A format it leaves out is unsupported.
+	FormatUsages map[GPUTextureFormat]GPUFormatUsage
 	// StencilTest reports support for pipeline stencil testing (GPUDepthStencilState stencil faces and masks).
 	StencilTest bool
+	// StorageSubresources reports support for GPUBindGroupEntry.MipLevel and ArrayLayer.
+	StorageSubresources bool
 	// MipmapGeneration reports support for GPUOpGenerateMipmaps (box-filtered mip chains generated on the device).
 	MipmapGeneration bool
-	// ImportD3D11Shared, ImportDMABuf and ImportIOSurface report support for GPUOpImportTexture of each GPUExternalTextureKind.
+	// InstanceStepRate reports support for a GPUVertexBufferLayout.StepRate above 1.
+	InstanceStepRate bool
+	// ImportD3D11Shared, ImportDMABuf, ImportIOSurface and ImportCUDA report support for GPUOpImportTexture of each GPUExternalTextureKind.
 	ImportD3D11Shared bool
 	ImportDMABuf      bool
 	ImportIOSurface   bool
+	ImportCUDA        bool
 	// Texture3D reports support for GPUDim3D (volume) textures.
 	Texture3D bool
 	// RayQuery reports support for acceleration structures (BLAS/TLAS) and ray queries.
 	RayQuery bool
 	// RayQueryHardware reports that dedicated hardware traces ray queries, rather than shader cores; implies RayQuery.
 	RayQueryHardware bool
+	// PresentMailbox and PresentImmediate report that the view's surface presents with GPUPresentMailbox and GPUPresentImmediate; every surface presents with GPUPresentVSync.
+	PresentMailbox   bool
+	PresentImmediate bool
+	// IndirectFirstInstance reports that indirect draws start at the first instance in their arguments.
+	IndirectFirstInstance bool
+}
+
+// GPUFormatUsage is a set of the ways a device uses textures of a format.
+type GPUFormatUsage uint8
+
+const (
+	// GPUFormatSampled is a texture shaders read with textureLoad.
+	GPUFormatSampled GPUFormatUsage = 1 << iota
+	// GPUFormatFilterable is a texture a sampler reads.
+	GPUFormatFilterable
+	// GPUFormatRenderable is a color, depth or stencil attachment.
+	GPUFormatRenderable
+	// GPUFormatBlendable is a color attachment a pipeline blends into.
+	GPUFormatBlendable
+	// GPUFormatMultisampled is a 4x attachment a pass resolves.
+	GPUFormatMultisampled
+)
+
+// gpuFormatEveryUsage is what a device does with a color format it supports in full.
+const gpuFormatEveryUsage = GPUFormatSampled | GPUFormatFilterable | GPUFormatRenderable | GPUFormatBlendable | GPUFormatMultisampled
+
+// ExtendedFormatUsage reports what the device does with the extended format f.
+func (f GPUFeatures) ExtendedFormatUsage(format GPUTextureFormat) GPUFormatUsage {
+	switch {
+	case !format.IsExtended():
+		return 0
+	case !f.ExtendedFormats || format.is16Bit():
+		return f.FormatUsages[format]
+	case format == GPUFormatStencil8:
+		return GPUFormatRenderable
+	default:
+		return gpuFormatEveryUsage
+	}
 }
 
 // SupportsImport reports whether f supports GPUOpImportTexture of kind.
@@ -791,6 +922,8 @@ func (f GPUFeatures) SupportsImport(kind GPUExternalTextureKind) bool {
 		return f.ImportDMABuf
 	case GPUExternalIOSurface:
 		return f.ImportIOSurface
+	case GPUExternalCUDA:
+		return f.ImportCUDA
 	default:
 		return false
 	}
@@ -798,9 +931,14 @@ func (f GPUFeatures) SupportsImport(kind GPUExternalTextureKind) bool {
 
 // DefaultSoftwareGPUFeatures returns the capabilities supported by the pure-Go headless software GPU device.
 func DefaultSoftwareGPUFeatures() GPUFeatures {
+	usages := map[GPUTextureFormat]GPUFormatUsage{}
+	for _, f := range GPU16BitFormats() {
+		usages[f] = gpuFormatEveryUsage
+	}
 	return GPUFeatures{
 		StorageBuffers:         true,
 		StorageTextures:        true,
+		StorageSubresources:    true,
 		Compute:                true,
 		MSAA4x:                 true,
 		Depth32Float:           true,
@@ -809,10 +947,13 @@ func DefaultSoftwareGPUFeatures() GPUFeatures {
 		TextureCompressionETC2: true,
 		TextureCompressionASTC: true,
 		ExtendedFormats:        true,
+		FormatUsages:           usages,
 		StencilTest:            true,
 		MipmapGeneration:       true,
+		InstanceStepRate:       true,
 		Texture3D:              true,
 		RayQuery:               true,
+		IndirectFirstInstance:  true,
 	}
 }
 
@@ -823,6 +964,33 @@ func DefaultSoftwareGPULimits() GPULimits {
 	l.MaxBLASGeometries = 65536
 	l.MaxBLASTriangles = 1 << 24
 	l.MaxTLASInstances = 1 << 20
+	return l
+}
+
+// BaselineGLES3GPUFeatures returns what a view has on both WebGL 2 and OpenGL ES 3.0 without extensions, new for each call. Where the backends' baselines differ, it takes what both have: OpenGL ES 3.0 always reads ETC2 textures, which WebGL 2 needs an extension for, and the WebGL 2 backend reads indirect arguments on the CPU, so it starts at their first instance, which OpenGL ES needs an extension for. Tests in internal/platform/webgl and internal/platform/android hold it to those backends.
+func BaselineGLES3GPUFeatures() GPUFeatures {
+	return GPUFeatures{
+		MSAA4x:           true,
+		Depth32Float:     true,
+		Texture3D:        true,
+		InstanceStepRate: true,
+		FormatUsages: map[GPUTextureFormat]GPUFormatUsage{
+			GPUFormatBGRA8UnormSRGB: gpuFormatEveryUsage,
+			GPUFormatRG11B10Float:   GPUFormatSampled | GPUFormatFilterable,
+			GPUFormatR32Float:       GPUFormatSampled,
+			GPUFormatRGBA32Float:    GPUFormatSampled,
+			GPUFormatR16Float:       GPUFormatSampled | GPUFormatFilterable,
+			GPUFormatRG16Float:      GPUFormatSampled | GPUFormatFilterable,
+		},
+	}
+}
+
+// BaselineGLES3GPULimits returns the limits of a view on WebGL 2 or OpenGL ES 3.0 whose context has no more than the specifications require, and so draws to one color target, as separate blending needs an extension or OpenGL ES 3.2.
+func BaselineGLES3GPULimits() GPULimits {
+	l := DefaultGPULimits()
+	l.MaxTextureDimension2D = 2048
+	l.MaxTextureDimension3D = 256
+	l.MaxUniformBufferSize = 16 << 10
 	return l
 }
 
@@ -844,6 +1012,10 @@ func (f GPUFeatures) SupportedCompressedFormats() []GPUTextureFormat {
 			GPUFormatBC1RGBAUnormSRGB,
 			GPUFormatBC3RGBAUnorm,
 			GPUFormatBC3RGBAUnormSRGB,
+			GPUFormatBC4RUnorm,
+			GPUFormatBC5RGUnorm,
+			GPUFormatBC6HRGBUfloat,
+			GPUFormatBC6HRGBFloat,
 			GPUFormatBC7RGBAUnorm,
 			GPUFormatBC7RGBAUnormSRGB,
 		)
@@ -854,6 +1026,8 @@ func (f GPUFeatures) SupportedCompressedFormats() []GPUTextureFormat {
 			GPUFormatETC2RGB8UnormSRGB,
 			GPUFormatETC2RGBA8Unorm,
 			GPUFormatETC2RGBA8UnormSRGB,
+			GPUFormatEACR11Unorm,
+			GPUFormatEACRG11Unorm,
 		)
 	}
 	if f.TextureCompressionASTC {
@@ -876,10 +1050,13 @@ func (f GPUFeatures) SupportsCompressedFormat(fm GPUTextureFormat) bool {
 	switch fm {
 	case GPUFormatBC1RGBAUnorm, GPUFormatBC1RGBAUnormSRGB,
 		GPUFormatBC3RGBAUnorm, GPUFormatBC3RGBAUnormSRGB,
+		GPUFormatBC4RUnorm, GPUFormatBC5RGUnorm,
+		GPUFormatBC6HRGBUfloat, GPUFormatBC6HRGBFloat,
 		GPUFormatBC7RGBAUnorm, GPUFormatBC7RGBAUnormSRGB:
 		return f.TextureCompressionBC
 	case GPUFormatETC2RGB8Unorm, GPUFormatETC2RGB8UnormSRGB,
-		GPUFormatETC2RGBA8Unorm, GPUFormatETC2RGBA8UnormSRGB:
+		GPUFormatETC2RGBA8Unorm, GPUFormatETC2RGBA8UnormSRGB,
+		GPUFormatEACR11Unorm, GPUFormatEACRG11Unorm:
 		return f.TextureCompressionETC2
 	case GPUFormatASTC4x4Unorm, GPUFormatASTC4x4UnormSRGB:
 		return f.TextureCompressionASTC
@@ -921,6 +1098,8 @@ const (
 	GPUExternalDMABuf
 	// GPUExternalIOSurface is an Apple IOSurface, or a CVPixelBuffer backed by one, imported through newTextureWithDescriptor:iosurface:plane:.
 	GPUExternalIOSurface
+	// GPUExternalCUDA is a plane in CUDA device memory, which the backend copies on the GPU into a texture of its own through CUDA's graphics interop.
+	GPUExternalCUDA
 )
 
 // GPUDMABufPlane is one plane of a DMA-BUF: its file descriptor, byte offset and row pitch.
@@ -952,6 +1131,11 @@ type GPUExternalTextureDesc struct {
 	FourCC   uint32
 	Modifier uint64
 	Planes   []GPUDMABufPlane
+
+	// CUDA: the CUcontext that owns DevicePtr, the plane's CUdeviceptr, and its row pitch in bytes.
+	CUDAContext uintptr
+	DevicePtr   uint64
+	Pitch       uint32
 }
 
 // GPUSamplerDesc describes a GPU texture sampler.
@@ -990,6 +1174,8 @@ type GPUBindGroupEntry struct {
 	Offset                uint64
 	Size                  uint64
 	Texture               GPUID
+	MipLevel              uint32 // a storage texture binding's mip level
+	ArrayLayer            uint32 // a storage texture binding's array layer or cube face
 	Sampler               GPUID
 	AccelerationStructure GPUID
 }
@@ -1080,6 +1266,24 @@ type GPUPipelineUniformBlock struct {
 	Slot      uint32 `json:"slot"`
 }
 
+// GPUPipelineStorageBuffer records a compiled GLSL storage buffer (SSBO) slot.
+type GPUPipelineStorageBuffer struct {
+	Group     uint32 `json:"group"`
+	Binding   uint32 `json:"binding"`
+	BlockName string `json:"block_name"`
+	Slot      uint32 `json:"slot"`
+	ReadOnly  bool   `json:"read_only,omitempty"`
+}
+
+// GPUPipelineStorageImage records a compiled GLSL storage image slot.
+type GPUPipelineStorageImage struct {
+	Group   uint32 `json:"group"`
+	Binding uint32 `json:"binding"`
+	Name    string `json:"name"`
+	Slot    uint32 `json:"slot"`
+	Access  uint8  `json:"access,omitempty"`
+}
+
 // GPUPipelineSamplerPair records a synthesized GLSL combined sampler pair.
 type GPUPipelineSamplerPair struct {
 	Name           string `json:"name"`
@@ -1095,32 +1299,36 @@ type GPUPipelineSamplerPair struct {
 
 // GPUPipelineArtifacts holds precompiled portable target shader sources and binding tables persisted by gpu.PipelineCache so backends skip recompilation across launches and avoid first-draw hitches.
 type GPUPipelineArtifacts struct {
-	MSLSource                     string                    `json:"msl_source,omitempty"`
-	MSLFragmentSource             string                    `json:"msl_fragment_source,omitempty"`
-	MSLVertexEntry                string                    `json:"msl_vertex_entry,omitempty"`
-	MSLFragmentEntry              string                    `json:"msl_fragment_entry,omitempty"`
-	MSLSlots                      []GPUPipelineBindingSlot  `json:"msl_slots,omitempty"`
-	MSLFragmentSlots              []GPUPipelineBindingSlot  `json:"msl_fragment_slots,omitempty"`
-	MSLBufferSizesSlot            uint32                    `json:"msl_buffer_sizes_slot,omitempty"`
-	MSLBufferSizeBindings         []GPUPipelineBindingSlot  `json:"msl_buffer_size_bindings,omitempty"`
-	MSLFragmentBufferSizesSlot    uint32                    `json:"msl_fragment_buffer_sizes_slot,omitempty"`
-	MSLFragmentBufferSizeBindings []GPUPipelineBindingSlot  `json:"msl_fragment_buffer_size_bindings,omitempty"`
-	HLSLVertexSource              string                    `json:"hlsl_vertex_source,omitempty"`
-	HLSLPixelSource               string                    `json:"hlsl_pixel_source,omitempty"`
-	HLSLVertexEntry               string                    `json:"hlsl_vertex_entry,omitempty"`
-	HLSLPixelEntry                string                    `json:"hlsl_pixel_entry,omitempty"`
-	HLSLRegisters                 []GPUPipelineBindingSlot  `json:"hlsl_registers,omitempty"`
-	HLSLPixelRegisters            []GPUPipelineBindingSlot  `json:"hlsl_pixel_registers,omitempty"`
-	GLSLVertexSource              string                    `json:"glsl_vertex_source,omitempty"`
-	GLSLFragmentSource            string                    `json:"glsl_fragment_source,omitempty"`
-	GLSLUniformBlocks             []GPUPipelineUniformBlock `json:"glsl_uniform_blocks,omitempty"`
-	GLSLSamplerPairs              []GPUPipelineSamplerPair  `json:"glsl_sampler_pairs,omitempty"`
-	GLESVertexSource              string                    `json:"gles_vertex_source,omitempty"`
-	GLESFragmentSource            string                    `json:"gles_fragment_source,omitempty"`
-	GLESUniformBlocks             []GPUPipelineUniformBlock `json:"gles_uniform_blocks,omitempty"`
-	GLESSamplerPairs              []GPUPipelineSamplerPair  `json:"gles_sampler_pairs,omitempty"`
-	WGSLSource                    string                    `json:"wgsl_source,omitempty"`
-	WGSLFragmentSource            string                    `json:"wgsl_fragment_source,omitempty"`
+	MSLSource                     string                     `json:"msl_source,omitempty"`
+	MSLFragmentSource             string                     `json:"msl_fragment_source,omitempty"`
+	MSLVertexEntry                string                     `json:"msl_vertex_entry,omitempty"`
+	MSLFragmentEntry              string                     `json:"msl_fragment_entry,omitempty"`
+	MSLSlots                      []GPUPipelineBindingSlot   `json:"msl_slots,omitempty"`
+	MSLFragmentSlots              []GPUPipelineBindingSlot   `json:"msl_fragment_slots,omitempty"`
+	MSLBufferSizesSlot            uint32                     `json:"msl_buffer_sizes_slot,omitempty"`
+	MSLBufferSizeBindings         []GPUPipelineBindingSlot   `json:"msl_buffer_size_bindings,omitempty"`
+	MSLFragmentBufferSizesSlot    uint32                     `json:"msl_fragment_buffer_sizes_slot,omitempty"`
+	MSLFragmentBufferSizeBindings []GPUPipelineBindingSlot   `json:"msl_fragment_buffer_size_bindings,omitempty"`
+	HLSLVertexSource              string                     `json:"hlsl_vertex_source,omitempty"`
+	HLSLPixelSource               string                     `json:"hlsl_pixel_source,omitempty"`
+	HLSLVertexEntry               string                     `json:"hlsl_vertex_entry,omitempty"`
+	HLSLPixelEntry                string                     `json:"hlsl_pixel_entry,omitempty"`
+	HLSLRegisters                 []GPUPipelineBindingSlot   `json:"hlsl_registers,omitempty"`
+	HLSLPixelRegisters            []GPUPipelineBindingSlot   `json:"hlsl_pixel_registers,omitempty"`
+	GLSLVertexSource              string                     `json:"glsl_vertex_source,omitempty"`
+	GLSLFragmentSource            string                     `json:"glsl_fragment_source,omitempty"`
+	GLSLUniformBlocks             []GPUPipelineUniformBlock  `json:"glsl_uniform_blocks,omitempty"`
+	GLSLStorageBuffers            []GPUPipelineStorageBuffer `json:"glsl_storage_buffers,omitempty"`
+	GLSLStorageImages             []GPUPipelineStorageImage  `json:"glsl_storage_images,omitempty"`
+	GLSLSamplerPairs              []GPUPipelineSamplerPair   `json:"glsl_sampler_pairs,omitempty"`
+	GLESVertexSource              string                     `json:"gles_vertex_source,omitempty"`
+	GLESFragmentSource            string                     `json:"gles_fragment_source,omitempty"`
+	GLESUniformBlocks             []GPUPipelineUniformBlock  `json:"gles_uniform_blocks,omitempty"`
+	GLESStorageBuffers            []GPUPipelineStorageBuffer `json:"gles_storage_buffers,omitempty"`
+	GLESStorageImages             []GPUPipelineStorageImage  `json:"gles_storage_images,omitempty"`
+	GLESSamplerPairs              []GPUPipelineSamplerPair   `json:"gles_sampler_pairs,omitempty"`
+	WGSLSource                    string                     `json:"wgsl_source,omitempty"`
+	WGSLFragmentSource            string                     `json:"wgsl_fragment_source,omitempty"`
 }
 
 // GPUPipelineBlobCache persists opaque backend-native compiled pipeline blobs (such as Metal binary archives, D3D11 DXBC bytecode, or OpenGL program binaries) keyed by cache token and backend name. gpu.PipelineCache implements this interface.
@@ -1508,7 +1716,7 @@ const (
 	GPUCopyTextureToTexture
 )
 
-// GPUCopyOp describes a buffer/texture copy recorded on an encoder, positioned relative to the frame's Passes slice (PassIndex is the pass index before which the copy runs, matching len(passes) when recorded).
+// GPUCopyOp describes a buffer/texture copy recorded on an encoder, positioned relative to the frame's Passes slice (PassIndex is the pass index before which the copy runs, matching len(passes) when recorded). Copies from a buffer to a texture and between textures fill Layers images, layers from ArrayLayer on or a 3D texture's slices from OriginZ on; gpu.Encoder records only those that fit both ends, with SrcLayout's BytesPerRow and RowsPerImage filled in.
 type GPUCopyOp struct {
 	Kind      GPUCopyOpKind
 	PassIndex int
@@ -1542,6 +1750,8 @@ type GPUFrame struct {
 	Passes     []GPUPass
 	DebugOps   []GPUDebugOp
 	Present    bool
+	// PresentMode is how a presenting frame reaches the display, always one the device's GPUFeatures support.
+	PresentMode GPUPresentMode
 }
 
 // GPUEventKind identifies an asynchronous report from a GPU backend to core.
@@ -1566,6 +1776,17 @@ type GPUAdapterInfo struct {
 	Vendor       string
 	Architecture string
 	Description  string
+	// Software reports that the driver draws on the CPU (IsSoftwareGPU).
+	Software bool
+}
+
+// softwareGPUs are substrings of the lowercase names of drivers that draw on the CPU.
+var softwareGPUs = []string{"llvmpipe", "lavapipe", "softpipe", "swrast", "software rasterizer", "swiftshader", "gdi generic", "microsoft basic render"}
+
+// IsSoftwareGPU reports whether name, as a graphics API gives an adapter's, is a software rasterizer's rather than a GPU's.
+func IsSoftwareGPU(name string) bool {
+	name = strings.ToLower(name)
+	return slices.ContainsFunc(softwareGPUs, func(s string) bool { return strings.Contains(name, s) })
 }
 
 // The graphics APIs a GPUAdapterInfo names, which gpu.GraphicsAPI's constants repeat.
@@ -1580,6 +1801,11 @@ const (
 	GPUAPIWebGL2     = "webgl2"
 )
 
+// GPUSamplesLost is the message of the GPUErrorOutOfMemory a view of 4 samples reports as it loses them at a new size.
+func GPUSamplesLost(width, height int) string {
+	return fmt.Sprintf("the %dx%d swapchain could not have 4 samples a pixel; it has 1 until its size changes", width, height)
+}
+
 // GPUEvent is the payload carried in Event.Data for EventGPU.
 type GPUEvent struct {
 	Kind              GPUEventKind
@@ -1588,23 +1814,25 @@ type GPUEvent struct {
 	Height            int
 	SurfaceFormat     GPUTextureFormat
 	SurfaceColorSpace GPUColorSpace
-	FramesInFlight    int
-	Limits            GPULimits
-	Features          GPUFeatures
-	Adapter           GPUAdapterInfo
-	LostReason        GPUDeviceLostReason
-	ErrorCode         GPUErrorCode
-	Message           string
-	ReadbackID        uint64
-	Pixels            []byte
-	PassTimings       []GPUPassTiming
-	FrameIndex        uint64
-	FrameSlot         int
-	FenceID           uint64
-	RequestID         uint64
-	TextureID         GPUID
-	MipLevels         uint32
-	ImageError        string
+	// SurfaceSamples is how many samples a pixel of the surface has, for a ready event of a backend that finds out as it makes the surface; 0 means what GPUViewConfig.SampleCount asked for, where Features.MSAA4x holds. It stands until the next ready event: a surface refused 4 samples does not try again at another size, and one that loses them at a new size reports GPUSamplesLost and takes them back at the next it can.
+	SurfaceSamples int
+	FramesInFlight int
+	Limits         GPULimits
+	Features       GPUFeatures
+	Adapter        GPUAdapterInfo
+	LostReason     GPUDeviceLostReason
+	ErrorCode      GPUErrorCode
+	Message        string
+	ReadbackID     uint64
+	Pixels         []byte
+	PassTimings    []GPUPassTiming
+	FrameIndex     uint64
+	FrameSlot      int
+	FenceID        uint64
+	RequestID      uint64
+	TextureID      GPUID
+	MipLevels      uint32
+	ImageError     string
 }
 
 // GPUTextureSourceResult holds the decoded pixels returned by a GPUImageLoader.
@@ -1622,15 +1850,20 @@ type GPUImageLoader interface {
 // GPUSoftwareImageLoader is optionally set by a host test or backend package to decode images for GPUSoftwareDevice without linking image codecs or HTTP clients into minimal apps.
 var GPUSoftwareImageLoader any
 
-// GPUHeadlessHost is set by the host's backend when the program links it, as NSGo apps and nsgotest do (internal/platform/apple, windows or linux), to a value implementing GPUHeadlessMaker; it stays nil elsewhere. gpu.NewHardwareRenderer type-asserts it and calls the method, so, as with the feature enablers (features.go), a program that never makes a renderer links none of the device's code.
+// GPUHeadlessHost is set by the host's backend when the program links it, as NSGo apps and nsgotest do (internal/platform/apple, windows or linux), to a value implementing GPUHeadlessMaker, GPUHeadlessComputeMaker or both; it stays nil elsewhere. gpu.NewHardwareRenderer and gpu.NewComputeRenderer, or the FromConfig forms of either, type-assert it and call their one method, so, as with the feature enablers (features.go), a program that makes neither renderer links none of its device's code.
 var GPUHeadlessHost any
 
-// GPUHeadlessMaker makes a hardware GPU device of no view whose surface is width by height pixels of cfg's depth and sample count, reporting its events through emit, from any goroutine.
+// GPUHeadlessMaker makes a GPU device of no view whose surface is width by height pixels of cfg's depth and sample count, reporting its events through emit, from any goroutine. It runs on a hardware adapter alone, or with software on one that draws on the CPU alone, failing where there is none.
 type GPUHeadlessMaker interface {
-	NewGPUHeadless(cfg GPUViewConfig, width, height int, emit func(*GPUEvent)) (GPUHeadless, error)
+	NewGPUHeadless(cfg GPUViewConfig, width, height int, software bool, emit func(*GPUEvent)) (GPUHeadless, error)
 }
 
-// GPUHeadless is a hardware GPU device of no view, which gpu.HardwareRenderer draws with: Metal on macOS and iOS, OpenGL 4.3+ (falling back to Direct3D 11) on Windows, OpenGL on Linux. Its surface is a texture of the size it was made with. It reports what GPUEvent a view would, readbacks and errors among them, through the emit function it was made with, from any goroutine.
+// GPUHeadlessComputeMaker makes a GPU device of no view for compute passes and ray queries, on the adapters GPUHeadlessMaker says, reporting its events through emit, from any goroutine. Its GPUFeatures.ComputeOnly tells whether it runs render passes too; its surface is a pixel nothing needs.
+type GPUHeadlessComputeMaker interface {
+	NewGPUHeadlessCompute(cfg GPUViewConfig, software bool, emit func(*GPUEvent)) (GPUHeadless, error)
+}
+
+// GPUHeadless is a hardware GPU device of no view, which gpu.HardwareRenderer draws with: Metal on macOS and iOS, OpenGL 4.3+ (falling back to Direct3D 11) on Windows, OpenGL on Linux, and Vulkan for compute alone on Windows, Linux and Android. Its surface is a texture of the size it was made with. It reports what GPUEvent a view would, readbacks and errors among them, through the emit function it was made with, from any goroutine.
 type GPUHeadless interface {
 	// Ready is the device's GPUEventDeviceReady: its generation, surface format, limits and features.
 	Ready() *GPUEvent

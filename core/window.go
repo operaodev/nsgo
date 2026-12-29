@@ -39,9 +39,7 @@ type WindowOptions struct {
 	// Width and Height are the content's size in points; zero is the
 	// main window's (nsgo.WindowSize).
 	Width, Height Points
-	// Frame, when it moves, opens the window there at its size instead of
-	// centered, as an app restoring a window does: Width and Height give
-	// way to it, and a window no screen would show opens centered.
+	// Frame, when it moves, opens the window there at its size, as an app restoring a window does: Width and Height give way to it, and a window no screen would show opens centered. Unset, the platform finds a place: centered, or beside the app's window in front.
 	Frame WindowFrame
 	// Key, when set, finds a window opened with the same key and still
 	// open: OpenWindow shows and focuses it instead of opening another.
@@ -111,10 +109,19 @@ type PanelOptions struct {
 	// CloseOnBlur closes the panel as it loses the focus, as a transient popup
 	// window does. Like HideOnBlur, it does nothing when NoActivate is set.
 	CloseOnBlur bool
-	// NoActivate keeps the panel from ever taking the keyboard or activating the app, shown, focused or clicked, so the app the user types in keeps its focus and caret, as an input method's candidate window or an on-screen keyboard needs. Focus and Toggle then only bring it to the front, and HideOnBlur never hides it, as it never has the focus to lose. Linux supports this on X11 and on a Wayland panel with Dock and layer-shell; an ordinary Wayland toplevel may take focus as it shows.
+	// NoActivate keeps the panel from ever taking the keyboard or activating the app, shown, focused or clicked, so the app the user types in keeps its focus and caret, as an input method's candidate window or an on-screen keyboard needs. Focus and Toggle then only bring it to the front, and HideOnBlur never hides it, as it never has the focus to lose. Linux supports this on X11 and on a Wayland panel with Dock or Floating and layer-shell; an ordinary Wayland toplevel may take focus as it shows.
 	NoActivate bool
 	// NoAnimation turns off the platform's show and hide transition for the panel (NSWindowAnimationBehaviorNone on macOS, DWM transitions disabled on Windows), so an overlay appears and disappears on the first frame without fading.
 	NoAnimation bool
+	// Floating opens a free-positioned, always-on-top panel movable with
+	// SetFrame and WindowDrag across macOS, Windows and Linux, keeping any
+	// user-dragged position across Hide and Show until ShowAt, MoveTo or a
+	// tray click anchors it elsewhere. On X11 an unmanaged NoActivate floating
+	// panel moves directly without a window manager; on Wayland it uses
+	// zwlr_layer_shell_v1 with top-left anchors and dynamic margins (reporting
+	// OnPlacementError and staying hidden when unavailable). Dock.Edge takes
+	// precedence over Floating.
+	Floating bool
 	// Dock keeps the panel at a screen edge through Show, Focus, Toggle and content resizing. A docked panel cannot use ShowAt or MoveTo. Wayland needs gtk4-layer-shell and a supporting compositor; an unavailable dock is reported to Window.OnPlacementError and stays hidden.
 	Dock PanelDock
 	// Material is the material behind the content (WindowMaterial).
@@ -152,6 +159,7 @@ type Window struct {
 	placement       driver.WindowPlacement
 	align           driver.WindowAlign
 	closed          bool
+	closePending    bool
 	closing         []*closingHandler
 	closes          []*closeHandler
 	placementErrors []*placementErrorHandler
@@ -198,7 +206,7 @@ func (cx *Scope) openWindow(opts WindowOptions, content func(cx *Scope) Node, ma
 		return nil
 	}
 	if opts.Key != "" {
-		if w := rt.keyed[opts.Key]; w != nil && !w.closed {
+		if w := rt.keyed[opts.Key]; w != nil && !w.closed && !w.closePending {
 			w.Focus()
 			return w
 		}
@@ -243,7 +251,7 @@ func (cx *Scope) OpenPanel(opts PanelOptions, content func(cx *Scope) Node) *Win
 		return nil
 	}
 	if opts.Key != "" {
-		if w := rt.keyed[opts.Key]; w != nil && !w.closed {
+		if w := rt.keyed[opts.Key]; w != nil && !w.closed && !w.closePending {
 			return w
 		}
 	}
@@ -264,7 +272,7 @@ func (cx *Scope) OpenPanel(opts PanelOptions, content func(cx *Scope) Node) *Win
 		frame = WindowFrame{X: opts.Frame.X, Y: opts.Frame.Y, Move: true, Width: opts.Width, Height: opts.Height}
 	}
 	cfg := driver.SurfaceConfig{Kind: driver.SurfacePanel, Width: opts.Width, Height: opts.Height, Frame: frame, Hidden: true,
-		HideOnBlur: opts.HideOnBlur || opts.CloseOnBlur, NoActivate: opts.NoActivate, NoAnimation: opts.NoAnimation, Material: opts.Material,
+		HideOnBlur: opts.HideOnBlur || opts.CloseOnBlur, NoActivate: opts.NoActivate, Floating: opts.Floating && !docked, NoAnimation: opts.NoAnimation, Material: opts.Material,
 		PointerEvents: cx.windowPointer(opts.PointerEvents), Transparent: opts.Transparent, ExcludeFromCapture: opts.ExcludeFromCapture}
 	if docked {
 		margin := opts.Dock.Margin
@@ -390,6 +398,7 @@ func (w *Window) gone() {
 	}
 	w.visible.Set(false)
 	t := w.t
+	t.SetWindowFocused(false)
 	if t.id == 0 {
 		// Only the window ends; the first tree is still the app's surface.
 		t.window = nil
@@ -620,6 +629,9 @@ func (w *Window) Close() {
 // Visible reports whether the window shows, tracked: what the app's own Show, Hide and Focus calls, and a panel that hides as it loses the focus, made it. A window the user minimizes, or an app the user hides, stays visible here; desktop.Minimized and Env.Lifecycle in the window's content say so.
 func (w *Window) Visible() bool { return w != nil && !w.closed && w.visible.Get() }
 
+// Focused reports whether the window is the one that takes the keyboard, tracked: what an app acts on from macOS's one menu bar, and what a window draws its title bar or selection as inactive without. One of the app's windows and panels is at a time, and none while another app is in front. A panel that took the keyboard has it, and the window behind it does not; an overlay past a window's edge, such as a menu, leaves it to the window. Env.WindowFocused is the same for the window a scope is in, and answers on phones, tablets and the web too.
+func (w *Window) Focused() bool { return w != nil && !w.closed && w.t.root.Env().WindowFocused() }
+
 // Closed reports whether the window is closed.
 func (w *Window) Closed() bool { return w == nil || w.closed }
 
@@ -756,16 +768,20 @@ func (w *Window) requestClose() {
 		w.t.within(h.owner, func() { h.fn(c) })
 	}
 	if c.canceled || w.closed {
+		w.closePending = false
 		return
 	}
+	w.closePending = true
 	t := w.t
 	rt := t.rt
 	switch t.reported.OS {
 	case OSMacOS, OSWindows, OSLinux:
 		if w.endsApp(rt.main == w) {
-			rt.requestQuit(false, func(approved bool) {
+			rt.requestQuit(quitUser, func(approved bool) {
 				if approved {
 					t.within(t.root, w.Close)
+				} else {
+					w.closePending = false
 				}
 			})
 			return
@@ -1034,7 +1050,7 @@ func (tr *Tray) ClickBounds() (Bounds, bool) {
 	return tr.bounds, true
 }
 
-// Visible is the core's part of desktop.Tray.Visible, which apps use: whether the user can see the icon, tracked, so a view or an effect that reads it follows it. On macOS it is false while the menu bar has no room for the icon, such as when it is behind a MacBook's notch or pushed off by other icons, and while the menu bar itself is out of sight, as under another app's full screen or while a menu bar set to hide automatically is hidden. On Linux it is false while no StatusNotifierWatcher took the icon, as on GNOME without its AppIndicator extension, and on Windows while the shell has no notification area to add it to, before Explorer starts; otherwise it is true there, as those platforms say nothing of an icon a host or the overflow hides. It is false on a nil Tray and after Remove.
+// Visible is the core's part of desktop.Tray.Visible, which apps use: whether the user can see the icon, tracked, so a view or an effect that reads it follows it. From macOS 27 it stays true while the menu bar collapses the icon behind its arrow, which reveals it, or is itself out of sight, and is false only once the icon is taken out of the menu bar. On earlier versions it is false while the menu bar has no room for the icon, such as when it is behind a MacBook's notch or pushed off by other icons, and while the menu bar itself is out of sight, as under another app's full screen or while a menu bar set to hide automatically is hidden. On Linux it is false while no StatusNotifierWatcher took the icon, as on GNOME without its AppIndicator extension, and on Windows while the shell has no notification area to add it to, before Explorer starts; otherwise it is true there, as those platforms say nothing of an icon a host or the overflow hides. It is false on a nil Tray and after Remove.
 func (tr *Tray) Visible() bool {
 	return tr != nil && !tr.removed && tr.visible.Get()
 }
@@ -1163,11 +1179,12 @@ func (h *HotKey) State() HotKeyState {
 // RegisterHotKey is the core's part of desktop.RegisterHotKey, which apps use: fn runs when key, in OnKey's form, is pressed whichever app has the focus, while the current owner lives. The handle it returns says whether the platform registered it.
 func (cx *Scope) RegisterHotKey(key string, fn func()) *HotKey {
 	rt := cx.rt
-	if cx.denied(serviceHotKey, key) || (rt.windows == nil && !rt.takesHotKeys) {
+	strokes := driver.NormalizeKeySequence(key)
+	if cx.denied(serviceHotKey, key) || (rt.windows == nil && !rt.takesHotKeys) || len(strokes) != 1 {
 		return &HotKey{state: NewSignal(cx, HotKeyUnsupported)}
 	}
 	rt.hotKeyID++
-	h := &hotKey{Key: driver.NormalizeKey(key), ID: rt.hotKeyID, owner: cx.current(), fn: fn,
+	h := &hotKey{Key: strokes[0], ID: rt.hotKeyID, owner: cx.current(), fn: fn,
 		state: NewSignal(cx, HotKeyPending)}
 	rt.hotKeys = append(rt.hotKeys, h)
 	rt.sendHotKeys()
@@ -1222,16 +1239,19 @@ func (cx *Scope) SetLaunchAtLogin(on bool) {
 	if cx.denied(serviceLaunchAtLogin, "") {
 		return
 	}
-	if cx.rt.windows != nil {
+	if cx.rt.takesLoginItem() {
 		cx.rt.app(driver.MountItem{Kind: driver.ItemSetLaunchAtLogin, On: on})
 	}
 }
+
+// takesLoginItem reports whether the platform starts the app at login: it opens the app's windows or takes its tray icons, so the surface is the app's own and not a view in a host.
+func (rt *runtime) takesLoginItem() bool { return rt.windows != nil || rt.tray }
 
 // LaunchAtLogin is the core's part of desktop.LaunchAtLogin, which apps
 // use: done hears whether the system starts the app at login.
 func (cx *Scope) LaunchAtLogin(done func(on bool)) {
 	t := cx.rt.tree
-	if cx.rt.windows == nil || t == nil {
+	if !cx.rt.takesLoginItem() || t == nil {
 		if done != nil {
 			done(false)
 		}
@@ -1426,6 +1446,10 @@ func (t *Tree) surfaceEvent(ev driver.Event) bool {
 		}
 	case driver.EventMiniProgramSignIn, driver.EventCursorPoint, driver.EventIdleTime, driver.EventLaunchAtLogin, driver.EventNotification, driver.EventBiometric, driver.EventPermission, driver.EventOverlayPermission, driver.EventSignInWithApple, driver.EventPurchase, driver.EventAgeRange:
 		t.answer(ev)
+	case driver.EventBackgroundTimeExpired:
+		if expire := t.backgroundTime[ev.Count]; expire != nil {
+			expire()
+		}
 	case driver.EventPurchaseUpdate:
 		if tr, ok := ev.Data.(*driver.Transaction); ok && tr != nil {
 			t.within(t.root, func() { rt.purchaseUpdated(*tr) })

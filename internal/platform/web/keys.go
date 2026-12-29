@@ -25,10 +25,10 @@ var apple = func() bool {
 		strings.Contains(p, "iPad") || strings.Contains(p, "macOS")
 }()
 
-// setKeymap takes the keymap's bindings and whether the app asked for every key or mouse button held (MountItem.HeldKeys, HeldMouseButtons).
-func (s *surface) setKeymap(keys []driver.KeyBinding, held, heldMouse bool) {
+// setKeymap takes the keymap's bindings, whether the app asked for every key or mouse button held and the field that takes typed text (MountItem.HeldKeys, HeldMouseButtons, Field).
+func (s *surface) setKeymap(keys []driver.KeyBinding, held, heldMouse bool, typing driver.NodeID) {
 	started := held && !s.heldKeys
-	s.keys, s.heldKeys, s.heldMouse = keys, held, heldMouse
+	s.keys, s.heldKeys, s.heldMouse, s.typing = keys, held, heldMouse, typing
 	s.keyMatcher.SetKeymap(keys)
 	if started {
 		s.readKeyboardLayout()
@@ -82,10 +82,14 @@ func (s *surface) focusKeyUse() driver.KeyUse {
 	return driver.FocusKeyUse(v.kind, v.viewProps().Role, v.pressable())
 }
 
-// keyName returns the normalized name of e's key without modifiers, or
-// "" for a modifier.
-func keyName(e js.Value) string {
-	return driver.DOMKeyName(e.Get("key").String(), e.Get("code").String())
+// keyName returns the normalized name of e's key without modifiers, or a modifier alone's, which modifier says. With Option or AltGr held the browser says what they type rather than what the layout does, so the key has its position's name.
+func (s *surface) keyName(e js.Value) (name string, modifier bool) {
+	key, code := e.Get("key").String(), e.Get("code").String()
+	positional := apple && e.Get("altKey").Bool() || altGraph(e)
+	if !positional {
+		s.keyLayout.Saw(key)
+	}
+	return driver.DOMKeyEventName(key, code, positional)
 }
 
 // heldKey is a key down that focusKeyDown reported: the view it went down on, or 0 for none, and the name its up reports again.
@@ -104,7 +108,13 @@ func keyCode(e js.Value) string {
 
 // keyModifiers returns the modifier keys e says are held.
 func keyModifiers(e js.Value) driver.Modifiers {
-	return driver.Modifiers{Control: e.Get("ctrlKey").Bool(), Alt: e.Get("altKey").Bool(), Shift: e.Get("shiftKey").Bool(), Platform: e.Get("metaKey").Bool()}
+	return driver.Modifiers{
+		Control:  e.Get("ctrlKey").Bool(),
+		Alt:      e.Get("altKey").Bool(),
+		Shift:    e.Get("shiftKey").Bool(),
+		Platform: e.Get("metaKey").Bool(),
+		AltGraph: altGraph(e),
+	}
 }
 
 // altGraph reports whether e's key types from the layout's AltGr level, so
@@ -112,6 +122,26 @@ func keyModifiers(e js.Value) driver.Modifiers {
 func altGraph(e js.Value) bool {
 	get := e.Get("getModifierState")
 	return get.Type() == js.TypeFunction && e.Call("getModifierState", "AltGraph").Bool()
+}
+
+// composingKey reports whether e's key belongs to an input method: it composes, or it took the key, which keyCode 229 says. Safari's Return that commits a composition has only the latter, as it goes down once the composition ended.
+func composingKey(e js.Value) bool {
+	code := e.Get("keyCode")
+	return e.Get("isComposing").Truthy() || code.Type() == js.TypeNumber && code.Int() == 229
+}
+
+// focusOnTyping gives the focus to the field that takes typed text (driver.MountItem.Field) as key press e starts some while nothing has it. The browser then types the key there.
+func (s *surface) focusOnTyping(e js.Value) {
+	v := s.view(s.typing)
+	if v == nil || v.kind != driver.KindInput || s.covered() || e.Get("defaultPrevented").Bool() || e.Get("repeat").Bool() || composingKey(e) {
+		return
+	}
+	if el := s.doc.Get("activeElement"); el.Truthy() && !el.Equal(s.doc.Get("body")) && !el.Equal(s.doc.Get("documentElement")) && !el.Equal(s.host) {
+		return
+	}
+	if name, _ := s.keyName(e); driver.KeyTypes(name, e.Get("code").String(), keyModifiers(e), apple) {
+		v.inner.Call("focus")
+	}
 }
 
 // fieldOf returns the input view whose field el is, or nil.
@@ -132,14 +162,14 @@ func (s *surface) focusKeyDown(e js.Value) bool {
 	field := s.passingField(e, el)
 	if field != nil {
 		v = field
-	} else if e.Get("isComposing").Bool() || editing(el) || v != nil && v.kind == driver.KindInput {
+	} else if composingKey(e) || editing(el) || v != nil && v.kind == driver.KindInput {
 		return false
 	}
 	hears := v != nil && v.events.Has(driver.EventKeyDown) || field != nil
 	if !hears && !s.heldKeys {
 		return false
 	}
-	name, modifier := driver.DOMKeyEventName(e.Get("key").String(), e.Get("code").String())
+	name, modifier := s.keyName(e)
 	if name == "" {
 		return false
 	}
@@ -152,7 +182,7 @@ func (s *surface) focusKeyDown(e js.Value) bool {
 	if physical == "Unidentified" {
 		physical = ""
 	}
-	composing := e.Get("isComposing").Bool()
+	composing := composingKey(e)
 	if held, ok := s.keysHeld[code]; !ok || !repeat {
 		if ok {
 			// A key that goes down again without repeating lost its up, which is reported first.
@@ -176,6 +206,10 @@ func (s *surface) focusKeyDown(e js.Value) bool {
 	if s.indexedStorage != nil {
 		waiting = s.indexedStorage.waiting()
 	}
+	// Likewise the engine may be waiting on a GPU frame's fence, which only the event loop completes.
+	if gpus.Load() != nil {
+		defer s.holdGPUWaits()()
+	}
 	select {
 	case consumed := <-s.engine.DispatchKeyDownAsync(ev):
 		if !consumed {
@@ -197,8 +231,8 @@ func (s *surface) passingField(e, el js.Value) *view {
 	if v == nil || v.input == nil || v.input.config == nil {
 		return nil
 	}
-	name, _ := driver.DOMKeyEventName(e.Get("key").String(), e.Get("code").String())
-	if !driver.InputPassesKey(name, keyModifiers(e), v.input.config.Multiline, e.Get("isComposing").Bool()) {
+	name, _ := s.keyName(e)
+	if !driver.InputPassesKey(name, keyModifiers(e), v.input.config.Multiline, composingKey(e)) {
 		return nil
 	}
 	for n := v.el.Get("parentElement"); n.Truthy(); n = n.Get("parentElement") {
@@ -214,7 +248,7 @@ func (s *surface) focusKeyUp(e js.Value) {
 	mods, code := keyModifiers(e), keyCode(e)
 	if held, ok := s.keysHeld[code]; ok {
 		delete(s.keysHeld, code)
-		s.engine.Dispatch(driver.Event{Kind: driver.EventKeyUp, ID: held.id, Text: held.name, KeyCode: held.code, Modifiers: mods, Composing: e.Get("isComposing").Bool()})
+		s.engine.Dispatch(driver.Event{Kind: driver.EventKeyUp, ID: held.id, Text: held.name, KeyCode: held.code, Modifiers: mods, Composing: composingKey(e)})
 	}
 	switch e.Get("key").String() {
 	case "Meta", "OS":
@@ -252,18 +286,18 @@ func modifierName(name string) bool {
 // with "mod" or with the literal modifier, and reports it, as
 // driver.FindKey decides for the focused element and a held key.
 func (s *surface) shortcut(e js.Value) {
-	if e.Get("isComposing").Bool() {
+	if composingKey(e) {
 		s.keyMatcher.Reset()
 		return
 	}
-	if len(s.keys) == 0 || len(s.alerts) > 0 {
+	if len(s.keys) == 0 || s.covered() {
 		return
 	}
-	name := keyName(e)
-	if name == "" {
+	name, modifier := s.keyName(e)
+	if name == "" || modifier {
 		return
 	}
-	names := driver.ShortcutNames(name, keyModifiers(e), apple)
+	names := s.keyLayout.ShortcutNames(name, e.Get("code").String(), keyModifiers(e), apple)
 	id, consumed := s.keyMatcher.Match(names, s.focusKeyUse(), e.Get("repeat").Bool(), time.Now())
 	if !consumed {
 		return
@@ -279,7 +313,7 @@ func (s *surface) shortcut(e js.Value) {
 // browser moves, so an own List follows End while its rows measure and relative
 // keys release pending edge pins.
 func (s *surface) notifyKeyScroll(e js.Value) {
-	if e.Get("defaultPrevented").Bool() || e.Get("isComposing").Bool() {
+	if e.Get("defaultPrevented").Bool() || composingKey(e) {
 		return
 	}
 	el := s.doc.Get("activeElement")

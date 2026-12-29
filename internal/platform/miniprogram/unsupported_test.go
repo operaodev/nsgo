@@ -247,3 +247,28 @@ func TestMiniProgramUnsupportedShadersAndGPU(t *testing.T) {
 	}
 	p.assertNoUnexpectedServices(t)
 }
+
+func TestMiniProgramSetClipboardWriteResult(t *testing.T) {
+	var (
+		scope *core.Scope
+		heard []core.ClipboardWrite
+	)
+	p := newMPHarness(t, func(cx *core.Scope) core.Node {
+		scope = cx
+		return core.View{}
+	})
+	done := core.ClipboardOptions{Done: func(w core.ClipboardWrite) { heard = append(heard, w) }}
+
+	p.root.Run(func() { scope.SetClipboard("ok", done) })
+	p.flush()
+	p.h.clipboardErr = errors.New("setClipboardData:fail denied")
+	p.root.Run(func() { scope.SetClipboard("no", done) })
+	p.flush()
+
+	if len(heard) != 2 || heard[0] != core.ClipboardWritten || heard[1] != core.ClipboardFailed {
+		t.Fatalf("heard %v, want [written failed]", heard)
+	}
+	if len(p.h.clipboard) != 2 || p.h.clipboard[0] != "ok" || p.h.clipboard[1] != "no" {
+		t.Fatalf("clipboard writes = %v, want [ok no]", p.h.clipboard)
+	}
+}

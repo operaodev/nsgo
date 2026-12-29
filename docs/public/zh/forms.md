@@ -21,13 +21,18 @@ ui.Input{
 }
 ```
 
-- `Masked` 隐藏字符；`Multiline` 换行并随内容增高。
-- `Readonly` 允许选择但不能编辑；`Disabled` 禁用。
-- `KeyboardType` 选择手机键盘，比如 `core.KeyboardEmail`。
+- `OnSubmit` 在按下回车时运行，收到的是你的 `Value`（即 `OnChange` 处理后的值）；没有设置 `Value` 时收到输入框里的文字。
+- `Masked`（`MaskedFunc`）隐藏字符；`Multiline` 换行并随内容增高。
+- `Readonly`（`ReadonlyFunc`）允许选择但不能编辑；`Disabled` 禁用。
+- `KeyboardType`（`KeyboardTypeFunc`）选择手机键盘，比如 `core.KeyboardEmail`；`ReturnKeyType`（`ReturnKeyTypeFunc`）和 `SubmitBehavior`（`SubmitBehaviorFunc`）原地更新回车键外观与提交行为，保留焦点与选区。
+- `ContinueLists` 让多行输入框在换行时续写 Markdown 列表，在空的列表项里换行则结束列表；`chat.Composer` 也有这个选项。
 - `AutoComplete` 告诉系统要自动填充什么。
 - `MaxLength` 限制长度。
-- `OnKeyPress` 和 `OnPaste` 接收按键和粘贴。
+- `OnKeyPress` 和 `OnPaste` 接收按键和粘贴；设 `PasteBehavior: core.PasteReport` 时可调用 `Ref.InsertText` 作为一次编辑替换选区或在光标处插入。
+- `OnContextMenu` 用自定义菜单替代系统的编辑菜单（`ContextMenuEvent.Anchor` 给出所选行或文本框的纵向范围，便于在文字旁而非遮挡文字处弹出菜单）；选区保持原生，`Ref.EditActions` 报告可执行的编辑动作并由 `Ref` 的 `Cut`、`Copy`、`Paste`、`SelectAll`、`Undo`、`Redo` 执行。位于 `ContextMenu` 触发器中的文本框会改为打开该菜单。
 - `Suggest` 配合 `ui.SuggestList`，在 `@` 或其他触发字符后提供补全。
+
+`chat.Composer` 设 `Variant: chat.ComposerInline` 时整个输入框排成一行，草稿只有一行时高 40 点，依次为 `Accessory`、文字、`Trailing` 和发送或停止按钮。草稿增高时按钮留在最后一行旁边，到 `MaxLines` 行（默认十行）后开始滚动。默认的 `chat.ComposerStacked` 把控件放在文字下方单独一行。
 
 ## 焦点与键盘
 
@@ -64,8 +69,9 @@ core.Scroll{Behavior: core.ScrollBehavior{
 - `ui.Checkbox`：选中、未选中或部分选中。
 - `ui.RadioGroup` 和 `ui.Radio`：几项中选一项。
 - `ui.Select`：多项中选一项，用下拉菜单或底部面板。
-- `ui.NumberInput`：数字，带 `Min`、`Max`、`Step` 和 `Precision`。
+- `ui.NumberInput`：数字，带 `Min`、`Max`、`Step` 和 `Precision`；`Live` 会在输入范围内的数字时立即上报，不必等离开输入框，`OnSubmit` 在按下回车时上报当前值。
 - `ui.DatePicker`（`DefaultMonth` 是为空时打开的月份）、`ui.TimeField`、`ui.ColorPicker`、`ui.TagInput` 和 `ui.OtpInput`（`Validation: base.OtpInputAlphanumeric` 除数字外也接受字母）。
+- `ui.ShortcutInput`：为设置页录制键盘快捷键。获得焦点后，下一次按下的按键连同修饰键就是它的值，写法与键位映射绑定的按键相同（`"ctrl+shift+t"`），此时应用的快捷键不会触发；按 Escape 结束录制，按 Backspace 清除。
 
 ```go
 notifications := core.NewSignal(cx, true)
@@ -87,7 +93,7 @@ ui.NumberInput{Value: gravity.Get, OnChange: gravity.Set, Min: 0, Max: 100, Step
 
 ## 分组行
 
-`ui.FormSection` 把行放在卡片上，上方有标题，下方有脚注，行之间有分隔线。`ui.FormRow` 是一行：标题、详情、图标或控件。
+`ui.FormSection` 把行放在卡片上，上方有标题，下方有脚注，行之间有分隔线。`ui.FormRow` 是一行：标题、详情、图标或控件。它的 `Style` 合并到行的样式上，例如默认没有的 `Hover` 底色。
 
 - `CardStyle` 修改卡片；`DividerInset` 调整分隔线。
 - `LeadingWidth`、`TileSize` 和 `MinHeight` 调整行的尺寸。

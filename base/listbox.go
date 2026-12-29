@@ -2,7 +2,6 @@ package base
 
 import (
 	"slices"
-	"sort"
 	"strings"
 	"time"
 	"unicode"
@@ -11,6 +10,52 @@ import (
 	"github.com/nsgo-dev/nsgo/base/locales"
 	"github.com/nsgo-dev/nsgo/core"
 )
+
+// repeatedRunePrefix reports whether s consists of a single rune repeated one
+// or more times, returning that first rune's slice when so (else s) without
+// allocating.
+func repeatedRunePrefix(s string) (string, bool) {
+	first, size := utf8.DecodeRuneInString(s)
+	if size == 0 {
+		return "", false
+	}
+	for _, r := range s[size:] {
+		if r != first {
+			return s, false
+		}
+	}
+	return s[:size], true
+}
+
+// hasFoldPrefix reports whether strings.HasPrefix(strings.ToLower(s), lowerPrefix)
+// without allocating on ASCII inputs.
+func hasFoldPrefix(s, lowerPrefix string) bool {
+	if len(lowerPrefix) == 0 {
+		return true
+	}
+	if len(s) < len(lowerPrefix) {
+		for i := 0; i < len(s); i++ {
+			if s[i] >= utf8.RuneSelf {
+				return strings.HasPrefix(strings.ToLower(s), lowerPrefix)
+			}
+		}
+		return false
+	}
+	for i := 0; i < len(lowerPrefix); i++ {
+		b := s[i]
+		p := lowerPrefix[i]
+		if b >= utf8.RuneSelf || p >= utf8.RuneSelf {
+			return strings.HasPrefix(strings.ToLower(s), lowerPrefix)
+		}
+		if b >= 'A' && b <= 'Z' {
+			b += 'a' - 'A'
+		}
+		if b != p {
+			return false
+		}
+	}
+	return true
+}
 
 // The list Select and Combobox open and SuggestList shows at a caret, its state machine and how it presents itself, with no look, as NSH's listbox.rs:
 //
@@ -63,6 +108,15 @@ type SelectEntry struct {
 // SelectGroup is what RenderGroup draws.
 type SelectGroup struct{ Title string }
 
+// listRowKind distinguishes pooled cell shapes in core.List so filtering or
+// scrolling a grouped listbox does not tear down item cells for header rows.
+type listRowKind uint8
+
+const (
+	listItemRow listRowKind = iota
+	listHeaderRow
+)
+
 // listRow is a row of a list: the header of the section of items titled
 // Title, the first of which is first, or item, which is -1 for a header.
 type listRow struct {
@@ -75,42 +129,252 @@ type listRow struct {
 // listIndex is what the list keeps of its items for every query.
 type listIndex struct {
 	items []SelectItem
-	// folded are the titles in lower case, and section each item's
-	// section's first item.
-	folded  []string
-	section []int
+	// folded are the titles in lower case (nil when built without filtering),
+	// and section each item's section's first item (nil when no item has a Group).
+	folded       []string
+	section      []int
+	groupCount   int
+	hasDisabled  bool
+	byValue      map[string]int
+	hasDupValues bool
+	itemKeys     []any
+	headerKeys   map[int]any
 }
 
 func newListIndex(items []SelectItem) *listIndex {
-	x := &listIndex{items: items, folded: make([]string, len(items)), section: make([]int, len(items))}
-	start := 0
-	for i, item := range items {
-		if i > 0 && items[i-1].Group != item.Group {
-			start = i
+	return buildListIndex(items, true)
+}
+
+func buildListIndex(items []SelectItem, fold bool) *listIndex {
+	x := &listIndex{items: items}
+	if len(items) == 0 {
+		return x
+	}
+	needBytes := 0
+	for i := range items {
+		it := &items[i]
+		if it.Disabled {
+			x.hasDisabled = true
 		}
-		x.section[i] = start
-		x.folded[i] = strings.ToLower(item.Title)
+		if it.Group != "" && (i == 0 || items[i-1].Group != it.Group) {
+			x.groupCount++
+		}
+		if fold && len(it.Title) > 0 {
+			hasUpper, nonASCII := false, false
+			for j := 0; j < len(it.Title); j++ {
+				b := it.Title[j]
+				if b >= utf8.RuneSelf {
+					nonASCII = true
+					break
+				}
+				if b >= 'A' && b <= 'Z' {
+					hasUpper = true
+				}
+			}
+			if !nonASCII && hasUpper {
+				needBytes += len(it.Title)
+			}
+		}
+	}
+	if x.groupCount > 0 {
+		x.section = make([]int, len(items))
+		start := 0
+		for i := range items {
+			if i > 0 && items[i-1].Group != items[i].Group {
+				start = i
+			}
+			x.section[i] = start
+		}
+	}
+	if fold {
+		x.folded = make([]string, len(items))
+		var sb strings.Builder
+		if needBytes > 0 {
+			sb.Grow(needBytes)
+		}
+		for i := range items {
+			t := items[i].Title
+			if len(t) == 0 {
+				continue
+			}
+			hasUpper, nonASCII := false, false
+			for j := 0; j < len(t); j++ {
+				b := t[j]
+				if b >= utf8.RuneSelf {
+					nonASCII = true
+					break
+				}
+				if b >= 'A' && b <= 'Z' {
+					hasUpper = true
+				}
+			}
+			switch {
+			case nonASCII:
+				x.folded[i] = strings.ToLower(t)
+			case !hasUpper:
+				x.folded[i] = t
+			default:
+				for j := 0; j < len(t); j++ {
+					b := t[j]
+					if b >= 'A' && b <= 'Z' {
+						b += 'a' - 'A'
+					}
+					sb.WriteByte(b)
+				}
+			}
+		}
+		if needBytes > 0 {
+			arena := sb.String()
+			pos := 0
+			for i := range items {
+				if x.folded[i] == "" && len(items[i].Title) > 0 {
+					n := len(items[i].Title)
+					x.folded[i] = arena[pos : pos+n]
+					pos += n
+				}
+			}
+		}
 	}
 	return x
+}
+
+func (x *listIndex) ensureByValue() {
+	if x.byValue != nil || len(x.items) == 0 {
+		return
+	}
+	m := make(map[string]int, len(x.items))
+	for i := range x.items {
+		v := x.items[i].Value
+		if _, exists := m[v]; !exists {
+			m[v] = i
+		} else {
+			x.hasDupValues = true
+		}
+	}
+	x.byValue = m
+}
+
+// findValue returns the first index whose Value equals v, or -1.
+func (x *listIndex) findValue(v string) int {
+	if len(x.items) <= 16 {
+		for i := range x.items {
+			if x.items[i].Value == v {
+				return i
+			}
+		}
+		return -1
+	}
+	x.ensureByValue()
+	if i, ok := x.byValue[v]; ok {
+		return i
+	}
+	return -1
+}
+
+// findEnabledValue returns the first enabled index whose Value equals v, or -1.
+func (x *listIndex) findEnabledValue(v string) int {
+	i := x.findValue(v)
+	if i < 0 {
+		return -1
+	}
+	if !x.items[i].Disabled {
+		return i
+	}
+	if x.byValue != nil && !x.hasDupValues {
+		return -1
+	}
+	for j := i + 1; j < len(x.items); j++ {
+		if x.items[j].Value == v && !x.items[j].Disabled {
+			return j
+		}
+	}
+	return -1
+}
+
+// titleOf returns the first item's Title for Value v, or "".
+func (x *listIndex) titleOf(v string) string {
+	if i := x.findValue(v); i >= 0 {
+		return x.items[i].Title
+	}
+	return ""
+}
+
+// selectedTitles returns the trigger's accessibility value for values using
+// the cached value index, avoiding per-call O(N) scans and map builds.
+func (x *listIndex) selectedTitles(values []string) core.AccessibilityValue {
+	if len(values) == 0 {
+		return core.AccessibilityValue{}
+	}
+	if len(values) == 1 {
+		return core.AccessibilityValue{Text: x.titleOf(values[0])}
+	}
+	var sb strings.Builder
+	first := true
+	for _, v := range values {
+		if i := x.findValue(v); i >= 0 {
+			if !first {
+				sb.WriteString(", ")
+			}
+			sb.WriteString(x.items[i].Title)
+			first = false
+		}
+	}
+	return core.AccessibilityValue{Text: sb.String()}
+}
+
+func (x *listIndex) itemKey(i int) any {
+	if x.itemKeys == nil {
+		x.itemKeys = make([]any, len(x.items))
+	}
+	if k := x.itemKeys[i]; k != nil {
+		return k
+	}
+	k := any(x.items[i].Value)
+	x.itemKeys[i] = k
+	return k
+}
+
+func (x *listIndex) headerKey(title string, first int) any {
+	if x.headerKeys == nil {
+		x.headerKeys = make(map[int]any, max(x.groupCount, 1))
+	}
+	if k, ok := x.headerKeys[first]; ok {
+		return k
+	}
+	k := any(listHeaderKey{title, first})
+	x.headerKeys[first] = k
+	return k
 }
 
 // matching are the items whose folded title holds query, among among
 // when given: the matches of a query this one holds.
 func (x *listIndex) matching(query string, among []int) []int {
-	out := make([]int, 0, len(x.items))
-	hit := func(i int) {
-		if query == "" || strings.Contains(x.folded[i], query) {
-			out = append(out, i)
-		}
-	}
 	if among != nil {
+		if query == "" {
+			return slices.Clone(among)
+		}
+		out := make([]int, 0, len(among))
+		folded := x.folded
 		for _, i := range among {
-			hit(i)
+			if strings.Contains(folded[i], query) {
+				out = append(out, i)
+			}
 		}
 		return out
 	}
-	for i := range x.items {
-		hit(i)
+	if query == "" {
+		out := make([]int, len(x.items))
+		for i := range out {
+			out[i] = i
+		}
+		return out
+	}
+	out := make([]int, 0, min(len(x.items), 64))
+	folded := x.folded
+	for i := range folded {
+		if strings.Contains(folded[i], query) {
+			out = append(out, i)
+		}
 	}
 	return out
 }
@@ -129,44 +393,167 @@ type listShown struct {
 	rows []listRow
 	// items are the items shown, in order, and enabled the enabled ones.
 	items, enabled []rowItem
-	keys           []any
 }
 
-func newListShown(x *listIndex, matches []int) *listShown {
-	s := &listShown{rows: make([]listRow, 0, len(matches)), keys: make([]any, 0, len(matches))}
+func newListShownAll(x *listIndex) *listShown {
+	n := len(x.items)
+	if n == 0 {
+		return &listShown{}
+	}
+	if x.groupCount == 0 {
+		rows := make([]listRow, n)
+		items := make([]rowItem, n)
+		if !x.hasDisabled {
+			for i := range n {
+				rows[i] = listRow{item: i}
+				items[i] = rowItem{row: i, item: i}
+			}
+			return &listShown{rows: rows, items: items, enabled: items}
+		}
+		enabled := make([]rowItem, 0, n)
+		for i := range n {
+			rows[i] = listRow{item: i}
+			at := rowItem{row: i, item: i}
+			items[i] = at
+			if !x.items[i].Disabled {
+				enabled = append(enabled, at)
+			}
+		}
+		return &listShown{rows: rows, items: items, enabled: enabled}
+	}
+	rows := make([]listRow, 0, n+x.groupCount)
+	items := make([]rowItem, n)
+	var enabled []rowItem
+	if x.hasDisabled {
+		enabled = make([]rowItem, 0, n)
+	}
 	section := -1
-	for _, i := range matches {
+	for i := range n {
 		item := &x.items[i]
 		if start := x.section[i]; start != section {
 			section = start
 			if item.Group != "" {
-				s.keys = append(s.keys, listHeaderKey{item.Group, start})
-				s.rows = append(s.rows, listRow{header: true, title: item.Group, first: start, item: -1})
+				rows = append(rows, listRow{header: true, title: item.Group, first: start, item: -1})
 			}
 		}
-		at := rowItem{len(s.rows), i}
-		s.rows = append(s.rows, listRow{item: i})
-		s.keys = append(s.keys, item.Value)
-		s.items = append(s.items, at)
-		if !item.Disabled {
-			s.enabled = append(s.enabled, at)
+		at := rowItem{len(rows), i}
+		rows = append(rows, listRow{item: i})
+		items[i] = at
+		if x.hasDisabled && !item.Disabled {
+			enabled = append(enabled, at)
 		}
 	}
-	return s
+	if !x.hasDisabled {
+		enabled = items
+	}
+	return &listShown{rows: rows, items: items, enabled: enabled}
+}
+
+func newListShown(x *listIndex, matches []int) *listShown {
+	n := len(matches)
+	if n == 0 {
+		return &listShown{}
+	}
+	if x.groupCount == 0 {
+		rows := make([]listRow, n)
+		items := make([]rowItem, n)
+		if !x.hasDisabled {
+			for k, i := range matches {
+				rows[k] = listRow{item: i}
+				items[k] = rowItem{row: k, item: i}
+			}
+			return &listShown{rows: rows, items: items, enabled: items}
+		}
+		enabled := make([]rowItem, 0, n)
+		for k, i := range matches {
+			rows[k] = listRow{item: i}
+			at := rowItem{row: k, item: i}
+			items[k] = at
+			if !x.items[i].Disabled {
+				enabled = append(enabled, at)
+			}
+		}
+		return &listShown{rows: rows, items: items, enabled: enabled}
+	}
+	rows := make([]listRow, 0, n+min(n, x.groupCount))
+	items := make([]rowItem, n)
+	var enabled []rowItem
+	if x.hasDisabled {
+		enabled = make([]rowItem, 0, n)
+	}
+	section := -1
+	for k, i := range matches {
+		item := &x.items[i]
+		if start := x.section[i]; start != section {
+			section = start
+			if item.Group != "" {
+				rows = append(rows, listRow{header: true, title: item.Group, first: start, item: -1})
+			}
+		}
+		at := rowItem{len(rows), i}
+		rows = append(rows, listRow{item: i})
+		items[k] = at
+		if x.hasDisabled && !item.Disabled {
+			enabled = append(enabled, at)
+		}
+	}
+	if !x.hasDisabled {
+		enabled = items
+	}
+	return &listShown{rows: rows, items: items, enabled: enabled}
+}
+
+func (s *listShown) keyAt(x *listIndex, row int) any {
+	if row < 0 || row >= len(s.rows) {
+		return row
+	}
+	r := s.rows[row]
+	if r.header {
+		return x.headerKey(r.title, r.first)
+	}
+	return x.itemKey(r.item)
 }
 
 // rowOf is item's row, -1 when it is not shown.
 func (s *listShown) rowOf(item int) int {
-	i := sort.Search(len(s.items), func(i int) bool { return s.items[i].item >= item })
-	if i < len(s.items) && s.items[i].item == item {
-		return s.items[i].row
+	if item < 0 {
+		return -1
+	}
+	if item < len(s.items) && s.items[item].item == item {
+		return s.items[item].row
+	}
+	lo, hi := 0, len(s.items)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if s.items[mid].item < item {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	if lo < len(s.items) && s.items[lo].item == item {
+		return s.items[lo].row
 	}
 	return -1
 }
 
 func (s *listShown) isEnabled(item int) bool {
-	i := sort.Search(len(s.enabled), func(i int) bool { return s.enabled[i].item >= item })
-	return i < len(s.enabled) && s.enabled[i].item == item
+	if item < 0 {
+		return false
+	}
+	if item < len(s.enabled) && s.enabled[item].item == item {
+		return true
+	}
+	lo, hi := 0, len(s.enabled)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if s.enabled[mid].item < item {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	return lo < len(s.enabled) && s.enabled[lo].item == item
 }
 
 // step is where the highlight goes from item from by a move among the
@@ -188,6 +575,19 @@ func (s *listShown) follow(items []SelectItem, value string) int {
 		return s.enabled[0].item
 	}
 	return -1
+}
+
+func (s *listShown) followIndex(x *listIndex, value string) int {
+	if i := x.findEnabledValue(value); i >= 0 && s.isEnabled(i) {
+		return i
+	}
+	if x.byValue != nil && !x.hasDupValues {
+		if len(s.enabled) > 0 {
+			return s.enabled[0].item
+		}
+		return -1
+	}
+	return s.follow(x.items, value)
 }
 
 // listMove is a move of the highlight; PageDown and PageUp count n.
@@ -217,7 +617,16 @@ func stepAmong(order []rowItem, at int, by listMove) int {
 	}
 	before, on := 0, false
 	if at >= 0 {
-		before = sort.Search(len(order), func(i int) bool { return order[i].row >= at })
+		lo, hi := 0, len(order)
+		for lo < hi {
+			mid := int(uint(lo+hi) >> 1)
+			if order[mid].row < at {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
+		}
+		before = lo
 		on = before < len(order) && order[before].row == at
 	}
 	n := max(by.n, 1)
@@ -262,23 +671,33 @@ func stepAmong(order []rowItem, at int, by listMove) int {
 // it. One character typed again moves on to the next starting with it, as
 // native lists do; more keep the item while it still matches.
 func findTyped(order []rowItem, at int, folded []string, typed string) int {
-	first, size := utf8.DecodeRuneInString(typed)
-	if typed == "" {
+	if typed == "" || len(order) == 0 {
 		return -1
 	}
-	repeated := strings.Trim(typed, string(first)) == ""
-	prefix := typed
-	if repeated {
-		prefix = typed[:size]
-	}
+	prefix, repeated := repeatedRunePrefix(typed)
 	start := 0
 	if at >= 0 {
-		start = sort.Search(len(order), func(i int) bool {
-			if repeated {
-				return order[i].row > at
+		lo, hi := 0, len(order)
+		if repeated {
+			for lo < hi {
+				mid := int(uint(lo+hi) >> 1)
+				if order[mid].row <= at {
+					lo = mid + 1
+				} else {
+					hi = mid
+				}
 			}
-			return order[i].row >= at
-		})
+		} else {
+			for lo < hi {
+				mid := int(uint(lo+hi) >> 1)
+				if order[mid].row < at {
+					lo = mid + 1
+				} else {
+					hi = mid
+				}
+			}
+		}
+		start = lo
 	}
 	for k := range order {
 		if i := order[(start+k)%len(order)].item; strings.HasPrefix(folded[i], prefix) {
@@ -330,16 +749,17 @@ type listbox struct {
 	highlighted *string
 	open        bool
 	openedSig   *core.Signal[bool]
-	// first and last are the rows in view, known once the list said.
-	first, last int
-	known       bool
-	reveal      int
-	list        *core.Ref
-	listboxRef  *core.Ref
-	rowRefs     map[int]*core.Ref
-	rowRefsRev  *core.Signal[int]
-	pointer     *core.Point
-	ahead       typeahead
+	// first and last are the rows in view whole, known once the list
+	// said; placed once it said anything since it opened.
+	first, last   int
+	known, placed bool
+	reveal        int
+	list          *core.Ref
+	listboxRef    *core.Ref
+	rowRefs       map[int]*core.Ref
+	rowRefsRev    *core.Signal[int]
+	pointer       *core.Point
+	ahead         typeahead
 	// a11y is the item whose row takes the screen reader's focus.
 	a11y *core.Signal[int]
 	// announce has screen readers hear how many items match as the query
@@ -350,29 +770,29 @@ type listbox struct {
 	noFilter bool
 }
 
-func newListbox(cx *core.Scope, items func() []SelectItem, searchable func() bool, query listQuery) *listbox {
+func newListbox(cx *core.Scope, items func() []SelectItem, searchable func() bool, query listQuery, noFilter bool) *listbox {
 	lb := &listbox{cx: cx, items: items, searchable: searchable, query: query, own: core.NewSignal(cx, ""),
 		highlight: core.NewSignal(cx, -1), openedSig: core.NewSignal(cx, false), reveal: -1,
 		list: new(core.Ref), listboxRef: new(core.Ref), rowRefs: make(map[int]*core.Ref), rowRefsRev: core.NewSignal(cx, 0),
-		a11y: core.NewSignal(cx, -1)}
+		a11y: core.NewSignal(cx, -1), noFilter: noFilter}
 	for i := range lb.lit {
 		lb.lit[i] = core.NewSignal(cx, -1)
 	}
-	lb.index = core.NewMemoFunc(cx, func() *listIndex { return newListIndex(items()) }, func(a, b *listIndex) bool { return a == b })
+	lb.index = core.NewMemoFunc(cx, func() *listIndex { return buildListIndex(items(), !lb.noFilter) }, func(a, b *listIndex) bool { return a == b })
 	var lastIndex *listIndex
 	var lastQuery string
 	var lastMatches []int
 	lb.shown = core.NewMemoFunc(cx, func() *listShown {
 		x := lb.index.Get()
 		if lb.noFilter {
-			all := make([]int, len(x.items))
-			for i := range all {
-				all[i] = i
-			}
 			lastIndex, lastQuery, lastMatches = x, "", nil
-			return newListShown(x, all)
+			return newListShownAll(x)
 		}
 		q := strings.ToLower(lb.queryNow())
+		if q == "" {
+			lastIndex, lastQuery, lastMatches = x, "", nil
+			return newListShownAll(x)
+		}
 		var among []int
 		if x == lastIndex && lastQuery != "" && strings.Contains(q, lastQuery) {
 			among = lastMatches
@@ -404,7 +824,7 @@ func newListbox(cx *core.Scope, items func() []SelectItem, searchable func() boo
 			} else {
 				next = lb.highlight.GetUntracked()
 				if !s.isEnabled(next) || x.items[next].Value != *lb.highlighted {
-					next = s.follow(x.items, *lb.highlighted)
+					next = s.followIndex(x, *lb.highlighted)
 				}
 			}
 			if next != lb.highlight.GetUntracked() {
@@ -531,21 +951,25 @@ func (lb *listbox) activeDescendant() *core.Ref {
 // opened starts the query, the pointer and typeahead again and highlights
 // the item initial picks.
 func (lb *listbox) opened(initial func(s *listShown, items []SelectItem) int) {
-	lb.own.Set(lb.defaultQuery())
-	lb.open, lb.pointer, lb.known, lb.reveal = true, nil, false, -1
-	lb.openedSig.Set(true)
-	lb.a11y.Set(-1)
+	lb.open, lb.pointer, lb.known, lb.placed, lb.reveal = true, nil, false, false, -1
 	lb.ahead.clear()
-	lb.setHighlight(initial(lb.shown.GetUntracked(), lb.index.GetUntracked().items), true)
+	lb.cx.Batch(func() {
+		lb.own.Set(lb.defaultQuery())
+		lb.openedSig.Set(true)
+		lb.a11y.Set(-1)
+		lb.setHighlight(initial(lb.shown.GetUntracked(), lb.index.GetUntracked().items), true)
+	})
 }
 
 // closed leaves the query at its default.
 func (lb *listbox) closed() {
 	lb.open = false
-	lb.openedSig.Set(false)
-	lb.own.Set(lb.defaultQuery())
-	lb.a11y.Set(-1)
 	lb.ahead.clear()
+	lb.cx.Batch(func() {
+		lb.openedSig.Set(false)
+		lb.own.Set(lb.defaultQuery())
+		lb.a11y.Set(-1)
+	})
 }
 
 // edited is the user typing query in the search field: while the app sets
@@ -578,40 +1002,38 @@ func (lb *listbox) highlightFirst() {
 	lb.setHighlight(lb.shown.GetUntracked().step(-1, listMove{kind: moveFirst}), true)
 }
 
-// revealItem brings item into view, once, when it is not wholly there.
+// revealItem brings item into view when it is not wholly there.
 func (lb *listbox) revealItem(item int) {
 	row := lb.shown.GetUntracked().rowOf(item)
-	switch {
-	case row < 0:
-	case lb.known:
-		lb.scrollTo(row)
-	default:
+	if row < 0 {
+		return
+	}
+	if !lb.placed {
+		// The list may not be placed yet: again once it shows rows.
 		lb.reveal = row
 	}
+	lb.scrollTo(row)
 }
 
+// scrollTo scrolls the least that shows row whole, or its start when it
+// is taller than the list, with its section's header when it is the
+// first of its section.
 func (lb *listbox) scrollTo(row int) {
-	switch {
-	case row >= lb.first && row <= lb.last:
-	case row < lb.first:
-		// Up to the item, with its section's header when it is the first
-		// of its section.
-		if rows := lb.shown.GetUntracked().rows; row > 0 && rows[row-1].header {
-			row--
-		}
-		lb.list.ScrollToIndexAt(row, 0, 0, false)
-	default:
-		lb.list.ScrollToIndexAt(row, 1, 0, false)
+	if lb.known && row >= lb.first && row <= lb.last {
+		return
 	}
+	if rows := lb.shown.GetUntracked().rows; row > 0 && rows[row-1].header {
+		lb.list.RevealIndex(row-1, false)
+	}
+	lb.list.RevealIndex(row, false)
 }
 
 // viewable hears which rows are in view.
 func (lb *listbox) viewable(v core.ViewableItems) {
-	lb.known = len(v.Viewable) > 0
-	if !lb.known {
-		return
+	lb.placed = true
+	if lb.known = len(v.Viewable) > 0; lb.known {
+		lb.first, lb.last = v.Viewable[0].Index, v.Viewable[len(v.Viewable)-1].Index
 	}
-	lb.first, lb.last = v.Viewable[0].Index, v.Viewable[len(v.Viewable)-1].Index
 	if r := lb.reveal; r >= 0 {
 		lb.reveal = -1
 		lb.scrollTo(r)
@@ -691,12 +1113,15 @@ func (lb *listbox) keys(open func() bool, choose func(int)) core.Node {
 	}}
 }
 
+const typeaheadChars = "abcdefghijklmnopqrstuvwxyz0123456789"
+
 // typeaheadKeys binds the keys typeahead takes, letters and digits, while
 // active holds and no text input edits, to typed with the character.
 func typeaheadKeys(active func() bool, typed func(rune)) core.Node {
 	return core.Show{When: active, Then: func(cx *core.Scope) core.Node {
-		for _, r := range "abcdefghijklmnopqrstuvwxyz0123456789" {
-			cx.OnKeyWith(string(r), core.KeyOptions{When: core.KeyNotEditing}, func() { typed(r) })
+		for i := range len(typeaheadChars) {
+			r := rune(typeaheadChars[i])
+			cx.OnKeyWith(typeaheadChars[i:i+1], core.KeyOptions{When: core.KeyNotEditing}, func() { typed(r) })
 		}
 		return nil
 	}}
@@ -742,6 +1167,8 @@ type listHooks struct {
 	open     func() bool
 	selected func(value string) bool
 	choose   func(item int)
+	// press takes the place of choose for a row the pointer presses, when set.
+	press func(item int, e core.PressEvent)
 	// queryChanged hears the user typing in the search field.
 	queryChanged func(string)
 	dismiss      func(Reason)
@@ -774,10 +1201,13 @@ func (lb *listbox) content(onSheet, fit bool, p listParts, h listHooks) []core.N
 	rows := core.List{Ref: lb.list, Viewport: core.ListViewportParent, EstimatedSize: 32, FitCross: fit && !onSheet,
 		Count: func() int { return len(lb.shown.Get().rows) },
 		Key: func(i int) any {
-			if keys := lb.shown.GetUntracked().keys; i < len(keys) {
-				return keys[i]
+			return lb.shown.GetUntracked().keyAt(lb.index.GetUntracked(), i)
+		},
+		RowType: func(i int) any {
+			if rows := lb.shown.GetUntracked().rows; i >= 0 && i < len(rows) && rows[i].header {
+				return listHeaderRow
 			}
-			return i
+			return listItemRow
 		},
 		Row:                   func(cx *core.Scope, r core.ListRow) core.Node { return lb.row(cx, r, p, h) },
 		ViewabilityConfig:     core.ViewabilityConfig{ItemVisiblePercentThreshold: listInView},
@@ -795,17 +1225,25 @@ func (lb *listbox) content(onSheet, fit bool, p listParts, h listHooks) []core.N
 	return nodes
 }
 
-// row is the row at r: a section's header or an item.
+// row is the row at r: a section's header or an item, pooled by RowType so
+// filtering or scrolling a grouped list reuses each shape without rebuilding.
 func (lb *listbox) row(cx *core.Scope, r core.ListRow, p listParts, h listHooks) core.Node {
+	if r.Type() == listHeaderRow {
+		entry := core.NewMemo(cx, func() listRow {
+			if rows := lb.shown.Get().rows; r.Index() >= 0 && r.Index() < len(rows) && rows[r.Index()].header {
+				return rows[r.Index()]
+			}
+			return listRow{item: -1}
+		})
+		return lb.headerRow(entry, p)
+	}
 	entry := core.NewMemo(cx, func() listRow {
-		if rows := lb.shown.Get().rows; r.Index() < len(rows) {
+		if rows := lb.shown.Get().rows; r.Index() >= 0 && r.Index() < len(rows) && !rows[r.Index()].header {
 			return rows[r.Index()]
 		}
 		return listRow{item: -1}
 	})
-	return core.Show{When: func() bool { return entry.Get().header },
-		Then: func(cx *core.Scope) core.Node { return lb.headerRow(entry, p) },
-		Else: func(cx *core.Scope) core.Node { return lb.itemRow(cx, entry, p, h) }}
+	return lb.itemRow(cx, entry, p, h)
 }
 
 func (lb *listbox) headerRow(entry *core.Memo[listRow], p listParts) core.Node {
@@ -838,18 +1276,21 @@ func (lb *listbox) itemRow(cx *core.Scope, row *core.Memo[listRow], p listParts,
 	selected := core.NewMemo(cx, func() bool { e := item.Get(); return e.Index >= 0 && h.selected(e.Value) })
 	me := new(core.Ref)
 	regItem := -1
-	var regKey any
+	var regKey string
+	var regHasKey bool
 	cx.Effect(func() {
-		s := lb.shown.Get()
+		x := lb.index.Get()
 		i := index()
-		var key any
-		if r := s.rowOf(i); r >= 0 && r < len(s.keys) {
-			key = s.keys[r]
+		var key string
+		var hasKey bool
+		if i >= 0 && i < len(x.items) {
+			key = x.items[i].Value
+			hasKey = true
 		}
 		cx.Untrack(func() {
-			if regItem != i || regKey != key {
+			if regItem != i || regHasKey != hasKey || regKey != key {
 				lb.unregisterRow(regItem, me)
-				regItem, regKey = i, key
+				regItem, regKey, regHasKey = i, key, hasKey
 				if i >= 0 {
 					lb.registerRow(i, me)
 				}
@@ -858,7 +1299,7 @@ func (lb *listbox) itemRow(cx *core.Scope, row *core.Memo[listRow], p listParts,
 	})
 	cx.Cleanup(func() { lb.unregisterRow(regItem, me) })
 	cx.Effect(func() {
-		if i := index(); i >= 0 && lb.a11y.Get() == i {
+		if a := lb.a11y.Get(); a >= 0 && a == index() {
 			cx.Untrack(func() {
 				me.SetAccessibilityFocus()
 				lb.a11y.Set(-1)
@@ -867,22 +1308,26 @@ func (lb *listbox) itemRow(cx *core.Scope, row *core.Memo[listRow], p listParts,
 	})
 	desktop := core.Untracked(cx, cx.Env().Desktop)
 	downed := false
-	choose := func() {
+	choose := func(press core.PressEvent) {
 		if !core.Untracked(cx, h.open) {
 			return
 		}
 		if e := item.GetUntracked(); e.Index >= 0 && !e.Disabled {
+			if h.press != nil {
+				h.press(e.Index, press)
+				return
+			}
 			h.choose(e.Index)
 		}
 	}
 	content := core.Node(core.Text{ContentFunc: func() string { return item.Get().Title }})
-	if p.renderItem != nil {
+	if renderItem := p.renderItem; renderItem != nil {
 		content = core.Dynamic(func(*core.Scope) core.Node {
 			e := item.Get()
 			if e.Index < 0 {
 				return nil
 			}
-			return p.renderItem(e)
+			return renderItem(e)
 		})
 	}
 	children := []core.Node{content}
@@ -907,15 +1352,15 @@ func (lb *listbox) itemRow(cx *core.Scope, row *core.Memo[listRow], p listParts,
 		},
 		// Desktops choose as the button goes down, so a search field keeps
 		// the keyboard focus; the press that ends it chooses nothing more.
-		OnPressDown: func(core.PressEvent) {
+		OnPressDown: func(e core.PressEvent) {
 			if desktop {
 				downed = true
-				choose()
+				choose(e)
 			}
 		},
-		OnPress: func(core.PressEvent) {
+		OnPress: func(e core.PressEvent) {
 			if !downed {
-				choose()
+				choose(e)
 			}
 			downed = false
 		},

@@ -61,6 +61,25 @@ func (s *state) r() *rope { return s.buf.r }
 
 func (s *state) primary() selection { return s.sels[len(s.sels)-1] }
 
+func (s *state) hasNonEmptySelection() bool {
+	for _, sel := range s.sels {
+		if !sel.empty() {
+			return true
+		}
+	}
+	return false
+}
+
+// deleteSelections deletes any non-empty selections without touching collapsed carets.
+func (s *state) deleteSelections() []change {
+	var p plan
+	p.kind = kindTyping
+	for _, sel := range s.sels {
+		p.edits = append(p.edits, edit{from: sel.start(), to: sel.end()})
+	}
+	return s.run(p)
+}
+
 // relayout lays the text out again.
 func (s *state) relayout() {
 	s.disp = layoutWith(s.r(), outermost(s.folded), s.blocks, s.wrap, s.tab, s.lineWrap, s.lineInlays, s.wideCols)

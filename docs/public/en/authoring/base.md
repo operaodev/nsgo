@@ -77,7 +77,7 @@ base.Slider{
 }
 ```
 
-`Axis` makes it vertical, `Marks` adds ticks, and `OnChangeEnd` reports when a drag stops.
+`Axis` makes it vertical, `Marks` adds ticks, and `OnChangeEnd` reports when a drag stops or a held key comes up.
 
 ## Rating
 
@@ -133,11 +133,13 @@ base.Tabs{Label: "Sections", IndicatorStyle: core.Style{Height: core.Pt(2), Back
 }}
 ```
 
+A tab's `Controls` lists the view that shows its content; with `core.RoleTabPanel`, that view is named by the tab ([Accessibility](../accessibility.md#lists-and-tab-panels)).
+
 The arrow keys move between tabs. `Axis` picks one pair, Left and Right for a row or Up and Down for a column, and leaves the other to the page, such as a scroll view around the list: `Axis: new(base.Horizontal)`.
 
 ## Dialog
 
-`base.Dialog` takes backdrop, layer and popup styles, an `Animation` or a `TransitionShader`, and your children. `OnConfirm` runs on Return. `Presentation` picks an iOS presentation. `base.Sheet` slides from any edge (a bottom sheet lifts above `Env.KeyboardHeight`, subtracts it from its bottom safe-area inset, caps its max height to the remaining space, and calls `DismissKeyboard` on close). Give a bottom sheet `Detents` (`DetentMedium`, `DetentLarge`, `DetentHeight`, `DetentFraction`) and it rests at those heights, a drag moving it between them; `Detent` or `DefaultDetent` picks one, `OnDetentChange` hears the user's, and `Grabber` adds a handle that steps through them; `base.Popover` anchors to a trigger. `base.ShowAlertDialog` shows the system's alert:
+`base.Dialog` takes backdrop, layer and popup styles, an `Animation` or a `TransitionShader`, and your children. `OnConfirm` runs on Return. `Presentation` picks an iOS presentation. `base.Sheet` slides from any edge (a bottom sheet lifts above `Env.KeyboardHeight`, subtracts it from its bottom safe-area inset, caps its max height to the remaining space, and calls `DismissKeyboard` on close). Give a bottom sheet `Detents` (`DetentMedium`, `DetentLarge`, `DetentHeight`, `DetentFraction`) and it rests at those heights, a drag moving it between them; `Detent` or `DefaultDetent` picks one, `OnDetentChange` hears the user's (its `Height` and `Fraction` read its value back, to save it), and `Grabber` adds a handle that steps through them; `base.Popover` anchors to a trigger. `base.ShowAlertDialog` shows the system's alert:
 
 ```go
 base.ShowAlertDialog(cx, base.AlertDialog{
@@ -157,7 +159,7 @@ Its `Input` asks for text, as `cx.ShowAlert`'s does ([services](../services.md#a
 
 ## Menu
 
-`base.Menu` opens items from your trigger, and `base.ContextMenu` at the pointer (keeping only one drawn context menu open per environment). Set `NoCloseOnPressOutside` on `Menu`, `ContextMenu` or `Popover` to keep a popup open on presses outside while still reporting `OnCancel` on desktops. `Checked` makes an item checkable, and `Indicator` draws its mark:
+`base.Menu` opens items from your trigger, and `base.ContextMenu` at the pointer, beside the focused view when [a key opens it](../ui/menu.md#context-menus), or at `AnchorAt` when opened through `Open` (keeping only one drawn context menu open per environment; `NoLongPress` disables `ContextMenu`'s built-in touch hold trigger). Set `NoCloseOnPressOutside` on `Menu`, `ContextMenu` or `Popover` to keep a popup open on presses outside while still reporting `OnCancel` on desktops, or `ConsumeOutsidePress` on `Menu` or `ContextMenu` so a press outside closes the popup without reaching what is underneath. `Checked` makes an item checkable, and `Indicator` draws its mark:
 
 ```go
 base.Menu{Trigger: core.Text{Content: "Actions"}, Children: []core.Node{
@@ -182,3 +184,24 @@ base.EmojiPicker{
 ```
 
 `ui.EmojiPicker` is the themed form. `base.EmojiByShortcode` resolves an exact English shortcode (such as `:wave:` or `:wave_tone3:`) to its localized `base.Emoji`.
+
+## Dock and resizable panels
+
+`dock.Area` (`base/dock`, themed as `ui.DockArea`) arranges tab groups and splits with optional left, right and bottom docks, and `base.ResizablePanelGroup` resizes panels along one axis:
+
+```go
+dock.Area{
+	Layout:         layout.Get,
+	OnLayoutChange: layout.Set,
+	HandleStyle:    core.Style{Background: core.ColorBorder},
+	HandleStyleOf: func(h dock.Handle) core.Style {
+		if h.State.Active() {
+			return core.Style{Background: core.ColorAccent}
+		}
+		return core.Style{}
+	},
+	RenderPanel: renderPanel,
+}
+```
+
+`HandleStyleOf`, `HandleThumbStyleOf`, `RenderHandle` and `OnHandleStateChange` follow each divider's `base.ResizeHandleState` (`HandleIdle`, `HandleHovered`, `HandlePressed`, `HandleDragging`) so a dragged divider stays highlighted outside its 3-point band, while `OnDividerDrag` reports live sizes. A double click on a `ResizablePanelGroup` handle gives the two panels beside it their `Size` again; an app whose `Size` returns what `OnResize` stored puts its default back in `OnReset`.

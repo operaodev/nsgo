@@ -3,6 +3,7 @@ package base_test
 import (
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/nsgo-dev/nsgo/base"
 	"github.com/nsgo-dev/nsgo/core"
@@ -63,4 +64,34 @@ func TestNavChangesNothingWhenNoRouteGoes(t *testing.T) {
 	if runs != before+1 {
 		t.Fatalf("a push changed the routes %d times, want 1", runs-before)
 	}
+}
+
+func TestNavPopAnimatesLeavingPageAndReleasesNodes(t *testing.T) {
+	var nav *base.Nav[string]
+	var clicks []string
+	app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+		nav = base.NewNav(cx, "home", "detail")
+		return nav.Stack(core.Style{FlexGrow: 1}, func(_ *core.Scope, route string, _ func() int) base.NavPage {
+			return base.NavPage{
+				Title:  route,
+				TestID: route,
+				Children: []core.Node{
+					core.View{
+						TestID:  "btn-" + route,
+						OnPress: func(core.PressEvent) { clicks = append(clicks, route) },
+						Style:   core.Style{Width: core.Pt(360), Height: core.Pt(80)},
+					},
+				},
+			}
+		})
+	}, nsgotest.Environment(core.Environment{OS: core.OSWindows, Idiom: core.IdiomDesktop, Locale: "en-US"}))
+
+	app.Post(func() { nav.Pop(1) })
+	// Mid-pop (100 ms into the 300 ms slide), detail and home overlap near x=260; point presses pass through the leaving page to home below.
+	app.Advance(100 * time.Millisecond)
+	app.PressAt("id:home", core.Point{X: 300, Y: 40})
+	if !slices.Equal(clicks, []string{"home"}) {
+		t.Fatalf("mid-pop clicks = %v, want [home]", clicks)
+	}
+	app.WaitForGone("id:detail", time.Second)
 }

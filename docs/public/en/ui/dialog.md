@@ -27,9 +27,30 @@ ui.Dialog{
 The app holds whether it is open. `OnOpenChange` hears each request to close, with a reason, such as Escape or a press outside.
 
 - `NoCloseOnEscape` and `NoCloseOnBackdropPress` keep it open.
+- The second click of a double click on the button that opened it does not close it.
+- `OnCancel` hears each try to close it by Escape, back, the backdrop or a sheet's swipe, also while those keep it open.
 - `Title`, `Description` and `Footer` fill it; `Bare` leaves the whole surface to `Children`.
+- `Description` and `Children` scroll between the title and the footer when they are taller than the window. A `core.Scroll` or `core.List` among them takes the room left and scrolls itself.
 - `Leading` and `Trailing` put buttons, such as Cancel and Done, beside the title.
 - `Style` and `StyleFunc` restyle the surface; `BackdropStyle` and `BackdropStyleFunc` restyle the backdrop.
+
+To ask before unsaved changes are lost, keep the dialog open while there are any and ask from `OnCancel`. Asking from `OnOpenChange` is too late: the dialog has closed by then, even while `Open` stays true.
+
+```go
+ui.Dialog{
+	Open:                   open.Get,
+	OnOpenChange:           func(v bool, _ base.Reason) { open.Set(v) },
+	NoCloseOnEscape:        true,
+	NoCloseOnBackdropPress: true,
+	OnCancel: func() {
+		if unsaved() {
+			ask.Set(true) // opens a ui.AlertDialog whose Discard sets open to false
+			return
+		}
+		open.Set(false)
+	},
+}
+```
 
 ## Sheets
 
@@ -65,6 +86,6 @@ For the system's own alert, use `cx.ShowAlert` ([platform services](../services.
 
 ## Accessibility
 
-Dialogs read their title and description as they open. Focus moves in and returns when they close.
+Dialogs read their title and description as they open. Focus moves in and returns when they close. `Busy` says a dialog that stays open is still loading, as while the request it confirmed runs.
 
 Need your own look, or iOS's presentations? Use [`base.Dialog` and `base.Sheet`](../authoring/base.md#dialog).

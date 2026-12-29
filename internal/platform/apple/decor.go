@@ -31,7 +31,7 @@ const (
 	zShadow  = -1030
 	zFill    = -1020
 	zInset   = -1000
-	zStroke  = 0
+	zStroke  = 500
 	zOutline = 1000
 )
 
@@ -46,6 +46,9 @@ type decor struct {
 	// inside the box; cover is the fill layer of an unshaped one.
 	covered bool
 	cover   objc.ID
+	// rimmed says layoutShape replaced layer's borderColor with the
+	// rim-blended color over the background.
+	rimmed bool
 	// covers is the color cover shows; recolor is the transition that
 	// fades it to a new one, while a new style draws.
 	covers  driver.Color
@@ -55,8 +58,10 @@ type decor struct {
 	insets objc.ID
 	// clip and mask are the layer's masks, which d owns: the clip shape,
 	// and a gradient mask over it.
-	clip      objc.ID
-	stroke    objc.ID
+	clip   objc.ID
+	stroke objc.ID
+	// sides are a dashed border's sides where they differ, clockwise from the top.
+	sides     [4]objc.ID
 	outline   objc.ID
 	shadows   []objc.ID
 	gradients []objc.ID
@@ -68,11 +73,12 @@ type decor struct {
 	// (layoutFilters), which a style without them takes off.
 	filtered bool
 	// keyframes is the animation the layer runs, made for a box of
-	// keyframedAt and base opacity keyframedOpacity.
+	// keyframedAt and base opacity keyframedOpacity, begun at keyframedSince on Core Animation's clock.
 	keyframes        driver.KeyframeAnimation
 	keyframed        bool
 	keyframedAt      CGSize
 	keyframedOpacity float32
+	keyframedSince   float64
 	// at is the bounds origin the layers sit at: a scroll view's is its
 	// offset, and the layers stay with the box, not the content.
 	at CGPoint
@@ -193,6 +199,21 @@ func needsShape(vs *driver.ViewStyle, radii driver.Corners) bool {
 	return false
 }
 
+// clipsBackgroundToText reports whether vs paints its background and
+// gradients inside its text's glyphs instead of its box.
+func clipsBackgroundToText(vs *driver.ViewStyle) bool {
+	return vs != nil && vs.Effects != nil && vs.Effects.BackgroundClipText
+}
+
+// layerBackground returns the color layer shows for vs: none when
+// backgroundClip: text paints it inside the text's glyphs.
+func layerBackground(vs *driver.ViewStyle) driver.Color {
+	if vs == nil || clipsBackgroundToText(vs) {
+		return 0
+	}
+	return vs.Background
+}
+
 // applyDecor draws what vs needs beyond the layer's own properties, for
 // the layer's bounds.
 func applyDecor(layer objc.ID, vs *driver.ViewStyle, bound uint16) {
@@ -209,6 +230,14 @@ func applyDecor(layer objc.ID, vs *driver.ViewStyle, bound uint16) {
 		decors[layer] = d
 	}
 	d.vs = *vs
+	if clipsBackgroundToText(vs) {
+		// The box draws neither the fill nor the gradients: the content
+		// layer paints them inside the text's glyphs.
+		d.vs.Background = 0
+		clipped := *vs.Effects
+		clipped.Gradients = nil
+		d.vs.Effects = &clipped
+	}
 	d.bound = bound
 	if tr := vs.Transition; tr.Duration > 0 && bound&(1<<driver.PropBackground) == 0 &&
 		(tr.Properties == 0 || tr.Properties&driver.TransitionBackground != 0) {
@@ -301,8 +330,7 @@ func (d *decor) layout(layer objc.ID) {
 	})
 	if d.keyframed && d.keyframedAt != b.Size {
 		// Its steps turn around the center of the old size.
-		d.keyframed = false
-		d.setKeyframes(layer, d.keyframes)
+		d.remakeKeyframes(layer)
 	}
 }
 
@@ -316,6 +344,7 @@ func (d *decor) follow(at CGPoint) {
 	// The masks under the top one are in its coordinates.
 	m := d.topMask()
 	ls := append([]objc.ID{d.fill, d.cover, d.insets, d.stroke, d.outline, m}, d.gradients...)
+	ls = append(ls, d.sides[:]...)
 	for _, l := range d.shadows {
 		// Inset shadows in the holder move with it.
 		if l.Send(selSuperlayer) != d.insets {
@@ -348,14 +377,15 @@ func setCorners(layer objc.ID, r driver.Points, masked uint, continuous bool, w,
 // FitBackdrop lays backdrop, the blur of a view of style vs and size w by
 // h, under the rim, on the view's curve: inside the border by whole points,
 // as a blur on a fraction of a point lands between pixels, the fill closing
-// the seam.
+// the seam. A radius past half its box is held to that, as layers draw it:
+// UIKit's Liquid Glass draws nothing with a larger one.
 func FitBackdrop(backdrop objc.ID, vs *driver.ViewStyle, w, h float64) {
 	in, r := backdropInset(vs)
 	i := float64(in)
 	w, h = max(w-2*i, 0), max(h-2*i, 0)
 	backdrop.Send(selSetFrame, CGRect{Origin: CGPoint{X: i, Y: i}, Size: CGSize{Width: w, Height: h}})
 	layer := backdrop.Send(sel("layer"))
-	setCorners(layer, max(r-in, 0), 1|2|4|8, vs.ContinuousCorners, w, h)
+	setCorners(layer, max(min(r-in, driver.Points(min(w, h)/2)), 0), 1|2|4|8, vs.ContinuousCorners, w, h)
 	layer.Send(selSetMasksToBounds, r > 0)
 }
 
@@ -363,6 +393,12 @@ func FitBackdrop(backdrop objc.ID, vs *driver.ViewStyle, w, h float64) {
 func BackdropRadius(vs *driver.ViewStyle) float64 {
 	in, r := backdropInset(vs)
 	return float64(max(r-in, 0))
+}
+
+// BackdropInset is how far inside its view FitBackdrop lays the backdrop of a view of style vs out.
+func BackdropInset(vs *driver.ViewStyle) float64 {
+	in, _ := backdropInset(vs)
+	return float64(in)
 }
 
 // backdropInset returns how far inside its view a backdrop of style vs lies, whole points inside a rim, and the view's corner radius.
@@ -392,6 +428,9 @@ func cornersOf(radii driver.Corners) (driver.Points, uint) {
 // vs's outer shadows inside the box. A background a Core Animation
 // transition animates stays the layer's own.
 func coversShadows(layer objc.ID, vs *driver.ViewStyle, e *driver.Effects, bound uint16) bool {
+	if clipsBackgroundToText(vs) {
+		return false
+	}
 	outer := false
 	for _, sh := range e.Shadows {
 		outer = outer || !sh.Inset
@@ -413,6 +452,9 @@ func coversShadows(layer objc.ID, vs *driver.ViewStyle, e *driver.Effects, bound
 // radius covers them, else a fill shape and a clip mask.
 func (d *decor) layoutShape(layer objc.ID, w, h float64, radii driver.Corners) {
 	vs := &d.vs
+	hadSublayerFill := d.fill != 0 || d.cover != 0
+	wasRimmed := d.rimmed
+	d.rimmed = false
 	if !d.shaped {
 		drop(&d.fill)
 		d.dropClip(layer)
@@ -435,18 +477,30 @@ func (d *decor) layoutShape(layer objc.ID, w, h float64, radii driver.Corners) {
 			d.covers = vs.Background
 			layer.Send(selSetBackgroundColor, uintptr(0))
 			if rimmed {
+				d.rimmed = true
 				c := CGColor(rim)
 				layer.Send(selSetBorderColor, c)
 				Release(c)
+			} else if wasRimmed {
+				setLayerColor(layer, selSetBorderColor, vs.BorderColor)
 			}
 		} else {
 			drop(&d.cover)
 			d.covers = vs.Background
+			if hadSublayerFill {
+				setLayerColor(layer, selSetBackgroundColor, vs.Background)
+			}
+			if wasRimmed {
+				setLayerColor(layer, selSetBorderColor, vs.BorderColor)
+			}
 		}
 		return
 	}
 	drop(&d.cover)
 	d.covers = vs.Background
+	if wasRimmed {
+		setLayerColor(layer, selSetBorderColor, vs.BorderColor)
+	}
 	// Shapes draw the corners: the layer's own background and border
 	// would show square corners.
 	layer.Send(selSetCornerRadius, 0.0)
@@ -747,9 +801,14 @@ func (d *decor) shape(l objc.ID, w, h float64, radii driver.Corners) {
 
 // paintGradient makes gradient layer g draw p on a w by h box.
 func paintGradient(g objc.ID, p *driver.GradientPaint, w, h float64) {
+	stops := p.Stops
+	var dx, dy float64
+	if p.Kind == driver.GradientConic {
+		dx, dy, stops = unitConic(p, w, h)
+	}
 	colors := objc.ID(Class("NSMutableArray")).Send(sel("array"))
 	var at []float64
-	for _, s := range p.Stops {
+	for _, s := range stops {
 		c := CGColor(s.Color)
 		colors.Send(selAddObject, c)
 		Release(c)
@@ -765,35 +824,33 @@ func paintGradient(g objc.ID, p *driver.GradientPaint, w, h float64) {
 	case driver.GradientConic:
 		g.Send(selSetType, NSString("conic"))
 		g.Send(selSetStartPoint, CGPoint{X: float64(p.CX), Y: float64(p.CY)})
-		// The direction it starts in, the same in points on both axes.
-		s, c := math.Sincos(float64(p.Angle) * math.Pi / 180)
-		k := min(w, h) / 2
-		g.Send(selSetEndPoint, CGPoint{X: float64(p.CX) + s*k/max(w, 1), Y: float64(p.CY) - c*k/max(h, 1)})
+		g.Send(selSetEndPoint, CGPoint{X: float64(p.CX) + dx, Y: float64(p.CY) + dy})
 	default:
 		g.Send(selSetType, NSString("axial"))
-		g.Send(selSetStartPoint, CGPoint{X: float64(p.X0), Y: float64(p.Y0)})
-		g.Send(selSetEndPoint, CGPoint{X: float64(p.X1), Y: float64(p.Y1)})
+		x0, y0, x1, y1 := unitLine(p, w, h)
+		g.Send(selSetStartPoint, CGPoint{X: x0, Y: y0})
+		g.Send(selSetEndPoint, CGPoint{X: x1, Y: y1})
 	}
 }
 
 // layoutStroke draws a dashed or dotted border, or a solid one around
-// shaped corners, as a stroke over the content.
+// shaped corners, as a stroke over the content. Sides that differ are rings
+// (setBorders) when solid and a stroke each when dashed.
 func (d *decor) layoutStroke(layer objc.ID, w, h float64, radii driver.Corners) {
 	vs := &d.vs
-	dashed := vs.BorderStyle == driver.BorderDashed || vs.BorderStyle == driver.BorderDotted
+	dashed := vs.BorderStyle.Dashed()
+	sides := vs.DashedSides(driver.Size{Width: driver.Points(w), Height: driver.Points(h)})
+	d.layoutSides(layer, sides, w, h)
 	width, color := vs.BorderWidth, vs.BorderColor
 	if rim, _, rimmed := vs.Rim(); rimmed {
 		color = rim
 	}
 	if vs.Borders != (driver.Edges{}) {
-		// Sides that differ are rings (setBorders); dashes take the
-		// widest side.
-		if !dashed {
+		if !dashed || sides != nil {
 			drop(&d.stroke)
 			return
 		}
-		b, c := vs.Borders, vs.BorderColors
-		width, color = max(b.Top, b.Right, b.Bottom, b.Left), c.Top
+		width, color = vs.Borders.Top, vs.BorderColors.Top
 	}
 	if width <= 0 || color&0xff == 0 || (!dashed && !d.shaped) {
 		drop(&d.stroke)
@@ -809,6 +866,44 @@ func (d *decor) layoutStroke(layer objc.ID, w, h float64, radii driver.Corners) 
 	strokeShape(d.stroke, w, h, radii, vs.ContinuousCorners, width, width/2, color, vs.BorderStyle)
 }
 
+// layoutSides draws the sides of a dashed border that differ, each a line
+// masked to its part of the box.
+func (d *decor) layoutSides(layer objc.ID, sides []driver.BorderSide, w, h float64) {
+	for i := range d.sides {
+		if sides == nil || sides[i].Line == nil {
+			drop(&d.sides[i])
+			continue
+		}
+		s := &sides[i]
+		if d.sides[i] == 0 {
+			d.sides[i] = newLayer(layer, "CAShapeLayer", zStroke)
+			mask := objc.ID(Class("CAShapeLayer")).Send(selNew)
+			d.sides[i].Send(selSetMask, mask)
+			mask.Send(selRelease)
+		}
+		l := d.sides[i]
+		box := CGRect{Size: CGSize{Width: w, Height: h}}
+		l.Send(selSetFrame, box)
+		line := cgPath(s.Line)
+		l.Send(selSetPath, line)
+		Release(line)
+		strokeLine(l, s.Width, s.Color, d.vs.BorderStyle)
+		mask := l.Send(selMask)
+		mask.Send(selSetFrame, box)
+		part := cgPathCreateMutable()
+		for j, p := range s.Part {
+			if j == 0 {
+				cgPathMoveToPoint(part, 0, p[0], p[1])
+			} else {
+				cgPathAddLineToPoint(part, 0, p[0], p[1])
+			}
+		}
+		cgPathCloseSubpath(part)
+		mask.Send(selSetPath, part)
+		Release(part)
+	}
+}
+
 // strokeShape makes shape layer l stroke a line of width in color along
 // the box inset by inset (outset when negative). The layer's frame holds
 // the line.
@@ -820,6 +915,12 @@ func strokeShape(l objc.ID, w, h float64, radii driver.Corners, continuous bool,
 	path := boxPath(pad+in, pad+in, w-2*in, h-2*in, radii.Inset(inset), continuous)
 	l.Send(selSetPath, path)
 	Release(path)
+	strokeLine(l, width, color, style)
+}
+
+// strokeLine makes shape layer l stroke its path in color, width wide,
+// dashed as style says.
+func strokeLine(l objc.ID, width driver.Points, color driver.Color, style driver.BorderStyle) {
 	l.Send(selSetFill, uintptr(0))
 	c := CGColor(color)
 	l.Send(selSetStrokeColor, c)
@@ -923,8 +1024,9 @@ func UsesFilters(vs *driver.ViewStyle) bool {
 	return color || blur > 0
 }
 
-// blendFilter is the compositing filter of a blend mode: a Core Image
-// filter on macOS, its name on iOS; nil for normal.
+// blendFilter is the compositing filter of a blend mode, by Core
+// Animation's own name for it, which mixes encoded colors as CSS does;
+// Core Image's filters mix in linear light. It is nil for normal.
 func blendFilter(b driver.BlendMode) objc.ID {
 	names := [...]string{"", "multiply", "screen", "overlay", "darken", "lighten", "colorDodge", "colorBurn",
 		"hardLight", "softLight", "difference", "exclusion", "hue", "saturation", "color", "luminosity", "plusL", "plusD"}
@@ -932,18 +1034,10 @@ func blendFilter(b driver.BlendMode) objc.ID {
 		return 0
 	}
 	name := names[b]
-	if runtime.GOOS == "ios" {
-		if b == driver.BlendPlusLighter || b == driver.BlendPlusDarker {
-			return NSString(name)
-		}
-		return NSString(name + "BlendMode")
+	if b == driver.BlendPlusLighter || b == driver.BlendPlusDarker {
+		return NSString(name)
 	}
-	ci := map[driver.BlendMode]string{driver.BlendPlusLighter: "CIAdditionCompositing",
-		driver.BlendPlusDarker: "CILinearBurnBlendMode"}[b]
-	if ci == "" {
-		ci = "CI" + string(name[0]-'a'+'A') + name[1:] + "BlendMode"
-	}
-	return objc.ID(Class("CIFilter")).Send(selFilterWithName, NSString(ci))
+	return NSString(name + "BlendMode")
 }
 
 // layoutPerspective gives the children the view's perspective, seen from
@@ -976,10 +1070,29 @@ func toCA(m driver.Matrix3D) transform3D {
 // transform and its opacity, so it goes on top of them. The transform's
 // steps turn and scale around the center, wherever the anchor point is.
 func (d *decor) setKeyframes(layer objc.ID, a driver.KeyframeAnimation) {
-	if a.Equal(d.keyframes) && (d.keyframed && d.keyframedOpacity == d.vs.Opacity || !a.Active()) {
+	if a.Equal(d.keyframes) {
+		if d.keyframed && d.keyframedOpacity != d.vs.Opacity {
+			d.remakeKeyframes(layer)
+		}
 		return
 	}
 	d.keyframes = a
+	d.keyframedSince = caCurrentMediaTime()
+	d.addKeyframes(layer, false)
+}
+
+// remakeKeyframes makes the layer's keyframe animation again for its present size and opacity, where it was in time. One that ended stays ended, at its last step when it fills forwards.
+func (d *decor) remakeKeyframes(layer objc.ID) {
+	if total := d.keyframes.TotalDuration(); total > 0 && !d.keyframes.Fill.Forwards() && caCurrentMediaTime()-d.keyframedSince >= total.Seconds() {
+		d.keyframed = false
+		return
+	}
+	d.addKeyframes(layer, true)
+}
+
+// addKeyframes replaces the layer's keyframe animation with d.keyframes, begun at d.keyframedSince when resumed and with this frame otherwise.
+func (d *decor) addKeyframes(layer objc.ID, resumed bool) {
+	a := d.keyframes
 	for _, k := range []string{"transform", "opacity"} {
 		layer.Send(selRemoveAnimation, NSString("nsgo.kf."+k))
 	}
@@ -1028,12 +1141,28 @@ func (d *decor) setKeyframes(layer objc.ID, a driver.KeyframeAnimation) {
 			repeat = float32(a.Iterations)
 		}
 		anim.Send(sel("setRepeatCount:"), repeat)
-		anim.Send(sel("setRemovedOnCompletion:"), a.Iterations > 0)
-		if a.Delay > 0 {
-			anim.Send(sel("setBeginTime:"), caCurrentMediaTime()+a.Delay.Seconds())
+		anim.Send(sel("setRemovedOnCompletion:"), a.Iterations > 0 && !a.Fill.Forwards())
+		anim.Send(sel("setFillMode:"), NSString(caFillMode(a.Fill)))
+		SetAnimationFrameRateCap(anim, a.FrameRate)
+		if a.Delay != 0 || resumed {
+			anim.Send(sel("setBeginTime:"), d.keyframedSince+a.Delay.Seconds())
 		}
 		layer.Send(selAddAnimation, anim, NSString("nsgo.kf."+kv.key))
 	}
+}
+
+// caFillMode is the Core Animation fill mode f names. Forwards also
+// needs the animation kept on the layer once it ends.
+func caFillMode(f driver.KeyframeFill) string {
+	switch f {
+	case driver.FillForwards:
+		return "forwards"
+	case driver.FillBackwards:
+		return "backwards"
+	case driver.FillBoth:
+		return "both"
+	}
+	return "removed"
 }
 
 // turnStep is the most degrees a step between two matrices may turn for

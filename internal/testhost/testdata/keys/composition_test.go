@@ -112,3 +112,24 @@ func TestInputCommitComposition(t *testing.T) {
 		t.Fatalf("typing after the cleared composition left %q, want %q", got, "b")
 	}
 }
+
+// TestTypeCommitsComposition types what an input method commits and ends its composition, as App.Compose says: the text replaces what was composed, and the caret stays after it.
+func TestTypeCommitsComposition(t *testing.T) {
+	if nsgotest.Target() != "" && nsgotest.Target() != "web" {
+		t.Skip("covers the web's keyboard and the headless model")
+	}
+	var val *core.Signal[string]
+	app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+		val = core.NewSignal(cx, "")
+		return core.Input{TestID: "field", Value: val.Get, OnChange: val.Set,
+			AutoCapitalize: core.AutoCapitalizeNone,
+			Style:          core.Style{Width: core.Pt(240), Height: core.Pt(30)}}
+	})
+	app.Press("field")
+	app.Type("field", "a")
+	app.Compose("field", "nihao")
+	app.Type("field", "你好")
+	app.Compose("field", "")
+	app.Type("field", "b")
+	app.WaitUntil(5*time.Second, func() bool { return app.Find("field").Text == "a你好b" })
+}

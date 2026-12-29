@@ -54,10 +54,11 @@ func calendarConfig(cx *core.Scope, months, firstDay int, disabled func(time.Tim
 	cell := core.Style{AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter, CornerRadius: RadiusControl - 2, Disabled: Dimmed()}
 	strong := core.Style{Hover: &core.Style{Background: core.ColorSurfaceHover}, Active: &core.Style{Background: core.ColorSurfacePressed}, FocusVisible: FocusRing(-1)}
 	return base.CalendarConfig{NumberOfMonths: months, FirstDayOfWeek: firstDay, DisabledMatcher: disabled, DefaultMonth: month,
-		PreviousLabel: locales.CalendarPrevious(cx), NextLabel: locales.CalendarNext(cx),
-		HeaderStyle: core.Style{Height: core.Pt(32), Margin: core.Edges{Bottom: 8}},
-		BodyStyle:   core.Style{Height: core.Pt(calendarBodyHeight), Gap: calendarGap},
-		ItemStyle:   cell,
+		PreviousLabelFunc: func() string { return locales.CalendarPrevious(cx) },
+		NextLabelFunc:     func() string { return locales.CalendarNext(cx) },
+		HeaderStyle:       core.Style{Height: core.Pt(32), Margin: core.Edges{Bottom: 8}},
+		BodyStyle:         core.Style{Height: core.Pt(calendarBodyHeight), Gap: calendarGap},
+		ItemStyle:         cell,
 		ItemStyleOf: func(kind base.CalendarItemKind) core.Style {
 			switch kind {
 			case base.CalendarWeekday:

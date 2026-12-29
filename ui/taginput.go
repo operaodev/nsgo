@@ -18,17 +18,37 @@ type TagInput struct {
 	Tags     func() []string
 	OnChange func(tags []string)
 	// Accept, when set, keeps out the tags it rejects, which stay typed.
-	Accept      func(tag string) bool
-	Placeholder string
-	Disabled    func() bool
+	Accept func(tag string) bool
+	// OnDraftChange hears the text in the field that is not a tag yet, typed or kept out by Accept and trimmed as tags are, each time it changes, after OnChange when some of it became tags. A form that saves while it is not empty leaves that text out.
+	OnDraftChange   func(text string)
+	Placeholder     string
+	PlaceholderFunc func() string
+	Disabled        func() bool
 	// RemoveLabel names a tag's remove button for assistive technology,
 	// such as "Remove design".
 	RemoveLabel func(tag string) string
 	// Label names the field for assistive technology.
-	Label  string
-	TestID string
-	Style  core.Style
+	Label     string
+	LabelFunc func() string
+	TestID    string
+	Style     core.Style
 }
+
+var (
+	tagRemoveHoverStyle = core.Style{Background: core.ColorSurfacePressed, Color: core.ColorText}
+	tagChipStyle        = core.Style{
+		FontSize: TypeBody.FontSize, LineHeight: TypeBody.LineHeight,
+		Direction: core.Row, AlignItems: core.AlignCenter, Gap: 2, Height: core.Pt(ButtonHeight - 8),
+		Padding: core.Edges{Left: 8, Right: 2}, CornerRadius: RadiusSmall, BorderWidth: 1, MinWidth: core.Pt(0), FlexShrink: core.Shrink(1), Cursor: core.CursorDefault,
+		BorderColor: core.ColorBorder, Background: ColorRaised, Color: core.ColorText,
+	}
+	tagFieldStyle = core.Style{
+		FontSize: TypeBody.FontSize, LineHeight: TypeBody.LineHeight,
+		FlexGrow: 1, FlexBasis: core.Pt(80), MinWidth: core.Pt(80), Height: core.Pt(ButtonHeight - 8),
+		Padding: core.Symmetric(0, 4),
+		Color:   core.ColorText, PlaceholderColor: ColorFaint, SelectionColor: core.ColorSelection, CaretColor: core.ColorAccent,
+	}
+)
 
 // Render implements core.Node.
 func (in TagInput) Render(cx *core.Scope) core.Node {
@@ -43,6 +63,13 @@ func (in TagInput) Render(cx *core.Scope) core.Node {
 	set := func(next []string) {
 		if in.OnChange != nil {
 			in.OnChange(next)
+		}
+	}
+	setDraft := func(text string) {
+		before := strings.TrimSpace(draft.GetUntracked())
+		draft.Set(text)
+		if text = strings.TrimSpace(text); text != before && in.OnDraftChange != nil {
+			in.OnDraftChange(text)
 		}
 	}
 	// add adds the tags in text and returns what it kept out.
@@ -66,27 +93,25 @@ func (in TagInput) Render(cx *core.Scope) core.Node {
 		return strings.Join(kept, ", ")
 	}
 	chip := func(cx *core.Scope, tag func() string, _ func() int) core.Node {
-		label := ""
+		var removeLabelFunc func() string
 		if in.RemoveLabel != nil {
-			label = in.RemoveLabel(core.Untracked(cx, tag))
+			removeLabelFunc = func() string { return in.RemoveLabel(tag()) }
 		}
-		remove := base.Button{Label: label, Disabled: in.Disabled,
+		remove := base.Button{LabelFunc: removeLabelFunc, Disabled: in.Disabled,
 			Style: core.Style{Width: core.Pt(chipSize - 6), Height: core.Pt(chipSize - 6), CornerRadius: RadiusFull,
 				AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter, Transition: quick,
-				Color: core.ColorTextMuted, Hover: &core.Style{Background: core.ColorSurfacePressed, Color: core.ColorText}, FocusVisible: FocusRing(0)},
+				Color: core.ColorTextMuted, Hover: &tagRemoveHoverStyle, FocusVisible: FocusRing(0)},
 			OnPress: func(core.PressEvent) {
 				gone := core.Untracked(cx, tag)
 				set(slices.DeleteFunc(slices.Clone(core.Untracked(cx, tags)), func(s string) bool { return s == gone }))
 			}, Children: []core.Node{core.Icon{SVGFunc: lucide.X, Style: core.Style{Width: core.Pt(TypeCaption.FontSize), Height: core.Pt(TypeCaption.FontSize)}}}}
-		return core.View{Style: TypeBody.Merge(core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 2, Height: core.Pt(chipSize),
-			Padding: core.Edges{Left: 8, Right: 2}, CornerRadius: RadiusSmall, BorderWidth: 1, MinWidth: core.Pt(0), FlexShrink: core.Shrink(1), Cursor: core.CursorDefault,
-			BorderColor: core.ColorBorder, Background: ColorRaised, Color: core.ColorText}),
+		return core.View{Style: tagChipStyle,
 			Children: []core.Node{core.Text{ContentFunc: tag, MaxLines: 1, Style: core.Style{FlexShrink: core.Shrink(1)}}, remove}}
 	}
-	field := base.Input{Value: draft.Get, Placeholder: in.Placeholder, Disabled: in.Disabled, Label: in.Label,
-		Style: TypeBody.Merge(core.Style{FlexGrow: 1, FlexBasis: core.Pt(80), MinWidth: core.Pt(80), Height: core.Pt(chipSize),
-			Padding: core.Symmetric(0, 4),
-			Color:   core.ColorText, PlaceholderColor: ColorFaint, SelectionColor: core.ColorSelection, CaretColor: core.ColorAccent}),
+	placeholder, placeholderFunc := textPair(in.Placeholder, in.PlaceholderFunc)
+	label, labelFunc := textPair(in.Label, in.LabelFunc)
+	field := base.Input{Value: draft.Get, Placeholder: placeholder, PlaceholderFunc: placeholderFunc, Disabled: in.Disabled, Label: label, LabelFunc: labelFunc,
+		Style: tagFieldStyle,
 		OnChange: func(s string) {
 			if i := strings.LastIndexAny(s, ",\n"); i >= 0 {
 				kept := add(s[:i])
@@ -95,10 +120,10 @@ func (in TagInput) Render(cx *core.Scope) core.Node {
 					s = kept + ", " + s
 				}
 			}
-			draft.Set(s)
+			setDraft(s)
 		},
 		SubmitBehavior: core.SubmitBehaviorSubmit,
-		OnSubmit:       func(s string) { draft.Set(add(s)) },
+		OnSubmit:       func(s string) { setDraft(add(s)) },
 		OnKeyPress: func(key string) {
 			if key == "Backspace" && draft.GetUntracked() == "" {
 				if all := core.Untracked(cx, tags); len(all) > 0 {
@@ -109,7 +134,7 @@ func (in TagInput) Render(cx *core.Scope) core.Node {
 		OnFocus: func() { focused.Set(true) },
 		OnBlur: func() {
 			focused.Set(false)
-			draft.Set(add(draft.GetUntracked()))
+			setDraft(add(draft.GetUntracked()))
 		}}
 	least := ButtonHeight
 	if in.Style.Height == (core.Length{}) && in.Style.MaxHeight == (core.Length{}) {
@@ -117,12 +142,12 @@ func (in TagInput) Render(cx *core.Scope) core.Node {
 		least = fieldHeight(cx)
 	}
 	return core.View{TestID: in.TestID, Disabled: in.Disabled,
-		Style: core.Style{Direction: core.Row, Wrap: core.Wrap, AlignItems: core.AlignCenter, AlignContent: core.AlignCenter, Gap: 4, MinHeight: core.Pt(least),
+		Style: mergeStyle(core.Style{Direction: core.Row, Wrap: core.Wrap, AlignItems: core.AlignCenter, AlignContent: core.AlignCenter, Gap: 4, MinHeight: core.Pt(least),
 			Padding: core.Symmetric(3, 4), CornerRadius: RadiusControl, BorderWidth: 1, Cursor: core.CursorText, Transition: quick,
 			BorderColor: ColorFieldBorder, Background: ColorField, Color: core.ColorText,
-			Hover:    &core.Style{BorderColor: Mix(ColorFieldBorder, core.ColorText, 0.25)},
-			Focus:    &core.Style{BorderColor: core.ColorAccent},
-			Disabled: &core.Style{Opacity: core.Alpha(0.5), Background: ColorInset, BorderColor: core.ColorBorder}}.Merge(in.Style),
+			Hover:    &inputHoverStyle,
+			Focus:    &pickerFieldOpenBorderStyle,
+			Disabled: disabledField(in.Style)}, in.Style),
 		PartStates: func() core.PartStates { return core.PartStates{Focused: focused.Get()} },
 		Children:   []core.Node{core.Each(tags, func(s string) string { return s }, chip), field}}
 }

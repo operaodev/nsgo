@@ -65,9 +65,49 @@ type ListRow struct {
 	Label     string
 	LabelFunc func() string
 	TestID    string
-	Style     core.Style
-	StyleFunc func() core.Style
+	// TestIDFunc replaces TestID and follows the signals it reads.
+	TestIDFunc func() string
+	Style      core.Style
+	StyleFunc  func() core.Style
+	// inheritsColor leaves the title's color to the row around it, a Sidebar's.
+	inheritsColor bool
 }
+
+var (
+	listRowTitleStyle = core.Style{
+		FontSize:   TypeBody.FontSize,
+		LineHeight: TypeBody.LineHeight,
+		FlexGrow:   1,
+		FlexShrink: core.Shrink(1),
+		MinWidth:   core.Pt(0),
+		Color:      core.ColorText,
+	}
+	listRowSubtitleStyle = core.Style{
+		FontSize:   11.5,
+		FontWeight: Regular,
+		LineHeight: 15,
+		FlexGrow:   1,
+		FlexShrink: core.Shrink(1),
+		MinWidth:   core.Pt(0),
+		Color:      core.ColorTextMuted,
+	}
+	listRowInteractiveBaseStyle = core.Style{
+		Width:        core.Pct(100),
+		Gap:          2,
+		MinWidth:     core.Pt(0),
+		Padding:      core.Symmetric(6, 8),
+		CornerRadius: RadiusControl,
+		Cursor:       core.CursorDefault,
+		Selected:     &listSelectedStyle,
+		FocusVisible: FocusRing(-2),
+	}
+	listRowStaticBaseStyle = core.Style{
+		Width:      core.Pct(100),
+		Gap:        2,
+		FlexShrink: core.Shrink(1),
+		MinWidth:   core.Pt(0),
+	}
+)
 
 // Render implements core.Node.
 func (r ListRow) Render(_ *core.Scope) core.Node {
@@ -75,13 +115,20 @@ func (r ListRow) Render(_ *core.Scope) core.Node {
 	hasSubLeading := r.SubtitleLeading != nil || r.SubtitleIcon != nil
 	slotW := cmp.Or(r.LeadingWidth, listRowLeadingWidth)
 
-	line1Children := make([]core.Node, 0, 3)
+	line1Cap := 1
+	if hasLeading {
+		line1Cap++
+	}
+	if r.Trailing != nil {
+		line1Cap++
+	}
+	line1Children := make([]core.Node, 0, line1Cap)
 	if hasLeading {
 		lead := r.Leading
 		if lead == nil {
 			sz := min(iconSize, slotW)
-			if r.IconTint != nil {
-				lead = core.Icon{SVGFunc: r.Icon, Style: core.Style{Width: core.Pt(sz), Height: core.Pt(sz)}, StyleFunc: func() core.Style { return core.Style{Color: r.IconTint()} }}
+			if tint := r.IconTint; tint != nil {
+				lead = core.Icon{SVGFunc: r.Icon, Style: core.Style{Width: core.Pt(sz), Height: core.Pt(sz)}, StyleFunc: func() core.Style { return core.Style{Color: tint()} }}
 			} else {
 				lead = core.Icon{SVGFunc: r.Icon, Style: core.Style{Width: core.Pt(sz), Height: core.Pt(sz), Color: core.ColorAccent}}
 			}
@@ -97,11 +144,15 @@ func (r ListRow) Render(_ *core.Scope) core.Node {
 		})
 	}
 	titleText, titleFunc := textPair(r.Title, r.TitleFunc)
+	titleStyle := listRowTitleStyle
+	if r.inheritsColor {
+		titleStyle.Color = 0
+	}
 	line1Children = append(line1Children, core.Text{
 		Content:     titleText,
 		ContentFunc: titleFunc,
 		MaxLines:    1,
-		Style:       TypeBody.Merge(core.Style{FlexGrow: 1, FlexShrink: core.Shrink(1), MinWidth: core.Pt(0), Color: core.ColorText}),
+		Style:       titleStyle,
 	})
 	if r.Trailing != nil {
 		line1Children = append(line1Children, core.View{
@@ -114,8 +165,18 @@ func (r ListRow) Render(_ *core.Scope) core.Node {
 		Children: line1Children,
 	}
 
+	subLeading, subIcon, subIconTint := r.SubtitleLeading, r.SubtitleIcon, r.SubtitleIconTint
+	subTitle, subTitleFunc, subTrailing := r.Subtitle, r.SubtitleFunc, r.SubtitleTrailing
+	leadingWidth := r.LeadingWidth
 	buildLine2 := func() core.Node {
-		line2Children := make([]core.Node, 0, 3)
+		line2Cap := 1
+		if hasLeading || hasSubLeading {
+			line2Cap++
+		}
+		if subTrailing != nil {
+			line2Cap++
+		}
+		line2Children := make([]core.Node, 0, line2Cap)
 		if hasLeading || hasSubLeading {
 			slotStyle := core.Style{
 				FlexShrink:     core.NoShrink,
@@ -123,8 +184,8 @@ func (r ListRow) Render(_ *core.Scope) core.Node {
 				JustifyContent: core.JustifyCenter,
 			}
 			subSlotW := slotW
-			if !hasLeading && r.LeadingWidth == 0 {
-				if r.SubtitleLeading == nil {
+			if !hasLeading && leadingWidth == 0 {
+				if subLeading == nil {
 					subSlotW = listRowSubIconSize
 					slotStyle.Width = core.Pt(subSlotW)
 				}
@@ -132,14 +193,14 @@ func (r ListRow) Render(_ *core.Scope) core.Node {
 				slotStyle.Width = core.Pt(subSlotW)
 			}
 			var slotChildren []core.Node
-			if r.SubtitleLeading != nil {
-				slotChildren = []core.Node{r.SubtitleLeading}
-			} else if r.SubtitleIcon != nil {
+			if subLeading != nil {
+				slotChildren = []core.Node{subLeading}
+			} else if subIcon != nil {
 				sz := min(listRowSubIconSize, subSlotW)
-				if r.SubtitleIconTint != nil {
-					slotChildren = []core.Node{core.Icon{SVGFunc: r.SubtitleIcon, Style: core.Style{Width: core.Pt(sz), Height: core.Pt(sz)}, StyleFunc: func() core.Style { return core.Style{Color: r.SubtitleIconTint()} }}}
+				if subIconTint != nil {
+					slotChildren = []core.Node{core.Icon{SVGFunc: subIcon, Style: core.Style{Width: core.Pt(sz), Height: core.Pt(sz)}, StyleFunc: func() core.Style { return core.Style{Color: subIconTint()} }}}
 				} else {
-					slotChildren = []core.Node{core.Icon{SVGFunc: r.SubtitleIcon, Style: core.Style{Width: core.Pt(sz), Height: core.Pt(sz), Color: core.ColorTextMuted}}}
+					slotChildren = []core.Node{core.Icon{SVGFunc: subIcon, Style: core.Style{Width: core.Pt(sz), Height: core.Pt(sz), Color: core.ColorTextMuted}}}
 				}
 			}
 			line2Children = append(line2Children, core.View{
@@ -147,17 +208,17 @@ func (r ListRow) Render(_ *core.Scope) core.Node {
 				Children: slotChildren,
 			})
 		}
-		subText, subFunc := textPair(r.Subtitle, r.SubtitleFunc)
+		subText, subFunc := textPair(subTitle, subTitleFunc)
 		line2Children = append(line2Children, core.Text{
 			Content:     subText,
 			ContentFunc: subFunc,
 			MaxLines:    1,
-			Style:       core.Style{FontSize: 11.5, FontWeight: Regular, LineHeight: 15, FlexGrow: 1, FlexShrink: core.Shrink(1), MinWidth: core.Pt(0), Color: core.ColorTextMuted},
+			Style:       listRowSubtitleStyle,
 		})
-		if r.SubtitleTrailing != nil {
+		if subTrailing != nil {
 			line2Children = append(line2Children, core.View{
 				Style:    core.Style{FlexShrink: core.NoShrink, AlignItems: core.AlignCenter, JustifyContent: core.JustifyCenter},
-				Children: []core.Node{r.SubtitleTrailing},
+				Children: []core.Node{subTrailing},
 			})
 		}
 		return core.View{
@@ -166,47 +227,51 @@ func (r ListRow) Render(_ *core.Scope) core.Node {
 		}
 	}
 
-	lines := make([]core.Node, 1, 2)
-	lines[0] = line1
-	hasSubStatic := r.Subtitle != "" || r.SubtitleIcon != nil || r.SubtitleLeading != nil || r.SubtitleTrailing != nil
+	var lines []core.Node
+	hasSubStatic := subTitle != "" || subIcon != nil || subLeading != nil || subTrailing != nil
 	if hasSubStatic {
-		lines = append(lines, buildLine2())
-	} else if r.SubtitleFunc != nil {
-		lines = append(lines, core.Show{
-			When: func() bool { return r.SubtitleFunc() != "" },
+		lines = []core.Node{line1, buildLine2()}
+	} else if subTitleFunc != nil {
+		lines = []core.Node{line1, core.Show{
+			When: func() bool { return subTitleFunc() != "" },
 			Then: func(*core.Scope) core.Node { return buildLine2() },
-		})
+		}}
+	} else {
+		lines = []core.Node{line1}
 	}
 
+	dimmed := r.Dimmed
 	interactive := r.Selected != nil || r.OnPress != nil
 	if !interactive {
 		var styleFunc func() core.Style
-		if r.Dimmed != nil || r.StyleFunc != nil {
+		if dimmed != nil || r.StyleFunc != nil {
+			rowStyleFunc := r.StyleFunc
 			styleFunc = func() core.Style {
 				var s core.Style
-				if r.Dimmed != nil && r.Dimmed() {
+				if dimmed != nil && dimmed() {
 					s.Opacity = core.Alpha(dimmedOpacity)
 				}
-				if r.StyleFunc != nil {
-					s = s.Merge(r.StyleFunc())
+				if rowStyleFunc != nil {
+					s = s.Merge(rowStyleFunc())
 				}
 				return s
 			}
 		}
 		return core.View{
-			TestID:    r.TestID,
-			Style:     core.Style{Width: core.Pct(100), Gap: 2, FlexShrink: core.Shrink(1), MinWidth: core.Pt(0)}.Merge(r.Style),
-			StyleFunc: styleFunc,
-			Children:  lines,
+			TestID:     r.TestID,
+			TestIDFunc: r.TestIDFunc,
+			Style:      mergeStyle(listRowStaticBaseStyle, r.Style),
+			StyleFunc:  styleFunc,
+			Children:   lines,
 		}
 	}
 
 	content := lines
-	if r.Dimmed != nil {
+	if dimmed != nil {
 		content = []core.Node{core.View{
 			Style: core.Style{Gap: 2, MinWidth: core.Pt(0)},
 			StyleFunc: func() core.Style {
-				if r.Dimmed() {
+				if dimmed() {
 					return core.Style{Opacity: core.Alpha(dimmedOpacity)}
 				}
 				return core.Style{}
@@ -215,39 +280,52 @@ func (r ListRow) Render(_ *core.Scope) core.Node {
 		}}
 	}
 
-	rootStyle := core.Style{
-		Width:        core.Pct(100),
-		Gap:          2,
-		MinWidth:     core.Pt(0),
-		Padding:      core.Symmetric(6, 8),
-		CornerRadius: RadiusControl,
-		Cursor:       core.CursorDefault,
-		Selected:     &core.Style{Background: core.ColorText.Faded(0.1)},
-		FocusVisible: FocusRing(-2),
-	}.Merge(r.Style)
+	rootStyle := mergeStyle(listRowInteractiveBaseStyle, r.Style)
 	rootStyleFunc := r.StyleFunc
 	if r.OnPress == nil {
 		return core.View{
-			TestID:    r.TestID,
-			Selected:  r.Selected,
-			Style:     rootStyle,
-			StyleFunc: rootStyleFunc,
-			Children:  content,
+			TestID:     r.TestID,
+			TestIDFunc: r.TestIDFunc,
+			Selected:   r.Selected,
+			Style:      rootStyle,
+			StyleFunc:  rootStyleFunc,
+			Children:   content,
 		}
 	}
 	if rootStyle.Disabled == nil {
 		rootStyle.Disabled = Dimmed()
 	}
+	if sel, dis := r.Selected, r.Disabled; sel != nil && dis != nil {
+		rowStyleFunc := r.StyleFunc
+		selStyle := *rootStyle.Selected
+		rootStyleFunc = func() core.Style {
+			var s core.Style
+			if rowStyleFunc != nil {
+				s = rowStyleFunc()
+			}
+			if dis() && sel() {
+				// A disabled view leaves its Selected style out.
+				if s.Selected != nil {
+					s = s.Merge(*s.Selected)
+				} else {
+					s = s.Merge(selStyle)
+				}
+			}
+			return s
+		}
+	}
+	onPress := r.OnPress
 	label, labelFunc := textBinding(r.Label, r.LabelFunc, r.Title, r.TitleFunc)
 	return base.Button{
-		Label:     label,
-		LabelFunc: labelFunc,
-		Selected:  r.Selected,
-		Disabled:  r.Disabled,
-		TestID:    r.TestID,
-		OnPress:   func(core.PressEvent) { r.OnPress() },
-		Style:     rootStyle,
-		StyleFunc: rootStyleFunc,
-		Children:  content,
+		Label:      label,
+		LabelFunc:  labelFunc,
+		Selected:   r.Selected,
+		Disabled:   r.Disabled,
+		TestID:     r.TestID,
+		TestIDFunc: r.TestIDFunc,
+		OnPress:    func(core.PressEvent) { onPress() },
+		Style:      rootStyle,
+		StyleFunc:  rootStyleFunc,
+		Children:   content,
 	}
 }

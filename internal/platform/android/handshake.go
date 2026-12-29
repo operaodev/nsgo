@@ -47,6 +47,58 @@ const (
 	featCommitComposition uint64 = 1 << 14
 	// featSelectionHighlight marks a runtime that reads an input's highlight color after its padding (InputField.configure), apart from its caret color.
 	featSelectionHighlight uint64 = 1 << 15
+	// featKeyframeFrameRate marks a runtime that reads KeyframeAnimation.FrameRate after the keyframe steps (Keyframes.read) and paces ValueAnimator updates to that rate.
+	featKeyframeFrameRate uint64 = 1 << 16
+	// featWordBreak marks a runtime that answers textWordBreak with BreakIterator UTF-16 word boundaries.
+	featWordBreak uint64 = 1 << 17
+	// featImageDecode marks a runtime that reads extImageDecode and answers with msgImageDecodeReply; without it core.DecodeImage and core.ProbeImage return ErrImageDecodeUnsupported.
+	featImageDecode uint64 = 1 << 18
+	// featDecoders marks a runtime that reads extDecoders and answers with msgDecodersReply; without it core.CanPlayMedia answers MediaMaybe and core.MediaDecoders names nothing.
+	featDecoders uint64 = 1 << 19
+	// featClearTextSelection marks a runtime that reads ITEM_CLEAR_TEXT_SELECTION in mount batches (NsgoView.clearSelection).
+	featClearTextSelection uint64 = 1 << 20
+	// featWheelActivation marks a runtime that reads WheelActivation.Source and WheelActivation.MinHorizontalRatio at the end of ViewProps (NsgoView.props, WheelScroll.scroll).
+	featWheelActivation uint64 = 1 << 21
+	// featMaskImage marks a runtime that reads Effects.Mask after ClipPath in writeDecorWith (NsgoView.readDecor) and masks every decorated view in Box.begin/end.
+	featMaskImage uint64 = 1 << 22
+	// featModalBackPreview marks a runtime that reads the trailing modal/sheet node ID on ITEM_BACK_PREVIEW and animates modal/sheet predictive back previews (ModalBackPreview).
+	featModalBackPreview uint64 = 1 << 23
+	// featStyleShadow marks a runtime that reads the offset of the style's shadow and the view's elevation at the end of view styles (NsgoView.style) and draws that shadow itself, where an older one casts it by elevation.
+	featStyleShadow uint64 = 1 << 24
+	// featKeyframeFill marks a runtime that reads KeyframeAnimation.Fill after the keyframe steps and any frame rate (Keyframes.read).
+	featKeyframeFill uint64 = 1 << 25
+	// featSoundRegion marks a runtime that reads AudioPlay's offset and loop region after its loop flag (Audio.command); without it a sound plays and loops whole.
+	featSoundRegion uint64 = 1 << 26
+	// featGPUFrameDone marks a runtime that reads the done token after an extGPUFrame's flags and answers it in msgGPUFrameDone once the GPU has finished the frame, or once the runtime dropped it, so the frame's gpu.FrameFence waits for the GPU; without it Go completes the frame once it is on the pipe.
+	featGPUFrameDone uint64 = 1 << 27
+	// featClipPath marks a runtime that reads the clip path's flag byte and 12 points after the filter fields (NsgoView.readDecor).
+	featClipPath uint64 = 1 << 28
+	// featGPUBindGroupSubresource marks a runtime that reads a mip level and an array layer after the texture of each bind group entry in extGPUFrame (GpuView.java); without it a view's device reports no StorageSubresources. The entries carry both whatever the device's OpenGL driver can bind, which the device's ready event tells.
+	featGPUBindGroupSubresource uint64 = 1 << 29
+	// featSystemProxy marks a runtime that reads extSystemProxy and answers with msgSystemProxyReply; without it package systemproxy connects directly.
+	featSystemProxy uint64 = 1 << 30
+	// featAudioMicros marks a runtime that reads AudioOpen's and AudioSeek's positions and loop points in microseconds (Audio.command); without it Go rounds them to milliseconds.
+	featAudioMicros uint64 = 1 << 31
+	// featTextLoupe marks a runtime that reads ITEM_TEXT_LOUPE in mount batches (NsgoView.magnify).
+	featTextLoupe uint64 = 1 << 32
+	// featCompositionDetail marks a runtime that sends a composition's selection and clauses in EVENT_COMPOSITION_CHANGE's data (ComposingSpans, readComposition); without it only the text comes.
+	featCompositionDetail uint64 = 1 << 35
+	// featPopupAnchor marks a runtime that reads the size of the frame a menu opens from after ITEM_POPUP_MENU's point (NsgoView.popupMenu); without it the menu drops from the point alone.
+	featPopupAnchor uint64 = 1 << 33
+	// featLineBreak marks a runtime that reads where a text's lines break at the end of textPrepare (TextCache.prepare); without it they break where Android breaks them.
+	featLineBreak uint64 = 1 << 34
+	// featLayoutContinue marks a runtime that reads frameContinues for a frame's transition and turns the motion the view is in toward the frame (NsgoView.setFrame); without it the frame ends the motion.
+	featLayoutContinue uint64 = 1 << 36
+	// featItemMotion marks a runtime that reads the transition at the end of ITEM_INSERT, ITEM_DELETE and ITEM_MATCH (NsgoView.motion); without it Go gives one layout animation for the whole batch (batchAnimation).
+	featItemMotion uint64 = 1 << 37
+	// featMenuIcons marks a runtime that reads each entry's icon after its flags in ITEM_POPUP_MENU (NsgoView.readMenu); without it a menu shows none.
+	featMenuIcons uint64 = 1 << 38
+	// featSelectionDetail marks a runtime that sends what each text of a selection area has selected, and where, in EVENT_SELECTION_CHANGE's data (Selection.Report.detail, readSelection); without it only the text and the box of the texts come.
+	featSelectionDetail uint64 = 1 << 39
+	// featSelectionActions marks a runtime that reads ViewProps.SelectionActions at the end of the view props and offers them in the selection toolbar (Selection.showToolbar), answering with EventSelectionAction.
+	featSelectionActions uint64 = 1 << 40
+	// featRemovableStorage marks a runtime that reads extRemovableStorage and reports removable storage snapshots in msgRemovableStorage (RemovableStorage.java, removablestorage.go); without it Env.RemovableStorage reports Supported false.
+	featRemovableStorage uint64 = 1 << 41
 
 	supportedProtocolFeatures uint64 = featExtendedMessages |
 		featBulkTransfer |
@@ -63,7 +115,33 @@ const (
 		featAssetPacks |
 		featPopupMenu |
 		featCommitComposition |
-		featSelectionHighlight
+		featSelectionHighlight |
+		featKeyframeFrameRate |
+		featWordBreak |
+		featImageDecode |
+		featDecoders |
+		featClearTextSelection |
+		featWheelActivation |
+		featMaskImage |
+		featModalBackPreview |
+		featStyleShadow |
+		featKeyframeFill |
+		featSoundRegion |
+		featGPUFrameDone |
+		featClipPath |
+		featGPUBindGroupSubresource |
+		featSystemProxy |
+		featAudioMicros |
+		featTextLoupe |
+		featCompositionDetail |
+		featPopupAnchor |
+		featLineBreak |
+		featLayoutContinue |
+		featItemMotion |
+		featMenuIcons |
+		featSelectionDetail |
+		featSelectionActions |
+		featRemovableStorage
 )
 
 // errIncompatibleProtocol wraps protocol version negotiation failures so callers
@@ -190,8 +268,8 @@ func negotiateHandshake(localVersion, localMinVersion uint32, localFeatures uint
 	negotiated := min(localVersion, req.ProtocolVersion)
 	features := localFeatures & req.Features
 	if negotiated < 2 {
-		// Legacy v1 protocol does not negotiate v2 multi-surface, checkpoint, text batch, clipboard, app shortcuts, video frame, insert-text, edit-command, asset-pack, popup-menu, commit-composition or selection-highlight extensions.
-		features &^= featMultiSurface | featGenerationFencing | featProcessChannel | featNativeCheckpoint | featTextBatch | featClipboard | featAppShortcuts | featVideoFrames | featInsertText | featEditCommand | featAssetPacks | featPopupMenu | featCommitComposition | featSelectionHighlight
+		// Legacy v1 protocol does not negotiate v2 extensions.
+		features &^= featMultiSurface | featGenerationFencing | featProcessChannel | featNativeCheckpoint | featTextBatch | featClipboard | featAppShortcuts | featVideoFrames | featInsertText | featEditCommand | featAssetPacks | featPopupMenu | featCommitComposition | featSelectionHighlight | featKeyframeFrameRate | featWordBreak | featImageDecode | featDecoders | featClearTextSelection | featWheelActivation | featMaskImage | featModalBackPreview | featStyleShadow | featKeyframeFill | featSoundRegion | featGPUFrameDone | featClipPath | featGPUBindGroupSubresource | featSystemProxy | featAudioMicros | featTextLoupe | featCompositionDetail | featPopupAnchor | featLineBreak | featLayoutContinue | featItemMotion | featMenuIcons | featSelectionDetail | featSelectionActions | featRemovableStorage
 	}
 	reply.Status = handshakeAccepted
 	reply.NegotiatedVersion = negotiated

@@ -39,7 +39,7 @@ ui.Menu{Trigger: ui.Button{Text: "显示", Variant: ui.ButtonGhost}, Children: [
 
 ## 右键菜单
 
-`ui.ContextMenu` 在右键或触屏长按时打开菜单项：
+`ui.ContextMenu` 在右键或触屏长按时打开菜单项（`NoLongPress` 可关闭触屏长按触发，`AnchorAt` 为通过 `Open` 打开的菜单提供锚点位置）：
 
 ```go preview=menu/context height=220
 ui.ContextMenu{Trigger: fileRow, Children: []core.Node{
@@ -48,9 +48,13 @@ ui.ContextMenu{Trigger: fileRow, Children: []core.Node{
 }}
 ```
 
+在 Windows、Linux 和网页上可按菜单键或 Shift+F10，在 macOS 15 及以上可按 Control+Return 打开菜单，前提是没有别处用到该按键；视图设有 `OnPress` 时，Control+Return 会按下它。菜单取自有焦点的视图或其外层最近一个设有菜单的视图，在该视图旁（列表、树和表格则在选中行旁）打开，并聚焦第一项。
+
+触发器中的文本框会打开这些菜单项来替代系统的编辑菜单（[文本框](input.md)）。
+
 ## 系统菜单
 
-`base.MenuButton` 从它的内容打开系统自己的菜单：iOS 上是 UIKit 的菜单，Android 上是弹出菜单，macOS、Windows 和 Linux 上是右键菜单。它和 `desktop.PopupMenu` 一样接受 `core.MenuItem`，无论菜单朝哪边打开，都按给定顺序排列。Web 不显示系统菜单，在那里请用 `ui.Menu`。
+`base.MenuButton` 从它的内容打开系统自己的菜单：iOS 上是 UIKit 的菜单，Android 上是弹出菜单，macOS、Windows 和 Linux 上是右键菜单，Web 上是 NSGo 画在页面上的菜单。它和 `desktop.PopupMenu` 一样接受 `core.MenuItem`，无论菜单朝哪边打开，都按给定顺序排列。菜单项的 `Icon` 在 macOS、Windows、Linux、iOS 以及 Android 10 及以上显示在文字旁；Web 的菜单不显示图标和快捷键。样式设了 `GlassEffect` 时，在 iOS 26 及以上，按钮的玻璃会连同内容一起变形成菜单，和系统按钮一样；内容（例如角标）超出按钮时除外。
 
 ```go
 base.MenuButton{Label: "排序", Children: []core.Node{sortLabel}, Items: func() []core.MenuItem {
@@ -63,6 +67,6 @@ base.MenuButton{Label: "排序", Children: []core.Node{sortLabel}, Items: func()
 
 ## 键盘
 
-按 Esc 或点击外部关闭菜单。方向键在菜单项间移动，右方向键打开子菜单，回车选择。
+按 Esc 或点击外部关闭菜单，除非设置了 `NoCloseOnPressOutside`（桌面端仍报告 `OnCancel`）；`ConsumeOutsidePress` 可让点击外部在关闭弹出菜单时不穿透到底下内容。方向键在菜单项间移动，右方向键打开子菜单，回车选择。
 
 需要自己的外观？用 [`base.Menu`](../authoring/base.md#menu)。

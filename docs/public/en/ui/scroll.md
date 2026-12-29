@@ -33,7 +33,8 @@ core.Scroll{
 - `Horizontal` scrolls across.
 - `MinZoomScale` and `MaxZoomScale` allow pinch zoom.
 - `HideIndicator` hides the scroll bar; `Bar` draws your own.
-- `Behavior.ScrollbarInset` keeps the scroll bar clear of bars floating over the content, which still scrolls under them.
+- `FlexContent` lets the children grow and shrink as in a plain box before it scrolls, so a list inside takes the room left and scrolls itself.
+- `Behavior.ScrollbarInset` keeps the scroll bar clear of bars floating over the content, which still scrolls under them. On iOS the bar already keeps clear of the safe area, the navigation header and the keyboard, and the inset adds to those; elsewhere it counts from the view's edges.
 - `Behavior.FadingEdge` fades the scrolled content (never the indicator or built-in scroll bars) at the start and end of the scroll axis when more content lies beyond each edge (`core.FadingEdgeBoth` sets both ends).
 
 ## Pull to refresh
@@ -61,7 +62,7 @@ row.Reveal(core.RevealOptions{Vertical: core.ScrollAlignCenter, Animated: true})
 
 A control the app draws to scroll the view, such as its own scroll bar, brackets the user's drag with `BeginScrollDrag` and `EndScrollDrag`, so `OnScrollDragStart`, `OnScrollDragEnd` and `OnScrollEnd` run as they do for the platform's scroll bar. `base.Scrollbar` does this.
 
-`AnchorContent` keeps the reader's place when content is added above, as when older chat messages load. Set `NoScrollAnchor` on a `View` to keep it and its subtree out of that anchor choice.
+`AnchorContent` keeps the reader's place when content is added above, as when older chat messages load. Set `AnchorContentPastStart` to leave a scroll view resting at its start alone, so content added there shows instead. Set `NoScrollAnchor` on a `View` to keep it and its subtree out of that anchor choice.
 
 For virtualized views whose content exceeds safe 32-bit float or browser DOM heights, set `VirtualRange` to map the scroll bar across `[0, Total]` from `Origin + Offset` while keeping the scroll view's own scrolling 1:1 over a bounded sliding window, and handle scroll bar drags in `OnVirtualScroll`. Supported on macOS, Windows, Linux, the web and custom `ScrollbarMaker` bars.
 

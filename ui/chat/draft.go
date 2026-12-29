@@ -64,7 +64,10 @@ func DraftText(text string) Draft {
 // Normalized returns an equivalent Draft with empty text runs dropped, adjacent
 // text runs merged and token pointers cloned.
 func (d Draft) Normalized() Draft {
-	var out []Run
+	if len(d.Runs) == 0 {
+		return Draft{}
+	}
+	out := make([]Run, 0, len(d.Runs))
 	for _, r := range d.Runs {
 		if r.Token != nil {
 			t := *r.Token
@@ -80,13 +83,37 @@ func (d Draft) Normalized() Draft {
 			out = append(out, Run{Text: r.Text})
 		}
 	}
+	if len(out) == 0 {
+		return Draft{}
+	}
 	return Draft{Runs: out}
 }
 
 // Text returns the draft as plain text with each inline token replaced by its
 // Label.
 func (d Draft) Text() string {
+	switch len(d.Runs) {
+	case 0:
+		return ""
+	case 1:
+		if d.Runs[0].Token != nil {
+			return d.Runs[0].Token.Label
+		}
+		return d.Runs[0].Text
+	}
+	total := 0
+	for _, r := range d.Runs {
+		if r.Token != nil {
+			total += len(r.Token.Label)
+		} else {
+			total += len(r.Text)
+		}
+	}
+	if total == 0 {
+		return ""
+	}
 	var b strings.Builder
+	b.Grow(total)
 	for _, r := range d.Runs {
 		if r.Token != nil {
 			b.WriteString(r.Token.Label)
@@ -99,7 +126,16 @@ func (d Draft) Text() string {
 
 // Tokens returns the draft's inline tokens in order.
 func (d Draft) Tokens() []Token {
-	var out []Token
+	count := 0
+	for _, r := range d.Runs {
+		if r.Token != nil {
+			count++
+		}
+	}
+	if count == 0 {
+		return nil
+	}
+	out := make([]Token, 0, count)
 	for _, r := range d.Runs {
 		if r.Token != nil {
 			out = append(out, *r.Token)
@@ -128,25 +164,64 @@ func (d Draft) Blank() bool {
 	return true
 }
 
+func nextNonEmptyRun(runs []Run, i int) int {
+	for i < len(runs) && runs[i].Token == nil && runs[i].Text == "" {
+		i++
+	}
+	return i
+}
+
 // Equal reports whether d and other normalize to the same sequence of runs.
 func (d Draft) Equal(other Draft) bool {
-	a, b := d.Normalized().Runs, other.Normalized().Runs
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if (a[i].Token == nil) != (b[i].Token == nil) {
+	ia, ib := 0, 0
+	for {
+		ia = nextNonEmptyRun(d.Runs, ia)
+		ib = nextNonEmptyRun(other.Runs, ib)
+		if ia == len(d.Runs) && ib == len(other.Runs) {
+			return true
+		}
+		if ia == len(d.Runs) || ib == len(other.Runs) {
 			return false
 		}
-		if a[i].Token != nil {
-			if *a[i].Token != *b[i].Token {
+		ra, rb := d.Runs[ia], other.Runs[ib]
+		if (ra.Token != nil) != (rb.Token != nil) {
+			return false
+		}
+		if ra.Token != nil {
+			if *ra.Token != *rb.Token {
 				return false
 			}
-		} else if a[i].Text != b[i].Text {
-			return false
+			ia++
+			ib++
+			continue
+		}
+		offA, offB := 0, 0
+		for {
+			for ia < len(d.Runs) && d.Runs[ia].Token == nil && offA == len(d.Runs[ia].Text) {
+				ia++
+				offA = 0
+			}
+			for ib < len(other.Runs) && other.Runs[ib].Token == nil && offB == len(other.Runs[ib].Text) {
+				ib++
+				offB = 0
+			}
+			aText := ia < len(d.Runs) && d.Runs[ia].Token == nil
+			bText := ib < len(other.Runs) && other.Runs[ib].Token == nil
+			if !aText && !bText {
+				break
+			}
+			if aText != bText {
+				return false
+			}
+			sa, sb := d.Runs[ia].Text[offA:], other.Runs[ib].Text[offB:]
+			n := min(len(sa), len(sb))
+			if sa[:n] != sb[:n] {
+				return false
+			}
+			offA += n
+			offB += n
 		}
 	}
-	return true
 }
 
 func toBaseToken(t Token) base.InlineToken {

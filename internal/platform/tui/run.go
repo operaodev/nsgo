@@ -28,6 +28,7 @@ type Options struct {
 	ID, Title  string
 	Appearance driver.Appearance
 	Components driver.NativeComponents
+	OnError    func(error)
 }
 
 type surface struct {
@@ -79,7 +80,7 @@ func terminalEnvironment() driver.Environment {
 	if locale == "" || locale == "C" || locale == "POSIX" {
 		locale = "en"
 	}
-	return driver.Environment{OS: osname, Idiom: driver.IdiomDesktop, Pointer: driver.PointerFine, HardwareKeyboard: true, TreeOrder: true, Simulated: true, Dark: true, FontScale: 1, PixelRatio: 1, Locale: locale, Lifecycle: driver.LifecycleActive, HardwareConcurrency: runtime.NumCPU(), CanvasBackend: driver.CanvasBackendTerminal}
+	return driver.Environment{OS: osname, Idiom: driver.IdiomDesktop, Pointer: driver.PointerFine, HardwareKeyboard: true, TreeOrder: true, FocusStart: true, Simulated: true, Dark: true, FontScale: 1, PixelRatio: 1, Locale: locale, Lifecycle: driver.LifecycleActive, HardwareConcurrency: runtime.NumCPU(), CanvasBackend: driver.CanvasBackendTerminal}
 }
 
 func openScreen() (tcell.Screen, error) {
@@ -148,6 +149,7 @@ func Run(app engine.App, o Options) error {
 	return runScreenWithComponents(screen, app, o.Title, o.Components, engine.Options{
 		Environment: terminalEnvironment(),
 		Appearance:  o.Appearance,
+		Host:        engine.HostOptions{OnError: o.OnError},
 		DataDir:     data,
 		CacheDir:    cache,
 		LogsDir:     logs,
@@ -395,6 +397,30 @@ func (w *surface) tick() {
 	})
 }
 
+func underlineStyleOf(s driver.TextDecorationStyle) tcell.UnderlineStyle {
+	switch s {
+	case driver.DecorationDouble:
+		return tcell.UnderlineStyleDouble
+	case driver.DecorationDotted:
+		return tcell.UnderlineStyleDotted
+	case driver.DecorationDashed:
+		return tcell.UnderlineStyleDashed
+	case driver.DecorationWavy, driver.DecorationZigzag:
+		return tcell.UnderlineStyleCurly
+	default:
+		return tcell.UnderlineStyleSolid
+	}
+}
+
+func cellStyle(c *cell) tcell.Style {
+	style := tcell.StyleDefault.Foreground(termColor(c.fg)).Background(termColor(c.bg)).
+		Bold(c.bold).Italic(c.italic).StrikeThrough(c.strike).Reverse(c.reverse).Dim(c.dim)
+	if c.underline {
+		style = style.Underline(underlineStyleOf(c.underlineStyle), termColor(c.underlineColor))
+	}
+	return style
+}
+
 func (w *surface) paint() {
 	running := w.tree.step(time.Since(w.epoch))
 	w.animating.Store(running)
@@ -412,8 +438,7 @@ func (w *surface) paint() {
 				if old := w.previous; old != nil && old.width == g.width && old.height == g.height && *old.at(x, y) == *c {
 					continue
 				}
-				style := tcell.StyleDefault.Foreground(termColor(c.fg)).Background(termColor(c.bg)).Bold(c.bold).Italic(c.italic).StrikeThrough(c.strike).Underline(c.underline).Reverse(c.reverse).Dim(c.dim)
-				w.screen.Put(x, y, c.text, style)
+				w.screen.Put(x, y, c.text, cellStyle(c))
 			}
 		}
 		w.screen.ShowCursor(g.cursorX, g.cursorY)
@@ -449,6 +474,8 @@ func keyOf(ev *tcell.EventKey) (string, string) {
 		return "pageup", ""
 	case tcell.KeyPgDn:
 		return "pagedown", ""
+	case tcell.KeyPrint:
+		return "printscreen", ""
 	}
 	if ev.Key() >= tcell.KeyCtrlA && ev.Key() <= tcell.KeyCtrlZ {
 		return string(rune('a' + ev.Key() - tcell.KeyCtrlA)), ""

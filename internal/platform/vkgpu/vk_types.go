@@ -2,7 +2,8 @@ package vkgpu
 
 import (
 	"slices"
-	"strings"
+
+	"github.com/nsgo-dev/nsgo/internal/driver"
 )
 
 // Vulkan 1.2 + VK_KHR_acceleration_structure + VK_KHR_ray_query ABI constants
@@ -62,6 +63,7 @@ const (
 	vkStructPhysicalDeviceAccelPropertiesKHR       = 1000150014
 	vkStructAccelCreateInfoKHR                     = 1000150017
 	vkStructAccelBuildSizesInfoKHR                 = 1000150020
+	vkStructPhysicalDeviceFloatControlsProperties  = 1000197000
 	vkStructBufferDeviceAddressInfo                = 1000244001
 	vkStructPhysicalDeviceBufferDeviceAddressFeats = 1000257000
 	vkStructPhysicalDeviceRayQueryFeaturesKHR      = 1000348013
@@ -180,8 +182,38 @@ const (
 	vkFormatR32G32B32Sfloat        = 106
 	vkFormatR32G32B32A32Sfloat     = 109
 	vkFormatR32Sfloat              = 100
+	vkFormatR16Unorm               = 70
+	vkFormatR16Sfloat              = 76
+	vkFormatR16G16Unorm            = 77
+	vkFormatR16G16Sfloat           = 83
+	vkFormatR16G16B16A16Unorm      = 91
 	vkFormatR16G16B16A16Sfloat     = 97
 	vkFormatB10G11R11UfloatPack32  = 122
+
+	// Block-compressed formats.
+	vkFormatBC1RGBAUnormBlock      = 133
+	vkFormatBC1RGBASrgbBlock       = 134
+	vkFormatBC3UnormBlock          = 137
+	vkFormatBC3SrgbBlock           = 138
+	vkFormatBC4UnormBlock          = 139
+	vkFormatBC5UnormBlock          = 141
+	vkFormatBC6HUfloatBlock        = 143
+	vkFormatBC6HSfloatBlock        = 144
+	vkFormatBC7UnormBlock          = 145
+	vkFormatBC7SrgbBlock           = 146
+	vkFormatETC2R8G8B8UnormBlock   = 147
+	vkFormatETC2R8G8B8SrgbBlock    = 148
+	vkFormatETC2R8G8B8A8UnormBlock = 151
+	vkFormatETC2R8G8B8A8SrgbBlock  = 152
+	vkFormatEACR11UnormBlock       = 153
+	vkFormatEACR11G11UnormBlock    = 155
+	vkFormatASTC4x4UnormBlock      = 157
+	vkFormatASTC4x4SrgbBlock       = 158
+
+	vkFormatFeatureSampledImageBit = 0x00000001
+	vkFormatFeatureFilterLinearBit = 0x00001000
+	vkFormatFeatureTransferSrcBit  = 0x00004000
+	vkFormatFeatureTransferDstBit  = 0x00008000
 
 	vkFormatFeatureAccelVertexBufferBitKHR = 0x20000000
 
@@ -392,12 +424,34 @@ type vkPhysicalDeviceFeatures struct {
 	flags [55]uint32
 }
 
+// Indices of VkPhysicalDeviceFeatures members in vkPhysicalDeviceFeatures.flags.
+const (
+	vkFeatureTextureCompressionETC2    = 20
+	vkFeatureTextureCompressionASTCLDR = 21
+	vkFeatureTextureCompressionBC      = 22
+)
+
 type vkPhysicalDeviceFeatures2 struct {
 	sType    uint32
 	_        uint32
 	pNext    uintptr
 	features vkPhysicalDeviceFeatures
 	_        uint32
+}
+
+// vkPhysicalDeviceFloatControlsProps is VkPhysicalDeviceFloatControlsProperties, core in Vulkan 1.2 and VK_KHR_shader_float_controls' before.
+type vkPhysicalDeviceFloatControlsProps struct {
+	sType                      uint32
+	_                          uint32
+	pNext                      uintptr
+	denormBehaviorIndependence uint32
+	roundingModeIndependence   uint32
+	signedZeroInfNanPreserve   [3]uint32 // for 16, 32 and 64-bit floats, as are those below
+	denormPreserve             [3]uint32
+	denormFlushToZero          [3]uint32
+	roundingModeRTE            [3]uint32
+	roundingModeRTZ            [3]uint32
+	_                          uint32
 }
 
 type vkPhysicalDeviceAccelPropsKHR struct {
@@ -981,23 +1035,7 @@ func cstrToGo(b []byte) string {
 }
 
 func isSoftwareVulkanDevice(deviceType uint32, name string) bool {
-	if deviceType == vkPhysDevCPU {
-		return true
-	}
-	low := strings.ToLower(name)
-	for _, needle := range []string{
-		"llvmpipe",
-		"lavapipe",
-		"swiftshader",
-		"softpipe",
-		"swrast",
-		"microsoft basic render driver",
-	} {
-		if strings.Contains(low, needle) {
-			return true
-		}
-	}
-	return false
+	return deviceType == vkPhysDevCPU || driver.IsSoftwareGPU(name)
 }
 
 func vkVendorName(vendorID uint32) string {

@@ -11,6 +11,7 @@ import android.graphics.fonts.FontStyle;
 import android.graphics.fonts.SystemFonts;
 import android.os.Build;
 import android.text.Layout;
+import android.text.Spannable;
 import android.text.SpannableString;
 import android.text.SpannableStringBuilder;
 import android.text.Spanned;
@@ -23,6 +24,7 @@ import android.text.style.LeadingMarginSpan;
 import android.text.style.LineHeightSpan;
 import android.text.style.MetricAffectingSpan;
 import android.text.style.ReplacementSpan;
+import android.text.style.TabStopSpan;
 import android.view.Gravity;
 import java.io.DataInputStream;
 import java.io.File;
@@ -47,6 +49,8 @@ final class Text {
     /** A face of the app's fonts. */
     private static final class Face {
         final int weight;
+        /** The variable `wght` axis range, or (weight, weight) for a static face. */
+        final int minWeight, maxWeight;
         final boolean italic;
         final Typeface typeface;
         /** An android.graphics.fonts.Font on API 29+, or null on API 28. */
@@ -56,15 +60,26 @@ final class Text {
         final String assetPath;
         final File file;
 
-        Face(int weight, boolean italic, Typeface typeface, Object font,
+        Face(int weight, int minWeight, int maxWeight, boolean italic, Typeface typeface, Object font,
                 AssetManager assets, String assetPath, File file) {
             this.weight = weight;
+            this.minWeight = minWeight > 0 && maxWeight > minWeight ? minWeight : weight;
+            this.maxWeight = minWeight > 0 && maxWeight > minWeight ? maxWeight : weight;
             this.italic = italic;
             this.typeface = typeface;
             this.font = font;
             this.assets = assets;
             this.assetPath = assetPath;
             this.file = file;
+        }
+
+        boolean variable() {
+            return minWeight < maxWeight;
+        }
+
+        /** The covered weight nearest to {@code target}. */
+        int nearest(int target) {
+            return Math.max(minWeight, Math.min(maxWeight, target));
         }
     }
 
@@ -89,10 +104,16 @@ final class Text {
     /** Adds a face of the app's fonts under its family, keeping its asset or file source for variable font axes. */
     static void register(String family, int weight, boolean italic, Typeface typeface, Object font,
             AssetManager assets, String assetPath, File file) {
+        register(family, weight, weight, weight, italic, typeface, font, assets, assetPath, file);
+    }
+
+    /** Adds a face of the app's fonts under its family, including its variable {@code wght} axis range when present. */
+    static void register(String family, int weight, int minWeight, int maxWeight, boolean italic,
+            Typeface typeface, Object font, AssetManager assets, String assetPath, File file) {
         if (family == null || family.isEmpty()) return;
         String key = family.toLowerCase(Locale.ROOT);
         fonts.computeIfAbsent(key, k -> new CopyOnWriteArrayList<>())
-                .add(new Face(weight, italic, typeface, font, assets, assetPath, file));
+                .add(new Face(weight, minWeight, maxWeight, italic, typeface, font, assets, assetPath, file));
         appFamilies.remove(key);
         typefaceCache.clear();
     }
@@ -160,16 +181,19 @@ final class Text {
             boolean slant = f.italic == italic, bestSlant = best.italic == italic;
             if (slant != bestSlant) {
                 if (slant) best = f;
-            } else if (Math.abs(f.weight - weight) < Math.abs(best.weight - weight)) {
+            } else if (Math.abs(f.nearest(weight) - weight) < Math.abs(best.nearest(weight) - weight)) {
                 best = f;
             }
         }
-        if (variations != null && Build.VERSION.SDK_INT >= 26) {
-            Typeface varied = Api26.withVariations(best, variations);
-            if (varied != null) return varied;
+        int nearest = best.nearest(weight);
+        String effectiveVars = best.variable() ? FontFallback.mergeWeightVariation(variations, nearest) : variations;
+        Typeface base = best.typeface;
+        if (effectiveVars != null && Build.VERSION.SDK_INT >= 26) {
+            Typeface varied = Api26.withVariations(best, effectiveVars, nearest);
+            if (varied != null) base = varied;
         }
-        if (best.weight == weight && best.italic == italic) return best.typeface;
-        return Typeface.create(best.typeface, weight, italic);
+        if (nearest == weight && best.italic == italic) return base;
+        return Typeface.create(base, weight, italic);
     }
 
     private static boolean isSystemAlias(String name) {
@@ -195,7 +219,7 @@ final class Text {
 
     /** Isolated API 26+ Typeface.Builder helper for variable font variation settings. */
     private static final class Api26 {
-        static Typeface withVariations(Face face, String variations) {
+        static Typeface withVariations(Face face, String variations, int weight) {
             try {
                 Typeface.Builder builder;
                 if (face.assets != null && face.assetPath != null) {
@@ -206,6 +230,10 @@ final class Text {
                     return null;
                 }
                 builder.setFontVariationSettings(variations);
+                if (Build.VERSION.SDK_INT >= 28) {
+                    builder.setWeight(Math.max(1, Math.min(1000, weight)));
+                    builder.setItalic(face.italic);
+                }
                 return builder.build();
             } catch (RuntimeException e) {
                 return null;
@@ -249,7 +277,7 @@ final class Text {
             FontFallback.Lookup<FontFamily> lookup = new FontFallback.Lookup<FontFamily>() {
                 @Override
                 public FontFamily appFamily(String name) {
-                    return Api29.appFamily(name, variations);
+                    return Api29.appFamily(name, weight, variations);
                 }
 
                 @Override
@@ -293,23 +321,33 @@ final class Text {
             return builder.build();
         }
 
-        private static FontFamily appFamily(String name, String variations) {
+        private static FontFamily appFamily(String name, int weight, String variations) {
             String key = name.toLowerCase(Locale.ROOT);
-            if (variations == null) {
+            List<Face> faces = fonts.get(key);
+            if (faces == null || faces.isEmpty()) return null;
+            boolean anyVariable = false;
+            for (Face f : faces) {
+                if (f.variable()) {
+                    anyVariable = true;
+                    break;
+                }
+            }
+            if (variations == null && !anyVariable) {
                 Object cached = appFamilies.get(key);
                 if (cached instanceof FontFamily) return (FontFamily) cached;
             }
-            List<Face> faces = fonts.get(key);
-            if (faces == null || faces.isEmpty()) return null;
             Map<Long, Font> unique = new LinkedHashMap<>();
             for (Face f : faces) {
                 Object raw = f.font;
-                if (variations != null) {
+                int faceWeight = f.variable() ? f.nearest(weight) : f.weight;
+                String effectiveVars = f.variable()
+                        ? FontFallback.mergeWeightVariation(variations, faceWeight) : variations;
+                if (effectiveVars != null) {
                     Object varied = null;
                     if (f.assets != null && f.assetPath != null) {
-                        varied = fontFromAsset(f.assets, f.assetPath, f.weight, f.italic, variations);
+                        varied = fontFromAsset(f.assets, f.assetPath, faceWeight, f.italic, effectiveVars);
                     } else if (f.file != null) {
-                        varied = fontFromFile(f.file, f.weight, f.italic, variations);
+                        varied = fontFromFile(f.file, faceWeight, f.italic, effectiveVars);
                     }
                     if (varied != null) raw = varied;
                 }
@@ -321,7 +359,7 @@ final class Text {
             }
             if (unique.isEmpty()) return null;
             FontFamily built = buildFamily(new ArrayList<>(unique.values()));
-            if (variations == null && built != null) appFamilies.put(key, built);
+            if (variations == null && !anyVariable && built != null) appFamilies.put(key, built);
             return built;
         }
 
@@ -442,6 +480,14 @@ final class Text {
         return tag + "-u-lw-keepall";
     }
 
+    /** Resolves a BCP 47 language tag (accepting underscores) to a Paint text Locale, or null when empty. */
+    static Locale textLocale(String language) {
+        if (language == null) return null;
+        String tag = language.trim();
+        if (tag.isEmpty()) return null;
+        return Locale.forLanguageTag(keepAllLanguage(tag).replace('_', '-'));
+    }
+
     private static String insertSubtags(String[] parts, int at, String... extra) {
         StringBuilder b = new StringBuilder();
         for (int i = 0; i < at; i++) {
@@ -486,7 +532,7 @@ final class Text {
             family = Protocol.readString(in);
             String language = Protocol.readString(in);
             keepAll = isKorean(language);
-            locale = language.isEmpty() ? null : Locale.forLanguageTag(keepAllLanguage(language));
+            locale = textLocale(language);
             size = in.readFloat() * density;
             weight = in.readUnsignedShort();
             color = argb(in.readInt());
@@ -549,7 +595,9 @@ final class Text {
             paint.setLetterSpacing(letterSpacingEm());
             paint.baselineShift = -baselineShift;
             paint.setFontFeatureSettings(features);
-            if (Build.VERSION.SDK_INT >= 26) paint.setFontVariationSettings(variations);
+            if (Build.VERSION.SDK_INT >= 26 && (variations != null || paint.getFontVariationSettings() != null)) {
+                paint.setFontVariationSettings(variations);
+            }
             if (locale != null) paint.setTextLocale(locale);
         }
 
@@ -612,6 +660,8 @@ final class Text {
         final BackgroundInset top, bottom;
         /** Whether the span is hidden in place, which TEXT_PREPARE sends after the decorations, one byte per span; false from a Go side that predates it. */
         boolean hidden;
+        /** Whether the span is a pressable link (bit 1 of the per-span flags byte). */
+        boolean link;
 
         Span(DataInputStream in, float density) throws IOException {
             start = in.readInt();
@@ -705,6 +755,47 @@ final class Text {
         }
     }
 
+    /** A stop of a text with tabs, every eight spaces of the text's own font, letter spacing included, as CSS does: Android's own are 20 pixels apart. */
+    static final class TabStop implements TabStopSpan {
+        /** The most stops of a text, as each is a span: a line reaches past them only when it is some 500 tabs wide. */
+        private static final int MOST = 500;
+        private final int at;
+
+        TabStop(int at) {
+            this.at = at;
+        }
+
+        @Override
+        public int getTabStop() {
+            return at;
+        }
+
+        /** How far apart the stops are. */
+        static float every(Style style, TextPaint paint) {
+            // Letter spacing apart, which Android 15 trims from a run's ends.
+            TextPaint space = new TextPaint(paint);
+            space.setLetterSpacing(0);
+            return 8 * (space.measureText(" ") + style.letterSpacing);
+        }
+
+        /** Gives text, in style and with its other spans set, the stops its longest line can reach. */
+        static void set(Spannable text, Style style, TextPaint paint) {
+            int tabs = 0, most = 0;
+            for (int i = 0; i < text.length(); i++) {
+                char c = text.charAt(i);
+                if (c == '\t') most = Math.max(most, ++tabs);
+                else if (c == '\n') tabs = 0;
+            }
+            if (most == 0) return;
+            float every = every(style, paint);
+            if (every < 1) return;
+            int stops = Math.min((int) (Layout.getDesiredWidth(text, paint) / every) + most + 1, MOST);
+            for (int i = 1; i <= stops; i++) {
+                text.setSpan(new TabStop(Math.round(i * every)), 0, text.length(), Spanned.SPAN_INCLUSIVE_INCLUSIVE);
+            }
+        }
+    }
+
     /** Text prepared once, then measured at any width and laid out at its final size. */
     static final class Prepared {
         private final CharSequence text;
@@ -714,14 +805,27 @@ final class Text {
         private final boolean attached, justify, keepAll;
         private final TextDirectionHeuristic direction;
         private final Shadow shadow;
+        /** UTF-8 [start, end) pairs for pressable link spans, or null when none. */
+        private final int[] linkRanges;
         /** The first line of each paragraph's indent in pixels, 0 for none. */
         private final int indent;
+        /** Where lines break when not where StaticLayout breaks them, LINE_BREAK_SPACES or LINE_BREAK_ANYWHERE, or 0. */
+        private final int lineBreak;
+        /** Whether any of the text has letter spacing. */
+        private final boolean spaced;
+        /** How far apart the tab stops are, in a text whose lines this breaks. */
+        private final float tab;
 
         Prepared(String text, Style style, int maxLines, int ellipsize, Shadow shadow, List<Span> spans,
-                List<Attachment> attachments, float indent) {
+                List<Attachment> attachments, float indent, int lineBreak) {
+            this.paint = style.paint();
             boolean decorated = spans.isEmpty() && style.drawsDecoration();
             this.indent = indent > 0 ? Math.round(indent) : 0;
-            if (style.lineHeight > 0 || !spans.isEmpty() || !attachments.isEmpty() || decorated || this.indent > 0) {
+            // One line breaks nowhere, but a clipped text is laid out whole.
+            this.lineBreak = maxLines == 1 && ellipsize != Protocol.ELLIPSIZE_CLIP || text.isEmpty() ? 0 : lineBreak;
+            this.tab = this.lineBreak != 0 && text.indexOf('\t') >= 0 ? TabStop.every(style, paint) : 0;
+            if (style.lineHeight > 0 || !spans.isEmpty() || !attachments.isEmpty() || decorated || this.indent > 0
+                    || this.lineBreak != 0 || text.indexOf('\t') >= 0) {
                 SpannableString spanned = new SpannableString(text);
                 if (this.indent > 0) {
                     // StaticLayout indents the first line of every paragraph the span covers, on its leading side.
@@ -773,11 +877,11 @@ final class Text {
                     spanned.setSpan(new Placeholder(a.width, a.height, a.align, a.descent), at, at + 1,
                             Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
                 }
+                TabStop.set(spanned, style, paint);
                 this.text = spanned;
             } else {
                 this.text = text;
             }
-            this.paint = style.paint();
             if (shadow != null && (shadow.color >>> 24) != 0) {
                 // A zero radius would remove the shadow layer.
                 paint.setShadowLayer(Math.max(0.01f, shadow.radius), shadow.dx, shadow.dy, shadow.color);
@@ -789,9 +893,34 @@ final class Text {
             this.justify = style.align == Protocol.ALIGN_JUSTIFY;
             this.keepAll = style.keepAll;
             this.direction = style.rtl ? TextDirectionHeuristics.RTL : TextDirectionHeuristics.LTR;
+            boolean spaced = style.letterSpacing != 0;
+            for (Span span : spans) spaced |= span.style.letterSpacing != 0;
+            this.spaced = spaced;
             this.maxLines = maxLines;
             this.ellipsize = ellipsize;
             this.attached = !attachments.isEmpty();
+            int linkCount = 0;
+            for (Span span : spans) {
+                if (span.link && span.end > span.start) linkCount++;
+            }
+            if (linkCount > 0) {
+                int[] ranges = new int[linkCount * 2];
+                int k = 0;
+                for (Span span : spans) {
+                    if (span.link && span.end > span.start) {
+                        ranges[k++] = span.start;
+                        ranges[k++] = span.end;
+                    }
+                }
+                this.linkRanges = ranges;
+            } else {
+                this.linkRanges = null;
+            }
+        }
+
+        /** UTF-8 [start, end) pairs for pressable link spans, or null when none. */
+        int[] linkRanges() {
+            return linkRanges;
         }
 
         /** The shadow behind the glyphs and drawn decorations, or null for none. */
@@ -850,13 +979,45 @@ final class Text {
             return Math.max(px, 1);
         }
 
+        /** How wide each character of the text is on one line, for LineWrap. */
+        private float[] advances;
+        /** How much less a line is wide than its characters: Android 15 trims letter spacing from its ends. */
+        private float trimmed;
+
+        private float[] advances() {
+            if (advances == null) {
+                advances = BrokenText.advances(text, paint, direction);
+                if (spaced) trimmed = BrokenText.trimmed(text, advances, indent, paint);
+            }
+            return advances;
+        }
+
         private StaticLayout buildPx(int px, TextPaint paint) {
+            if (lineBreak != 0) {
+                float[] advances = advances();
+                // Sums of advances are off by their rounding.
+                float limit = px + trimmed + 0.01f;
+                List<LineWrap.Line> lines = LineWrap.wrap(text.toString(), lineBreak == Protocol.LINE_BREAK_ANYWHERE,
+                        advances, limit, indent, tab);
+                // An ellipsis cuts the last line it leaves, which goes on with the text.
+                int forced = lines.size() - 1;
+                if (maxLines > 0 && ellipsize != Protocol.ELLIPSIZE_CLIP) forced = Math.min(forced, maxLines - 1);
+                LineWrap.Line last = lines.get(lines.size() - 1);
+                // StaticLayout counts the tabs that end a line, which hang.
+                if (forced > 0 || tab > 0 && forced == lines.size() - 1 && text.toString().indexOf('\t', last.content) >= 0) {
+                    return BrokenText.layout((Spanned) text, lines, forced, advances, tab, px, indent, paint, t -> builder(t, px, paint));
+                }
+            }
+            return builder(text, px, paint).build();
+        }
+
+        private StaticLayout.Builder builder(CharSequence text, int px, TextPaint paint) {
             StaticLayout.Builder b = StaticLayout.Builder.obtain(text, 0, text.length(), paint, px)
                     .setAlignment(align)
                     .setTextDirection(direction)
                     .setIncludePad(false);
             if (justify) b.setJustificationMode(Layout.JUSTIFICATION_MODE_INTER_WORD);
-            if (keepAll && Build.VERSION.SDK_INT >= 33) {
+            if (keepAll && lineBreak == 0 && Build.VERSION.SDK_INT >= 33) {
                 b.setLineBreakConfig(new LineBreakConfig.Builder()
                         .setLineBreakWordStyle(LineBreakConfig.LINE_BREAK_WORD_STYLE_PHRASE)
                         .build());
@@ -870,7 +1031,7 @@ final class Text {
                     default: b.setEllipsize(TextUtils.TruncateAt.END);
                 }
             }
-            return b.build();
+            return b;
         }
     }
 
@@ -911,10 +1072,24 @@ final class Text {
         @Override
         public void updateDrawState(TextPaint paint) {
             updateMeasureState(paint);
-            paint.setColor(style.color);
+            if (coverage) {
+                paint.setColor(0xff000000);
+                paint.setFlags(paint.getFlags() & ~(Paint.UNDERLINE_TEXT_FLAG | Paint.STRIKE_THRU_TEXT_FLAG));
+                return;
+            }
+            paint.setColor(opaque ? style.color | 0xff000000 : style.color);
             paint.setFlags(style.paintFlags(paint.getFlags()));
         }
     }
+
+    /**
+     * Set while TextNode draws glyph coverage for backgroundClip: text: every run draws opaque
+     * black, without decoration lines, whatever its color.
+     */
+    static boolean coverage;
+
+    /** Set while TextNode draws text an animated color fills: every run draws opaque, as the fill keeps only the alpha it finds. */
+    static boolean opaque;
 
     /**
      * Marks a hidden span in the laid-out text: measured in its own font metrics so wrapping, alignment and hit testing match visible text, skipped as TextNode draws (drawLines), and left out of copies.
@@ -1016,6 +1191,9 @@ final class Text {
                 anyVisible = appendLineSlice(lineText, text, spanned, lineStart, lineEnd);
             }
             if (!anyVisible || lineText.length() == 0) continue;
+            for (TabStop stop : spanned.getSpans(0, text.length(), TabStop.class)) {
+                lineText.setSpan(stop, 0, lineText.length(), Spanned.SPAN_INCLUSIVE_INCLUSIVE);
+            }
             int width = Math.max(layout.getWidth(), (int) Math.ceil(Layout.getDesiredWidth(lineText, paint)) + 16);
             TextDirectionHeuristic dir = layout.getParagraphDirection(i) < 0
                     ? TextDirectionHeuristics.RTL : TextDirectionHeuristics.LTR;
@@ -1094,9 +1272,7 @@ final class Text {
             int count = l == null ? 0 : l.getLineCount();
             d.writeInt(count);
             if (count == 0) return bytes.toByteArray();
-            CharSequence text = l.getText();
-            java.text.BreakIterator chars = java.text.BreakIterator.getCharacterInstance();
-            chars.setText(text.toString());
+            java.text.BreakIterator characters = LineBoxes.characters(l);
             for (int line = 0; line < count; line++) {
                 int start = l.getLineStart(line), end = l.getLineEnd(line);
                 float top = l.getLineTop(line), bottom = l.getLineBottom(line);
@@ -1107,23 +1283,8 @@ final class Text {
                 d.writeFloat(l.getLineWidth(line) / density);
                 d.writeFloat((bottom - top) / density);
                 d.writeByte(l.getParagraphDirection(line) == Layout.DIR_RIGHT_TO_LEFT ? 1 : 0);
-                int stop = TextNode.breakStart(l, line);
-                int ellipsis = l.getEllipsisCount(line) > 0 ? start + l.getEllipsisStart(line) : -1;
-                int resume = ellipsis >= 0 ? ellipsis + l.getEllipsisCount(line) : -1;
-                java.util.List<float[]> clusters = new java.util.ArrayList<>();
-                for (int i = start; i < stop; ) {
-                    int j = chars.following(i);
-                    if (j == java.text.BreakIterator.DONE || j > stop) j = stop;
-                    if (ellipsis < 0 || i < ellipsis || i >= resume) {
-                        boolean rtl = l.isRtlCharAt(i);
-                        float[] before = edges(l, line, i), after = edges(l, line, j);
-                        float[] box = narrowest(rtl ? after : before, rtl ? before : after);
-                        if (box == null) box = narrowest(concat(before, after), concat(before, after));
-                        if (box != null) clusters.add(new float[] {i, j, box[0], box[1], rtl ? 1 : 0});
-                    }
-                    i = j;
-                }
-                d.writeInt(clusters.size());
+                float[][] clusters = LineBoxes.clusters(l, line, characters);
+                d.writeInt(clusters.length);
                 for (float[] c : clusters) {
                     d.writeInt((int) c[0]);
                     d.writeInt((int) c[1]);
@@ -1136,45 +1297,6 @@ final class Text {
             throw new AssertionError(impossible);
         }
         return bytes.toByteArray();
-    }
-
-    /**
-     * The x of the end of a line that wrapped: the far edge of the line in
-     * its paragraph's direction, as far from where it starts as it is wide.
-     */
-    private static float wrappedEndX(Layout l, int line) {
-        float width = l.getLineWidth(line);
-        float start = l.getPrimaryHorizontal(l.getLineStart(line));
-        return l.getParagraphDirection(line) == Layout.DIR_RIGHT_TO_LEFT ? start - width : start + width;
-    }
-
-    /**
-     * The carets of offset on a line: Android's primary and secondary ones,
-     * which differ where the direction changes. A wrapped line's end is one
-     * of its own: getOffsetForHorizontal and the carets stop before it.
-     */
-    private static float[] edges(Layout l, int line, int offset) {
-        if (offset == l.getLineEnd(line) && line < l.getLineCount() - 1) return new float[] {wrappedEndX(l, line)};
-        float primary = l.getPrimaryHorizontal(offset), secondary = l.getSecondaryHorizontal(offset);
-        return primary == secondary ? new float[] {primary} : new float[] {primary, secondary};
-    }
-
-    /** The narrowest box from one of lefts to one of rights, or null when none has width. */
-    private static float[] narrowest(float[] lefts, float[] rights) {
-        float[] best = null;
-        for (float lo : lefts) {
-            for (float hi : rights) {
-                if (hi > lo && (best == null || hi - lo < best[1] - best[0])) best = new float[] {lo, hi};
-            }
-        }
-        return best;
-    }
-
-    private static float[] concat(float[] a, float[] b) {
-        float[] out = new float[a.length + b.length];
-        System.arraycopy(a, 0, out, 0, a.length);
-        System.arraycopy(b, 0, out, a.length, b.length);
-        return out;
     }
 
     /**

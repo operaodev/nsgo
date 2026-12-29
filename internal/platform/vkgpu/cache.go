@@ -158,3 +158,11 @@ func spirvCacheKey(words []uint32, entry string, precise bool) string {
 	}
 	return hex.EncodeToString(h.Sum(nil))
 }
+
+// pipelineBlobKind names the pipeline cache blobs of a device's shaders. An app's cache key covers the shader and PreciseMath but not whether the device preserves NaNs and infinities, which changes the SPIR-V, so those blobs have a name of their own.
+func pipelineBlobKind(preserveNaNInf bool) string {
+	if preserveNaNInf {
+		return "vulkan-nan-inf"
+	}
+	return "vulkan"
+}
